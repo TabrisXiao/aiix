@@ -1,2 +1,4 @@
 
 #include <iostream>
+
+int x;
