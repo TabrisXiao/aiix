@@ -3,3 +3,5 @@
 
 int x;
 int y;
+
+istream;
