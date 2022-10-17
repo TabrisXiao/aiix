@@ -1,0 +1,8 @@
+
+cc_library(
+    name = "logger",
+    #srcs = ["logging.cpp"],
+    hdrs = ["logging.hpp"],
+    copts = ["-Ilibs/logging"],
+    visibility = ["//visibility:public"],
+)
