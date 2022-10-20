@@ -7,13 +7,13 @@
 class logger {
     public : 
     enum level{
-        eDebug, eTrace
+        eError, eDebug, eTrace
     };
     logger(level lv){
-        log_level = lv; 
+        verbose_level = lv; 
         }
     logger(logger& log){
-        log_level = log.log_level;
+        verbose_level = log.verbose_level;
         }
 
     static logger& start(level lv){
@@ -22,7 +22,7 @@ class logger {
     }
 
     void log( const char* err, level lv){
-        if(lv  >= log_level)
+        if(lv  >= verbose_level)
         std::cout<<"--log: "<<err<<std::endl;
     }
     void trace(const char* name, const char* err){
@@ -38,19 +38,29 @@ class logger {
     std::ostream & trace_ostream(const char * func_name) {
         std::cout.clear();
         // if the logging level is smaller than the `trace` level, suppress the logging output.
-        if(log_level < eTrace ) std::cout.setstate(std::ios_base::badbit);
+        if(verbose_level < eTrace ) std::cout.setstate(std::ios_base::badbit);
         std::string fname = func_name;
-        fname = "[ "+fname+" ]: ";
+        fname = "---[ "+fname+" ]: ";
         std::cout<<fname;
         return std::cout;
     }
 
-    level log_level; 
+    // provide an ostream for error log function `runtimelog_error`, this ostream should be 
+    // print regardless of the logging verbose level.
+    std::ostream & error_ostream(const char * func_name) {
+        std::cout.clear();
+        std::string fname = func_name;
+        fname = "! Error on [ "+fname+" ]: ";
+        std::cout<<fname;
+        return std::cout;
+    }
+
+
+    level verbose_level; 
 };
 
-#define log_trace(err) \
-    glogger.trace(__func__, err)
-
+#define runtimelog_error() \
+    glogger.error_ostream(__func__)
 #define runtimelog_trace() \
     glogger.trace_ostream(__func__)
 

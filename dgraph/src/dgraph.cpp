@@ -12,29 +12,6 @@
 // directed graph
 namespace dgl
 {
-    /*
-    template <typename... ARGS>
-    void vertex::attachTo(ARGS &...args)
-    {
-        auto edges = {&args...};
-        for (auto e : edges)
-        {
-            outEdges.push_back(e);
-            e->attachFrom(*this);
-        }
-    }
-
-    template <typename... ARGS>
-    void vertex::attachFrom(ARGS &...args)
-    {
-        auto edges = {&args...};
-        for (auto e : edges)
-        {
-            inEdges.push_back(e);
-            e->attachTo(*this);
-        }
-    }
-    */
 
     void vertex::detach()
     {
@@ -58,52 +35,25 @@ namespace dgl
         vfrom.attachTo(*this);
     }
 
-    template <typename callable>
-    void dgraph::walk(callable &fn)
-    {
-        // the callable function should return a bool to indicate
-        // if the walk should be stopped or not (true for stop)
-        if (entry_vertex == nullptr)
-            return;
-        std::vector<vertex *> vertice_buffer;
+    
+} // namespace dgl
 
-        std::queue<vertex *> _vq;
-        _vq.push(entry_vertex);
-        while (_vq.size())
-        {
-            auto v = _vq.front();
-            _vq.pop();
-            if (fn(v))
-                break;
-            vertice_buffer.push_back(v);
-            auto edges = v->getOutEdges();
-            for (auto &e : edges)
-            {
-                if (auto vn = e->getReceiver())
-                {
-                    if (!(vn->bExplored))
-                    {
-                        _vq.push(vn);
-                        vn->bExplored = 1;
-                    }
-                }
-            }
-        }
-        for (auto &v : vertice_buffer)
-        {
-            v->reset();
-        }
-    }
+namespace mpl
+{
     bool module::isReady()
     {
-        if (bReady)
-            return 1;
         auto inputs = getInEdges();
-        for (auto &e : inputs)
+        if(inputs.size()==0) return 1;
+        bReady = 1;
+        for (auto e : inputs)
         {
-            bReady = bReady && reinterpret_cast<value *>(e->instance)->isReady();
+
+            if(! dynamic_cast<value *>(e)->isReady()){
+                bReady = 0;
+                break;
+            }
         }
         return bReady;
     }
-}
+} // namespace mpl
 #endif
