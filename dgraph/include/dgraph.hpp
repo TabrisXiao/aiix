@@ -3,6 +3,7 @@
 #define DGRAPH_H
 #include <vector>
 #include <iostream>
+#include <queue>
 
 namespace dgl
 {
@@ -13,6 +14,7 @@ namespace dgl
     {
     public:
         vertex() = default;
+        virtual ~vertex(){}
         vertex(vertex &rhs)
         {
             bExplored = rhs.bExplored;
@@ -29,7 +31,6 @@ namespace dgl
         {
             rhs.~vertex();
         }
-        ~vertex() {}
         //
         // attach this vertex to/from some edges
         //
@@ -55,13 +56,53 @@ namespace dgl
             }
         }
 
+        template <typename callable>
+        vertex *walk(vertex *entry_v, callable &fn)
+        {
+            // the callable function should return a bool to indicate
+            // if the walk should be stopped or not (true for stop)
+            std::vector<vertex *> vertice_buffer;
+
+            vertex *return_ptr = nullptr;
+            std::queue<vertex *> _vq;
+            _vq.push(entry_v);
+
+            while (_vq.size())
+            {
+                auto v = _vq.front();
+                _vq.pop();
+                auto bkey = fn(v);
+                v->bExplored = 1;
+                if (bkey)
+                {
+                    return_ptr = v;
+                    break;
+                }
+                vertice_buffer.push_back(v);
+                auto edges = v->getOutEdges();
+                for (auto &e : edges)
+                {
+                    if (auto vn = e->getReceiver())
+                    {
+                        if (!(vn->bExplored))
+                        {
+                            _vq.push(vn);
+                        }
+                    }
+                }
+            }
+            for (auto &v : vertice_buffer)
+            {
+                v->reset();
+            }
+            return return_ptr;
+        }
+
         void detach();
 
         std::vector<edge *> &getInEdges() { return inEdges; }
         std::vector<edge *> &getOutEdges() { return outEdges; }
 
-        template <typename callable>
-        void walk(callable &fn);
         void reset() { bExplored = 0; }
 
         std::vector<edge *> inEdges;
@@ -82,12 +123,13 @@ namespace dgl
     {
     public:
         edge() = default;
+        virtual ~edge() {}
         void attachTo(vertex &v) { vertexTo = &v; }
         void attachFrom(vertex &v) { vertexFrom = &v; }
         void connect(vertex &vfrom, vertex &vto);
 
         vertex *getReceiver() { return vertexTo; }
-        vertex *getSender() { return vertexFrom;}
+        vertex *getSender() { return vertexFrom; }
 
         vertex *vertexFrom = nullptr, *vertexTo = nullptr;
         void *instance = nullptr;
@@ -106,24 +148,18 @@ namespace dgl
 
         vertex *entry_vertex;
     };
+}
 
-    class dgraph
-    {
-    public:
-        dgraph() = default;
-
-        template <typename callable>
-        void walk(callable &fn);
-
-        vertex *entry_vertex = nullptr;
-    };
-
+// module programing library
+namespace mpl
+{
+    using namespace dgl;
     class value;
     class module : public vertex
     {
     public:
         module() = default;
-
+        virtual ~module(){}
         // the major task and logic of the module should wrapped into
         // this `run` function, and it will be called exactly once when
         // running the program. The module will be run only if the key
@@ -141,8 +177,16 @@ namespace dgl
             return &v;
         }
 
-        // this function checks if all input values are ready.
+        void addValue(value* v){
+            attachTo(*v);
+        }
+
+        // this function checks if all input values are ready. it return 1 if
+        // this module is ready to call the function `run()`. The criteria is
+        // if all the inputs were ready.
         bool isReady();
+
+        // Check if the module had been ran before.
 
         bool bReady = 0;
         std::string _name = "";
@@ -152,7 +196,9 @@ namespace dgl
     {
     public:
         value() = default;
+        virtual ~value(){}
         bool isReady() { return bReady; }
+        void setReady() { bReady = 1; }
         bool bReady = 0;
     };
 
@@ -161,6 +207,7 @@ namespace dgl
     {
     public:
         dvalue() = default;
+        virtual ~dvalue(){}
         dvalue(T v) : val(v) {}
         T data() { return val; }
 
@@ -171,61 +218,52 @@ namespace dgl
     {
     public:
         dummyModule() = default;
-        void run() override final {}
+        void run() override final { }
     };
-    // template <typename T, typename V>
-    // class dgraphInstance : public dgraph
-    // {
-    // public:
-    //     dgraphInstance() = default;
 
-    //     void walk()
-    //     {
-    //         dgraph::walk([](vertex &v)
-    //                      { (dynamic_cast<vertexInstance<V> &>(v)).operation(); });
-    //     }
-    // };
+    // flow is a type of program consists by modules linked together,
+    // each module is supposed to be ran one or more times.
+    class flow : public module
+    {
+    public:
+        flow() = default;
+        ~flow(){
+            for(auto m : modules){
+                delete m;
+            }
+            modules.clear();
+        }
+        template <class T, typename... ARGS>
+        T *create(ARGS... args)
+        {
+            auto ptr = new T(args...);
+            auto ptr_cast = dynamic_cast<module *>(ptr);
+            if (ptr_cast)
+            {
+                modules.push_back(ptr_cast);
+            }
+            return ptr;
+        }
 
-    // class value : public edgeInstance<value>
-    // {
-    // public:
-    //     value() = default;
-    // };
+        std::vector<module *> &getModules() { return modules; }
+        void setEntry(module *ptr) { entry_module = ptr; }
 
-    // class module : public vertexInstance<module>
-    // {
-    // public:
-    //     module() = default;
-    //     void assignId(std::string &name) { _id = name; }
-    //     void reserve(value &p) { attachTo(static_cast<edge &>(p)); }
-    //     virtual void operation() {}
-    //     std::string _id;
-    //     bool bReady = 0;
-    // };
+        virtual void run() override final
+        {
+           
+            if(!entry_module) return;
+            if(!entry_module->isReady()) return;
+            walk(dynamic_cast<vertex *>(entry_module),
+                 [](vertex *v)
+                 {
+                     static_cast<module *>(v)->run();
+                     return 0;
+                 });
+        }
 
-    // class program : public dgraphInstance<program, module>
-    // {
-    // public:
-    //     program() = default;
-    //     template <class T, typename... ARG>
-    //     T &create(std::string id, ARG... arg)
-    //     {
-    //         modules.emplace_back(static_cast<module>(T(arg...)));
-    //         modules.back().assignId(id);
-    //         return reinterpret_cast<T &>(modules.back());
-    //     }
-
-    //     void run() { walk(); }
-
-    //     std::vector<module> modules;
-    // };
-
-    // class dummyModule : public module
-    // {
-    // public:
-    //     dummyModule() = default;
-    //     void operation() override { std::cout << _id << std::endl; }
-    // };
+        module *entry_module = nullptr;
+        std::vector<module *> modules;
+    };
 }
 
 #endif
