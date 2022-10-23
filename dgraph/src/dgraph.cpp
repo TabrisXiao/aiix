@@ -12,6 +12,13 @@
 // directed graph
 namespace dgl
 {
+    void edge::connect(vertex &vfrom, vertex &vto)
+    {
+        attachTo(vto);
+        attachFrom(vfrom);
+        vto.attachFrom(*this);
+        vfrom.attachTo(*this);
+    }
 
     void vertex::detach()
     {
@@ -27,15 +34,27 @@ namespace dgl
         outEdges.swap(std::vector<edge *>());
     }
 
-    void edge::connect(vertex &vfrom, vertex &vto)
+    // check if all the outgoing vertice have been marked as explored
+    bool vertex::isExploredOugoingVertex()
     {
-        attachTo(vto);
-        attachFrom(vfrom);
-        vto.attachFrom(*this);
-        vfrom.attachTo(*this);
+        for (auto e : getOutEdges())
+        {
+            if (!(e->getReceiver()->isExplored()))
+                return 0;
+        }
+        return 1;
+    }
+    // check if all the incoming vertice have been marked as explored
+    bool vertex::isExploredIncomingVertex()
+    {
+        for (auto e : getInEdges())
+        {
+            if (!(e->getSender()->isExplored()))
+                return 0;
+        }
+        return 1;
     }
 
-    
 } // namespace dgl
 
 namespace mpl
@@ -43,12 +62,14 @@ namespace mpl
     bool module::isReady()
     {
         auto inputs = getInEdges();
-        if(inputs.size()==0) return 1;
+        if (inputs.size() == 0)
+            return 1;
         bReady = 1;
         for (auto e : inputs)
         {
 
-            if(! dynamic_cast<value *>(e)->isReady()){
+            if (!dynamic_cast<value *>(e)->isReady())
+            {
                 bReady = 0;
                 break;
             }

@@ -8,13 +8,26 @@
 namespace dgl
 {
 
-    class edge;
+    class vertex;
+    class edge
+    {
+    public:
+        edge() = default;
+        virtual ~edge() {}
+        void attachTo(vertex &v) { vertexTo = &v; }
+        void attachFrom(vertex &v) { vertexFrom = &v; }
+        void connect(vertex &vfrom, vertex &vto);
 
+        vertex *getReceiver() { return vertexTo; }
+        vertex *getSender() { return vertexFrom; }
+
+        vertex *vertexFrom = nullptr, *vertexTo = nullptr;
+    };
     class vertex
     {
     public:
         vertex() = default;
-        virtual ~vertex(){}
+        virtual ~vertex() {}
         vertex(vertex &rhs)
         {
             bExplored = rhs.bExplored;
@@ -26,8 +39,8 @@ namespace dgl
         }
         vertex(vertex &&rhs) : inEdges(std::move(rhs.getInEdges())),
                                outEdges(std::move(rhs.getOutEdges())),
-                               bExplored(rhs.bExplored),
-                               _value(rhs._value)
+                               bExplored(rhs.bExplored)
+                               //_value(rhs._value)
         {
             rhs.~vertex();
         }
@@ -97,7 +110,8 @@ namespace dgl
             }
             return return_ptr;
         }
-
+        bool isExplored(){ return bExplored; }
+        void setExplored(bool key){ bExplored = key;}
         void detach();
 
         std::vector<edge *> &getInEdges() { return inEdges; }
@@ -108,32 +122,19 @@ namespace dgl
         std::vector<edge *> inEdges;
         std::vector<edge *> outEdges;
 
-        // assign an object as instance to this vertex.
-        template <typename T>
-        void assign(T *obj);
+        // check if all the outgoing vertice have been marked as explored
+        bool isExploredOugoingVertex();
+        // check if all the incoming vertice have been marked as explored
+        bool isExploredIncomingVertex();
 
         // status variable used by walk algorithm
         bool bExplored = 0;
-        void *instance = nullptr;
-        int _value = 0;
-        void print() { std::cout << "vertex value: " << _value << std::endl; }
+
+        //int _value = 0;
+        //void print() { std::cout << "vertex value: " << _value << std::endl; }
     };
 
-    class edge
-    {
-    public:
-        edge() = default;
-        virtual ~edge() {}
-        void attachTo(vertex &v) { vertexTo = &v; }
-        void attachFrom(vertex &v) { vertexFrom = &v; }
-        void connect(vertex &vfrom, vertex &vto);
-
-        vertex *getReceiver() { return vertexTo; }
-        vertex *getSender() { return vertexFrom; }
-
-        vertex *vertexFrom = nullptr, *vertexTo = nullptr;
-        void *instance = nullptr;
-    };
+    
 
     class tree
     {
@@ -159,7 +160,7 @@ namespace mpl
     {
     public:
         module() = default;
-        virtual ~module(){}
+        virtual ~module() {}
         // the major task and logic of the module should wrapped into
         // this `run` function, and it will be called exactly once when
         // running the program. The module will be run only if the key
@@ -177,7 +178,8 @@ namespace mpl
             return &v;
         }
 
-        void addValue(value* v){
+        void addValue(value *v)
+        {
             attachTo(*v);
         }
 
@@ -196,7 +198,7 @@ namespace mpl
     {
     public:
         value() = default;
-        virtual ~value(){}
+        virtual ~value() {}
         bool isReady() { return bReady; }
         void setReady() { bReady = 1; }
         bool bReady = 0;
@@ -207,7 +209,7 @@ namespace mpl
     {
     public:
         dvalue() = default;
-        virtual ~dvalue(){}
+        virtual ~dvalue() {}
         dvalue(T v) : val(v) {}
         T data() { return val; }
 
@@ -218,7 +220,16 @@ namespace mpl
     {
     public:
         dummyModule() = default;
-        void run() override final { }
+        void run() override final {}
+    };
+
+    template <typename T>
+    class wrapValue : public value
+    {
+    public:
+        wrapValue(T *p) : _ptr(p) {}
+        T *ptr() { return _ptr; }
+        T *_ptr;
     };
 
     // flow is a type of program consists by modules linked together,
@@ -227,8 +238,10 @@ namespace mpl
     {
     public:
         flow() = default;
-        ~flow(){
-            for(auto m : modules){
+        ~flow()
+        {
+            for (auto m : modules)
+            {
                 delete m;
             }
             modules.clear();
@@ -250,9 +263,11 @@ namespace mpl
 
         virtual void run() override final
         {
-           
-            if(!entry_module) return;
-            if(!entry_module->isReady()) return;
+
+            if (!entry_module)
+                return;
+            if (!entry_module->isReady())
+                return;
             walk(dynamic_cast<vertex *>(entry_module),
                  [](vertex *v)
                  {
