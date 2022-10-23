@@ -7,5 +7,5 @@ cc_library(
 cc_binary(
     name = "test",
     srcs = ["test_all_libs.cpp"],
-    deps = ["//test:testcase", "//dgraph:dgraphlib", "//logging:logger"],
+    deps = ["//test:testcase", "//dgraph:dgraphlib", "//logging:logger","//modules:modulelib"],
 )

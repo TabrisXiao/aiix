@@ -1,8 +1,8 @@
 
 cc_library(
     name = "dgraphlib",
-    srcs = ["src/dgraph.cpp"],
-    hdrs = ["include/dgraph.hpp"],
+    srcs = glob(["src/*.cpp"]),
+    hdrs = glob(["include/*.hpp"]),
     copts = ["-Ilibs/dgraph/include"],
     visibility = ["//visibility:public"],
 )
