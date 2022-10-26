@@ -1,11 +1,6 @@
-cc_library(
-    name = "testcase",
-    hdrs = ["test_dgraph.hpp", "test_program.hpp"],
-    visibility = ["//visibility:public"],
-)
 
 cc_binary(
     name = "test",
-    srcs = ["test_all_libs.cpp"],
-    deps = ["//test:testcase", "//dgraph:dgraphlib", "//logging:logger","//modules:modulelib"],
+    srcs = glob(["test_all_libs.cpp","testcase/*.hpp"]),
+    deps = [ "//dgraph:dgraphlib", "//logging:logger","//modules:modulelib"],
 )
