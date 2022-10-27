@@ -94,6 +94,16 @@ namespace ast
             eExprBinOp,
             eExprCall,
             eExprPrint,
+            eExprPrototype,
+            eExprBlock
+        };
+
+        enum ExprOperator
+        {
+            eAdd,
+            eAssign,
+            eMultiply,
+            eDivide,
         };
         astNodeBase(location &_loc, ExprASTKind type) : loc(_loc), eAstType(type) {}
         ExprASTKind getAstType() { return eAstType; }
@@ -127,11 +137,17 @@ namespace ast
     class varDeclExprNode : public astNode<varDeclExprNode>
     {
     public:
-        varDeclExprNode(location &loc, varType_t vType, std::string id) : astNode<varDeclExprNode>(loc, eExprVarDecl), varType(vType), varId(id) {}
+        varDeclExprNode(location &loc, varType_t vType, std::string id, astNodeBase *initial = nullptr) : astNode<varDeclExprNode>(loc, eExprVarDecl), varType(vType), varId(id), initialNode(initial) {}
         varType_t getType() { return varType; }
         std::string getId() { return varId; }
+        astNodeBase *getInitialValue() { return initialNode; }
+        variableExprNode createVaribleNode()
+        {
+            return variableExprNode(loc, varType, varId);
+        }
         varType_t varType;
         std::string varId;
+        astNodeBase *initialNode;
     };
 
     // node for the numerical values
@@ -152,12 +168,11 @@ namespace ast
     class returnExprNode : public astNode<returnExprNode>
     {
     public:
-        returnExprNode(location &loc, std::unique_ptr<dgl::node> returnNode = nullptr) : astNode<returnExprNode>(loc, eExprReturn)
+        returnExprNode(location &loc, astNodeBase *returnNode = nullptr) : astNode<returnExprNode>(loc, eExprReturn)
         {
             if (returnNode != nullptr)
             {
-                auto ptr = returnNode.get();
-                linkTo(*ptr);
+                linkTo(*returnNode);
             }
         }
     };
@@ -177,14 +192,16 @@ namespace ast
         }
 
         // callExprNode can only accept the variable, number or literal nodes as arguments
-        bool isIllegalArgument(astNodeBase & node){
+        bool isIllegalArgument(astNodeBase &node)
+        {
             auto atype = node.getAstType();
-            if(atype!=eExprNumeric && atype != eExprLiteral && atype!=eExprVar ) return true;
+            if (atype != eExprNumeric && atype != eExprLiteral && atype != eExprVar)
+                return true;
             return false;
         }
-        
+
         template <typename... ARGS>
-        void addArguments( ARGS &...args)
+        void addArguments(ARGS &...args)
         {
             // todo: add node type checking.
             linkTo(args...);
@@ -192,8 +209,59 @@ namespace ast
         varType_t getReturnType() { return _reType; }
         std::string getCallee() { return _callee; }
 
+    private:
         varType_t _reType;
         std::string _callee;
+    };
+
+    class binaryExprNode : public astNode<binaryExprNode>
+    {
+    public:
+        binaryExprNode(location &loc, astNodeBase &_lhs0, ExprOperator _op, astNodeBase &_rhs0) : astNode<binaryExprNode>(loc, eExprBinOp), op(_op)
+        {
+            _lhs = &_lhs0;
+            _rhs = &_rhs0;
+        }
+        astNodeBase *lhs() { return _lhs; }
+        astNodeBase *rhs() { return _rhs; }
+        ExprOperator getOp() { return op; }
+
+    private:
+        astNodeBase *_lhs, *_rhs;
+        ExprOperator op;
+    };
+
+    class blockExprNode : public astNode<blockExprNode>
+    {
+    public:
+        blockExprNode(location &loc) : astNode<blockExprNode>(loc, eExprBlock) {}
+        template <typename... ARGS>
+        void addArguments(ARGS &...args)
+        {
+            // todo: add node type checking.
+            linkTo(args...);
+        }
+    };
+
+    class prototypeExprNode : public astNode<prototypeExprNode>
+    {
+    public:
+        prototypeExprNode(location &loc, varType_t returnType, std::string id) : astNode<prototypeExprNode>(loc, eExprPrototype), _reType(returnType), funcId(id) {}
+        template <typename... ARGS>
+        void addArguments(ARGS &...args)
+        {
+            // todo: add node type checking.
+            linkTo(args...);
+        }
+        void addBody(blockExprNode *body) { _body = body; }
+        blockExprNode *getBlock() { return _body; }
+        blockExprNode *_body = nullptr;
+        varType_t getReturnType() { return _reType; }
+        std::string getFuncID() { return funcId; }
+
+    private:
+        varType_t _reType;
+        std::string funcId;
     };
 
 // temprary output stream pipe
@@ -207,6 +275,18 @@ namespace ast
         int &level;
     };
 
+    struct endingHelper
+    {
+        endingHelper(int &byte) : byte(byte) { ++byte; }
+        ~endingHelper()
+        {
+            --byte;
+            if (byte == 0)
+                OSpipe << ";\n";
+        }
+        int &byte;
+    };
+
     class astCppRepresention
     {
     public:
@@ -217,16 +297,26 @@ namespace ast
         void write(variableExprNode *node);
         void write(varDeclExprNode *node);
         void write(callExprNode *node);
+        void write(binaryExprNode *node);
+        void write(prototypeExprNode *node);
+        void write(blockExprNode *node);
         void indent();
 
+        void printType(varType_t type);
+
+        std::unordered_map<astNodeBase::ExprOperator, std::string> operator_representation;
         std::unordered_map<varType_t, std::string> type_context;
         int curIndent = 0;
+        int recursiveLevel = 0;
     };
 // Helper Macro to bump the indentation level and print the leading spaces for
 // the current indentations
 #define INDENT()              \
     Indent level_(curIndent); \
     indent();
+
+#define ENDING() \
+    endingHelper _cppEnder(recursiveLevel);
 }
 
 #endif
