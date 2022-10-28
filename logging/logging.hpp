@@ -21,24 +21,13 @@ class logger {
         return glogger;
     }
 
-    void log( const char* err, level lv){
-        if(lv  >= verbose_level)
-        std::cout<<"--log: "<<err<<std::endl;
-    }
-    void trace(const char* name, const char* err){
-        std::string fname = name;
-        std::string serr = err;
-        serr = "[ "+fname+" ]: "+serr;
-        log(serr.c_str(), eTrace);
-    }
-    void debug(const char* err){
-        log(err, eDebug);
-    }
-
     std::ostream & trace_ostream(const char * func_name) {
         std::cout.clear();
         // if the logging level is smaller than the `trace` level, suppress the logging output.
-        if(verbose_level < eTrace ) std::cout.setstate(std::ios_base::badbit);
+        if(verbose_level < eTrace ) {
+            std::cout.setstate(std::ios_base::badbit);
+            return std::cout;
+        }
         std::string fname = func_name;
         fname = "---[ "+fname+" ]: ";
         std::cout<<fname;
@@ -55,6 +44,7 @@ class logger {
         return std::cout;
     }
 
+    std::ostream &cout(){ std::cout.clear(); return std::cout;}
 
     level verbose_level; 
 };
@@ -63,6 +53,8 @@ class logger {
     glogger.error_ostream(__func__)
 #define runtimelog_trace() \
     glogger.trace_ostream(__func__)
+#define runtimelog() \
+    glogger.cout()
 
 auto glogger = logger::start(logger::eTrace);
 

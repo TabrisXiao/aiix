@@ -51,24 +51,23 @@ public:
 bool test_tree()
 {
     test_node n1("A"), n2("B"), n3("C"), n4("D");
-    n1.linkTo(n2,n3);
-    n2.linkTo(n4);
+    n1.addChild(n2,n3);
+    n2.addChild(n4);
     const int nnodes = 4;
     std::string order[nnodes] = {"D", "B", "C", "A"};
     int icount = 0;
-
     n1.DFWalk(
-        [](vertex *n)
+        [](node *n)
               {
         auto ptr = dynamic_cast<test_node*>(n);
-        //ptr->print_start();
+        if(glogger.verbose_level == logger::eTrace) ptr->print_start();
          },
-        [&order, &icount](vertex *n)
+        [&order, &icount](node *n)
               {
         auto ptr = dynamic_cast<test_node*>(n);
         if(order[icount]!=ptr->_id)runtimelog_error()<<"walking order error: expecting/return ID: "
         <<order[icount]<<" : "<<ptr->_id<<std::endl;
-        //ptr->print_end();
+        if(glogger.verbose_level == logger::eTrace) ptr->print_end();
         icount++;
         });
     runtimelog_trace() << "passed the test---\n";
