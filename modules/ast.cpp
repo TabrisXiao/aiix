@@ -26,116 +26,124 @@ namespace ast
     }
 
     void astCppRepresention::printType(varType_t type){
-        OSpipe <<type_context[type]<< " ";
+        OSpipe <<type_context[type];
     }
 
-    void astCppRepresention::write(dgl::node *node)
+    void astCppRepresention::write(node *node)
     {
-        switch (dynamic_cast<astNodeBase *>(node)->getAstType())
+        switch (dynamic_cast<astNodeBase *>(node)->getAstKind())
         {
-        case astNodeBase::eExprReturn:
-            write(dynamic_cast<returnExprNode *>(node));
+        case astNodeBase::eASTReturn:
+            write(dynamic_cast<returnASTNode *>(node));
             break;
-        case astNodeBase::eExprNumeric:
-            write(dynamic_cast<numericExprNode *>(node));
+        case astNodeBase::eASTNumeric:
+            write(dynamic_cast<numericASTNode *>(node));
             break;
-        case astNodeBase::eExprCall:
-            write(dynamic_cast<callExprNode *>(node));
+        case astNodeBase::eASTCall:
+            write(dynamic_cast<callASTNode *>(node));
             break;
-        case astNodeBase::eExprVar:
-            write(dynamic_cast<variableExprNode *>(node));
+        case astNodeBase::eASTVar:
+            write(dynamic_cast<variableASTNode *>(node));
             break;
-        case astNodeBase::eExprBinOp:
-            write(dynamic_cast<binaryExprNode *>(node));
+        case astNodeBase::eASTBinOp:
+            write(dynamic_cast<binaryASTNode *>(node));
             break;
-        case astNodeBase::eExprPrototype:
-            write(dynamic_cast<prototypeExprNode *>(node));
+        case astNodeBase::eASTFuncDecl:
+            write(dynamic_cast<funcDeclASTNode *>(node));
             break;
-        case astNodeBase::eExprBlock:
-            write(dynamic_cast<blockExprNode *>(node));
+        case astNodeBase::eASTBlock:
+            write(dynamic_cast<blockASTNode *>(node));
             break;
-        case astNodeBase::eExprVarDecl:
-            write(dynamic_cast<varDeclExprNode *>(node));
+        case astNodeBase::eASTVarDecl:
+            write(dynamic_cast<varDeclASTNode *>(node));
             break;
         }
     }
 
-    void astCppRepresention::write(numericExprNode *node)
+    void astCppRepresention::write(numericASTNode *node)
     {
         ENDING();
         OSpipe << node->getValue();
     }
 
-    void astCppRepresention::write(returnExprNode *node)
+    void astCppRepresention::write(returnASTNode *node)
     {
         ENDING();
         OSpipe << "return";
-        if (node->hasLeaf())
+        if (node->hasChild())
         {
             OSpipe << " ";
-            write(node->nextLeaf());
+            write(node->nextChild());
         }
     }
 
-    void astCppRepresention::write(variableExprNode *node)
+    void astCppRepresention::write(variableASTNode *node)
     {
         ENDING();
         OSpipe << node->getId();
     }
 
-    void astCppRepresention::write(varDeclExprNode *node)
+    void astCppRepresention::write(varDeclASTNode *node)
     {
         ENDING();
-        OSpipe << type_context[node->getType()] << " " << node->getId();
-        if(node->getInitialValue()!=nullptr)
+        printType(node->getType());
+        OSpipe << " " << node->getId();
+        if(node->hasChild())
         {
             OSpipe << " = ";
-            write(node->getInitialValue());
+            write(node->nextChild());
         }
     }
 
-    void astCppRepresention::write(callExprNode *node)
+    void astCppRepresention::write(callASTNode *node)
     {
         ENDING();
-        OSpipe << node->getCallee() << "(";
-        auto leaf = node->nextLeaf();
-        while (leaf != nullptr)
+        OSpipe << node->getFuncId() << "(";
+        auto child = node->nextChild();
+        while (child != nullptr)
         {
-            write(leaf);
-            leaf = node->nextLeaf();
-            if (leaf != nullptr)
+            write(child);
+            child = node->nextChild();
+            if (child != nullptr)
                 OSpipe << ", ";
         }
         OSpipe << ")";
     }
 
-    void astCppRepresention::write(binaryExprNode *node){
+    void astCppRepresention::write(binaryASTNode *node){
         ENDING();
         write(node->lhs());
         OSpipe << operator_representation[node->getOp()];
         write(node->rhs());
     }
 
-    void astCppRepresention::write(prototypeExprNode *node){
+    void astCppRepresention::write(prototypeASTNode *node){
+        ENDING();
         printType(node->getReturnType());
-        OSpipe<<node->getFuncID()<<"(";
-        auto vec = dynamic_cast<varDeclExprNode*>(node->nextLeaf());
+        OSpipe<<" " <<node->getFuncId()<<"(";
+        auto vec = dynamic_cast<varDeclASTNode*>(node->nextChild());
         while(vec!=nullptr){
-            printType(vec->getType());
-            OSpipe<<vec->getId();
-            vec = dynamic_cast<varDeclExprNode*>(node->nextLeaf());
+            write(vec);
+            vec = dynamic_cast<varDeclASTNode*>(node->nextChild());
             if(vec!=nullptr) OSpipe<<", ";
         }
-        OSpipe<< ")\n";
-        write(node->getBlock());
+        OSpipe<< ")";
     }
-    void astCppRepresention::write(blockExprNode *node){
+
+    void astCppRepresention::write(funcDeclASTNode *node){
+        write(node->getPrototype());
+        if(node->hasChild()) 
+            write(node->nextChild());
+    }
+
+    void astCppRepresention::write(blockASTNode *node){
         OSpipe<<"{\n";
-        auto ptr = node->nextLeaf();
+        auto ptr = node->nextChild();
         while(ptr!=nullptr){
             INDENT();
+            
             write(ptr);
-            ptr = node->nextLeaf();
+            ptr = node->nextChild();
         }
         OSpipe<<"}\n";
     }

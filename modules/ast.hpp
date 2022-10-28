@@ -84,32 +84,33 @@ namespace ast
     class astNodeBase : public dgl::node
     {
     public:
-        enum ExprASTKind
+        enum ASTNodeKind
         {
-            eExprVarDecl,
-            eExprReturn,
-            eExprNumeric,
+            eASTVarDecl,
+            eASTVar,
+            eASTFunc,
+            eASTPrototype,
+            eASTReturn,
+            eASTNumeric,
             eExprLiteral,
-            eExprVar,
-            eExprBinOp,
-            eExprCall,
-            eExprPrint,
-            eExprPrototype,
-            eExprBlock
+            eASTBinOp,
+            eASTCall,
+            eASTFuncDecl,
+            eASTBlock,
         };
 
-        enum ExprOperator
+        enum binaryOperator
         {
             eAdd,
             eAssign,
             eMultiply,
             eDivide,
         };
-        astNodeBase(location &_loc, ExprASTKind type) : loc(_loc), eAstType(type) {}
-        ExprASTKind getAstType() { return eAstType; }
-        astNodeBase *nextLeaf() { return dynamic_cast<astNodeBase *>(node::nextLeaf()); }
+
+        astNodeBase(location &_loc, ASTNodeKind type) : loc(_loc), eAstKind(type) {}
+        ASTNodeKind getAstKind() { return eAstKind; }
         location loc;
-        ExprASTKind eAstType;
+        ASTNodeKind eAstKind;
     };
 
     // base object of CRTP for defining ast nodes
@@ -118,15 +119,30 @@ namespace ast
     {
     public:
         astNode<T>() {}
-        astNode(location &_loc, ExprASTKind ntype) : astNodeBase(_loc, ntype) {}
+        astNode(location &_loc, ASTNodeKind ntype) : astNodeBase(_loc, ntype) {}
         virtual ~astNode() {}
+        template <typename T1, typename T2, typename... Ts>
+        bool isLegal(T1 &t1, T2 &t2, Ts &...ts)
+        {
+            if (T::isLegalChild<T1>(t1))
+                return isLegal<T2, Ts...>(t2, ts...);
+            else
+                return false;
+        }
     };
 
     // node for all variable/function name/id or any keyword;
-    class variableExprNode : public astNode<variableExprNode>
+    class variableASTNode : public astNode<variableASTNode>
     {
     public:
-        variableExprNode(location &loc, varType_t vType, std::string id) : astNode<variableExprNode>(loc, eExprVar), varId(id), varType(vType) {}
+        variableASTNode(location &loc, varType_t vType, std::string id) : astNode<variableASTNode>(loc, eASTVar), varId(id), varType(vType)
+        {
+        }
+        template <typename T>
+        bool isLegalChild(T &n)
+        {
+            return false;
+        }
         varType_t getType() { return varType; }
         std::string getId() { return varId; }
         varType_t varType;
@@ -134,27 +150,86 @@ namespace ast
     };
 
     // node for declaring variables
-    class varDeclExprNode : public astNode<varDeclExprNode>
+    class varDeclASTNode : public astNode<varDeclASTNode>
     {
     public:
-        varDeclExprNode(location &loc, varType_t vType, std::string id, astNodeBase *initial = nullptr) : astNode<varDeclExprNode>(loc, eExprVarDecl), varType(vType), varId(id), initialNode(initial) {}
+        varDeclASTNode(location &loc, varType_t vType, std::string id, astNodeBase *initial = nullptr) : astNode<varDeclASTNode>(loc, eASTVarDecl), varType(vType), varId(id)
+        {
+            if (initial != nullptr)
+                addChild(*initial);
+        }
+        template <typename T>
+        bool isLegalChild(T &n)
+        {
+            return true;
+        }
         varType_t getType() { return varType; }
         std::string getId() { return varId; }
-        astNodeBase *getInitialValue() { return initialNode; }
-        variableExprNode createVaribleNode()
-        {
-            return variableExprNode(loc, varType, varId);
-        }
         varType_t varType;
         std::string varId;
-        astNodeBase *initialNode;
+    };
+
+    // function call node
+    class callASTNode : public astNode<callASTNode>
+    {
+    public:
+        callASTNode(location &loc, varType_t returnType, std::string callee)
+            : astNode<callASTNode>(loc, eASTCall), _reType(returnType), _callee(callee) {}
+        varType_t getReturnType() { return _reType; }
+        std::string getFuncId() { return _callee; }
+
+    private:
+        varType_t _reType;
+        std::string _callee;
+    };
+
+    // block node
+    class blockASTNode : public astNode<blockASTNode>
+    {
+    public:
+        blockASTNode(location &loc) : astNode<blockASTNode>(loc, eASTBlock) {}
+    };
+
+    // function prototype
+    class prototypeASTNode : public astNode<prototypeASTNode>
+    {
+    public:
+        prototypeASTNode(location &loc, varType_t vType, std::string id) : astNode<prototypeASTNode>(loc, eASTPrototype), funcId(id), valueType(vType) {}
+        template <typename T>
+        bool isLegalChild(T &n)
+        {
+            return true;
+        }
+        varType_t getReturnType() { return valueType; }
+        std::string getFuncId() { return funcId; }
+        varType_t valueType;
+        std::string funcId;
+    };
+
+    class funcDeclASTNode : public astNode<funcDeclASTNode>
+    {
+    public:
+        funcDeclASTNode(location &loc, varType_t returnType, std::string id) : astNode<funcDeclASTNode>(loc, eASTFuncDecl), _proto(loc, returnType, id) {}
+        void addBody(blockASTNode *body)
+        {
+            _body = body;
+            addChild(*body);
+        }
+        blockASTNode *getBlock() { return _body; }
+        prototypeASTNode *getPrototype() { return &_proto; }
+        varType_t getReturnType() { return _proto.getReturnType(); }
+        std::string getFuncID() { return _proto.getFuncId(); }
+
+    private:
+        prototypeASTNode _proto;
+        blockASTNode *_body = nullptr;
     };
 
     // node for the numerical values
-    class numericExprNode : public astNode<numericExprNode>
+    class numericASTNode : public astNode<numericASTNode>
     {
     public:
-        numericExprNode(location &loc, double val) : astNode<numericExprNode>(loc, eExprNumeric), value(val) {}
+        numericASTNode(location &loc, double val) : astNode<numericASTNode>(loc, eASTNumeric), value(val) {}
         double getValue() { return value; }
         double value = 0;
     };
@@ -165,103 +240,33 @@ namespace ast
     };
 
     // return node
-    class returnExprNode : public astNode<returnExprNode>
+    class returnASTNode : public astNode<returnASTNode>
     {
     public:
-        returnExprNode(location &loc, astNodeBase *returnNode = nullptr) : astNode<returnExprNode>(loc, eExprReturn)
+        returnASTNode(location &loc, astNodeBase *returnNode = nullptr) : astNode<returnASTNode>(loc, eASTReturn)
         {
             if (returnNode != nullptr)
             {
-                linkTo(*returnNode);
+                addChild(*returnNode);
             }
         }
     };
 
-    // function call node
-    class callExprNode : public astNode<callExprNode>
+    class binaryASTNode : public astNode<binaryASTNode>
     {
     public:
-        callExprNode(location &loc, varType_t returnType, std::string callee)
-            : astNode<callExprNode>(loc, eExprCall), _reType(returnType), _callee(callee) {}
-        template <typename... ARGS>
-        callExprNode(location &loc, varType_t &returnType, std::string callee, ARGS &...args)
-            : astNode<callExprNode>(loc, eExprCall), _reType(returnType), _callee(callee)
-        {
-            // if(sizeof...(ARGS)==0) return;
-            linkTo(args...);
-        }
-
-        // callExprNode can only accept the variable, number or literal nodes as arguments
-        bool isIllegalArgument(astNodeBase &node)
-        {
-            auto atype = node.getAstType();
-            if (atype != eExprNumeric && atype != eExprLiteral && atype != eExprVar)
-                return true;
-            return false;
-        }
-
-        template <typename... ARGS>
-        void addArguments(ARGS &...args)
-        {
-            // todo: add node type checking.
-            linkTo(args...);
-        }
-        varType_t getReturnType() { return _reType; }
-        std::string getCallee() { return _callee; }
-
-    private:
-        varType_t _reType;
-        std::string _callee;
-    };
-
-    class binaryExprNode : public astNode<binaryExprNode>
-    {
-    public:
-        binaryExprNode(location &loc, astNodeBase &_lhs0, ExprOperator _op, astNodeBase &_rhs0) : astNode<binaryExprNode>(loc, eExprBinOp), op(_op)
+        binaryASTNode(location &loc, astNodeBase &_lhs0, binaryOperator _op, astNodeBase &_rhs0) : astNode<binaryASTNode>(loc, eASTBinOp), op(_op)
         {
             _lhs = &_lhs0;
             _rhs = &_rhs0;
         }
         astNodeBase *lhs() { return _lhs; }
         astNodeBase *rhs() { return _rhs; }
-        ExprOperator getOp() { return op; }
+        binaryOperator getOp() { return op; }
 
     private:
         astNodeBase *_lhs, *_rhs;
-        ExprOperator op;
-    };
-
-    class blockExprNode : public astNode<blockExprNode>
-    {
-    public:
-        blockExprNode(location &loc) : astNode<blockExprNode>(loc, eExprBlock) {}
-        template <typename... ARGS>
-        void addArguments(ARGS &...args)
-        {
-            // todo: add node type checking.
-            linkTo(args...);
-        }
-    };
-
-    class prototypeExprNode : public astNode<prototypeExprNode>
-    {
-    public:
-        prototypeExprNode(location &loc, varType_t returnType, std::string id) : astNode<prototypeExprNode>(loc, eExprPrototype), _reType(returnType), funcId(id) {}
-        template <typename... ARGS>
-        void addArguments(ARGS &...args)
-        {
-            // todo: add node type checking.
-            linkTo(args...);
-        }
-        void addBody(blockExprNode *body) { _body = body; }
-        blockExprNode *getBlock() { return _body; }
-        blockExprNode *_body = nullptr;
-        varType_t getReturnType() { return _reType; }
-        std::string getFuncID() { return funcId; }
-
-    private:
-        varType_t _reType;
-        std::string funcId;
+        binaryOperator op;
     };
 
 // temprary output stream pipe
@@ -292,19 +297,20 @@ namespace ast
     public:
         astCppRepresention();
         void write(node *);
-        void write(numericExprNode *node);
-        void write(returnExprNode *node);
-        void write(variableExprNode *node);
-        void write(varDeclExprNode *node);
-        void write(callExprNode *node);
-        void write(binaryExprNode *node);
-        void write(prototypeExprNode *node);
-        void write(blockExprNode *node);
+        void write(numericASTNode *node);
+        void write(returnASTNode *node);
+        void write(variableASTNode *node);
+        void write(varDeclASTNode *node);
+        void write(callASTNode *node);
+        void write(binaryASTNode *node);
+        void write(funcDeclASTNode *node);
+        void write(blockASTNode *node);
+        void write(prototypeASTNode *node);
         void indent();
 
         void printType(varType_t type);
 
-        std::unordered_map<astNodeBase::ExprOperator, std::string> operator_representation;
+        std::unordered_map<astNodeBase::binaryOperator, std::string> operator_representation;
         std::unordered_map<varType_t, std::string> type_context;
         int curIndent = 0;
         int recursiveLevel = 0;

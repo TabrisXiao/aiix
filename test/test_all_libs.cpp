@@ -8,7 +8,7 @@
 //#include "test/test_modules.hpp"
 
 int main(){
-    glogger.verbose_level = logger::eTrace;
+    glogger.verbose_level = logger::eError;
 
     test_vertex_edge();
     test_tree();
@@ -17,6 +17,6 @@ int main(){
     test_flow();
 
     test_ast();
-    std::cout<<"All tests passed!"<<std::endl;
+    runtimelog()<<"All tests passed!"<<std::endl;
    //static_cast<vertex*>(&v1)->print();
 }
