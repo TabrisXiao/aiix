@@ -1,8 +1,7 @@
 cc_library(
-    name = "modulelib",
+    name = "lib_modules",
     hdrs = glob(["*.hpp"]),
     srcs = glob(["*.cpp"]),
-    copts = ["-Imodules"],
-    deps = ["//dgraph:dgraphlib"],
+    deps = ["//dgraph:lib_dgraph","//globals:lib_globals"],
     visibility = ["//visibility:public"],
 )

@@ -13,20 +13,21 @@ namespace ast
         type_context[_string_t] = "std::string";
         type_context[_unknown_t] = "void";
 
-        operator_representation[astNodeBase::eAdd]="+";
-        operator_representation[astNodeBase::eAssign]="=";
-        operator_representation[astNodeBase::eMultiply]="*";
-        operator_representation[astNodeBase::eDivide]="/";
+        operator_representation[astNodeBase::eAdd] = "+";
+        operator_representation[astNodeBase::eAssign] = "=";
+        operator_representation[astNodeBase::eMultiply] = "*";
+        operator_representation[astNodeBase::eDivide] = "/";
     }
 
     void astCppRepresention::indent()
     {
-        for (int i = 0; i < curIndent; i++)
+        for (int i = 1; i < curIndent; i++)
             OSpipe << "  ";
     }
 
-    void astCppRepresention::printType(varType_t type){
-        OSpipe <<type_context[type];
+    void astCppRepresention::printType(varType_t type)
+    {
+        OSpipe << type_context[type];
     }
 
     void astCppRepresention::write(node *node)
@@ -68,6 +69,7 @@ namespace ast
 
     void astCppRepresention::write(returnASTNode *node)
     {
+        INDENT();
         ENDING();
         OSpipe << "return";
         if (node->hasChild())
@@ -85,10 +87,11 @@ namespace ast
 
     void astCppRepresention::write(varDeclASTNode *node)
     {
+        INDENT();
         ENDING();
         printType(node->getType());
         OSpipe << " " << node->getId();
-        if(node->hasChild())
+        if (node->hasChild())
         {
             OSpipe << " = ";
             write(node->nextChild());
@@ -97,6 +100,7 @@ namespace ast
 
     void astCppRepresention::write(callASTNode *node)
     {
+        INDENT();
         ENDING();
         OSpipe << node->getFuncId() << "(";
         auto child = node->nextChild();
@@ -110,42 +114,57 @@ namespace ast
         OSpipe << ")";
     }
 
-    void astCppRepresention::write(binaryASTNode *node){
+    void astCppRepresention::write(binaryASTNode *node)
+    {
         ENDING();
         write(node->lhs());
-        OSpipe << operator_representation[node->getOp()];
+        OSpipe << " " << operator_representation[node->getOp()] << " ";
         write(node->rhs());
     }
 
-    void astCppRepresention::write(prototypeASTNode *node){
+    void astCppRepresention::write(prototypeASTNode *node)
+    {
+        INDENT();
         ENDING();
         printType(node->getReturnType());
-        OSpipe<<" " <<node->getFuncId()<<"(";
-        auto vec = dynamic_cast<varDeclASTNode*>(node->nextChild());
-        while(vec!=nullptr){
-            write(vec);
-            vec = dynamic_cast<varDeclASTNode*>(node->nextChild());
-            if(vec!=nullptr) OSpipe<<", ";
+        OSpipe << " " << node->getFuncId() << "(";
+        auto vec = dynamic_cast<varDeclASTNode *>(node->nextChild());
+        while (vec != nullptr)
+        {
+            printType(vec->getType());
+            OSpipe << " " << vec->getId();
+            vec = dynamic_cast<varDeclASTNode *>(node->nextChild());
+            if (vec != nullptr)
+                OSpipe << ", ";
         }
-        OSpipe<< ")";
+        OSpipe << ")";
     }
 
-    void astCppRepresention::write(funcDeclASTNode *node){
+    void astCppRepresention::write(funcDeclASTNode *node)
+    {
         write(node->getPrototype());
-        if(node->hasChild()) 
+        if (node->hasChild())
             write(node->nextChild());
     }
 
-    void astCppRepresention::write(blockASTNode *node){
-        OSpipe<<"{\n";
+    void astCppRepresention::write(blockASTNode *node)
+    {
+        INDENT();
+        OSpipe << "{";
         auto ptr = node->nextChild();
-        while(ptr!=nullptr){
-            INDENT();
-            
+        if (ptr == nullptr)
+        {
+            OSpipe << "}\n";
+            return;
+        }
+        OSpipe << "\n";
+        while (ptr != nullptr)
+        {
             write(ptr);
             ptr = node->nextChild();
         }
-        OSpipe<<"}\n";
+        indent();
+        OSpipe << "}\n";
     }
 
 }

@@ -1,0 +1,8 @@
+
+cc_library(
+    name = "lib_globals",
+    hdrs = glob(["*.hpp"]),
+    srcs = glob(["*.cpp"]),
+    alwayslink = 1,
+    visibility = ["//visibility:public"],
+)

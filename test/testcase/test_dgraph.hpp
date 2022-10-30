@@ -1,8 +1,8 @@
 #ifndef test_graph_hpp
 #define test_graph_hpp
-#include "dgraph/include/dgraph.hpp"
-#include "dgraph/include/tree.hpp"
-#include "logging/logging.hpp"
+#include "dgraph.hpp"
+#include "tree.hpp"
+#include "test_setting.hpp"
 using namespace dgl;
 
 // a basic test for dgraph
@@ -60,14 +60,14 @@ bool test_tree()
         [](node *n)
               {
         auto ptr = dynamic_cast<test_node*>(n);
-        if(glogger.verbose_level == logger::eTrace) ptr->print_start();
+        if(logger::getInstance()->verboseLevel() == logger::eTrace) ptr->print_start();
          },
         [&order, &icount](node *n)
               {
         auto ptr = dynamic_cast<test_node*>(n);
         if(order[icount]!=ptr->_id)runtimelog_error()<<"walking order error: expecting/return ID: "
         <<order[icount]<<" : "<<ptr->_id<<std::endl;
-        if(glogger.verbose_level == logger::eTrace) ptr->print_end();
+        if(logger::getInstance()->verboseLevel() == logger::eTrace) ptr->print_end();
         icount++;
         });
     runtimelog_trace() << "passed the test---\n";

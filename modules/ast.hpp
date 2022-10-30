@@ -6,10 +6,11 @@
 #include <iostream>
 #include <unordered_map>
 #include <typeinfo>
+#include <stdexcept>
 
-#include "dgraph/include/dgraph.hpp"
-#include "dgraph/include/tree.hpp"
-//#include "logging/logging.hpp"
+#include "dgraph.hpp"
+#include "tree.hpp"
+#include "globals/globals.hpp"
 
 template <typename T>
 class optional
@@ -108,6 +109,7 @@ namespace ast
         };
 
         astNodeBase(location &_loc, ASTNodeKind type) : loc(_loc), eAstKind(type) {}
+
         ASTNodeKind getAstKind() { return eAstKind; }
         location loc;
         ASTNodeKind eAstKind;
@@ -121,13 +123,20 @@ namespace ast
         astNode<T>() {}
         astNode(location &_loc, ASTNodeKind ntype) : astNodeBase(_loc, ntype) {}
         virtual ~astNode() {}
-        template <typename T1, typename T2, typename... Ts>
-        bool isLegal(T1 &t1, T2 &t2, Ts &...ts)
+        virtual bool isLegalChild(astNodeBase &n) { return true; }
+        template <typename... Ts>
+        bool isLegal(Ts &...ts)
         {
-            if (T::isLegalChild<T1>(t1))
-                return isLegal<T2, Ts...>(t2, ts...);
+            (isLegalChild(ts) && ...);
+            return true;
+        }
+        template <typename... Ns>
+        void addChild(Ns &...args)
+        {
+            if (isLegal(args...))
+                node::addChild(args...);
             else
-                return false;
+                throw std::invalid_argument("Child node type is invalid.");
         }
     };
 
@@ -138,8 +147,7 @@ namespace ast
         variableASTNode(location &loc, varType_t vType, std::string id) : astNode<variableASTNode>(loc, eASTVar), varId(id), varType(vType)
         {
         }
-        template <typename T>
-        bool isLegalChild(T &n)
+        bool isLegalChild(astNodeBase &n) override final
         {
             return false;
         }
@@ -158,8 +166,7 @@ namespace ast
             if (initial != nullptr)
                 addChild(*initial);
         }
-        template <typename T>
-        bool isLegalChild(T &n)
+        bool isLegalChild(astNodeBase &n)
         {
             return true;
         }
@@ -177,6 +184,10 @@ namespace ast
             : astNode<callASTNode>(loc, eASTCall), _reType(returnType), _callee(callee) {}
         varType_t getReturnType() { return _reType; }
         std::string getFuncId() { return _callee; }
+        bool isLegalChild(astNodeBase &n) override final
+        {
+            return true;
+        }
 
     private:
         varType_t _reType;
@@ -196,7 +207,7 @@ namespace ast
     public:
         prototypeASTNode(location &loc, varType_t vType, std::string id) : astNode<prototypeASTNode>(loc, eASTPrototype), funcId(id), valueType(vType) {}
         template <typename T>
-        bool isLegalChild(T &n)
+        bool isLegalChild(astNodeBase &n)
         {
             return true;
         }
@@ -210,8 +221,14 @@ namespace ast
     {
     public:
         funcDeclASTNode(location &loc, varType_t returnType, std::string id) : astNode<funcDeclASTNode>(loc, eASTFuncDecl), _proto(loc, returnType, id) {}
+        bool isLegalChild(astNodeBase &n) override final
+        {
+            runtime_exception(n.getAstKind() != astNodeBase::eASTBlock, "argument error!");
+            return true;
+        }
         void addBody(blockASTNode *body)
         {
+            isLegalChild(*body);
             _body = body;
             addChild(*body);
         }

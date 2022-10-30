@@ -1,8 +1,8 @@
 
 #ifndef test_program_hpp
 #define test_program_hpp
-#include "dgraph/include/dgraph.hpp"
-#include "logging/logging.hpp"
+#include "dgraph.hpp"
+#include "test_setting.hpp"
 
 using namespace mpl;
 bool test_module()
