@@ -1,7 +1,0 @@
-
-cc_library(
-    name = "logger",
-    hdrs = ["logging.hpp"],
-    copts = ["-Ilibs/logging"],
-    visibility = ["//visibility:public"],
-)

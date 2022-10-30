@@ -1,7 +1,8 @@
 
 #ifndef test_ast_hpp
 #define test_ast_hpp
-#include "modules/ast.hpp"
+#include "ast.hpp"
+#include "test_setting.hpp"
 
 bool test_ast()
 {
@@ -16,6 +17,7 @@ bool test_ast()
     // value Sum(value x, value x);
     // {
     //     value s = x + y;
+    //     {}
     //     return s;
     // }
     variableASTNode varx(loc, varType_t::_value_t, "x");
@@ -30,8 +32,11 @@ bool test_ast()
     blockASTNode body(loc);
     auto proto = funcDecl.getPrototype();
     funcDecl.addChild(body);
+    funcDecl.addChild(sumxy);
     proto->addChild(declx, decly);
-    body.addChild(decls, returnv);
+    blockASTNode body2(loc);
+
+    body.addChild(decls, body2, returnv);
 
     printer.write(&funcDecl);
     return 0;
