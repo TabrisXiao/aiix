@@ -223,7 +223,8 @@ namespace ast
         funcDeclASTNode(location &loc, varType_t returnType, std::string id) : astNode<funcDeclASTNode>(loc, eASTFuncDecl), _proto(loc, returnType, id) {}
         bool isLegalChild(astNodeBase &n) override final
         {
-            runtime_exception(n.getAstKind() != astNodeBase::eASTBlock, "argument error!");
+            std::cout<<" isLegalChild "<<std::endl;
+            RUNTIME_ERROR(n.getAstKind() != astNodeBase::eASTBlock, "funcDeclASTNode only accept bodyASTNode as child!");
             return true;
         }
         void addBody(blockASTNode *body)

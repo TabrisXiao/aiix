@@ -32,10 +32,10 @@ bool test_ast()
     blockASTNode body(loc);
     auto proto = funcDecl.getPrototype();
     funcDecl.addChild(body);
-    funcDecl.addChild(sumxy);
+    //funcDecl.addChild(sumxy); this line should raise exception and error message. Used to test the exception macro.
     proto->addChild(declx, decly);
     blockASTNode body2(loc);
-
+    std::cout<<"size of :" <<funcDecl.getOutEdges().size()<<std::endl;
     body.addChild(decls, body2, returnv);
 
     printer.write(&funcDecl);
