@@ -1,0 +1,80 @@
+"""Tool registry for the aiix prototype."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+
+
+@dataclass(slots=True)
+class ToolDefinition:
+    """Describe one tool that the agent runtime may call."""
+
+    name: str
+    description: str
+    input_schema: dict[str, object]
+
+
+@dataclass(slots=True)
+class ToolResult:
+    """Normalize tool execution output for the runtime."""
+
+    tool_name: str
+    success: bool
+    return_code: int | None = None
+    output: dict[str, object] = field(default_factory=dict)
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Convert the tool result into a plain serializable dictionary."""
+
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class RegisteredTool:
+    """Pair a tool definition with its execution handler."""
+
+    definition: ToolDefinition
+    handler: Callable[[dict[str, object]], ToolResult]
+
+
+class ToolRegistry:
+    """Register tools that the agent runtime can call.
+
+    The prototype keeps the registry lightweight but still stores metadata so
+    the model/runtime can inspect available tools later.
+    """
+
+    def __init__(self) -> None:
+        """Initialize an empty tool registry."""
+
+        self._tools: dict[str, RegisteredTool] = {}
+
+    def register(
+        self,
+        definition: ToolDefinition,
+        handler: Callable[[dict[str, object]], ToolResult],
+    ) -> None:
+        """Register a tool under its stable definition name."""
+
+        self._tools[definition.name] = RegisteredTool(definition=definition, handler=handler)
+
+    def get_definition(self, name: str) -> ToolDefinition | None:
+        """Return a tool definition by name if it exists."""
+
+        tool = self._tools.get(name)
+        return None if tool is None else tool.definition
+
+    def list_definitions(self) -> list[ToolDefinition]:
+        """Return registered tool definitions in a stable order."""
+
+        return [tool.definition for _, tool in sorted(self._tools.items(), key=lambda item: item[0])]
+
+    def call(self, name: str, payload: dict[str, object]) -> ToolResult:
+        """Run one registered tool or raise a clear lookup error."""
+
+        tool = self._tools.get(name)
+        if tool is None:
+            raise KeyError(f"Unknown tool: {name}")
+        return tool.handler(payload)

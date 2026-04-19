@@ -1,0 +1,844 @@
+# aiix Backend Architecture Frame
+
+## 1. Purpose
+
+This document defines the first architecture frame for `aiix`.
+
+`aiix` is a backend-first AI agent assistant platform designed to help users handle many kinds of tasks through an LLM-backed agent runtime. The main product experience is chat-based, but the backend should also support a CLI client for testing, automation, and special operating modes.
+
+This is intentionally a framing document. It defines boundaries, major modules, data ownership, and integration contracts so we can refine implementation details later without changing the overall shape.
+
+This design is aligned with the `cliui` backend communication contract, especially:
+
+- `C:\Users\Tabris\project\cliui\docs\backend-communication-guide.md`
+- `C:\Users\Tabris\project\cliui\docs\event-schema.md`
+- `C:\Users\Tabris\project\cliui\docs\backend-adapter-plan.md`
+
+## 2. Design Goals
+
+- Keep the backend usable by multiple clients, especially the separate UI and a local CLI.
+- Make the UI/backend boundary explicit and stable.
+- Center the system around an agent runtime that uses external LLM APIs as the reasoning backbone.
+- Support callable backend functions/tools that the agent can use during a run.
+- Support multiple sessions so users can switch topics safely.
+- Persist local user personality/profile data and agent memory.
+- Keep transport and client concerns separate from agent logic.
+- Make it possible to add more transports, models, tools, and storage backends later.
+
+## 3. Scope Boundary
+
+### In Scope For `aiix`
+
+- agent execution runtime
+- session lifecycle management
+- run lifecycle management
+- conversation state management
+- model provider integration
+- tool and function execution
+- backend-owned memory and user profile storage
+- recovery metadata generation for session resume
+- backend protocol handling for external clients
+- CLI interface built on the same backend core
+- local persistence for backend state
+
+### Out Of Scope For `aiix`
+
+- UI rendering, layout, and visual interaction design
+- UI-only state such as panel layout, drafts, and local presentation behavior
+- transport-specific logic leaking into core agent code
+- direct embedding of business logic into the CLI shell
+
+## 4. Architecture Principles
+
+### One Core, Multiple Clients
+
+The UI and CLI should both use the same application core. They should differ only in how they send user intents in and render events out.
+
+### Protocol First
+
+The UI/backend boundary should follow one message envelope and one request/signal/event lifecycle so `cliui`, mock clients, and the real backend remain compatible.
+
+### Session-Centric Execution
+
+Every user conversation belongs to a session. A session may contain multiple runs. Session state should be resumable and isolated from other sessions.
+
+### Memory Is Layered
+
+Short-lived run context, session conversation state, and long-term user memory should be separate concerns with different storage and retrieval rules.
+
+### Storage Is Local By Default
+
+Local persistence should be the default for backend state in the prototype. Cloud sync can be added later behind storage interfaces.
+
+## 5. System Context
+
+```mermaid
+flowchart LR
+    UI["Separate UI Client<br/>cliui or future app"] --> PG["Protocol Gateway"]
+    CLI["CLI Client"] --> CC["CLI Command Layer"]
+    PG --> APP["Application Core"]
+    CC --> APP
+    APP --> AGENT["Agent Runtime"]
+    APP --> SESS["Session Service"]
+    APP --> MEM["Memory Service"]
+    APP --> TOOL["Tool Registry / Executor"]
+    APP --> MODEL["Model Gateway"]
+    SESS --> STORE["Local Storage"]
+    MEM --> STORE
+    TOOL --> EXT["Local / External Functions"]
+    MODEL --> LLM["LLM Provider APIs"]
+```
+
+### 5.1 Architecture Layout Diagram
+
+The diagram below shows the internal layout more explicitly, including the client boundary, shared application core, agent runtime, and pluggable storage module.
+
+```mermaid
+flowchart TB
+    subgraph CLIENTS["Clients"]
+        UI["Separate UI"]
+        CLI["CLI"]
+    end
+
+    subgraph BOUNDARY["Boundary Layer"]
+        PG["Protocol Gateway"]
+        CL["CLI Command Layer"]
+    end
+
+    subgraph APP["Application Core"]
+        SS["Session Service"]
+        RS["Run Service"]
+        CS["Conversation Service"]
+        IS["Interaction Service"]
+        RCS["Recovery Service"]
+        EB["Event Bus"]
+    end
+
+    subgraph RUNTIME["Agent Runtime"]
+        ORCH["Planner / Orchestrator"]
+        MG["Model Gateway"]
+        MR["Memory Retrieval"]
+        TR["Tool Registry"]
+        TE["Tool Executor"]
+    end
+
+    subgraph STORAGE["Storage Module"]
+        SP["Storage Provider"]
+        SREP["Session Repository"]
+        RREP["Run Repository"]
+        MREP["Message Repository"]
+        PREP["Profile Repository"]
+        MEMREP["Memory Repository"]
+        AST["Artifact Store"]
+    end
+
+    subgraph ADAPTERS["Storage Adapters"]
+        SQLITE["SQLite Adapter"]
+        FILES["Filesystem Adapter"]
+        OTHER["Other Storage Adapter"]
+    end
+
+    subgraph EXTERNALS["External Systems"]
+        LLM["LLM APIs"]
+        TOOLS["Local / External Tools"]
+    end
+
+    UI --> PG
+    CLI --> CL
+
+    PG --> SS
+    PG --> RS
+    PG --> EB
+    CL --> SS
+    CL --> RS
+    CL --> EB
+
+    SS --> CS
+    SS --> RCS
+    RS --> ORCH
+    CS --> ORCH
+    IS --> EB
+    RCS --> EB
+
+    ORCH --> MG
+    ORCH --> MR
+    ORCH --> TR
+    TR --> TE
+    TE --> TOOLS
+    MG --> LLM
+
+    SS --> SREP
+    RS --> RREP
+    CS --> MREP
+    RCS --> SREP
+    MR --> PREP
+    MR --> MEMREP
+
+    SREP --> SP
+    RREP --> SP
+    MREP --> SP
+    PREP --> SP
+    MEMREP --> SP
+    AST --> SP
+
+    SP --> SQLITE
+    SP --> FILES
+    SP --> OTHER
+
+    EB --> PG
+    EB --> CL
+```
+
+### 5.2 Reading The Diagram
+
+- clients enter through either the UI protocol or the CLI layer
+- both client paths use the same application core
+- the application core delegates reasoning work to the agent runtime
+- the runtime talks to LLM APIs and tools, but not directly to client code
+- all persistence goes through the storage module and its repository contracts
+- the storage provider selects concrete adapters such as filesystem, SQLite, or another backend later
+- runtime and application events return through the event bus to the active client
+
+## 6. High-Level Module Design
+
+The recommended shape is a layered backend with a thin boundary layer and a shared core.
+
+### 6.1 Client Boundary Layer
+
+This layer accepts input from clients and translates it into internal application commands.
+
+Modules:
+
+- `Protocol Gateway`
+  - handles backend messages from external UI clients
+  - validates the shared message envelope
+  - preserves `request_id`, `session_id`, and `run_id`
+  - emits `signal.*` and `event.*` messages according to the `cliui` contract
+- `CLI Command Layer`
+  - provides a terminal-first way to create sessions, send messages, stop runs, and inspect state
+  - should call the same internal services as the protocol gateway
+  - should not contain separate agent logic
+
+### 6.2 Application Core
+
+This layer owns use cases and orchestration.
+
+Modules:
+
+- `Session Service`
+  - create, restore, switch, and stop sessions
+  - maintain session metadata and active session pointers
+- `Run Service`
+  - create and track a run inside a session
+  - expose run state transitions such as `starting`, `running`, `waiting`, `interrupted`, `completed`, `failed`
+- `Conversation Service`
+  - manage ordered messages and backend-visible context
+  - build model input from session history and memory results
+- `Interaction Service`
+  - surface confirmations or follow-up questions from the agent to the client
+- `Recovery Service`
+  - produce durable session metadata for resume
+  - restore backend state from stored recovery payloads
+- `Event Bus`
+  - publish structured runtime events from the core to any client adapter
+
+### 6.3 Agent Runtime Layer
+
+This layer performs actual agent work.
+
+Modules:
+
+- `Planner / Orchestrator`
+  - decides the next step in a run
+  - calls the model
+  - decides whether to answer directly, call a function, or request user interaction
+- `Model Gateway`
+  - one interface for LLM APIs
+  - supports provider-specific adapters later
+  - handles retries, timeouts, streaming, and usage capture
+- `Tool Registry`
+  - exposes available functions/tools with schemas, permissions, and execution policies
+- `Tool Executor`
+  - executes backend functions and returns normalized results to the runtime
+- `Memory Retrieval`
+  - fetches relevant long-term memory and user profile context before or during runs
+
+### 6.4 Infrastructure Layer
+
+This layer owns persistence and external integrations.
+
+Modules:
+
+- `Session Store`
+- `Message Store`
+- `Memory Store`
+- `User Profile Store`
+- `Model Provider Adapters`
+- `Tool Adapters`
+- `Secret Store`
+- `Logging / Metrics`
+
+## 7. Recommended Logical Components
+
+### 7.1 Protocol Gateway
+
+The protocol gateway is the backend-facing implementation of the contract described in the `cliui` docs.
+
+Responsibilities:
+
+- accept `request.*` messages
+- return exactly one first response:
+  - `signal.accepted`
+  - or `signal.error`
+- stream follow-up `event.*` messages only after acceptance
+- keep request correlation stable
+- remain transport-agnostic internally
+
+The gateway should support at least:
+
+- `request.backend.status_check`
+- `request.run.message`
+- `request.run.stop`
+- `request.session.create`
+- `request.session.create_with_metadata`
+- `request.session.stop`
+
+### 7.2 CLI Command Layer
+
+The CLI should be a thin shell over the same application services used by the UI protocol.
+
+Suggested CLI responsibilities:
+
+- create or list sessions
+- switch active session
+- send a user message
+- stream assistant output in terminal form
+- stop an active run
+- inspect basic backend status
+
+The CLI should not bypass session, memory, or recovery logic.
+
+### 7.3 Session Service
+
+The session service is the backend authority for topic separation.
+
+Responsibilities:
+
+- assign session identifiers
+- keep active/inactive session state
+- support switching between sessions cleanly
+- provide session summaries for listing
+- coordinate recovery state for resume
+- own session configuration and apply UI-provided config overrides safely
+
+Each session should own:
+
+- session metadata
+- session configuration
+- message history references
+- last known recovery payload
+- latest run summary
+
+### 7.4 Memory Service
+
+The memory service should separate user profile from accumulated agent memory.
+
+Recommended memory domains:
+
+- `User Profile`
+  - stable preferences, personality traits, writing style, constraints, defaults
+- `Session Memory`
+  - topic-local memory for one session
+- `Long-Term Agent Memory`
+  - reusable facts or learned preferences across sessions
+
+Responsibilities:
+
+- store new memory records
+- retrieve relevant memory by session and/or user
+- maintain memory quality and freshness rules
+- keep memory injection bounded so prompts do not grow without control
+
+### 7.5 Tool Registry And Executor
+
+The agent should use a defined set of callable backend functions.
+
+Each function/tool should have:
+
+- stable identifier
+- description
+- input schema
+- execution policy
+- timeout policy
+- result format
+- error mapping rules
+
+The executor should return normalized results so the agent runtime does not depend on tool-specific response shapes.
+
+### 7.6 Model Gateway
+
+The model gateway is the abstraction around LLM providers.
+
+Responsibilities:
+
+- submit prompts/messages to provider APIs
+- support streaming responses
+- normalize provider output into internal runtime events
+- keep provider-specific code outside the agent core
+
+This keeps the system open to different LLM vendors without changing session or tool orchestration.
+
+### 7.7 Secret Store
+
+Secrets such as API keys should live behind a dedicated in-memory module, not inside the normal storage layer.
+
+Responsibilities:
+
+- keep secrets available during the current backend process lifetime
+- provide secrets to modules such as the model gateway when needed
+- avoid writing raw secret values to filesystem storage, logs, or protocol events
+- support later replacement with OS-backed secure storage without changing application services
+
+Recommended rules:
+
+- keep secrets in memory only for the prototype
+- identify secrets by stable keys such as `openai_api_key`
+- return masked values only when a client needs confirmation that a secret exists
+- clear secrets when the backend process exits or when a client explicitly removes them
+- do not include secrets inside session recovery payloads
+- do not store secrets inside session, profile, or memory records
+
+### 7.8 Session Configuration
+
+Each session should have a backend-owned session configuration object.
+
+Purpose:
+
+- define which provider the session uses
+- define which model the runtime should call
+- define runtime behavior such as system prompt and iteration limits
+- accept UI overrides without forcing the UI to manage backend defaults itself
+
+Recommended fields:
+
+- `provider`
+  - backend provider name such as `openai`
+- `model`
+  - model identifier for that provider
+- `secret_name`
+  - logical secret key used by the secret store
+- `system_prompt`
+  - default system instruction for the session runtime
+- `max_iterations`
+  - maximum number of model/tool loop iterations for one run
+
+Prototype rules:
+
+- the backend ships one default session config JSON file
+- if the UI sends no `session_config`, the backend uses the default config
+- if the UI sends `session_config`, the backend merges it over the default config
+- if the UI sends a raw `api_key`, the backend moves it into the secret store and does not persist it in the session record
+- only safe config fields are written to storage
+
+## 8. Clear Boundary With The Separate UI
+
+The UI is a separate product that talks to `aiix` through the protocol boundary. The backend should not assume anything about UI rendering or layout.
+
+### UI Responsibilities
+
+- render chat, history, backend activity, and logs
+- manage UI-only interaction state
+- send user intent as protocol messages
+- provide explicit conversation `context` in `request.run.message`
+- optionally provide `session_config` to create or update a session
+- optionally persist UI-local recovery snapshots for its own restore flow
+
+### Backend Responsibilities
+
+- validate and accept or reject requests
+- execute session and run logic
+- call the LLM and tools
+- stream structured runtime events
+- emit recovery metadata for session resume
+- persist backend-owned memory, personality/profile, and backend session state
+- keep runtime secrets behind a separate in-memory boundary
+- resolve session config from default JSON plus any UI overrides
+
+### Important Boundary Rule
+
+The backend should trust the UI as the sender of explicit chat context, but the backend must remain the authority for:
+
+- run execution state
+- tool calls
+- model interactions
+- backend memory
+- backend recovery payloads
+- backend secret handling
+
+### Contract Alignment
+
+`aiix` should follow the `cliui` message contract:
+
+- one uniform envelope
+- `request.*` from UI
+- one first reply per request:
+  - `signal.accepted`
+  - or `signal.error`
+- `event.*` for runtime progress after acceptance
+
+The backend should preserve:
+
+- `request_id`
+- `session_id`
+- `run_id`
+- ordered `sequence` when streaming
+
+## 9. Runtime Flow
+
+### 9.1 Message Run Flow
+
+1. client sends a message for a session
+2. boundary layer validates and routes the request
+3. session service resolves or creates the target session
+4. session config is resolved from default config plus any request override
+5. run service creates a new run
+6. protocol gateway emits `signal.accepted`
+7. conversation service builds context from:
+   - UI-supplied context
+   - backend session state
+   - retrieved memory
+   - user profile
+8. agent runtime reads the session config and calls the configured model provider
+9. runtime may invoke tools/functions as needed
+10. runtime streams assistant output and status events
+11. recovery service updates durable session metadata
+12. storage writes session, memory, and recovery updates
+
+### 9.2 Session Resume Flow
+
+1. client sends `request.session.create_with_metadata`
+2. backend validates the payload and emits `signal.accepted` or `signal.error`
+3. recovery service reconstructs backend session state
+4. session service marks the session as `resumed`
+5. backend emits `event.session.status`
+6. backend emits `event.session.recovery_updated` if recovery state changed
+
+### 9.3 Stop Flow
+
+1. client sends `request.run.stop`
+2. run service resolves the active run
+3. backend emits `signal.accepted` or `signal.error`
+4. runtime interrupts model/tool work when possible
+5. backend emits `event.run.status` with `interrupted`
+6. backend updates recovery state only if durable state changed
+
+## 10. Data Model Frame
+
+The following logical records are the simplest useful starting point for the architecture frame. Each field includes a brief comment so we can share the same meaning when implementation starts.
+
+### Session
+
+- `session_id` - stable ID for one topic/session.
+- `title` - short human-readable name for the session.
+- `status` - current session state such as `active`, `idle`, or `stopped`.
+- `updated_at` - last time the session changed.
+- `session_config` - persisted safe config used by the runtime for this session.
+- `recovery_payload` - small backend-owned state used to restore the session later.
+
+### Run
+
+- `run_id` - stable ID for one execution inside a session.
+- `session_id` - the parent session for this run.
+- `status` - current run state such as `running`, `completed`, or `failed`.
+- `started_at` - time the run began.
+- `finished_at` - time the run ended, if it has ended.
+
+### Message
+
+- `message_id` - stable ID for one chat message.
+- `session_id` - the session this message belongs to.
+- `role` - sender type such as `user`, `assistant`, or `system`.
+- `content` - plain text message content.
+- `created_at` - time the message was created.
+
+### User Profile
+
+- `user_id` - stable ID for the local user.
+- `preferences` - saved defaults such as tone, language, or response style.
+- `updated_at` - last time the profile was updated.
+
+Note:
+
+- secrets such as API keys are not part of the user profile record
+
+### Memory Record
+
+- `memory_id` - stable ID for one memory entry.
+- `scope` - where the memory applies: `user` or `session`.
+- `session_id` - target session when the scope is `session`.
+- `content` - the actual remembered fact or note.
+- `updated_at` - last time the memory was created or revised.
+
+### Tool Definition
+
+- `tool_name` - stable name used by the agent to call the tool.
+- `description` - short explanation of what the tool does.
+- `input_schema` - input shape the tool accepts.
+
+## 11. Local Storage Design
+
+For the prototype, persistence should be simple, durable, and modular.
+
+### Storage Module Rule
+
+Storage should be added to the project as a dedicated module behind interfaces. The rest of the backend should depend on storage contracts, not directly on SQLite or any other database engine.
+
+This makes it easier to switch between:
+
+- filesystem storage for the first prototype
+- SQLite later if needed
+- another SQL database later
+- another storage system if product needs change
+
+### Recommended Storage Shape
+
+Use one storage module with:
+
+- `StorageProvider`
+  - top-level backend storage entry point
+- `SessionRepository`
+  - read and write session records
+- `RunRepository`
+  - read and write run records
+- `MessageRepository`
+  - read and write message records
+- `ProfileRepository`
+  - read and write user profile records
+- `MemoryRepository`
+  - read and write memory records
+- `ArtifactStore`
+  - store larger files when needed
+
+### Interface Rule
+
+Application services should talk only to repository interfaces. Concrete database code should stay inside storage adapters.
+
+Suggested flow:
+
+- application layer depends on storage interfaces
+- storage module provides concrete adapters
+- runtime configuration selects which adapter to load
+
+### Default Prototype Implementation
+
+Recommended first implementation:
+
+- `FilesystemStorageProvider` for structured prototype state
+- local filesystem-backed artifact handling for larger generated files, logs, or cached outputs
+
+Filesystem should be the default prototype adapter, not the only supported design.
+
+### Storage Domains
+
+- `session_store`
+  - session metadata and recovery payloads
+- `message_store`
+  - persisted user and final assistant messages
+- `run_store`
+  - run state and traces
+- `profile_store`
+  - user personality and preference records
+- `memory_store`
+  - retrievable memory entries
+
+### Adapter Examples
+
+Possible adapters later:
+
+- `FilesystemStorageProvider`
+- `SQLiteStorageProvider`
+- `PostgresStorageProvider`
+- `FileStorageProvider` for simple prototypes or tests
+- `InMemoryStorageProvider` for tests and mock runtime
+
+### Design Constraints
+
+- repository interfaces should use backend domain models, not SQL-specific types
+- query behavior should stay simple in v1
+- migration logic should stay inside the concrete storage adapter
+- switching storage should not require changes in session, run, memory, or protocol services
+
+### Persistence Rules
+
+- persist sessions independently from UI state
+- persist user profile and long-term memory as backend-owned data
+- avoid persisting every transient streaming chunk
+- persist only milestone state needed for recovery, audit, and memory
+- never persist raw API keys or other secrets in normal storage records
+
+### 11.1 Secret Handling Design
+
+The backend should use a separate secret module for credentials such as the OpenAI API key.
+
+Recommended module shape:
+
+- `SecretStore`
+  - top-level interface for setting, reading, masking, and clearing secrets
+- `InMemorySecretStore`
+  - default prototype implementation
+
+Suggested behavior:
+
+- secrets are stored only in process memory
+- secrets are keyed by logical name, not by file path
+- callers ask the secret store for a secret only at the point of use
+- logs and emitted protocol events must never include the raw secret value
+- application storage modules must never depend on the secret store for persistence
+
+Prototype flow:
+
+1. UI or CLI provides an API key to the backend
+2. backend stores it in `InMemorySecretStore`
+3. model gateway reads it when calling OpenAI
+4. backend returns only masked status if the client asks whether a key is set
+5. backend forgets the key when cleared or when the process exits
+
+This design keeps secrets available during runtime while keeping them separate from sessions, filesystem storage, and normal protocol payloads.
+
+### 11.2 Default Session Config File
+
+The backend should ship one default session config JSON file inside the project.
+
+Prototype rule:
+
+- this file is the source of default provider/model/runtime settings
+- session creation loads from this file first
+- UI-provided `session_config` values override only the fields they specify
+- raw secrets from UI input are stripped before the merged config is persisted
+
+This keeps the UI simple while still letting users customize provider/model behavior per session.
+
+## 12. Session And Topic Management
+
+The system should treat sessions as the topic boundary.
+
+Requirements:
+
+- users can create multiple sessions
+- one active run at a time per session in v1
+- session switching should not mix memory or pending execution state across topics
+- long-term user profile may be shared across sessions
+- session memory should remain scoped unless explicitly promoted into long-term memory
+
+Recommended rule:
+
+- use session-local memory by default
+- promote facts into long-term memory only through explicit backend logic
+
+## 13. Transport Design
+
+The backend core should not depend on a single transport.
+
+Recommended boundary:
+
+- `ClientTransportAdapter`
+  - receives protocol messages
+  - emits protocol messages
+- `Protocol Gateway`
+  - understands message semantics
+- `Application Core`
+  - does not know whether the client is connected by stdio, local socket, WebSocket, or in-process CLI
+
+For prototype work, this keeps the backend compatible with:
+
+- separate UI process
+- mock UI testing
+- CLI shell
+
+## 14. Suggested Repository Shape
+
+This is a planning shape, not a locked final layout.
+
+```text
+aiix/
+  docs/
+    spec.md
+  src/
+    boundary/
+      protocol/
+      cli/
+    application/
+      sessions/
+      runs/
+      conversations/
+      recovery/
+      interactions/
+    runtime/
+      agent/
+      model/
+      tools/
+      memory/
+    security/
+      secret_store.py
+    infrastructure/
+      storage/
+        contracts/
+        adapters/
+          sqlite/
+          memory/
+          filesystem/
+      transport/
+      providers/
+      logging/
+    domain/
+      entities/
+      value_objects/
+      contracts/
+```
+
+## 15. V1 Implementation Priorities
+
+The first backend milestone should focus on a narrow but complete vertical slice.
+
+### V1 Must Have
+
+- protocol gateway implementing the `cliui` request/signal/event contract
+- session creation and switching
+- single-run message execution per session
+- model gateway for one LLM provider
+- tool registry for a small starter function set
+- local session/message storage
+- local user profile and memory storage
+- CLI shell using the same application core
+
+### V1 Can Wait
+
+- multi-provider model routing
+- advanced memory ranking
+- distributed execution
+- rich permission policies
+- cloud sync
+- multimodal content handling beyond text-first flows
+
+## 16. Open Questions For Later Design Passes
+
+- exact transport choice for the first real UI integration
+- exact recovery payload schema owned by the backend
+- rules for when session memory is promoted to long-term memory
+- how much run trace data should be persisted locally
+- whether the backend or UI is the long-term source of truth for full chat history in production
+- whether tool execution needs a dedicated sandbox manager in v1 or a later phase
+
+## 17. Summary
+
+The proposed architecture for `aiix` is:
+
+- one shared backend core
+- one protocol boundary for separate UIs
+- one thin CLI shell for local use
+- one session-centered agent runtime
+- one model gateway for external LLM APIs
+- one tool/function layer for agent actions
+- one local persistence layer for sessions, memory, and user personality/profile
+
+This gives us a stable frame for implementation while keeping room to refine transport, storage details, and deeper agent behavior later.

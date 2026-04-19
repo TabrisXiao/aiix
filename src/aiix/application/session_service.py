@@ -1,0 +1,140 @@
+"""Session service for the aiix prototype."""
+
+from __future__ import annotations
+
+from uuid import uuid4
+
+from aiix.config.session_config import SessionConfigManager
+from aiix.domain.models import MessageRecord, SessionRecord
+from aiix.domain.protocol import utc_now_iso
+from aiix.storage.base import StorageProvider
+
+
+class SessionNotFoundError(RuntimeError):
+    """Raised when a requested session does not exist."""
+
+
+class SessionService:
+    """Own session lifecycle rules for the backend.
+
+    The service is intentionally small. It handles only session records and
+    session-owned message persistence so the prototype can evolve gradually.
+    """
+
+    def __init__(self, storage: StorageProvider, config_manager: SessionConfigManager) -> None:
+        """Store the dependencies used by the service."""
+
+        self._storage = storage
+        self._config_manager = config_manager
+
+    def create_session(
+        self,
+        title: str,
+        session_id: str | None = None,
+        session_config: dict[str, object] | None = None,
+    ) -> SessionRecord:
+        """Create and persist a new session record.
+
+        Keeping ID and timestamp creation here makes session defaults consistent
+        across the backend.
+        """
+
+        timestamp = utc_now_iso()
+        session = SessionRecord(
+            session_id=session_id or f"sess_{uuid4().hex[:12]}",
+            title=title,
+            status="active",
+            updated_at=timestamp,
+            session_config=self._config_manager.resolve_config(session_config),
+            recovery_payload={},
+        )
+        self._storage.sessions.save(session)
+        return session
+
+    def get_session(self, session_id: str) -> SessionRecord:
+        """Load one session or raise a clear domain error."""
+
+        session = self._storage.sessions.load(session_id)
+        if session is None:
+            raise SessionNotFoundError(f"Unknown session: {session_id}")
+        return session
+
+    def list_sessions(self) -> list[SessionRecord]:
+        """Return stored sessions for history or debugging views."""
+
+        return self._storage.sessions.list_all()
+
+    def touch_session(self, session_id: str, status: str | None = None) -> SessionRecord:
+        """Update a session timestamp and optionally adjust its status."""
+
+        session = self.get_session(session_id)
+        session.updated_at = utc_now_iso()
+        if status is not None:
+            session.status = status
+        self._storage.sessions.save(session)
+        return session
+
+    def update_session_config(
+        self,
+        session_id: str,
+        session_config: dict[str, object] | None,
+    ) -> SessionRecord:
+        """Merge new config values into one session's stored config.
+
+        This path lets the UI update session settings later without rebuilding
+        the whole session record from scratch.
+        """
+
+        session = self.get_session(session_id)
+        session.session_config = self._config_manager.resolve_config(
+            override=session_config,
+            base_config=session.session_config,
+        )
+        session.updated_at = utc_now_iso()
+        self._storage.sessions.save(session)
+        return session
+
+    def get_session_config(self, session_id: str) -> dict[str, object]:
+        """Return the resolved persisted config for one session."""
+
+        return dict(self.get_session(session_id).session_config)
+
+    def update_recovery_payload(self, session_id: str, payload: dict[str, object]) -> SessionRecord:
+        """Replace the stored recovery payload for one session."""
+
+        session = self.get_session(session_id)
+        session.recovery_payload = dict(payload)
+        session.updated_at = utc_now_iso()
+        self._storage.sessions.save(session)
+        return session
+
+    def save_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        message_id: str | None = None,
+    ) -> MessageRecord:
+        """Create and persist one message for a session.
+
+        Message persistence lives here for now because the prototype does not
+        yet have a dedicated conversation service implementation.
+        """
+
+        self.get_session(session_id)
+        message = MessageRecord(
+            message_id=message_id or f"msg_{uuid4().hex[:12]}",
+            session_id=session_id,
+            role=role,
+            content=content,
+            created_at=utc_now_iso(),
+        )
+        self._storage.messages.save(message)
+        self.touch_session(session_id)
+        return message
+
+    def list_messages(self, session_id: str) -> list[MessageRecord]:
+        """Return stored messages for a session in chronological order."""
+
+        self.get_session(session_id)
+        return self._storage.messages.list_by_session(session_id)
