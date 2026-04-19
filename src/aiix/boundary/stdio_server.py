@@ -167,6 +167,95 @@ def handle_message(request: ProtocolMessage, output_stream: TextIO) -> None:
             )
             return
 
+    if request.type == "request.session.stop":
+        session_id = request.session_id or request.data.get("session_id")
+        if not session_id:
+            emit_message(
+                build_error_signal(
+                    request=request,
+                    code="INVALID_REQUEST",
+                    message="A session_id is required to stop a session.",
+                    recoverable=True,
+                ),
+                output_stream,
+            )
+            return
+
+        try:
+            APP.session_service.touch_session(str(session_id), status="stopped")
+            emit_message(
+                build_signal_accepted(
+                    request,
+                    session_id=str(session_id),
+                    summary="Session stopped.",
+                ),
+                output_stream,
+            )
+            emit_message(
+                build_session_status_event(request, session_id=str(session_id), status="stopped"),
+                output_stream,
+            )
+            return
+        except RuntimeError as exc:
+            emit_message(
+                build_error_signal(
+                    request=request,
+                    code="REQUEST_FAILED",
+                    message=str(exc),
+                    recoverable=True,
+                ),
+                output_stream,
+            )
+            return
+
+    if request.type == "request.run.stop":
+        session_id = request.session_id or request.data.get("session_id")
+        if not session_id:
+            emit_message(
+                build_error_signal(
+                    request=request,
+                    code="INVALID_REQUEST",
+                    message="A session_id is required to stop a run.",
+                    recoverable=True,
+                ),
+                output_stream,
+            )
+            return
+
+        active_run = APP.run_service.get_active_run(str(session_id))
+        if active_run is None:
+            emit_message(
+                build_error_signal(
+                    request=request,
+                    code="INVALID_REQUEST",
+                    message="No active run exists for the requested session.",
+                    recoverable=True,
+                ),
+                output_stream,
+            )
+            return
+
+        APP.run_service.interrupt_run(active_run.run_id)
+        emit_message(
+            build_signal_accepted(
+                request,
+                session_id=str(session_id),
+                run_id=active_run.run_id,
+                summary="Run interrupted.",
+            ),
+            output_stream,
+        )
+        emit_message(
+            build_run_status_event(
+                request,
+                session_id=str(session_id),
+                run_id=active_run.run_id,
+                status="interrupted",
+            ),
+            output_stream,
+        )
+        return
+
     emit_message(
         build_error_signal(
             request=request,

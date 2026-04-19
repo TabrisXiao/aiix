@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from aiix.application.run_service import RunService
 from aiix.application.session_service import SessionService
 from aiix.config.session_config import SessionConfigManager
 from aiix.runtime.agent import AgentRuntime
+from aiix.runtime.mock_gateway import MockModelGateway
 from aiix.runtime.model_gateway import OpenAIModelGateway
 from aiix.runtime.shell_tool import build_default_tool_registry
 from aiix.security.secret_store import InMemorySecretStore
@@ -31,13 +33,22 @@ class ApplicationContext:
 def build_application(data_root: Path | None = None) -> ApplicationContext:
     """Create the default application wiring for the local prototype."""
 
-    resolved_data_root = data_root or (Path.cwd() / "data")
+    env_data_root = os.getenv("AIIX_DATA_ROOT")
+    if data_root is not None:
+        resolved_data_root = data_root
+    elif env_data_root:
+        resolved_data_root = Path(env_data_root)
+    else:
+        resolved_data_root = Path.cwd() / "data"
     storage = FilesystemStorageProvider(resolved_data_root)
     secret_store = InMemorySecretStore()
     config_manager = SessionConfigManager(secret_store)
     session_service = SessionService(storage=storage, config_manager=config_manager)
     run_service = RunService(storage=storage)
-    model_gateway = OpenAIModelGateway(secret_store=secret_store)
+    if os.getenv("AIIX_MODEL_BACKEND") == "mock":
+        model_gateway = MockModelGateway()
+    else:
+        model_gateway = OpenAIModelGateway(secret_store=secret_store)
     runtime = AgentRuntime(
         session_service=session_service,
         run_service=run_service,

@@ -28,3 +28,7 @@ def main() -> int:
 
     # This branch should not be reachable because argparse constrains the input.
     raise ValueError(f"Unsupported mode: {args.mode}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
