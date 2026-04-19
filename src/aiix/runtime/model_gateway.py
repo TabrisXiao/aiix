@@ -1,0 +1,189 @@
+"""Model gateway for OpenAI-first runtime integration."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from aiix.runtime.tool_registry import ToolDefinition
+from aiix.security.secret_store import SecretStore
+
+DEFAULT_OPENAI_SECRET_NAME = "openai_api_key"
+
+
+@dataclass(slots=True)
+class RequestedToolCall:
+    """Represent one tool call requested by the model."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ModelMessage:
+    """Represent one model-facing conversation message."""
+
+    role: str
+    content: str
+    tool_call_id: str | None = None
+    name: str | None = None
+    tool_calls: list[RequestedToolCall] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ModelResponse:
+    """Represent one parsed model response."""
+
+    content: str
+    tool_calls: list[RequestedToolCall] = field(default_factory=list)
+
+
+class ModelGateway(Protocol):
+    """Define the minimal interface for a model provider adapter."""
+
+    def complete(
+        self,
+        messages: list[ModelMessage],
+        tools: list[ToolDefinition],
+        system_prompt: str | None = None,
+        model: str | None = None,
+        secret_name: str | None = None,
+    ) -> ModelResponse:
+        """Generate one model response from conversation messages and tools."""
+
+
+class ModelConfigurationError(RuntimeError):
+    """Raised when the model gateway cannot be used safely."""
+
+
+class OpenAIModelGateway:
+    """OpenAI-backed provider adapter for the prototype.
+
+    The implementation keeps the API integration small on purpose. It uses the
+    in-memory secret store so API keys do not leak into normal storage.
+    """
+
+    def __init__(
+        self,
+        secret_store: SecretStore,
+        model: str = "gpt-4.1-mini",
+        secret_name: str = DEFAULT_OPENAI_SECRET_NAME,
+    ) -> None:
+        """Store the configuration needed for OpenAI requests."""
+
+        self._secret_store = secret_store
+        self._model = model
+        self._secret_name = secret_name
+
+    def has_api_key(self) -> bool:
+        """Report whether the configured API key is available."""
+
+        return self._secret_store.has_secret(self._secret_name)
+
+    def get_masked_api_key(self) -> str | None:
+        """Return a masked view of the configured API key."""
+
+        return self._secret_store.get_masked_secret(self._secret_name)
+
+    def complete(
+        self,
+        messages: list[ModelMessage],
+        tools: list[ToolDefinition],
+        system_prompt: str | None = None,
+        model: str | None = None,
+        secret_name: str | None = None,
+    ) -> ModelResponse:
+        """Call the OpenAI API and return one parsed response.
+
+        The method supports iterative tool-calling flows by accepting prior
+        assistant tool calls and tool result messages as part of the prompt.
+        """
+
+        resolved_secret_name = secret_name or self._secret_name
+        api_key = self._secret_store.get_secret(resolved_secret_name)
+        if not api_key:
+            raise ModelConfigurationError(
+                f"Missing required secret '{resolved_secret_name}' for OpenAI access."
+            )
+
+        try:
+            from openai import OpenAI
+        except ImportError as exc:  # pragma: no cover - depends on local environment
+            raise ModelConfigurationError(
+                "The 'openai' package is not installed in the current environment."
+            ) from exc
+
+        client = OpenAI(api_key=api_key)
+        payload_messages: list[dict[str, Any]] = []
+        if system_prompt:
+            payload_messages.append({"role": "system", "content": system_prompt})
+        payload_messages.extend(self._to_openai_messages(messages))
+
+        payload_tools = [self._tool_to_openai_payload(tool) for tool in tools]
+        response = client.chat.completions.create(
+            model=model or self._model,
+            messages=payload_messages,
+            tools=payload_tools or None,
+        )
+        if not response.choices:
+            return ModelResponse(content="")
+
+        message = response.choices[0].message
+        tool_calls: list[RequestedToolCall] = []
+        if message.tool_calls:
+            for tool_call in message.tool_calls:
+                raw_arguments = tool_call.function.arguments or "{}"
+                try:
+                    parsed_arguments = json.loads(raw_arguments)
+                    if not isinstance(parsed_arguments, dict):
+                        parsed_arguments = {"value": parsed_arguments}
+                except json.JSONDecodeError:
+                    parsed_arguments = {"_raw_arguments": raw_arguments}
+                tool_calls.append(
+                    RequestedToolCall(
+                        id=tool_call.id,
+                        name=tool_call.function.name,
+                        arguments=parsed_arguments,
+                    )
+                )
+
+        return ModelResponse(content=message.content or "", tool_calls=tool_calls)
+
+    def _to_openai_messages(self, messages: list[ModelMessage]) -> list[dict[str, Any]]:
+        """Convert model messages into OpenAI chat-completion messages."""
+
+        payload_messages: list[dict[str, Any]] = []
+        for message in messages:
+            payload: dict[str, Any] = {"role": message.role, "content": message.content}
+            if message.tool_call_id is not None:
+                payload["tool_call_id"] = message.tool_call_id
+            if message.name is not None:
+                payload["name"] = message.name
+            if message.tool_calls:
+                payload["tool_calls"] = [
+                    {
+                        "id": tool_call.id,
+                        "type": "function",
+                        "function": {
+                            "name": tool_call.name,
+                            "arguments": json.dumps(tool_call.arguments),
+                        },
+                    }
+                    for tool_call in message.tool_calls
+                ]
+            payload_messages.append(payload)
+        return payload_messages
+
+    def _tool_to_openai_payload(self, tool: ToolDefinition) -> dict[str, Any]:
+        """Convert a tool definition into OpenAI function-tool format."""
+
+        return {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
+            },
+        }

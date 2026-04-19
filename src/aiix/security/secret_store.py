@@ -1,0 +1,76 @@
+"""In-memory secret store for the aiix prototype."""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+
+class SecretStore(Protocol):
+    """Define the secret-management interface used by runtime integrations.
+
+    This boundary keeps modules like the model gateway independent from how
+    secrets are held today, which makes it easier to swap to secure OS storage
+    later without changing higher-level application code.
+    """
+
+    def set_secret(self, name: str, value: str) -> None:
+        """Store a secret value under a stable logical name."""
+
+    def get_secret(self, name: str) -> str | None:
+        """Return a secret value if it is currently available."""
+
+    def has_secret(self, name: str) -> bool:
+        """Report whether a secret is present without exposing the value."""
+
+    def get_masked_secret(self, name: str) -> str | None:
+        """Return a masked view of a secret for status displays."""
+
+    def clear_secret(self, name: str) -> None:
+        """Remove a stored secret value."""
+
+
+class InMemorySecretStore:
+    """Keep secrets available only for the current process lifetime.
+
+    This is the recommended prototype implementation because it keeps API keys
+    available to the runtime without writing them to normal storage.
+    """
+
+    def __init__(self) -> None:
+        """Initialize the internal secret dictionary."""
+
+        self._secrets: dict[str, str] = {}
+
+    def set_secret(self, name: str, value: str) -> None:
+        """Store or replace a secret value in process memory."""
+
+        self._secrets[name] = value
+
+    def get_secret(self, name: str) -> str | None:
+        """Return a secret value for internal runtime use."""
+
+        return self._secrets.get(name)
+
+    def has_secret(self, name: str) -> bool:
+        """Check whether a named secret exists without reading it."""
+
+        return name in self._secrets
+
+    def get_masked_secret(self, name: str) -> str | None:
+        """Return a masked view of a secret for safe status responses.
+
+        The masking logic is intentionally simple for the prototype. It shows
+        only the final four characters when enough length is available.
+        """
+
+        value = self._secrets.get(name)
+        if value is None:
+            return None
+        if len(value) <= 4:
+            return "*" * len(value)
+        return "*" * (len(value) - 4) + value[-4:]
+
+    def clear_secret(self, name: str) -> None:
+        """Delete one secret from memory if it exists."""
+
+        self._secrets.pop(name, None)

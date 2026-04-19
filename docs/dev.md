@@ -1,0 +1,311 @@
+# aiix Prototype Dev Plan
+
+## 1. Purpose
+
+This document tracks the current implementation plan for the `aiix` prototype backend.
+
+It is meant to serve two roles:
+
+- a progress tracker for the current work
+- a shared context document that another agent can use to pick up a task later
+
+## 2. Confirmed Prototype Decisions
+
+These decisions are currently in scope for the prototype unless later updated.
+
+- Language: `Python`
+- Client transport: `stdio`
+- First model provider: `OpenAI API`
+- Storage approach: filesystem-first
+- SQLite: not implemented in the prototype now
+- Secret handling: in-memory only for now
+- Session config: default JSON file plus optional UI override
+- Memory system: skipped for now
+- Memory module: keep placeholder interfaces/signatures only
+- Tooling: local backend tools, shell command only for the first tool
+- User model: single local user
+- Session rule: one active run per session
+- Complexity target: keep the prototype simple and easy to change later
+
+## 3. Working Principles
+
+- Keep the code modular even if the first implementation is small.
+- Prefer simple standard-library solutions where possible.
+- Add clear comments to functions so later refactors are easier.
+- Avoid over-designing persistence or memory before real usage exists.
+- Keep all client-facing communication aligned with the `cliui` request/signal/event contract.
+
+## 4. Initial File/Module Direction
+
+Planned Python package root:
+
+```text
+src/aiix/
+  boundary/
+    stdio_server.py
+  application/
+    session_service.py
+    run_service.py
+  runtime/
+    agent.py
+    model_gateway.py
+    tool_registry.py
+    shell_tool.py
+    memory.py
+  security/
+    secret_store.py
+  config/
+    default_session.json
+    session_config.py
+  storage/
+    base.py
+    filesystem.py
+  domain/
+    models.py
+    protocol.py
+  main.py
+```
+
+Notes:
+
+- `storage/` should be interface-first so another backend can replace filesystem storage later.
+- `security/secret_store.py` should keep API keys in memory and outside normal storage.
+- `config/default_session.json` should define the default provider/model/runtime settings.
+- `memory.py` should contain placeholder signatures only in this phase.
+- `stdio_server.py` should own request parsing and response/event emission, not agent logic.
+
+## 5. Task Board
+
+### Task 1: Create Python project scaffold and core protocol/domain foundation
+
+Status: `completed`
+
+Goal:
+
+- create the initial Python package layout
+- add core data models and protocol message helpers
+- add a minimal app entry point
+- keep implementation lightweight and easy to extend
+
+Expected output:
+
+- Python package directories under `src/aiix`
+- `pyproject.toml`
+- protocol/domain model modules
+- placeholder module files for app/runtime/storage pieces
+
+Completed notes:
+
+- created the initial Python package scaffold under `src/aiix`
+- added shared protocol envelope helpers in `src/aiix/domain/protocol.py`
+- added simple domain records in `src/aiix/domain/models.py`
+- added the first `stdio` boundary loop in `src/aiix/boundary/stdio_server.py`
+- verified `request.backend.status_check` returns `signal.accepted` and `event.backend.status`
+
+### Task 2: Implement filesystem storage module
+
+Status: `completed`
+
+Goal:
+
+- create storage interfaces
+- add a filesystem-backed implementation for sessions, runs, and messages
+- keep format simple and human-inspectable
+
+Expected output:
+
+- storage base interfaces
+- filesystem storage adapter
+- simple on-disk JSON persistence layout
+
+Completed notes:
+
+- expanded storage interfaces with simple list operations needed by the prototype
+- added `FilesystemStorageProvider` with JSON-backed repositories for sessions, runs, messages, and profiles
+- kept the storage layout human-inspectable and easy to replace later
+
+### Task 2A: Add in-memory secret store boundary
+
+Status: `completed`
+
+Goal:
+
+- add a dedicated module for runtime secrets such as API keys
+- keep secrets outside filesystem storage and normal domain records
+- make the model gateway depend on a clear secret access seam later
+
+Expected output:
+
+- secret store interface
+- in-memory secret store implementation
+- design notes in the architecture spec
+
+Completed notes:
+
+- documented the secret-handling design in `docs/spec.md`
+- reserved `src/aiix/security/secret_store.py` as the runtime secret boundary
+- confirmed prototype rule that raw secrets are memory-only and not persisted
+
+### Task 3: Implement session and run services
+
+Status: `completed`
+
+Goal:
+
+- create and load sessions
+- enforce one active run per session
+- track run lifecycle in a simple way
+
+Expected output:
+
+- session service
+- run service
+- run/session state transitions
+
+Completed notes:
+
+- session service now creates, loads, lists, and updates sessions
+- session service also persists session-owned messages for the current prototype phase
+- run service now starts, lists, and updates runs
+- run service enforces the `one active run per session` rule
+
+### Task 4: Add OpenAI-backed model gateway
+
+Status: `completed`
+
+Goal:
+
+- create a simple model gateway abstraction
+- add an OpenAI implementation first
+- keep API integration isolated from the rest of the runtime
+
+Expected output:
+
+- model gateway base interface
+- OpenAI implementation
+- simple request/response mapping
+
+Completed notes:
+
+- `OpenAIModelGateway` now reads the API key from the in-memory secret store
+- added clear configuration errors for missing secrets or missing package support
+- kept the API surface intentionally small with one simple text-generation method
+
+### Task 5: Add shell-command tool support
+
+Status: `completed`
+
+Goal:
+
+- register one tool for shell command execution
+- keep the execution path narrow and explicit
+- return normalized tool results to the agent runtime
+
+Expected output:
+
+- shell tool module
+- tool registry
+- normalized tool result model
+
+Completed notes:
+
+- tool registry now stores tool definitions and normalized handlers
+- added `ToolDefinition` and `ToolResult`
+- added the first registered tool: `shell_command`
+- added a default registry builder for the prototype runtime
+
+### Task 6: Implement a simple agent runtime loop
+
+Status: `completed`
+
+Goal:
+
+- accept one user message
+- load stored session context
+- call the model
+- inspect the model response for function calls
+- if functions are requested, execute them and feed results back to the model
+- continue until the model returns a normal assistant response
+- persist the final assistant message and update run status
+
+Expected output:
+
+- simple orchestrator
+- iterative model/tool loop
+- final assistant response persistence
+- run status updates
+
+Completed notes:
+
+- agent runtime now starts a run, saves the user message, and loads stored session history
+- the runtime calls the model, checks for tool calls, executes them, and feeds tool results back
+- the loop continues until the model returns a normal assistant response without tool calls
+- the final assistant response is persisted and the run is marked completed
+- runtime failures mark the run as failed
+
+### Task 7: Implement stdio protocol server
+
+Status: `pending`
+
+Goal:
+
+- read newline-delimited protocol messages from stdin
+- write signals and events to stdout
+- route requests into application services
+
+Expected output:
+
+- stdio server loop
+- request validation
+- protocol event emission
+
+### Task 8: Wire the prototype end to end and add a basic smoke test path
+
+Status: `pending`
+
+Goal:
+
+- run the backend locally
+- create a session
+- send a message
+- confirm protocol shape and storage behavior
+
+Expected output:
+
+- basic manual run instructions
+- simple smoke-test path
+
+## 6. Progress Notes
+
+### Current State
+
+- architecture spec exists in `docs/spec.md`
+- dev plan exists in `docs/dev.md`
+- Python project scaffold exists under `src/aiix`
+- minimal `stdio` protocol loop exists
+- status check request path has been smoke-tested with Python 3.12
+- secret handling is designed as an in-memory module, not part of filesystem storage
+- session configuration now uses a default JSON file plus safe UI overrides
+- filesystem storage, session/run services, OpenAI gateway, and shell tool support are implemented
+- agent runtime loop is implemented for both direct responses and iterative tool-calling responses
+- next recommended task is Task 7
+
+### Update Rule
+
+When a task starts or finishes:
+
+- update the task status in this file
+- add a short note in this section if the decision changes implementation direction
+
+## 7. Handoff Notes For Other Agents
+
+If another agent continues from here, it should:
+
+1. read `docs/spec.md`
+2. read this file
+3. continue from the first task marked `in_progress`
+4. keep the prototype simple instead of filling every planned module in depth
+
+## 8. Immediate Next Step
+
+Start Task 7 by wiring the runtime into the stdio protocol server.

@@ -1,0 +1,7 @@
+{
+  "provider": "openai",
+  "model": "gpt-4.1-mini",
+  "secret_name": "openai_api_key",
+  "system_prompt": "You are aiix, a helpful AI agent assistant.",
+  "max_iterations": 8
+}
