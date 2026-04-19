@@ -1,0 +1,110 @@
+"""Session configuration loading and normalization helpers."""
+
+from __future__ import annotations
+
+import json
+from importlib import resources
+from typing import Any
+
+from aiix.security.secret_store import SecretStore
+
+SUPPORTED_PROVIDERS = {"openai"}
+PERSISTED_CONFIG_KEYS = {"provider", "model", "secret_name", "system_prompt", "max_iterations"}
+
+
+class SessionConfigurationError(ValueError):
+    """Raised when session configuration is invalid."""
+
+
+class SessionConfigManager:
+    """Load, merge, validate, and sanitize session configuration.
+
+    The manager keeps one clear rule: UI may send transient secret values such
+    as `api_key`, but only safe configuration fields are persisted on the
+    session record.
+    """
+
+    def __init__(self, secret_store: SecretStore) -> None:
+        """Store the secret manager used for transient credential updates."""
+
+        self._secret_store = secret_store
+
+    def load_default_config(self) -> dict[str, Any]:
+        """Load the default session config JSON bundled with the package."""
+
+        resource = resources.files("aiix.config").joinpath("default_session.json")
+        with resource.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def resolve_config(
+        self,
+        override: dict[str, Any] | None = None,
+        base_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Merge config sources and return the persisted safe config.
+
+        Merge order is:
+        1. bundled default config
+        2. existing session config if present
+        3. UI or caller override
+        """
+
+        default_config = self.load_default_config()
+        merged: dict[str, Any] = dict(default_config)
+        if base_config:
+            merged.update({key: value for key, value in base_config.items() if key in PERSISTED_CONFIG_KEYS})
+
+        if override:
+            if not isinstance(override, dict):
+                raise SessionConfigurationError("Session config override must be an object.")
+            merged.update({key: value for key, value in override.items() if key in PERSISTED_CONFIG_KEYS})
+            self._apply_transient_secret_updates(merged, override)
+
+        provider = str(merged.get("provider", default_config["provider"]))
+        if provider not in SUPPORTED_PROVIDERS:
+            raise SessionConfigurationError(f"Unsupported session provider: {provider}")
+        merged["provider"] = provider
+
+        merged["model"] = str(merged.get("model", default_config["model"]))
+        merged["secret_name"] = str(merged.get("secret_name", default_config["secret_name"]))
+        merged["system_prompt"] = str(
+            merged.get("system_prompt", default_config["system_prompt"])
+        )
+
+        try:
+            max_iterations = int(merged.get("max_iterations", default_config["max_iterations"]))
+        except (TypeError, ValueError) as exc:
+            raise SessionConfigurationError("Session config 'max_iterations' must be an integer.") from exc
+        if max_iterations < 1:
+            raise SessionConfigurationError("Session config 'max_iterations' must be at least 1.")
+        merged["max_iterations"] = max_iterations
+
+        return {key: merged[key] for key in PERSISTED_CONFIG_KEYS}
+
+    def _apply_transient_secret_updates(
+        self,
+        merged_config: dict[str, Any],
+        override: dict[str, Any],
+    ) -> None:
+        """Apply transient secret fields without persisting them.
+
+        The UI may pass a raw `api_key` inside session config. The key is moved
+        into the in-memory secret store and is intentionally excluded from the
+        returned persisted config.
+        """
+
+        if "api_key" not in override:
+            return
+
+        secret_name = str(
+            override.get("secret_name")
+            or merged_config.get("secret_name")
+            or self.load_default_config()["secret_name"]
+        )
+        api_key = override.get("api_key")
+
+        if isinstance(api_key, str) and api_key.strip():
+            self._secret_store.set_secret(secret_name, api_key.strip())
+            return
+
+        self._secret_store.clear_secret(secret_name)
