@@ -14,6 +14,7 @@ dependencies = [
 
 [project.scripts]
 aiix = "aiix.main:main"
+aiix-cli = "aiix.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

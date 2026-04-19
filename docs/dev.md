@@ -245,7 +245,7 @@ Completed notes:
 
 ### Task 7: Implement stdio protocol server
 
-Status: `pending`
+Status: `completed`
 
 Goal:
 
@@ -259,9 +259,18 @@ Expected output:
 - request validation
 - protocol event emission
 
+Completed notes:
+
+- stdio server now handles `request.backend.status_check`
+- added `request.session.create`
+- added `request.run.message`
+- added `request.session.stop`
+- added `request.run.stop`
+- stdio request handling now routes into the shared application services and runtime
+
 ### Task 8: Wire the prototype end to end and add a basic smoke test path
 
-Status: `pending`
+Status: `completed`
 
 Goal:
 
@@ -274,6 +283,36 @@ Expected output:
 
 - basic manual run instructions
 - simple smoke-test path
+
+Completed notes:
+
+- added `scripts/smoke_stdio.py` for an end-to-end stdio smoke test
+- added `docs/smoke-test.md` with a simple local run path
+- added a mock model backend mode so the smoke test can run without a live API key
+
+### Task 9: Add interactive CLI client for end-to-end local use
+
+Status: `completed`
+
+Goal:
+
+- provide a human-friendly CLI that talks to the backend through stdio
+- support optional protocol logging modes
+- support overriding the session API key from the command line
+
+Expected output:
+
+- interactive CLI client module
+- launcher path matching the requested usage
+- masked schema printing in CLI log output
+
+Completed notes:
+
+- added `src/aiix/cli.py` as an interactive stdio protocol client
+- added root launcher `aiix.cli` so the CLI can be started with `python aiix.cli`
+- added `--log` with `raw` and scaffolded `format` output modes
+- masked `api_key` in CLI log output while still forwarding the real value to the backend
+- added `--api_key` to override the session API key on startup
 
 ## 6. Progress Notes
 
@@ -288,7 +327,9 @@ Expected output:
 - session configuration now uses a default JSON file plus safe UI overrides
 - filesystem storage, session/run services, OpenAI gateway, and shell tool support are implemented
 - agent runtime loop is implemented for both direct responses and iterative tool-calling responses
-- next recommended task is Task 7
+- stdio protocol flow and a basic smoke-test path are implemented
+- interactive CLI testing path is implemented
+- next recommended task is expanding runtime events and resume/recovery behavior
 
 ### Update Rule
 
@@ -308,4 +349,4 @@ If another agent continues from here, it should:
 
 ## 8. Immediate Next Step
 
-Start Task 7 by wiring the runtime into the stdio protocol server.
+Start the next pass by expanding runtime events, recovery updates, or richer mock/runtime testing.
