@@ -314,6 +314,37 @@ Completed notes:
 - masked `api_key` in CLI log output while still forwarding the real value to the backend
 - added `--api_key` to override the session API key on startup
 
+### Task 10: Add tool-call events, approval flow, and framed stream transport
+
+Status: `completed`
+
+Goal:
+
+- notify the client when the agent requests a tool call
+- support approval-required tool calls through a dedicated request/reply flow
+- stream tool stdout/stderr outside the normal newline-delimited JSON event shape
+
+Expected output:
+
+- protocol events for tool call requested, started, completed, and failed
+- request path for client confirmation replies
+- run status support for `waiting_instruction`
+- framed stdio transport design and initial implementation plan
+
+Notes:
+
+- control-plane messages stay as normal protocol envelopes
+- stream-plane payloads should use framed transport messages with metadata such as `stream_id`, `tool_call_id`, `channel`, and `sequence`
+- CLI should display informational tool events automatically and only respond when confirmation is required
+
+Completed notes:
+
+- added framed stdio transport helpers for JSON control messages and plain-text stream chunks
+- added runtime tool lifecycle events for tool requested, started, completed, and failed
+- added streamed stdout/stderr forwarding from the shell tool through the runtime event sink
+- updated the CLI to consume framed transport messages and print live tool stream output
+- added a mock-backed CLI stream test script for the new flow
+
 ## 6. Progress Notes
 
 ### Current State
@@ -329,7 +360,9 @@ Completed notes:
 - agent runtime loop is implemented for both direct responses and iterative tool-calling responses
 - stdio protocol flow and a basic smoke-test path are implemented
 - interactive CLI testing path is implemented
-- next recommended task is expanding runtime events and resume/recovery behavior
+- tool-call events and framed tool stream transport are now implemented in the prototype
+- tool-call confirmation now goes through a dedicated policy layer with an allow-all default
+- interactive confirmation requests still have placeholder backend handling and need a later async pass for full support
 
 ### Update Rule
 
@@ -349,4 +382,4 @@ If another agent continues from here, it should:
 
 ## 8. Immediate Next Step
 
-Start the next pass by expanding runtime events, recovery updates, or richer mock/runtime testing.
+Start the next pass by finishing interactive tool confirmation handling and richer runtime recovery behavior.

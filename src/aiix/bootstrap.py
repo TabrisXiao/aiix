@@ -12,6 +12,7 @@ from aiix.config.session_config import SessionConfigManager
 from aiix.runtime.agent import AgentRuntime
 from aiix.runtime.mock_gateway import MockModelGateway
 from aiix.runtime.model_gateway import OpenAIModelGateway
+from aiix.runtime.tool_policy import AllowAllToolCallPolicy
 from aiix.runtime.shell_tool import build_default_tool_registry
 from aiix.security.secret_store import InMemorySecretStore
 from aiix.storage.filesystem import FilesystemStorageProvider
@@ -54,6 +55,7 @@ def build_application(data_root: Path | None = None) -> ApplicationContext:
         run_service=run_service,
         model_gateway=model_gateway,
         tool_registry=build_default_tool_registry(),
+        tool_call_policy=AllowAllToolCallPolicy(),
     )
     return ApplicationContext(
         storage=storage,

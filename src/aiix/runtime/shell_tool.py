@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from pathlib import Path
 
-from aiix.runtime.tool_registry import ToolDefinition, ToolRegistry, ToolResult
+from aiix.runtime.tool_registry import (
+    ToolDefinition,
+    ToolExecutionContext,
+    ToolRegistry,
+    ToolResult,
+)
 
 SHELL_TOOL_NAME = "shell_command"
 SHELL_TOOL_DEFINITION = ToolDefinition(
@@ -22,7 +28,10 @@ SHELL_TOOL_DEFINITION = ToolDefinition(
 )
 
 
-def execute_shell_tool(payload: dict[str, object]) -> ToolResult:
+def execute_shell_tool(
+    payload: dict[str, object],
+    context: ToolExecutionContext,
+) -> ToolResult:
     """Execute one shell command and return a normalized tool result.
 
     The shell tool is the only planned local function tool for the first
@@ -42,15 +51,18 @@ def execute_shell_tool(payload: dict[str, object]) -> ToolResult:
     working_directory = payload.get("working_directory")
     cwd = Path(working_directory) if isinstance(working_directory, str) else None
 
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             command,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             shell=True,
-            check=False,
             cwd=cwd,
-            timeout=30.0,
+            bufsize=1,
         )
     except Exception as exc:  # noqa: BLE001
         return ToolResult(
@@ -59,15 +71,58 @@ def execute_shell_tool(payload: dict[str, object]) -> ToolResult:
             error=str(exc),
         )
 
+    def read_stream(channel: str, stream, target_chunks: list[str]) -> None:
+        """Read one process stream line by line and forward it to the runtime."""
+
+        if stream is None:
+            return
+
+        try:
+            for chunk in iter(stream.readline, ""):
+                if chunk == "":
+                    break
+                target_chunks.append(chunk)
+                if context.emit_stream is not None:
+                    context.emit_stream(channel, chunk)
+        finally:
+            stream.close()
+
+    stdout_thread = threading.Thread(
+        target=read_stream,
+        args=("stdout", process.stdout, stdout_chunks),
+        daemon=True,
+    )
+    stderr_thread = threading.Thread(
+        target=read_stream,
+        args=("stderr", process.stderr, stderr_chunks),
+        daemon=True,
+    )
+    stdout_thread.start()
+    stderr_thread.start()
+
+    try:
+        return_code = process.wait(timeout=30.0)
+    except Exception as exc:  # noqa: BLE001
+        process.kill()
+        process.wait(timeout=5.0)
+        return ToolResult(
+            tool_name=SHELL_TOOL_NAME,
+            success=False,
+            error=str(exc),
+        )
+
+    stdout_thread.join(timeout=5.0)
+    stderr_thread.join(timeout=5.0)
+
     return ToolResult(
         tool_name=SHELL_TOOL_NAME,
-        success=completed.returncode == 0,
-        return_code=completed.returncode,
+        success=return_code == 0,
+        return_code=return_code,
         output={
             "command": command,
             "working_directory": str(cwd) if cwd is not None else None,
-            "stdout": completed.stdout,
-            "stderr": completed.stderr,
+            "stdout": "".join(stdout_chunks),
+            "stderr": "".join(stderr_chunks),
         },
     )
 
