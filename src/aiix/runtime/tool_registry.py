@@ -13,6 +13,20 @@ class ToolDefinition:
     name: str
     description: str
     input_schema: dict[str, object]
+    requires_confirmation: bool = False
+
+
+@dataclass(slots=True)
+class ToolExecutionContext:
+    """Carry runtime context that a tool may use during execution.
+
+    Tools stay transport-agnostic. They only know they may emit streamed output
+    through the provided callback, while the caller decides how to surface it.
+    """
+
+    tool_call_id: str
+    stream_id: str | None = None
+    emit_stream: Callable[[str, str], None] | None = None
 
 
 @dataclass(slots=True)
@@ -36,7 +50,7 @@ class RegisteredTool:
     """Pair a tool definition with its execution handler."""
 
     definition: ToolDefinition
-    handler: Callable[[dict[str, object]], ToolResult]
+    handler: Callable[[dict[str, object], ToolExecutionContext], ToolResult]
 
 
 class ToolRegistry:
@@ -54,7 +68,7 @@ class ToolRegistry:
     def register(
         self,
         definition: ToolDefinition,
-        handler: Callable[[dict[str, object]], ToolResult],
+        handler: Callable[[dict[str, object], ToolExecutionContext], ToolResult],
     ) -> None:
         """Register a tool under its stable definition name."""
 
@@ -71,10 +85,16 @@ class ToolRegistry:
 
         return [tool.definition for _, tool in sorted(self._tools.items(), key=lambda item: item[0])]
 
-    def call(self, name: str, payload: dict[str, object]) -> ToolResult:
+    def call(
+        self,
+        name: str,
+        payload: dict[str, object],
+        context: ToolExecutionContext | None = None,
+    ) -> ToolResult:
         """Run one registered tool or raise a clear lookup error."""
 
         tool = self._tools.get(name)
         if tool is None:
             raise KeyError(f"Unknown tool: {name}")
-        return tool.handler(payload)
+        active_context = context or ToolExecutionContext(tool_call_id="tool_call_unknown")
+        return tool.handler(payload, active_context)

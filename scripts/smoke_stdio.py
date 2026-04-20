@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -10,9 +9,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from aiix.boundary.stdio_transport import JSON_CONTENT_TYPE, parse_json_frame, read_frame, write_json_frame
+
 
 def send_request(
-    process: subprocess.Popen[str],
+    process: subprocess.Popen[bytes],
     request: dict[str, Any],
     stop_when,
 ) -> list[dict[str, Any]]:
@@ -21,15 +25,16 @@ def send_request(
     if process.stdin is None or process.stdout is None:
         raise RuntimeError("Backend process pipes were not created correctly.")
 
-    process.stdin.write(json.dumps(request) + "\n")
-    process.stdin.flush()
+    write_json_frame(process.stdin, request)
 
     messages: list[dict[str, Any]] = []
     while True:
-        raw_line = process.stdout.readline()
-        if not raw_line:
+        frame = read_frame(process.stdout)
+        if frame is None:
             raise RuntimeError("Backend process exited before the smoke test finished.")
-        message = json.loads(raw_line)
+        if frame.content_type != JSON_CONTENT_TYPE:
+            continue
+        message = parse_json_frame(frame)
         messages.append(message)
         if stop_when(message):
             return messages
@@ -38,7 +43,7 @@ def send_request(
 def main() -> int:
     """Exercise the stdio protocol with the mock model backend."""
 
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = REPO_ROOT
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root / "src")
     env["AIIX_MODEL_BACKEND"] = "mock"
@@ -52,7 +57,6 @@ def main() -> int:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
         )
 
         try:

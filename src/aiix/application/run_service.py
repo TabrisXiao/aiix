@@ -8,7 +8,7 @@ from aiix.domain.models import RunRecord
 from aiix.domain.protocol import utc_now_iso
 from aiix.storage.base import StorageProvider
 
-ACTIVE_RUN_STATUSES = {"starting", "running", "waiting"}
+ACTIVE_RUN_STATUSES = {"starting", "running", "waiting", "waiting_instruction"}
 
 
 class RunNotFoundError(RuntimeError):

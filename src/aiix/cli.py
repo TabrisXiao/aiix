@@ -13,13 +13,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
+from aiix.boundary.stdio_transport import (
+    JSON_CONTENT_TYPE,
+    TEXT_CONTENT_TYPE,
+    parse_json_frame,
+    parse_text_frame,
+    read_frame,
+    write_json_frame,
+)
 from aiix.domain.protocol import new_message_id, utc_now_iso
 
 ORANGE = "\x1b[38;5;214m"
+GRAY = "\x1b[90m"
 RESET = "\x1b[0m"
 ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 STD_OUTPUT_HANDLE = -11
 FALLBACK_LOG_COLOR = 0x000E
+FALLBACK_SYSTEM_COLOR = 0x0008
 
 
 class COORD(ctypes.Structure):
@@ -64,6 +74,7 @@ class FormattedRequestLog:
     steps: list[str] = field(default_factory=list)
     direction_label: str = "ui_to_backend"
     row: int | None = None
+    frozen: bool = False
 
 
 class BackendProtocolClient:
@@ -86,10 +97,13 @@ class BackendProtocolClient:
         self._repo_root = repo_root
         self._log_mode = log_mode
         self._output_stream = output_stream or sys.stdout
-        self._process: subprocess.Popen[str] | None = None
+        self._process: subprocess.Popen[bytes] | None = None
         self._session_id: str | None = None
         self._color_mode = self._detect_color_mode()
         self._formatted_logs: dict[str, FormattedRequestLog] = {}
+        self._active_inference_logs: dict[str, FormattedRequestLog] = {}
+        self._tool_call_names: dict[str, str] = {}
+        self._stream_tool_names: dict[str, str] = {}
 
     def start(self) -> None:
         """Launch the backend subprocess in stdio mode."""
@@ -103,7 +117,6 @@ class BackendProtocolClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
         )
 
     def stop(self) -> None:
@@ -205,31 +218,40 @@ class BackendProtocolClient:
             request["session_id"] = session_id
 
         self._log_protocol_message("ui_to_backend", request)
-        self._process.stdin.write(json.dumps(request) + "\n")
-        self._process.stdin.flush()
+        write_json_frame(self._process.stdin, request)
 
         messages: list[dict[str, Any]] = []
         while True:
-            raw_line = self._process.stdout.readline()
-            if not raw_line:
+            frame = read_frame(self._process.stdout)
+            if frame is None:
                 stderr_text = ""
                 if self._process.stderr is not None:
-                    stderr_text = self._process.stderr.read()
+                    stderr_text = self._process.stderr.read().decode("utf-8", errors="replace")
                 raise CLIClientError(
                     "Backend process exited unexpectedly.\n"
                     f"stderr:\n{stderr_text}"
                 )
 
-            message = json.loads(raw_line)
-            self._log_protocol_message("backend_to_ui", message)
-            messages.append(message)
+            if frame.content_type == JSON_CONTENT_TYPE:
+                message = parse_json_frame(frame)
+                self._log_protocol_message("backend_to_ui", message)
+                self._display_control_message(message)
+                messages.append(message)
 
-            if message["type"] == "signal.error":
-                error_data = message.get("data", {})
-                raise CLIClientError(str(error_data.get("message", "Unknown backend error.")))
+                if message["type"] == "signal.error":
+                    error_data = message.get("data", {})
+                    raise CLIClientError(str(error_data.get("message", "Unknown backend error.")))
 
-            if stop_when(message):
-                return messages
+                if stop_when(message):
+                    return messages
+
+                continue
+
+            if frame.content_type == TEXT_CONTENT_TYPE:
+                self._display_stream_frame(frame.headers, parse_text_frame(frame))
+                continue
+
+            raise CLIClientError(f"Unsupported frame content type: {frame.content_type}")
 
     def _find_message(self, messages: list[dict[str, Any]], message_type: str) -> dict[str, Any]:
         """Return the first message of the requested type or raise a clear error."""
@@ -272,22 +294,22 @@ class BackendProtocolClient:
             return
 
         message_type = str(payload.get("type", "unknown"))
-        if direction == "ui_to_backend" and message_type.startswith("request."):
-            request_label = self._resolve_request_label(message_type)
-            log_entry = FormattedRequestLog(
-                request_id=request_id,
-                request_label=request_label,
-                steps=["sent"],
-                direction_label=direction,
-            )
-            self._formatted_logs[request_id] = log_entry
-            self._display_formatted_log_line(log_entry)
+        if message_type == "event.agent.inference":
+            self._log_formatted_inference_event(direction, payload)
+            return
+
+        if message_type.startswith("event.tool."):
+            self._log_formatted_tool_event(direction, payload)
             return
 
         log_entry = self._formatted_logs.get(request_id)
         if log_entry is None:
-            fallback_line = f"[{direction}] {self._resolve_request_label(message_type)}: received"
-            self._append_plain_formatted_line(fallback_line)
+            log_entry = self._create_formatted_log_entry(request_id, direction, payload)
+            self._formatted_logs[request_id] = log_entry
+            self._display_formatted_log_line(log_entry)
+            return
+
+        if log_entry.frozen:
             return
 
         update_step = self._resolve_response_step(message_type, payload)
@@ -296,6 +318,8 @@ class BackendProtocolClient:
 
         if update_step not in log_entry.steps:
             log_entry.steps.append(update_step)
+            if self._should_freeze_request_log(log_entry, message_type, payload):
+                log_entry.frozen = True
             self._display_formatted_log_line(log_entry)
 
     def _resolve_request_label(self, message_type: str) -> str:
@@ -319,6 +343,54 @@ class BackendProtocolClient:
         if message_type.startswith("signal."):
             return message_type[len("signal.") :]
         return message_type
+
+    def _create_formatted_log_entry(
+        self,
+        request_id: str,
+        direction: str,
+        payload: dict[str, Any],
+    ) -> FormattedRequestLog:
+        """Create the first formatted log entry for one request ID.
+
+        The first message for a request ID becomes the anchor entry, even if the
+        request began from the backend side of the transport. This keeps the
+        formatted log consistent when messages are observed out of order.
+        """
+
+        message_type = str(payload.get("type", "unknown"))
+        request_label = self._resolve_payload_request_label(message_type, payload)
+        initial_step = self._resolve_initial_log_step(direction, message_type, payload)
+        return FormattedRequestLog(
+            request_id=request_id,
+            request_label=request_label,
+            steps=[initial_step],
+            direction_label=direction,
+        )
+
+    def _resolve_payload_request_label(self, message_type: str, payload: dict[str, Any]) -> str:
+        """Resolve a request label for any payload, not only request messages."""
+
+        if message_type.startswith("request."):
+            return self._resolve_request_label(message_type)
+
+        data = payload.get("data")
+        if isinstance(data, dict):
+            request_type = data.get("request_type")
+            if isinstance(request_type, str) and request_type:
+                return self._resolve_request_label(request_type)
+
+        return self._resolve_request_label(message_type)
+
+    def _resolve_initial_log_step(self, direction: str, message_type: str, payload: dict[str, Any]) -> str:
+        """Resolve the first visible progress step for a new formatted log entry."""
+
+        if direction == "ui_to_backend" and message_type.startswith("request."):
+            return "sent"
+
+        resolved_step = self._resolve_response_step(message_type, payload)
+        if resolved_step:
+            return resolved_step
+        return "received"
 
     def _resolve_response_step(self, message_type: str, payload: dict[str, Any]) -> str | None:
         """Return one formatted progress step for a backend response message.
@@ -351,6 +423,8 @@ class BackendProtocolClient:
         if message_type == "event.run.status":
             status = data.get("status")
             if isinstance(status, str) and status:
+                if status == "running":
+                    return "run status: running ..."
                 return f"run status: {status}"
             return "run event received"
         if message_type == "event.run.response":
@@ -420,6 +494,178 @@ class BackendProtocolClient:
             return "*" * len(value)
         return "*" * (len(value) - 4) + value[-4:]
 
+    def _display_control_message(self, message: dict[str, Any]) -> None:
+        """Show important control-plane events in the interactive CLI.
+
+        The CLI stays quiet for most protocol traffic unless logging is enabled,
+        but tool lifecycle events are user-visible progress and should be shown
+        even in normal chat mode.
+        """
+
+        if self._log_mode == "format":
+            return
+
+        message_type = str(message.get("type", ""))
+        data = message.get("data")
+        if not isinstance(data, dict):
+            data = {}
+
+        if message_type == "event.tool.completed":
+            tool_name = self._format_system_tool_name(str(data.get("tool_name", "tool")))
+            self._write_system_message(f"sys> ran {tool_name}.")
+            return
+
+        if message_type == "event.tool.failed":
+            tool_name = self._format_system_tool_name(str(data.get("tool_name", "tool")))
+            error_text = data.get("error")
+            if isinstance(error_text, str) and error_text:
+                self._write_system_message(f"sys> {tool_name} failed: {error_text}")
+            else:
+                self._write_system_message(f"sys> {tool_name} failed.")
+            return
+
+    def _display_stream_frame(self, headers: dict[str, str], content: str) -> None:
+        """Show one streamed tool stdout/stderr chunk in the interactive CLI."""
+
+        if self._log_mode != "format":
+            return
+
+        channel = headers.get("X-Channel", "stream")
+        prefix = f"{channel}: "
+        normalized_content = content.rstrip("\r\n")
+        if not normalized_content:
+            return
+
+        for line in normalized_content.splitlines():
+            self._append_plain_formatted_line(prefix + line)
+
+    def _log_formatted_inference_event(self, direction: str, payload: dict[str, Any]) -> None:
+        """Render one inference-start / inference-done log line per agent turn."""
+
+        request_id = payload.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            return
+
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            data = {}
+
+        phase = data.get("phase")
+        if phase == "start":
+            log_entry = FormattedRequestLog(
+                request_id=request_id,
+                request_label="agent inference",
+                steps=["start"],
+                direction_label=direction,
+            )
+            self._active_inference_logs[request_id] = log_entry
+            self._display_formatted_log_line(log_entry)
+            return
+
+        if phase == "done":
+            log_entry = self._active_inference_logs.get(request_id)
+            if log_entry is None:
+                log_entry = FormattedRequestLog(
+                    request_id=request_id,
+                    request_label="agent inference",
+                    steps=["start"],
+                    direction_label=direction,
+                )
+                self._active_inference_logs[request_id] = log_entry
+                self._display_formatted_log_line(log_entry)
+
+            if "done" not in log_entry.steps:
+                log_entry.steps.append("done")
+            self._display_formatted_log_line(log_entry)
+            self._active_inference_logs.pop(request_id, None)
+
+    def _log_formatted_tool_event(self, direction: str, payload: dict[str, Any]) -> None:
+        """Render tool-call lifecycle events as separate function-call blocks."""
+
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            data = {}
+
+        message_type = str(payload.get("type", ""))
+        tool_name = self._format_tool_display_name(str(data.get("tool_name", "tool")))
+        tool_call_id = data.get("tool_call_id")
+        if isinstance(tool_call_id, str) and tool_call_id:
+            self._tool_call_names[tool_call_id] = tool_name
+
+        if message_type == "event.tool.call_requested":
+            self._append_plain_formatted_line(f"[{direction}] agent call function: {tool_name}")
+            return
+
+        if message_type == "event.tool.started":
+            stream_id = data.get("stream_id")
+            if isinstance(stream_id, str) and stream_id:
+                self._stream_tool_names[stream_id] = tool_name
+            return
+
+        if message_type == "event.tool.completed":
+            self._append_plain_formatted_line(f"[{direction}] function: {tool_name} done")
+            return
+
+        if message_type == "event.tool.failed":
+            self._append_plain_formatted_line(f"[{direction}] function: {tool_name} failed")
+            return
+
+    def _should_freeze_request_log(
+        self,
+        log_entry: FormattedRequestLog,
+        message_type: str,
+        payload: dict[str, Any],
+    ) -> bool:
+        """Return whether a request-progress log should stop collecting new steps."""
+
+        if log_entry.request_label == "run.message" and message_type == "event.run.status":
+            data = payload.get("data")
+            if isinstance(data, dict) and data.get("status") == "running":
+                return True
+
+        return message_type in {"event.backend.status", "event.session.status", "signal.error"}
+
+    def _format_tool_display_name(self, tool_name: str) -> str:
+        """Return a user-facing label for one tool name."""
+
+        if tool_name == "shell_command":
+            return "shell"
+        return tool_name.replace("_", " ")
+
+    def _format_system_tool_name(self, tool_name: str) -> str:
+        """Return the normal chat-mode label for one tool name."""
+
+        if tool_name == "shell_command":
+            return "shell command"
+        return tool_name.replace("_", " ")
+
+    def _write_system_message(self, text: str) -> None:
+        """Print one subdued system line in the interactive chat view."""
+
+        self._write_colored_output_line(text + "\n", color_kind="system")
+
+    def _write_colored_output_line(self, text: str, color_kind: str) -> None:
+        """Write one CLI-visible line using the requested presentation color."""
+
+        if color_kind == "log":
+            ansi_color = ORANGE
+            fallback_color = FALLBACK_LOG_COLOR
+        else:
+            ansi_color = GRAY
+            fallback_color = FALLBACK_SYSTEM_COLOR
+
+        if self._color_mode == "ansi":
+            self._output_stream.write(f"{ansi_color}{text}{RESET}")
+            self._output_stream.flush()
+            return
+
+        if self._color_mode == "win32":
+            if self._write_win32_colored_text_with_attribute(text, fallback_color):
+                return
+
+        self._output_stream.write(text)
+        self._output_stream.flush()
+
     def _detect_color_mode(self) -> str:
         """Choose the safest available color output mode for the current console.
 
@@ -427,9 +673,6 @@ class BackendProtocolClient:
         enabled first. If that is unavailable, fall back to a plain Win32 console
         color so logs still stand out.
         """
-
-        if not self._log_mode:
-            return "plain"
 
         if not self._stream_supports_color():
             return "plain"
@@ -485,17 +728,7 @@ class BackendProtocolClient:
     def _write_colored_log_block(self, log_block: str) -> None:
         """Write one log block using the best color strategy available."""
 
-        if self._color_mode == "ansi":
-            self._output_stream.write(f"{ORANGE}{log_block}{RESET}")
-            self._output_stream.flush()
-            return
-
-        if self._color_mode == "win32":
-            if self._write_win32_colored_block(log_block):
-                return
-
-        self._output_stream.write(log_block)
-        self._output_stream.flush()
+        self._write_colored_output_line(log_block, color_kind="log")
 
     def _get_console_cursor_row(self) -> int | None:
         """Return the current console row for later in-place formatted log updates."""
@@ -578,44 +811,43 @@ class BackendProtocolClient:
     def _write_colored_line_without_newline(self, line_text: str) -> None:
         """Write one colored log line without moving to the next row."""
 
-        if self._color_mode == "ansi":
-            self._output_stream.write(f"{ORANGE}{line_text}{RESET}")
-            self._output_stream.flush()
-            return
-
-        if self._color_mode == "win32":
-            if self._write_win32_colored_text(line_text):
-                return
-
-        self._output_stream.write(line_text)
-        self._output_stream.flush()
+        self._write_colored_output_inline(line_text, color_kind="log")
 
     def _write_win32_colored_block(self, log_block: str) -> bool:
         """Write one log block with Win32 console colors as a Windows fallback."""
 
-        try:
-            handle = ctypes.windll.kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
-            if handle in (0, -1):
-                return False
-
-            info = CONSOLE_SCREEN_BUFFER_INFO()
-            if ctypes.windll.kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)) == 0:
-                return False
-
-            original_attributes = info.wAttributes
-            if ctypes.windll.kernel32.SetConsoleTextAttribute(handle, FALLBACK_LOG_COLOR) == 0:
-                return False
-
-            self._output_stream.write(log_block)
-            self._output_stream.flush()
-            ctypes.windll.kernel32.SetConsoleTextAttribute(handle, original_attributes)
-            return True
-        except Exception:
-            return False
+        return self._write_win32_colored_text_with_attribute(log_block, FALLBACK_LOG_COLOR)
 
     def _write_win32_colored_text(self, text: str) -> bool:
         """Write Win32-colored text without adding formatting around the text."""
 
+        return self._write_win32_colored_text_with_attribute(text, FALLBACK_LOG_COLOR)
+
+    def _write_colored_output_inline(self, text: str, color_kind: str) -> None:
+        """Write one colored fragment without appending a newline."""
+
+        if color_kind == "log":
+            ansi_color = ORANGE
+            fallback_color = FALLBACK_LOG_COLOR
+        else:
+            ansi_color = GRAY
+            fallback_color = FALLBACK_SYSTEM_COLOR
+
+        if self._color_mode == "ansi":
+            self._output_stream.write(f"{ansi_color}{text}{RESET}")
+            self._output_stream.flush()
+            return
+
+        if self._color_mode == "win32":
+            if self._write_win32_colored_text_with_attribute(text, fallback_color):
+                return
+
+        self._output_stream.write(text)
+        self._output_stream.flush()
+
+    def _write_win32_colored_text_with_attribute(self, text: str, attribute: int) -> bool:
+        """Write Win32-colored text using an explicit console attribute."""
+
         try:
             handle = ctypes.windll.kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
             if handle in (0, -1):
@@ -626,7 +858,7 @@ class BackendProtocolClient:
                 return False
 
             original_attributes = info.wAttributes
-            if ctypes.windll.kernel32.SetConsoleTextAttribute(handle, FALLBACK_LOG_COLOR) == 0:
+            if ctypes.windll.kernel32.SetConsoleTextAttribute(handle, attribute) == 0:
                 return False
 
             self._output_stream.write(text)
