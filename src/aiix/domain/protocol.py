@@ -228,3 +228,165 @@ def build_run_response_event(
         source="backend",
         data={"mode": mode, "content": content},
     )
+
+
+def build_agent_inference_event(
+    request: ProtocolMessage,
+    session_id: str,
+    run_id: str,
+    phase: str,
+    outcome: str | None = None,
+) -> ProtocolMessage:
+    """Build an agent inference lifecycle event."""
+
+    data: dict[str, Any] = {"phase": phase}
+    if outcome:
+        data["outcome"] = outcome
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.agent.inference",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=session_id,
+        run_id=run_id,
+        source="backend",
+        data=data,
+    )
+
+
+def build_tool_call_requested_event(
+    request: ProtocolMessage,
+    session_id: str,
+    run_id: str,
+    tool_call_id: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    agent_message: str | None,
+    requires_confirmation: bool,
+    confirmation_options: list[str] | None = None,
+) -> ProtocolMessage:
+    """Build an event describing one tool call requested by the agent."""
+
+    data: dict[str, Any] = {
+        "tool_call_id": tool_call_id,
+        "tool_name": tool_name,
+        "arguments": arguments,
+        "requires_confirmation": requires_confirmation,
+    }
+    if agent_message:
+        data["agent_message"] = agent_message
+    if confirmation_options:
+        data["confirmation_options"] = confirmation_options
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.tool.call_requested",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=session_id,
+        run_id=run_id,
+        source="backend",
+        data=data,
+    )
+
+
+def build_tool_started_event(
+    request: ProtocolMessage,
+    session_id: str,
+    run_id: str,
+    tool_call_id: str,
+    tool_name: str,
+    stream_id: str | None = None,
+) -> ProtocolMessage:
+    """Build an event for the moment a tool starts executing."""
+
+    data: dict[str, Any] = {
+        "tool_call_id": tool_call_id,
+        "tool_name": tool_name,
+    }
+    if stream_id:
+        data["stream_id"] = stream_id
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.tool.started",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=session_id,
+        run_id=run_id,
+        source="backend",
+        data=data,
+    )
+
+
+def build_tool_completed_event(
+    request: ProtocolMessage,
+    session_id: str,
+    run_id: str,
+    tool_call_id: str,
+    tool_name: str,
+    return_code: int | None,
+    stream_id: str | None = None,
+) -> ProtocolMessage:
+    """Build an event for one completed tool execution."""
+
+    data: dict[str, Any] = {
+        "tool_call_id": tool_call_id,
+        "tool_name": tool_name,
+        "return_code": return_code,
+    }
+    if stream_id:
+        data["stream_id"] = stream_id
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.tool.completed",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=session_id,
+        run_id=run_id,
+        source="backend",
+        data=data,
+    )
+
+
+def build_tool_failed_event(
+    request: ProtocolMessage,
+    session_id: str,
+    run_id: str,
+    tool_call_id: str,
+    tool_name: str,
+    error: str,
+    stream_id: str | None = None,
+) -> ProtocolMessage:
+    """Build an event for one failed tool execution."""
+
+    data: dict[str, Any] = {
+        "tool_call_id": tool_call_id,
+        "tool_name": tool_name,
+        "error": error,
+    }
+    if stream_id:
+        data["stream_id"] = stream_id
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.tool.failed",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=session_id,
+        run_id=run_id,
+        source="backend",
+        data=data,
+    )

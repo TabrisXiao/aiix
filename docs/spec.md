@@ -236,6 +236,7 @@ Modules:
   - build model input from session history and memory results
 - `Interaction Service`
   - surface confirmations or follow-up questions from the agent to the client
+  - coordinate tool-call approval requests and UI replies
 - `Recovery Service`
   - produce durable session metadata for resume
   - restore backend state from stored recovery payloads
@@ -258,8 +259,12 @@ Modules:
   - handles retries, timeouts, streaming, and usage capture
 - `Tool Registry`
   - exposes available functions/tools with schemas, permissions, and execution policies
+- `Tool Call Policy`
+  - decides whether a requested tool call needs confirmation before execution
+  - keeps approval rules separate from transport and tool implementation
 - `Tool Executor`
   - executes backend functions and returns normalized results to the runtime
+  - emits tool lifecycle events and exposes stdout/stderr stream handles when supported
 - `Memory Retrieval`
   - fetches relevant long-term memory and user profile context before or during runs
 
@@ -299,6 +304,7 @@ The gateway should support at least:
 - `request.backend.status_check`
 - `request.run.message`
 - `request.run.stop`
+- `request.tool.confirm`
 - `request.session.create`
 - `request.session.create_with_metadata`
 - `request.session.stop`
@@ -313,6 +319,7 @@ Suggested CLI responsibilities:
 - switch active session
 - send a user message
 - stream assistant output in terminal form
+- show tool call progress and stream tool output
 - stop an active run
 - inspect basic backend status
 
@@ -369,11 +376,17 @@ Each function/tool should have:
 - description
 - input schema
 - execution policy
-- timeout policy
+- confirmation policy
 - result format
 - error mapping rules
 
 The executor should return normalized results so the agent runtime does not depend on tool-specific response shapes.
+
+The executor should also support:
+
+- a tool lifecycle event stream
+- optional stdout/stderr stream channels
+- a pause point before execution when confirmation is required
 
 ### 7.6 Model Gateway
 
@@ -493,6 +506,73 @@ The backend should preserve:
 - `run_id`
 - ordered `sequence` when streaming
 
+### 8.1 Tool Call Boundary
+
+When the agent decides to call a function, the backend should inform the client before or as the tool starts.
+
+Recommended control events:
+
+- `event.tool.call_requested`
+  - emitted when the model returns a tool call
+  - includes the agent-visible tool request payload
+- `event.tool.started`
+  - emitted when execution actually begins
+- `event.tool.completed`
+  - emitted when execution ends successfully
+- `event.tool.failed`
+  - emitted when execution fails
+
+Recommended fields for `event.tool.call_requested`:
+
+- `tool_call_id`
+  - stable ID for this one tool call
+- `tool_name`
+  - requested tool name such as `shell_command`
+- `arguments`
+  - structured arguments returned by the model for the tool call
+- `agent_message`
+  - optional assistant-side explanatory text that came with the tool call
+- `requires_confirmation`
+  - whether the backend is waiting for an explicit UI/user decision
+- `confirmation_options`
+  - optional choices such as `approve` or `reject`
+
+Rule:
+
+- if `requires_confirmation` is false, the UI may display the event and the backend continues automatically
+- if `requires_confirmation` is true, the backend must move the run into `waiting_instruction` and wait for the matching UI reply
+
+Prototype rule:
+
+- use a dedicated tool-call policy layer
+- the current default policy allows all tool calls without confirmation
+- later confirmation rules should be added by changing the policy implementation, not the runtime loop shape
+
+### 8.2 Tool Confirmation Flow
+
+Recommended client reply:
+
+- `request.tool.confirm`
+
+Recommended payload:
+
+- `tool_call_id`
+  - tool call being answered
+- `decision`
+  - user choice such as `approve` or `reject`
+- `message`
+  - optional user note or instruction for the runtime
+
+Recommended behavior:
+
+1. backend emits `event.tool.call_requested`
+2. if confirmation is required, backend emits `event.run.status` with `waiting_instruction`
+3. UI gathers user choice and sends `request.tool.confirm`
+4. backend emits `signal.accepted` or `signal.error` for that confirmation request
+5. backend resumes the run from the paused tool decision point
+
+The CLI does not need to actively respond when the event is only informational. It only needs to reply when the event requires confirmation.
+
 ## 9. Runtime Flow
 
 ### 9.1 Message Run Flow
@@ -509,10 +589,15 @@ The backend should preserve:
    - retrieved memory
    - user profile
 8. agent runtime reads the session config and calls the configured model provider
-9. runtime may invoke tools/functions as needed
-10. runtime streams assistant output and status events
-11. recovery service updates durable session metadata
-12. storage writes session, memory, and recovery updates
+9. if the model requests a tool, backend emits `event.tool.call_requested`
+10. if the tool requires confirmation, backend emits `event.run.status` with `waiting_instruction` and waits for `request.tool.confirm`
+11. if the tool is allowed to continue, backend emits `event.tool.started`
+12. tool execution may stream stdout/stderr to the client through the stream plane
+13. backend emits `event.tool.completed` or `event.tool.failed`
+14. runtime continues the model/tool loop until there are no more tool calls
+15. runtime streams assistant output and status events
+16. recovery service updates durable session metadata
+17. storage writes session, memory, and recovery updates
 
 ### 9.2 Session Resume Flow
 
@@ -531,6 +616,22 @@ The backend should preserve:
 4. runtime interrupts model/tool work when possible
 5. backend emits `event.run.status` with `interrupted`
 6. backend updates recovery state only if durable state changed
+
+### 9.4 Tool Approval Flow
+
+1. runtime receives a tool call from the model
+2. backend emits `event.tool.call_requested`
+3. backend checks the tool confirmation policy
+4. if confirmation is required:
+   - backend emits `event.run.status` with `waiting_instruction`
+   - backend stores the pending tool interaction in backend state
+   - backend waits for `request.tool.confirm`
+5. if the tool is approved or does not need confirmation:
+   - backend emits `event.tool.started`
+   - backend executes the tool
+   - backend streams stdout/stderr if the tool supports streaming
+   - backend emits `event.tool.completed` or `event.tool.failed`
+6. runtime feeds the tool result back into the model loop
 
 ## 10. Data Model Frame
 
@@ -754,6 +855,107 @@ For prototype work, this keeps the backend compatible with:
 - separate UI process
 - mock UI testing
 - CLI shell
+
+### 13.1 Two-Plane Transport Model
+
+The transport should be split into two logical planes:
+
+- `Control Plane`
+  - carries normal protocol envelopes such as `request.*`, `signal.*`, and `event.*`
+  - used for session state, run state, tool metadata, confirmations, and final responses
+- `Stream Plane`
+  - carries streaming payloads such as tool stdout and stderr
+  - should not be forced into the normal line-delimited JSON event shape
+
+This keeps the request lifecycle readable while letting stream data move efficiently.
+
+### 13.2 Recommended Streaming Direction
+
+Recommended rule:
+
+- keep JSON envelopes for control messages
+- use framed transport messages for stream payloads
+
+For `stdio`, the recommended next step is to replace pure newline-delimited JSON with a framed message format similar to LSP:
+
+- headers
+  - `Content-Type`
+  - `Content-Length`
+  - optional stream metadata headers
+- body
+  - either JSON for control messages
+  - or raw text/bytes for stream chunks
+
+Recommended content types:
+
+- `application/json`
+  - control plane messages
+- `text/plain`
+  - stdout/stderr text chunks
+- `application/octet-stream`
+  - future binary stream payloads if needed
+
+### 13.3 Stream Metadata
+
+Recommended metadata for one stream chunk:
+
+- `stream_id`
+  - stable ID for the stdout/stderr stream
+- `tool_call_id`
+  - owning tool call
+- `channel`
+  - `stdout` or `stderr`
+- `sequence`
+  - chunk order for reconstruction
+
+Recommended stream lifecycle:
+
+1. backend emits `event.tool.started` with `stream_id`
+2. backend sends stream chunks on the stream plane
+3. backend emits `event.tool.completed` or `event.tool.failed`
+
+### 13.4 Example Framed Transport
+
+Control message frame:
+
+```text
+Content-Type: application/json
+Content-Length: 178
+
+{"type":"event.tool.started","request_id":"req_1","run_id":"run_1","data":{"tool_call_id":"tool_1","tool_name":"shell_command","stream_id":"stream_1"}}
+```
+
+Stream chunk frame:
+
+```text
+Content-Type: text/plain
+X-Stream-Id: stream_1
+X-Tool-Call-Id: tool_1
+X-Channel: stdout
+X-Sequence: 1
+Content-Length: 24
+
+installing dependencies...
+```
+
+Completion stays on the control plane:
+
+```text
+Content-Type: application/json
+Content-Length: 173
+
+{"type":"event.tool.completed","request_id":"req_1","run_id":"run_1","data":{"tool_call_id":"tool_1","stream_id":"stream_1","exit_code":0}}
+```
+
+### 13.5 Why This Is Preferred
+
+This design is recommended because it:
+
+- keeps request/status messages small and readable
+- avoids wrapping every stdout/stderr chunk in heavy JSON
+- makes stdout and stderr explicit
+- preserves chunk order with sequence numbers
+- can later map cleanly onto WebSocket or HTTP streaming transports
 
 ## 14. Suggested Repository Shape
 

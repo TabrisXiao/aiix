@@ -2,45 +2,201 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
-from typing import TextIO
+from typing import BinaryIO
 
 from aiix.bootstrap import build_application
 from aiix.config.session_config import SessionConfigurationError
 from aiix.domain.protocol import (
     ProtocolMessage,
+    build_agent_inference_event,
     build_backend_status_event,
     build_error_signal,
     build_run_response_event,
     build_run_status_event,
     build_session_status_event,
     build_signal_accepted,
+    build_tool_call_requested_event,
+    build_tool_completed_event,
+    build_tool_failed_event,
+    build_tool_started_event,
+)
+from aiix.runtime.agent import RuntimeEventSink, ToolApprovalDecision, ToolCallRequest
+from aiix.runtime.tool_registry import ToolResult
+
+from .stdio_transport import (
+    JSON_CONTENT_TYPE,
+    parse_json_frame,
+    read_frame,
+    write_json_frame,
+    write_text_frame,
 )
 
 APP = build_application(Path.cwd() / "data")
 
 
-def emit_message(message: ProtocolMessage, output_stream: TextIO) -> None:
-    """Write one protocol message as newline-delimited JSON.
+class StdioRuntimeEventSink(RuntimeEventSink):
+    """Emit runtime events as framed stdio control and stream messages."""
 
-    Keeping this as a small function makes it easy to replace stdout later
-    without changing the rest of the server loop.
-    """
+    def __init__(
+        self,
+        request: ProtocolMessage,
+        output_stream: BinaryIO,
+    ) -> None:
+        """Store the request correlation and output stream for this run."""
 
-    output_stream.write(json.dumps(message.to_dict(), ensure_ascii=True) + "\n")
-    output_stream.flush()
+        self._request = request
+        self._output_stream = output_stream
+        self._sequence = 1
+
+    def emit_control_message(self, message: ProtocolMessage) -> None:
+        """Write one control-plane protocol message with a stable sequence number."""
+
+        message.sequence = self._sequence
+        self._sequence += 1
+        write_json_frame(self._output_stream, message.to_dict())
+
+    def emit_stream_chunk(
+        self,
+        request: ToolCallRequest,
+        channel: str,
+        content: str,
+    ) -> None:
+        """Write one stream-plane stdout/stderr chunk frame."""
+
+        headers = {
+            "X-Stream-Id": request.stream_id or f"stream_{request.tool_call_id}",
+            "X-Tool-Call-Id": request.tool_call_id,
+            "X-Channel": channel,
+            "X-Sequence": str(self._sequence),
+            "X-Request-Id": str(self._request.request_id or ""),
+            "X-Session-Id": request.session_id,
+            "X-Run-Id": request.run_id,
+        }
+        self._sequence += 1
+        write_text_frame(self._output_stream, content, headers=headers)
+
+    def on_run_status(self, session_id: str, run_id: str, status: str) -> None:
+        """Emit a run status event while the runtime is active."""
+
+        self.emit_control_message(
+            build_run_status_event(
+                self._request,
+                session_id=session_id,
+                run_id=run_id,
+                status=status,
+            )
+        )
+
+    def on_agent_inference(
+        self,
+        session_id: str,
+        run_id: str,
+        phase: str,
+        outcome: str | None = None,
+    ) -> None:
+        """Emit one agent inference lifecycle event."""
+
+        self.emit_control_message(
+            build_agent_inference_event(
+                self._request,
+                session_id=session_id,
+                run_id=run_id,
+                phase=phase,
+                outcome=outcome,
+            )
+        )
+
+    def on_tool_call_requested(self, request: ToolCallRequest) -> None:
+        """Emit one event describing the model's requested tool call."""
+
+        self.emit_control_message(
+            build_tool_call_requested_event(
+                self._request,
+                session_id=request.session_id,
+                run_id=request.run_id,
+                tool_call_id=request.tool_call_id,
+                tool_name=request.tool_name,
+                arguments=request.arguments,
+                agent_message=request.agent_message,
+                requires_confirmation=request.requires_confirmation,
+                confirmation_options=request.confirmation_options,
+            )
+        )
+
+    def await_tool_confirmation(self, request: ToolCallRequest) -> ToolApprovalDecision:
+        """Return a placeholder decision until interactive confirmation is implemented."""
+
+        _ = request
+        return ToolApprovalDecision(
+            approved=False,
+            message="Interactive tool confirmation is not implemented in the stdio server yet.",
+        )
+
+    def on_tool_started(self, request: ToolCallRequest) -> None:
+        """Emit one event describing a tool execution start."""
+
+        self.emit_control_message(
+            build_tool_started_event(
+                self._request,
+                session_id=request.session_id,
+                run_id=request.run_id,
+                tool_call_id=request.tool_call_id,
+                tool_name=request.tool_name,
+                stream_id=request.stream_id,
+            )
+        )
+
+    def on_tool_stream(
+        self,
+        request: ToolCallRequest,
+        channel: str,
+        content: str,
+    ) -> None:
+        """Emit one stdout/stderr stream chunk for a running tool."""
+
+        self.emit_stream_chunk(request, channel, content)
+
+    def on_tool_completed(self, request: ToolCallRequest, result: ToolResult) -> None:
+        """Emit one event describing a successful or completed tool execution."""
+
+        self.emit_control_message(
+            build_tool_completed_event(
+                self._request,
+                session_id=request.session_id,
+                run_id=request.run_id,
+                tool_call_id=request.tool_call_id,
+                tool_name=request.tool_name,
+                return_code=result.return_code,
+                stream_id=request.stream_id,
+            )
+        )
+
+    def on_tool_failed(self, request: ToolCallRequest, result: ToolResult) -> None:
+        """Emit one event describing a failed tool execution."""
+
+        self.emit_control_message(
+            build_tool_failed_event(
+                self._request,
+                session_id=request.session_id,
+                run_id=request.run_id,
+                tool_call_id=request.tool_call_id,
+                tool_name=request.tool_name,
+                error=result.error or "Unknown tool failure.",
+                stream_id=request.stream_id,
+            )
+        )
 
 
-def handle_message(request: ProtocolMessage, output_stream: TextIO) -> None:
-    """Handle one incoming protocol request.
+def emit_message(message: ProtocolMessage, output_stream: BinaryIO) -> None:
+    """Write one control-plane protocol message as a framed JSON payload."""
 
-    The prototype only implements the smallest useful request first:
-    `request.backend.status_check`.
-    Every other request currently returns a structured `signal.error` so the
-    transport contract stays valid while the rest of the runtime is unfinished.
-    """
+    write_json_frame(output_stream, message.to_dict())
+
+
+def handle_message(request: ProtocolMessage, output_stream: BinaryIO) -> None:
+    """Handle one incoming protocol request."""
 
     if request.type == "request.backend.status_check":
         emit_message(build_signal_accepted(request), output_stream)
@@ -107,6 +263,7 @@ def handle_message(request: ProtocolMessage, output_stream: TextIO) -> None:
         session_id = request.session_id or request.data.get("session_id")
         created_session = False
         try:
+            event_sink = StdioRuntimeEventSink(request, output_stream)
             if session_id:
                 APP.session_service.get_session(str(session_id))
                 if session_config:
@@ -117,42 +274,39 @@ def handle_message(request: ProtocolMessage, output_stream: TextIO) -> None:
                 session_id = session.session_id
                 created_session = True
 
-            emit_message(
+            event_sink.emit_control_message(
                 build_signal_accepted(
                     request,
                     session_id=str(session_id),
                     summary="Run accepted.",
-                ),
-                output_stream,
+                )
             )
             if created_session:
-                emit_message(
+                event_sink.emit_control_message(
                     build_session_status_event(request, session_id=str(session_id), status="created"),
-                    output_stream,
                 )
 
             result = APP.runtime.run_message_with_config(
                 session_id=str(session_id),
                 user_message=content,
                 session_config=session_config,
+                event_sink=event_sink,
             )
-            emit_message(
+            event_sink.emit_control_message(
                 build_run_status_event(
                     request,
                     session_id=result.session_id,
                     run_id=result.run_id,
                     status="completed",
-                ),
-                output_stream,
+                )
             )
-            emit_message(
+            event_sink.emit_control_message(
                 build_run_response_event(
                     request,
                     session_id=result.session_id,
                     run_id=result.run_id,
                     content=result.response_text,
-                ),
-                output_stream,
+                )
             )
             return
         except (SessionConfigurationError, RuntimeError) as exc:
@@ -166,6 +320,18 @@ def handle_message(request: ProtocolMessage, output_stream: TextIO) -> None:
                 output_stream,
             )
             return
+
+    if request.type == "request.tool.confirm":
+        emit_message(
+            build_error_signal(
+                request=request,
+                code="NOT_IMPLEMENTED",
+                message="Interactive tool confirmation is not implemented yet.",
+                recoverable=True,
+            ),
+            output_stream,
+        )
+        return
 
     if request.type == "request.session.stop":
         session_id = request.session_id or request.data.get("session_id")
@@ -268,31 +434,26 @@ def handle_message(request: ProtocolMessage, output_stream: TextIO) -> None:
 
 
 def run_stdio_server(
-    input_stream: TextIO | None = None,
-    output_stream: TextIO | None = None,
+    input_stream: BinaryIO | None = None,
+    output_stream: BinaryIO | None = None,
 ) -> int:
-    """Run the newline-delimited stdio server loop.
+    """Run the framed stdio server loop."""
 
-    The function intentionally stays small so future work can add application
-    services without rewriting the boundary contract from scratch.
-    """
+    active_input = input_stream or sys.stdin.buffer
+    active_output = output_stream or sys.stdout.buffer
 
-    active_input = input_stream or sys.stdin
-    active_output = output_stream or sys.stdout
-
-    for raw_line in active_input:
-        line = raw_line.strip()
-        if not line:
-            # Empty lines are ignored so accidental whitespace does not break the loop.
-            continue
-
+    while True:
         try:
-            payload = json.loads(line)
+            frame = read_frame(active_input)
+            if frame is None:
+                break
+            if frame.content_type != JSON_CONTENT_TYPE:
+                raise ValueError(f"Unsupported incoming content type: {frame.content_type}")
+
+            payload = parse_json_frame(frame)
             request = ProtocolMessage.from_dict(payload)
             handle_message(request, active_output)
         except Exception as exc:  # noqa: BLE001
-            # The server cannot correlate malformed input safely, so it emits a
-            # standalone protocol error message that the caller can still inspect.
             fallback = ProtocolMessage.build_standalone_error(
                 code="INVALID_MESSAGE",
                 message=str(exc),

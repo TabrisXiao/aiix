@@ -59,6 +59,15 @@ py -3.12 aiix.cli --log raw
 The formatted mode is only a scaffold right now. It keeps one progress line per
 request and updates that line as matching backend messages arrive.
 
+## Mock Tool Stream Test
+
+You can also verify that the CLI prints streamed tool stdout/stderr from the
+mock backend:
+
+```powershell
+py -3.12 scripts/test_cli_mock_stream.py
+```
+
 ## Notes
 
 - the smoke script uses a temporary data directory
