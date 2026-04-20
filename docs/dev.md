@@ -345,6 +345,89 @@ Completed notes:
 - updated the CLI to consume framed transport messages and print live tool stream output
 - added a mock-backed CLI stream test script for the new flow
 
+### Task 11: Implement interactive tool confirmation state and request handling
+
+Status: `pending`
+
+Goal:
+
+- persist pending tool interactions while a run is paused
+- accept `request.tool.confirm` from the client
+- resume or reject the paused tool call based on the user decision
+
+Expected output:
+
+- backend-owned pending interaction state
+- request handling for `request.tool.confirm`
+- end-to-end resume path from `waiting_instruction`
+- clear error handling for unknown or stale tool confirmation replies
+
+Notes:
+
+- the current policy layer already exists
+- the current default policy allows all tool calls, so this task should focus on the paused-flow mechanics
+- later policies should be able to reuse the same interaction storage and resume path
+
+### Task 12: Strengthen recovery payloads and paused-run resume metadata
+
+Status: `pending`
+
+Goal:
+
+- store enough recovery metadata to restore paused or interrupted runs safely
+- make recovery payloads useful for tool confirmation and future resume work
+
+Expected output:
+
+- richer `recovery_payload` updates during run execution
+- recovery metadata for pending tool interactions
+- clear restore rules for `active`, `waiting_instruction`, `interrupted`, and `failed` runs
+
+Notes:
+
+- keep the payload small and backend-owned
+- prefer milestone state over full transcript duplication
+
+### Task 13: Add confirmation and recovery smoke tests
+
+Status: `pending`
+
+Goal:
+
+- cover the remaining high-risk runtime flows with repeatable tests
+- verify confirmation replies and resume behavior through the real protocol boundary
+
+Expected output:
+
+- smoke tests for approval-required tool calls
+- smoke tests for rejected tool calls
+- smoke tests for paused-run recovery behavior
+
+Notes:
+
+- tests should continue to use the mock model path where possible
+- prefer inspection-friendly scripts that another agent or developer can run locally
+
+### Task 14: Add richer runtime inspection and trace views
+
+Status: `pending`
+
+Goal:
+
+- make it easier to inspect turns, tool events, and paused state while developing
+- improve debugging without changing the core runtime loop again
+
+Expected output:
+
+- clearer formatted CLI inspection for confirmation-required turns
+- optional trace or inspect commands later if needed
+- documentation for the most useful demo and inspection scripts
+
+Notes:
+
+- keep the normal chat path simple
+- avoid adding heavy persistence just for tracing
+
 ## 6. Progress Notes
 
 ### Current State
@@ -362,7 +445,8 @@ Completed notes:
 - interactive CLI testing path is implemented
 - tool-call events and framed tool stream transport are now implemented in the prototype
 - tool-call confirmation now goes through a dedicated policy layer with an allow-all default
-- interactive confirmation requests still have placeholder backend handling and need a later async pass for full support
+- interactive confirmation requests still have placeholder backend handling and need the paused-flow implementation
+- recovery metadata is still shallow and should be expanded before full confirmation/resume support is considered complete
 
 ### Update Rule
 
@@ -382,4 +466,4 @@ If another agent continues from here, it should:
 
 ## 8. Immediate Next Step
 
-Start the next pass by finishing interactive tool confirmation handling and richer runtime recovery behavior.
+Start the next pass with Task 11: implement interactive tool confirmation state and request handling.
