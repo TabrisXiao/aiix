@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "aiix"
 version = "0.1.0"
 description = "Prototype backend for the aiix agent assistant."
-readme = "docs/spec.md"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "openai>=1.30.0",
