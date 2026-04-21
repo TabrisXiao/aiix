@@ -111,6 +111,15 @@ Runs a reproducible inspection demo that asks for the Python version, triggers a
 python scripts\demo_cli_python_version.py
 ```
 
+### LLM Request Payload Demo
+
+Prints the JSON payloads that the backend would send to the OpenAI API for a
+tool-calling Python-version example:
+
+```powershell
+python scripts\demo_llm_request_payload.py
+```
+
 ## Current CLI Behavior
 
 - `aiix>` is the assistant reply.

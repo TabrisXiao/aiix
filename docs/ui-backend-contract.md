@@ -1,0 +1,612 @@
+# aiix UI / Backend Communication Contract
+
+## 1. Purpose
+
+This document gives the UI team a practical contract for wiring the `aiix` backend to a UI client.
+
+It is intentionally narrower than [spec.md](C:/Users/Tabris/project/aiix/docs/spec.md). The goal here is to describe:
+
+- what transport the UI should use
+- what request and event messages exist
+- how one request lifecycle works
+- how tool execution streaming works
+- what is implemented now versus what is planned later
+
+This document describes the current prototype contract in this repository as of schema version `0.1`.
+
+## 2. Boundary Summary
+
+The backend is responsible for:
+
+- session creation and lifecycle
+- run lifecycle
+- model calls
+- tool execution
+- tool stdout/stderr streaming
+- persistence of backend-owned state
+
+The UI is responsible for:
+
+- collecting user input
+- sending protocol requests
+- rendering backend signals, events, and stream output
+- keeping request correlation in the UI
+- later, sending tool confirmation responses when confirmation is implemented
+
+The UI should treat the backend as an event-driven engine. A user action becomes a `request.*` message, and the backend answers with `signal.*` and `event.*` messages.
+
+## 3. Transport
+
+### 3.1 Current Transport
+
+The current prototype transport is framed `stdio`.
+
+The UI client should launch the backend process and communicate through:
+
+- `stdin`
+- `stdout`
+
+The framing is not plain newline JSON. Each payload is sent as a frame with headers and a body.
+
+### 3.2 Frame Format
+
+Each frame uses:
+
+- `Content-Type`
+- `Content-Length`
+
+Then a blank line, then the raw body bytes.
+
+Example JSON control frame:
+
+```text
+Content-Type: application/json
+Content-Length: 178
+
+{"schema_version":"0.1","type":"request.backend.status_check","id":"cli_1","timestamp":"2026-04-20T10:00:00Z","direction":"ui_to_backend","request_id":"req_1","data":{}}
+```
+
+Example text stream frame:
+
+```text
+Content-Type: text/plain
+X-Stream-Id: stream_tool_1
+X-Tool-Call-Id: tool_1
+X-Channel: stdout
+X-Sequence: 8
+X-Request-Id: req_3
+X-Session-Id: sess_1
+X-Run-Id: run_1
+Content-Length: 14
+
+Python 3.14.4
+```
+
+## 4. Message Envelope
+
+All control-plane JSON messages use the same envelope.
+
+Required fields:
+
+- `schema_version`
+- `type`
+- `id`
+- `timestamp`
+- `direction`
+- `data`
+
+Optional correlation fields:
+
+- `request_id`
+- `session_id`
+- `run_id`
+- `sequence`
+- `source`
+
+Example:
+
+```json
+{
+  "schema_version": "0.1",
+  "type": "request.run.message",
+  "id": "cli_123",
+  "timestamp": "2026-04-20T10:00:00Z",
+  "direction": "ui_to_backend",
+  "request_id": "req_123",
+  "session_id": "sess_123",
+  "data": {
+    "content": "what's my python version?"
+  }
+}
+```
+
+## 5. Correlation Rules
+
+The UI should always track messages by `request_id`.
+
+Rules:
+
+- one UI action should create one new `request_id`
+- all backend messages related to that request will reuse that `request_id`
+- session-scoped UI state should also track `session_id`
+- run-scoped UI state should also track `run_id`
+- do not assume messages arrive in only one simple pair; one request may produce many backend events
+
+For rendering, the safest key order is:
+
+1. `request_id`
+2. `run_id`
+3. `session_id`
+
+## 6. Implemented Requests
+
+These request types are implemented in the current prototype.
+
+### 6.1 `request.backend.status_check`
+
+Purpose:
+
+- verify that the backend process is alive and ready
+
+Input:
+
+```json
+{
+  "data": {}
+}
+```
+
+Expected backend flow:
+
+- `signal.accepted`
+- `event.backend.status`
+
+### 6.2 `request.session.create`
+
+Purpose:
+
+- create a new backend session
+
+Input:
+
+```json
+{
+  "data": {
+    "title": "CLI Session",
+    "session_config": {
+      "provider": "openai",
+      "model": "gpt-4.1-mini"
+    }
+  }
+}
+```
+
+Notes:
+
+- `title` is optional
+- `session_config` is optional
+- if no config is provided, backend default config is used
+- if `session_config.api_key` is provided, it is kept in memory and not persisted
+
+Expected backend flow:
+
+- `signal.accepted`
+- `event.session.status` with `created`
+
+### 6.3 `request.run.message`
+
+Purpose:
+
+- send a user message into a session and start one run
+
+Input:
+
+```json
+{
+  "session_id": "sess_123",
+  "data": {
+    "content": "what's my python version?"
+  }
+}
+```
+
+Notes:
+
+- `content` must be a non-empty string
+- if `session_id` is omitted, backend may create a new session automatically
+- optional `session_config` may be provided to override safe session settings
+
+Expected backend flow:
+
+- `signal.accepted`
+- zero or more `event.run.status`
+- zero or more `event.agent.inference`
+- zero or more tool events and stream frames
+- `event.run.response`
+
+### 6.4 `request.session.stop`
+
+Purpose:
+
+- stop or mark a session as stopped
+
+Input:
+
+```json
+{
+  "session_id": "sess_123",
+  "data": {
+    "session_id": "sess_123"
+  }
+}
+```
+
+Expected backend flow:
+
+- `signal.accepted`
+- `event.session.status` with `stopped`
+
+### 6.5 `request.run.stop`
+
+Purpose:
+
+- interrupt the active run for one session
+
+Input:
+
+```json
+{
+  "session_id": "sess_123",
+  "data": {
+    "session_id": "sess_123"
+  }
+}
+```
+
+Expected backend flow:
+
+- `signal.accepted`
+- `event.run.status` with `interrupted`
+
+### 6.6 `request.tool.confirm`
+
+Status:
+
+- designed, but not implemented yet in the current backend
+
+Current backend behavior:
+
+- returns `signal.error` with code `NOT_IMPLEMENTED`
+
+The UI should not depend on this flow yet.
+
+## 7. Control Messages From Backend
+
+### 7.1 `signal.accepted`
+
+Meaning:
+
+- backend accepted the request and will continue processing it
+
+Data:
+
+- `request_type`
+- `status`
+- `summary`
+
+Example:
+
+```json
+{
+  "type": "signal.accepted",
+  "data": {
+    "request_type": "request.run.message",
+    "status": "accepted",
+    "summary": "Run accepted."
+  }
+}
+```
+
+### 7.2 `signal.error`
+
+Meaning:
+
+- backend rejected the request or encountered a request-scoped failure
+
+Data:
+
+- `request_type`
+- `status`
+- `code`
+- `message`
+- `recoverable`
+
+UI behavior:
+
+- show the error to the user
+- do not assume the backend process is dead
+- if `recoverable` is true, the UI may allow retry or continue interaction
+
+### 7.3 `event.backend.status`
+
+Meaning:
+
+- backend readiness state after a status check
+
+Current values:
+
+- `ready`
+
+### 7.4 `event.session.status`
+
+Meaning:
+
+- session lifecycle update
+
+Current values used by prototype:
+
+- `created`
+- `stopped`
+
+### 7.5 `event.run.status`
+
+Meaning:
+
+- run lifecycle update
+
+Current values used by prototype:
+
+- `running`
+- `waiting`
+- `completed`
+- `interrupted`
+
+Planned later:
+
+- `waiting_instruction`
+
+UI guidance:
+
+- treat unknown status values as displayable but non-breaking
+
+### 7.6 `event.run.response`
+
+Meaning:
+
+- final assistant response for the request
+
+Data:
+
+- `mode`
+- `content`
+
+Current value:
+
+- `mode: "final"`
+
+The UI should treat this as the user-facing assistant message for the turn.
+
+### 7.7 `event.agent.inference`
+
+Meaning:
+
+- indicates one agent reasoning pass around the model call
+
+Data:
+
+- `phase`
+- optional `outcome`
+
+Current values used by CLI formatting:
+
+- `phase: "start"`
+- `phase: "done"`
+
+This is mainly useful for progress display or debugging.
+
+### 7.8 `event.tool.call_requested`
+
+Meaning:
+
+- the model decided to call a tool
+
+Data:
+
+- `tool_call_id`
+- `tool_name`
+- `arguments`
+- `requires_confirmation`
+- optional `agent_message`
+- optional `confirmation_options`
+
+UI guidance:
+
+- show tool name and arguments in an inspectable way
+- if `requires_confirmation` is `false`, UI does not need to reply
+- if `requires_confirmation` becomes `true` in a future version, UI should pause user-facing progress and gather a decision
+
+### 7.9 `event.tool.started`
+
+Meaning:
+
+- backend started executing the tool
+
+Data:
+
+- `tool_call_id`
+- `tool_name`
+- optional `stream_id`
+
+### 7.10 `event.tool.completed`
+
+Meaning:
+
+- tool execution finished
+
+Data:
+
+- `tool_call_id`
+- `tool_name`
+- `return_code`
+- optional `stream_id`
+
+### 7.11 `event.tool.failed`
+
+Meaning:
+
+- tool execution failed
+
+Data:
+
+- `tool_call_id`
+- `tool_name`
+- `error`
+- optional `stream_id`
+
+## 8. Stream Frames
+
+Tool stdout/stderr do not come back as JSON events. They arrive as `text/plain` frames.
+
+Current stream headers:
+
+- `X-Stream-Id`
+- `X-Tool-Call-Id`
+- `X-Channel`
+- `X-Sequence`
+- `X-Request-Id`
+- `X-Session-Id`
+- `X-Run-Id`
+
+Current `X-Channel` values:
+
+- `stdout`
+- `stderr`
+
+UI guidance:
+
+- correlate stream chunks by `X-Request-Id` and `X-Tool-Call-Id`
+- render stream output separately from assistant chat bubbles
+- do not treat stream chunks as assistant text
+- preserve chunk order using `X-Sequence` when needed
+
+Recommended rendering:
+
+- debug / inspector views may show full stdout and stderr
+- normal chat mode may summarize completed tool execution instead of printing every chunk
+
+## 9. Recommended UI Request Lifecycle
+
+For each user action:
+
+1. create a new `request_id`
+2. send one `request.*` control message
+3. wait for `signal.accepted` or `signal.error`
+4. if accepted, keep listening for follow-up `event.*` messages and stream frames
+5. complete the UI turn when the terminal event for that request arrives
+
+For `request.run.message`, the terminal UI condition today is:
+
+- receipt of `event.run.response`
+- or receipt of `signal.error`
+
+## 10. Typical Chat Flow
+
+Example for one tool-using run:
+
+1. UI sends `request.run.message`
+2. backend sends `signal.accepted`
+3. backend sends `event.run.status` with `running`
+4. backend sends `event.agent.inference` with `start`
+5. backend sends `event.agent.inference` with `done`
+6. backend sends `event.tool.call_requested`
+7. backend sends `event.tool.started`
+8. backend sends zero or more `text/plain` stream frames
+9. backend sends `event.tool.completed`
+10. backend sends `event.agent.inference` with `start`
+11. backend sends `event.agent.inference` with `done`
+12. backend sends `event.run.status` with `completed`
+13. backend sends `event.run.response`
+
+## 11. Session Config Contract
+
+The UI may pass `session_config` in:
+
+- `request.session.create`
+- `request.run.message`
+
+Current safe fields the backend understands:
+
+- `provider`
+- `model`
+- `secret_name`
+- `system_prompt`
+- `max_iterations`
+- `api_key`
+
+Notes:
+
+- `api_key` is special
+- it is used to seed the in-memory secret store
+- it is not meant to be persisted in storage
+- later requests may reuse a configured `secret_name`
+
+If `session_config` is omitted, backend uses its default JSON config.
+
+## 12. UI Rendering Guidance
+
+The UI should separate these display classes:
+
+- user chat message
+- assistant chat message
+- backend progress/status
+- tool activity
+- tool stdout/stderr inspector output
+- request error
+
+Recommended behaviors:
+
+- render `event.run.response` as assistant text
+- render `event.run.status` and `event.agent.inference` as progress state, not as assistant text
+- render `event.tool.*` as system/tool activity, not as assistant text
+- render stream output in a tool log or expandable inspector
+- ignore unknown message types safely and log them for inspection
+
+## 13. Compatibility Notes
+
+This contract is still prototype-level. The UI should assume the following may evolve:
+
+- additional event types
+- richer run statuses
+- approval-required tool flow
+- partial assistant streaming
+- transports beyond `stdio`
+
+The safest integration approach is:
+
+- strictly validate required envelope fields
+- tolerate unknown `type` values
+- tolerate unknown fields inside `data`
+- route by `request_id`, `session_id`, and `run_id`
+- keep transport parsing separate from rendering logic
+
+## 14. Current Gaps
+
+These parts are planned but not complete yet:
+
+- interactive `request.tool.confirm`
+- real `waiting_instruction` pause/resume behavior
+- richer recovery and resume payloads
+- broader multi-client coordination rules
+
+The UI can still wire the prototype now by treating tool confirmation as unsupported and using the implemented request flows only.
+
+## 15. Minimal Wiring Checklist For UI Team
+
+- implement framed `stdio` parsing and writing
+- send JSON control messages with the shared envelope
+- correlate everything by `request_id`
+- track `session_id` after `request.session.create`
+- treat `event.run.response` as the final assistant message for a turn
+- render tool lifecycle and stream output separately from assistant chat
+- handle `signal.error` as a request-scoped failure
+- ignore `request.tool.confirm` for now unless backend support is added
