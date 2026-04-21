@@ -116,17 +116,13 @@ class OpenAIModelGateway:
             ) from exc
 
         client = OpenAI(api_key=api_key)
-        payload_messages: list[dict[str, Any]] = []
-        if system_prompt:
-            payload_messages.append({"role": "system", "content": system_prompt})
-        payload_messages.extend(self._to_openai_messages(messages))
-
-        payload_tools = [self._tool_to_openai_payload(tool) for tool in tools]
-        response = client.chat.completions.create(
-            model=model or self._model,
-            messages=payload_messages,
-            tools=payload_tools or None,
+        request_payload = self.build_request_payload(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            model=model,
         )
+        response = client.chat.completions.create(**request_payload)
         if not response.choices:
             return ModelResponse(content="")
 
@@ -150,6 +146,31 @@ class OpenAIModelGateway:
                 )
 
         return ModelResponse(content=message.content or "", tool_calls=tool_calls)
+
+    def build_request_payload(
+        self,
+        messages: list[ModelMessage],
+        tools: list[ToolDefinition],
+        system_prompt: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Build the exact OpenAI request payload used by this gateway.
+
+        This helper exists so inspection/demo tools can show the LLM-facing JSON
+        without needing to make a live API call.
+        """
+
+        payload_messages: list[dict[str, Any]] = []
+        if system_prompt:
+            payload_messages.append({"role": "system", "content": system_prompt})
+        payload_messages.extend(self._to_openai_messages(messages))
+
+        payload_tools = [self._tool_to_openai_payload(tool) for tool in tools]
+        return {
+            "model": model or self._model,
+            "messages": payload_messages,
+            "tools": payload_tools or None,
+        }
 
     def _to_openai_messages(self, messages: list[ModelMessage]) -> list[dict[str, Any]]:
         """Convert model messages into OpenAI chat-completion messages."""
