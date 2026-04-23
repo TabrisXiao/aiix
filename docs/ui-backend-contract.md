@@ -187,6 +187,8 @@ Notes:
 - `session_config` is optional
 - if no config is provided, backend default config is used
 - if `session_config.api_key` is provided, it is kept in memory and not persisted
+- the backend also stores a generated `system` message with non-sensitive runtime environment context for the model
+- this generated context is backend-owned and should not be rendered as a normal chat message
 
 Expected backend flow:
 
@@ -558,6 +560,7 @@ The UI should separate these display classes:
 
 - user chat message
 - assistant chat message
+- backend-generated system context
 - backend progress/status
 - tool activity
 - tool stdout/stderr inspector output
@@ -565,6 +568,7 @@ The UI should separate these display classes:
 
 Recommended behaviors:
 
+- filter or hide backend-generated `system` messages from normal chat history
 - render `event.run.response` as assistant text
 - render `event.run.status` and `event.agent.inference` as progress state, not as assistant text
 - render `event.tool.*` as system/tool activity, not as assistant text

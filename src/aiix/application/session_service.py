@@ -7,6 +7,7 @@ from uuid import uuid4
 from aiix.config.session_config import SessionConfigManager
 from aiix.domain.models import MessageRecord, SessionRecord
 from aiix.domain.protocol import utc_now_iso
+from aiix.runtime.runtime_environment import format_runtime_environment_heads_up
 from aiix.storage.base import StorageProvider
 
 
@@ -49,6 +50,7 @@ class SessionService:
             recovery_payload={},
         )
         self._storage.sessions.save(session)
+        self._save_session_start_heads_up(session.session_id)
         return session
 
     def get_session(self, session_id: str) -> SessionRecord:
@@ -131,6 +133,24 @@ class SessionService:
         )
         self._storage.messages.save(message)
         self.touch_session(session_id)
+        return message
+
+    def _save_session_start_heads_up(self, session_id: str) -> MessageRecord:
+        """Persist backend-generated runtime context for the model.
+
+        This message is saved once at session creation and becomes part of the
+        model conversation. It is not a user-visible assistant response; clients
+        should treat `system` messages as backend context.
+        """
+
+        message = MessageRecord(
+            message_id=f"msg_{uuid4().hex[:12]}",
+            session_id=session_id,
+            role="system",
+            content=format_runtime_environment_heads_up(),
+            created_at=utc_now_iso(),
+        )
+        self._storage.messages.save(message)
         return message
 
     def list_messages(self, session_id: str) -> list[MessageRecord]:
