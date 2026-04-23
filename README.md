@@ -132,6 +132,8 @@ python scripts\demo_llm_request_payload.py
 - transport is currently framed `stdio`
 - filesystem storage is the current default
 - secrets are kept in memory only
+- new sessions include a backend-generated runtime environment heads-up message for the model
+- the only default model-callable local function is `shell_command`
 - tool-call confirmation uses a policy layer, and the current default policy allows all calls
 
 ## More Design Detail

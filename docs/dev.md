@@ -445,6 +445,8 @@ Notes:
 - interactive CLI testing path is implemented
 - tool-call events and framed tool stream transport are now implemented in the prototype
 - tool-call confirmation now goes through a dedicated policy layer with an allow-all default
+- sessions now inject backend-generated runtime environment heads-up context as a `system` message
+- runtime environment inspection is provided as injected context, not as a model-callable tool
 - interactive confirmation requests still have placeholder backend handling and need the paused-flow implementation
 - recovery metadata is still shallow and should be expanded before full confirmation/resume support is considered complete
 

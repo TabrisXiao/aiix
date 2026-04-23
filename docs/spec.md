@@ -388,6 +388,13 @@ The executor should also support:
 - optional stdout/stderr stream channels
 - a pause point before execution when confirmation is required
 
+Prototype tools:
+
+- `shell_command`
+  - executes one local shell command and streams stdout/stderr
+
+Runtime environment facts such as OS, platform, shell hint, Python version, and current working directory are injected as session context at creation time instead of being exposed as a model-callable tool.
+
 ### 7.6 Model Gateway
 
 The model gateway is the abstraction around LLM providers.
@@ -452,6 +459,8 @@ Prototype rules:
 - if the UI sends `session_config`, the backend merges it over the default config
 - if the UI sends a raw `api_key`, the backend moves it into the secret store and does not persist it in the session record
 - only safe config fields are written to storage
+- when a session is created, the backend stores a generated `system` message containing non-sensitive runtime environment heads-up information
+- the runtime environment heads-up must not list available tools because tool availability is already sent through model tool schemas
 
 ## 8. Clear Boundary With The Separate UI
 
@@ -476,6 +485,7 @@ The UI is a separate product that talks to `aiix` through the protocol boundary.
 - persist backend-owned memory, personality/profile, and backend session state
 - keep runtime secrets behind a separate in-memory boundary
 - resolve session config from default JSON plus any UI overrides
+- inject backend-generated runtime environment heads-up context at session creation
 
 ### Important Boundary Rule
 
