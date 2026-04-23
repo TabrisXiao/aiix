@@ -130,8 +130,9 @@ def execute_shell_tool(
 def build_default_tool_registry() -> ToolRegistry:
     """Create the default tool registry for the prototype runtime.
 
-    The registry contains only the shell command tool for now because the user
-    requested a single local function tool in the first prototype.
+    The shell tool is intentionally the only model-callable local function in
+    the prototype. Runtime environment facts are injected as session context
+    instead of being exposed as a separate callable tool.
     """
 
     registry = ToolRegistry()

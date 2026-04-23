@@ -15,6 +15,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.config.session_config import SessionConfigManager  # noqa: E402
 from aiix.runtime.model_gateway import ModelMessage, OpenAIModelGateway, RequestedToolCall  # noqa: E402
+from aiix.runtime.runtime_environment import format_runtime_environment_heads_up  # noqa: E402
 from aiix.runtime.shell_tool import build_default_tool_registry  # noqa: E402
 from aiix.security.secret_store import InMemorySecretStore  # noqa: E402
 
@@ -41,6 +42,7 @@ def main() -> int:
     )
 
     initial_messages = [
+        ModelMessage(role="system", content=format_runtime_environment_heads_up()),
         ModelMessage(role="user", content="what's my python version?"),
     ]
     initial_payload = gateway.build_request_payload(
@@ -52,6 +54,7 @@ def main() -> int:
     print_payload("Initial LLM Request", initial_payload)
 
     follow_up_messages = [
+        ModelMessage(role="system", content=format_runtime_environment_heads_up()),
         ModelMessage(role="user", content="what's my python version?"),
         ModelMessage(
             role="assistant",
