@@ -185,6 +185,39 @@ def build_session_status_event(
     )
 
 
+def build_session_updated_event(
+    request: ProtocolMessage,
+    session_id: str,
+    title: str,
+    session_config: dict[str, Any],
+    title_source: str = "backend",
+) -> ProtocolMessage:
+    """Build an event describing updated session metadata."""
+
+    data: dict[str, Any] = {
+        "title": title,
+        "title_source": title_source,
+    }
+    agent_category = session_config.get("agent_category")
+    if isinstance(agent_category, str) and agent_category:
+        data["agent_category"] = agent_category
+    instruction_names = session_config.get("instruction_names")
+    if isinstance(instruction_names, list):
+        data["instruction_names"] = [item for item in instruction_names if isinstance(item, str)]
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.session.updated",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=session_id,
+        source="backend",
+        data=data,
+    )
+
+
 def build_run_status_event(
     request: ProtocolMessage,
     session_id: str,
