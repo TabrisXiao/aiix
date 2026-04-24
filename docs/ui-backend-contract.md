@@ -371,6 +371,30 @@ UI guidance:
 
 - treat unknown status values as displayable but non-breaking
 
+### 7.5.1 `event.session.updated`
+
+Meaning:
+
+- backend-owned session metadata changed after the session was created
+
+Current prototype use:
+
+- first-turn triage updates the session title
+- first-turn triage sets the session agent category and instruction chain
+
+Data:
+
+- `title`
+- `title_source`
+- optional `agent_category`
+- optional `instruction_names`
+
+UI guidance:
+
+- update the visible session title when this event arrives
+- treat this as the backend authority for the session name
+- optionally show the selected agent category in UI chrome or session details
+
 ### 7.6 `event.run.response`
 
 Meaning:
@@ -517,17 +541,18 @@ Example for one tool-using run:
 
 1. UI sends `request.run.message`
 2. backend sends `signal.accepted`
-3. backend sends `event.run.status` with `running`
-4. backend sends `event.agent.inference` with `start`
-5. backend sends `event.agent.inference` with `done`
-6. backend sends `event.tool.call_requested`
-7. backend sends `event.tool.started`
-8. backend sends zero or more `text/plain` stream frames
-9. backend sends `event.tool.completed`
-10. backend sends `event.agent.inference` with `start`
-11. backend sends `event.agent.inference` with `done`
-12. backend sends `event.run.status` with `completed`
-13. backend sends `event.run.response`
+3. if this is the first message for a new or unclassified session, backend may send `event.session.updated`
+4. backend sends `event.run.status` with `running`
+5. backend sends `event.agent.inference` with `start`
+6. backend sends `event.agent.inference` with `done`
+7. backend sends `event.tool.call_requested`
+8. backend sends `event.tool.started`
+9. backend sends zero or more `text/plain` stream frames
+10. backend sends `event.tool.completed`
+11. backend sends `event.agent.inference` with `start`
+12. backend sends `event.agent.inference` with `done`
+13. backend sends `event.run.status` with `completed`
+14. backend sends `event.run.response`
 
 ## 11. Session Config Contract
 
@@ -541,7 +566,9 @@ Current safe fields the backend understands:
 - `provider`
 - `model`
 - `secret_name`
-- `system_prompt`
+- `agent_category`
+- `instruction_names`
+- `user_system_prompt`
 - `max_iterations`
 - `api_key`
 
@@ -551,6 +578,9 @@ Notes:
 - it is used to seed the in-memory secret store
 - it is not meant to be persisted in storage
 - later requests may reuse a configured `secret_name`
+- `agent_category` is backend-owned for normal triage flows, but may be set to `custom` when explicit instruction names are provided directly
+- `instruction_names` selects backend-owned markdown instructions by name
+- `user_system_prompt` is optional user-provided prompt text layered after the backend instruction chain
 
 If `session_config` is omitted, backend uses its default JSON config.
 

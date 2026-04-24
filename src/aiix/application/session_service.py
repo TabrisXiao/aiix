@@ -96,6 +96,38 @@ class SessionService:
         self._storage.sessions.save(session)
         return session
 
+    def update_session_title(self, session_id: str, title: str) -> SessionRecord:
+        """Update the stored title for one session."""
+
+        session = self.get_session(session_id)
+        session.title = title
+        session.updated_at = utc_now_iso()
+        self._storage.sessions.save(session)
+        return session
+
+    def apply_triage_result(
+        self,
+        session_id: str,
+        title: str,
+        triage_config: dict[str, object],
+    ) -> SessionRecord:
+        """Apply triage-selected title and config fields to one session.
+
+        Triage chooses the working agent profile for a new session. Persisting
+        both the title and the category/instruction config here keeps the
+        session stable for later turns until a future explicit agent change.
+        """
+
+        session = self.get_session(session_id)
+        session.title = title
+        session.session_config = self._config_manager.resolve_config(
+            override=triage_config,
+            base_config=session.session_config,
+        )
+        session.updated_at = utc_now_iso()
+        self._storage.sessions.save(session)
+        return session
+
     def get_session_config(self, session_id: str) -> dict[str, object]:
         """Return the resolved persisted config for one session."""
 

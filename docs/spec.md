@@ -115,7 +115,9 @@ flowchart TB
     end
 
     subgraph RUNTIME["Agent Runtime"]
+        TA["Triage Agent"]
         ORCH["Planner / Orchestrator"]
+        ACE["Agentic Context Engineering"]
         MG["Model Gateway"]
         MR["Memory Retrieval"]
         TR["Tool Registry"]
@@ -155,13 +157,17 @@ flowchart TB
 
     SS --> CS
     SS --> RCS
+    RS --> TA
     RS --> ORCH
     CS --> ORCH
     IS --> EB
     RCS --> EB
 
-    ORCH --> MG
-    ORCH --> MR
+    TA --> MG
+    TA --> ACE
+    ORCH --> ACE
+    ACE --> MG
+    ACE --> MR
     ORCH --> TR
     TR --> TE
     TE --> TOOLS
@@ -233,7 +239,7 @@ Modules:
   - expose run state transitions such as `starting`, `running`, `waiting`, `interrupted`, `completed`, `failed`
 - `Conversation Service`
   - manage ordered messages and backend-visible context
-  - build model input from session history and memory results
+  - provide session history and conversation state to the agent runtime
 - `Interaction Service`
   - surface confirmations or follow-up questions from the agent to the client
   - coordinate tool-call approval requests and UI replies
@@ -253,6 +259,15 @@ Modules:
   - decides the next step in a run
   - calls the model
   - decides whether to answer directly, call a function, or request user interaction
+- `Triage Agent`
+  - classifies the first user request in a new session against a fixed set of candidate agent categories
+  - selects the instruction chain that should configure the session
+  - proposes a session title and updates session metadata before the normal runtime loop begins
+- `Agentic Context Engineering`
+  - assembles the final model-facing context for each model call
+  - adjusts context based on the current request, prior responses, tool results, and future memory retrieval
+  - manages the instruction stack used for chat, including backend default instructions, runtime heads-up context, and user-defined system prompts
+  - keeps prompt construction separate from both persistence and provider adapters
 - `Model Gateway`
   - one interface for LLM APIs
   - supports provider-specific adapters later
@@ -267,6 +282,69 @@ Modules:
   - emits tool lifecycle events and exposes stdout/stderr stream handles when supported
 - `Memory Retrieval`
   - fetches relevant long-term memory and user profile context before or during runs
+
+### 6.3.1 Agent Runtime Workflow
+
+The diagram below shows the main runtime loop for one user message.
+
+```mermaid
+flowchart TD
+    A["User message arrives"] --> B["Load session config and session history"]
+    B --> C{"Session already classified?"}
+    C -- "No" --> D["Run triage agent"]
+    D --> E["Update session title and instruction chain"]
+    C -- "Yes" --> F["Start run"]
+    E --> F
+    F --> G["Agentic Context Engineering assembles model context"]
+    G --> H["Call model"]
+    H --> I{"Model requests tool calls?"}
+
+    I -- "No" --> J["Persist assistant response"]
+    J --> K["Mark run completed"]
+    K --> L["Return final response to UI"]
+
+    I -- "Yes" --> M["Persist assistant tool-call turn in working conversation"]
+    M --> N["Emit tool call requested event"]
+    N --> O{"Tool confirmation required?"}
+
+    O -- "No" --> P["Execute tool"]
+    O -- "Yes" --> Q["Set run status to waiting_instruction"]
+    Q --> R["Wait for UI confirmation"]
+    R --> S{"Approved?"}
+    S -- "No" --> T["Create rejected tool result"]
+    S -- "Yes" --> P
+
+    P --> U["Stream stdout/stderr to UI if available"]
+    U --> V{"Tool succeeded?"}
+    V -- "Yes" --> W["Emit tool completed event"]
+    V -- "No" --> X["Emit tool failed event"]
+
+    W --> Y["Append tool result to conversation"]
+    X --> Y
+    T --> Y
+
+    Y --> Z["Update run status to running"]
+    Z --> AA{"Iteration limit reached?"}
+    AA -- "No" --> G
+    AA -- "Yes" --> AB["Fail run with max-iteration error"]
+```
+
+The `Agentic Context Engineering` step is where the runtime should:
+
+- merge backend default instructions with session-specific instructions
+- load any user-defined system prompt configured for the session
+- inject backend-generated runtime environment heads-up context
+- later inject memory-derived context or other request-specific context blocks
+- trim, reorder, or summarize context when the working context needs adjustment before the next model call
+
+The `Triage Agent` step is where the runtime should:
+
+- look at the first user request in a new session
+- choose one category from a fixed internal candidate list
+- map that category to a dedicated instruction chain
+- propose a short session title
+- update the session before the first normal agent response
+- keep that selected category on the session until a future explicit agent-change action replaces it
 
 ### 6.4 Infrastructure Layer
 
@@ -395,7 +473,73 @@ Prototype tools:
 
 Runtime environment facts such as OS, platform, shell hint, Python version, and current working directory are injected as session context at creation time instead of being exposed as a model-callable tool.
 
-### 7.6 Model Gateway
+### 7.6 Agentic Context Engineering
+
+The agentic context engineering layer is responsible for building the final model-facing context for each inference step.
+
+Purpose:
+
+- keep context construction out of the model gateway
+- keep instruction management out of the planner and storage layers
+- make future memory injection, prompt tuning, and context-window policies easier to evolve
+
+Core responsibilities:
+
+- assemble the effective instruction stack for the run
+- combine backend default system instructions with named internal instruction files
+- support loading a user-defined system prompt before chat begins
+- inject backend-generated runtime environment heads-up context
+- decide which session history, tool results, and future memory snippets should be included in the next model call
+- adjust context between iterations based on the latest model response, tool results, and run state
+- apply truncation, summarization, or selection rules when the context grows too large
+
+Recommended internal subunits:
+
+- `Instruction Manager`
+  - owns instruction layering and merge order
+  - resolves internal prompt names from the backend prompt collection
+  - chains selected prompt files and user-defined prompt content into one effective system prompt
+- `Context Assembler`
+  - builds the actual message list sent to the model
+  - inserts runtime heads-up context, conversation history, tool results, and future memory context
+- `Context Policy`
+  - decides what to keep, trim, summarize, or delay when the working context needs adjustment
+
+Internal prompt collection:
+
+- the backend should keep reusable instructions under a config prompt collection such as `src/aiix/config/prompts/`
+- each instruction should be stored as one `.md` file with a stable instruction name derived from the filename
+- session config should reference these instructions by name rather than storing full backend prompt text directly
+- the context engineering layer should load and chain the selected instruction files in order for each request
+- this keeps backend-authored instructions versioned and editable without rewriting session history
+
+Agent profile collection:
+
+- the backend should keep a fixed list of candidate agent categories in an internal profile registry
+- each profile should define:
+  - stable category name
+  - short classification description
+  - ordered instruction names for the prompt chain
+- the triage agent should classify only from this fixed candidate list
+- the selected profile should be persisted on the session as the working agent category
+
+Recommended instruction order:
+
+1. backend-selected internal instruction files from the prompt collection
+2. user-defined system prompt for the session
+3. backend-generated runtime environment heads-up context
+4. selected conversation history and tool results
+5. future memory-derived context blocks when enabled
+
+Rules:
+
+- the layer should produce one clear model-facing context output for each inference call
+- it should be allowed to change the context between iterations without rewriting stored session history
+- user-defined prompt content should be treated as session configuration, not as a transport concern
+- backend-authored default instructions should be selected by name from the internal prompt collection
+- the model gateway should receive already-prepared messages and should not own prompt assembly logic
+
+### 7.7 Model Gateway
 
 The model gateway is the abstraction around LLM providers.
 
@@ -408,7 +552,7 @@ Responsibilities:
 
 This keeps the system open to different LLM vendors without changing session or tool orchestration.
 
-### 7.7 Secret Store
+### 7.8 Secret Store
 
 Secrets such as API keys should live behind a dedicated in-memory module, not inside the normal storage layer.
 
@@ -428,7 +572,7 @@ Recommended rules:
 - do not include secrets inside session recovery payloads
 - do not store secrets inside session, profile, or memory records
 
-### 7.8 Session Configuration
+### 7.9 Session Configuration
 
 Each session should have a backend-owned session configuration object.
 
@@ -436,7 +580,7 @@ Purpose:
 
 - define which provider the session uses
 - define which model the runtime should call
-- define runtime behavior such as system prompt and iteration limits
+- define runtime behavior such as instruction layering and iteration limits
 - accept UI overrides without forcing the UI to manage backend defaults itself
 
 Recommended fields:
@@ -447,8 +591,12 @@ Recommended fields:
   - model identifier for that provider
 - `secret_name`
   - logical secret key used by the secret store
-- `system_prompt`
-  - default system instruction for the session runtime
+- `agent_category`
+  - selected triage category for the session, or `custom` when explicit instruction names are supplied directly
+- `instruction_names`
+  - ordered list of internal prompt instruction names selected from the backend prompt collection
+- `user_system_prompt`
+  - user-defined prompt loaded by the context engineering layer before normal chat turns
 - `max_iterations`
   - maximum number of model/tool loop iterations for one run
 
@@ -461,6 +609,9 @@ Prototype rules:
 - only safe config fields are written to storage
 - when a session is created, the backend stores a generated `system` message containing non-sensitive runtime environment heads-up information
 - the runtime environment heads-up must not list available tools because tool availability is already sent through model tool schemas
+- prompt layering should be handled by the agentic context engineering layer, not by the transport boundary
+- backend default instructions should live in markdown files under the internal prompt collection, not as inline strings in the default session config
+- first-turn triage may update `agent_category`, `instruction_names`, and the session title before the main runtime loop begins
 
 ## 8. Clear Boundary With The Separate UI
 
@@ -480,6 +631,7 @@ The UI is a separate product that talks to `aiix` through the protocol boundary.
 - validate and accept or reject requests
 - execute session and run logic
 - call the LLM and tools
+- assemble model-facing context through the agentic context engineering layer
 - stream structured runtime events
 - emit recovery metadata for session resume
 - persist backend-owned memory, personality/profile, and backend session state
@@ -531,6 +683,12 @@ Recommended control events:
   - emitted when execution ends successfully
 - `event.tool.failed`
   - emitted when execution fails
+
+Related session metadata event:
+
+- `event.session.updated`
+  - emitted when backend-owned session metadata changes during runtime setup
+  - used for first-turn triage updates such as title and selected agent category
 
 Recommended fields for `event.tool.call_requested`:
 
@@ -593,23 +751,34 @@ The CLI does not need to actively respond when the event is only informational. 
 4. session config is resolved from default config plus any request override
 5. run service creates a new run
 6. protocol gateway emits `signal.accepted`
-7. conversation service builds context from:
+7. if the session does not yet have a working agent category, the triage agent classifies the first message, updates the session title and instruction chain, and emits `event.session.updated`
+8. conversation service builds context from:
    - UI-supplied context
    - backend session state
    - retrieved memory
    - user profile
-8. agent runtime reads the session config and calls the configured model provider
-9. if the model requests a tool, backend emits `event.tool.call_requested`
-10. if the tool requires confirmation, backend emits `event.run.status` with `waiting_instruction` and waits for `request.tool.confirm`
-11. if the tool is allowed to continue, backend emits `event.tool.started`
-12. tool execution may stream stdout/stderr to the client through the stream plane
-13. backend emits `event.tool.completed` or `event.tool.failed`
-14. runtime continues the model/tool loop until there are no more tool calls
-15. runtime streams assistant output and status events
-16. recovery service updates durable session metadata
-17. storage writes session, memory, and recovery updates
+9. agent runtime reads the session config and calls the configured model provider
+10. if the model requests a tool, backend emits `event.tool.call_requested`
+11. if the tool requires confirmation, backend emits `event.run.status` with `waiting_instruction` and waits for `request.tool.confirm`
+12. if the tool is allowed to continue, backend emits `event.tool.started`
+13. tool execution may stream stdout/stderr to the client through the stream plane
+14. backend emits `event.tool.completed` or `event.tool.failed`
+15. runtime continues the model/tool loop until there are no more tool calls
+16. runtime streams assistant output and status events
+17. recovery service updates durable session metadata
+18. storage writes session, memory, and recovery updates
 
-### 9.2 Session Resume Flow
+### 9.2 First-Turn Triage Flow
+
+1. client sends the first user message for a new or unclassified session
+2. backend resolves the fixed candidate agent profile list
+3. triage agent selects the best-fit category
+4. backend maps that category to the profile instruction chain
+5. backend updates the session title and session config
+6. backend emits `event.session.updated`
+7. backend reuses the same initial user message as the first message for the selected agent profile
+
+### 9.3 Session Resume Flow
 
 1. client sends `request.session.create_with_metadata`
 2. backend validates the payload and emits `signal.accepted` or `signal.error`
@@ -618,7 +787,7 @@ The CLI does not need to actively respond when the event is only informational. 
 5. backend emits `event.session.status`
 6. backend emits `event.session.recovery_updated` if recovery state changed
 
-### 9.3 Stop Flow
+### 9.4 Stop Flow
 
 1. client sends `request.run.stop`
 2. run service resolves the active run
@@ -627,7 +796,7 @@ The CLI does not need to actively respond when the event is only informational. 
 5. backend emits `event.run.status` with `interrupted`
 6. backend updates recovery state only if durable state changed
 
-### 9.4 Tool Approval Flow
+### 9.5 Tool Approval Flow
 
 1. runtime receives a tool call from the model
 2. backend emits `event.tool.call_requested`

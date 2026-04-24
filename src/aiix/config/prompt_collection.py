@@ -1,0 +1,73 @@
+"""Prompt collection helpers for internal instruction-chain assembly."""
+
+from __future__ import annotations
+
+from importlib import resources
+from typing import Iterable
+
+
+class PromptCollectionError(ValueError):
+    """Raised when prompt collection input is invalid or missing."""
+
+
+class PromptCollection:
+    """Load named markdown instructions bundled with the backend.
+
+    The prompt collection is an internal backend resource. Session config should
+    reference prompts by stable names rather than embedding the full backend
+    instruction text directly.
+    """
+
+    def list_prompt_names(self) -> list[str]:
+        """Return available bundled prompt names in stable order."""
+
+        prompt_root = resources.files("aiix.config.prompts")
+        names = [
+            resource.stem
+            for resource in prompt_root.iterdir()
+            if resource.is_file() and resource.suffix == ".md"
+        ]
+        return sorted(names)
+
+    def load_prompt(self, name: str) -> str:
+        """Load one bundled markdown instruction by name."""
+
+        normalized_name = self._normalize_name(name)
+        resource = resources.files("aiix.config.prompts").joinpath(f"{normalized_name}.md")
+        if not resource.is_file():
+            raise PromptCollectionError(f"Unknown prompt instruction: {normalized_name}")
+        with resource.open("r", encoding="utf-8") as handle:
+            return handle.read().strip()
+
+    def load_prompt_chain(self, names: Iterable[str]) -> list[str]:
+        """Load multiple prompt instructions in the requested order."""
+
+        return [self.load_prompt(name) for name in names]
+
+    def assemble_prompt_chain(
+        self,
+        instruction_names: Iterable[str],
+        user_system_prompt: str | None = None,
+    ) -> str:
+        """Join named instructions and optional user prompt into one system prompt.
+
+        The returned string is what the current prototype sends to the model
+        gateway as its `system_prompt` argument.
+        """
+
+        sections = self.load_prompt_chain(instruction_names)
+        if user_system_prompt and user_system_prompt.strip():
+            sections.append(user_system_prompt.strip())
+        return "\n\n".join(section for section in sections if section.strip())
+
+    def _normalize_name(self, name: str) -> str:
+        """Validate and normalize a prompt instruction name."""
+
+        normalized_name = str(name).strip()
+        if not normalized_name:
+            raise PromptCollectionError("Prompt instruction name must not be empty.")
+        if not all(character.isalnum() or character in {"_", "-"} for character in normalized_name):
+            raise PromptCollectionError(
+                "Prompt instruction names may only use letters, numbers, '_' or '-'."
+            )
+        return normalized_name

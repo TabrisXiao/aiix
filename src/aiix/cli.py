@@ -420,6 +420,11 @@ class BackendProtocolClient:
             if isinstance(status, str) and status:
                 return f"session status: {status}"
             return "session event received"
+        if message_type == "event.session.updated":
+            title = data.get("title")
+            if isinstance(title, str) and title:
+                return f"session updated: {title}"
+            return "session metadata updated"
         if message_type == "event.run.status":
             status = data.get("status")
             if isinstance(status, str) and status:
