@@ -9,6 +9,7 @@ from typing import Protocol
 from aiix.application.run_service import RunService
 from aiix.application.session_service import SessionService
 from aiix.domain.models import MessageRecord
+from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.model_gateway import ModelGateway, ModelMessage, RequestedToolCall
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
 from aiix.runtime.tool_registry import ToolExecutionContext, ToolRegistry, ToolResult
@@ -164,6 +165,7 @@ class AgentRuntime:
         run_service: RunService,
         model_gateway: ModelGateway,
         tool_registry: ToolRegistry,
+        context_engineer: AgenticContextEngineer | None = None,
         tool_call_policy: ToolCallPolicy | None = None,
         system_prompt: str | None = None,
         max_iterations: int = 8,
@@ -174,6 +176,7 @@ class AgentRuntime:
         self._run_service = run_service
         self._model_gateway = model_gateway
         self._tool_registry = tool_registry
+        self._context_engineer = context_engineer or AgenticContextEngineer()
         self._tool_call_policy = tool_call_policy or AllowAllToolCallPolicy()
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
@@ -208,13 +211,15 @@ class AgentRuntime:
                 if provider != "openai":
                     raise RuntimeError(f"Unsupported session provider: {provider}")
 
+                prepared_context = self._context_engineer.prepare_context(
+                    messages=conversation,
+                    session_config=session_config,
+                )
                 active_event_sink.on_agent_inference(session_id, run.run_id, "start")
                 model_response = self._model_gateway.complete(
-                    messages=conversation,
+                    messages=prepared_context.messages,
                     tools=self._tool_registry.list_definitions(),
-                    system_prompt=str(
-                        session_config.get("system_prompt", self._system_prompt or "")
-                    ),
+                    system_prompt=prepared_context.system_prompt or self._system_prompt,
                     model=str(session_config.get("model", "")) or None,
                     secret_name=str(session_config.get("secret_name", "")) or None,
                 )

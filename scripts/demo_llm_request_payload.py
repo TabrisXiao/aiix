@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.config.session_config import SessionConfigManager  # noqa: E402
+from aiix.runtime.agentic_context_engineering import AgenticContextEngineer  # noqa: E402
 from aiix.runtime.model_gateway import ModelMessage, OpenAIModelGateway, RequestedToolCall  # noqa: E402
 from aiix.runtime.runtime_environment import format_runtime_environment_heads_up  # noqa: E402
 from aiix.runtime.shell_tool import build_default_tool_registry  # noqa: E402
@@ -34,6 +35,7 @@ def main() -> int:
     secret_store = InMemorySecretStore()
     config_manager = SessionConfigManager(secret_store)
     session_config = config_manager.resolve_config(None)
+    context_engineer = AgenticContextEngineer()
     tool_registry = build_default_tool_registry()
     gateway = OpenAIModelGateway(
         secret_store=secret_store,
@@ -45,10 +47,14 @@ def main() -> int:
         ModelMessage(role="system", content=format_runtime_environment_heads_up()),
         ModelMessage(role="user", content="what's my python version?"),
     ]
-    initial_payload = gateway.build_request_payload(
+    initial_context = context_engineer.prepare_context(
         messages=initial_messages,
+        session_config=session_config,
+    )
+    initial_payload = gateway.build_request_payload(
+        messages=initial_context.messages,
         tools=tool_registry.list_definitions(),
-        system_prompt=str(session_config.get("system_prompt", "")),
+        system_prompt=initial_context.system_prompt,
         model=str(session_config.get("model", "")) or None,
     )
     print_payload("Initial LLM Request", initial_payload)
@@ -88,10 +94,14 @@ def main() -> int:
             ),
         ),
     ]
-    follow_up_payload = gateway.build_request_payload(
+    follow_up_context = context_engineer.prepare_context(
         messages=follow_up_messages,
+        session_config=session_config,
+    )
+    follow_up_payload = gateway.build_request_payload(
+        messages=follow_up_context.messages,
         tools=tool_registry.list_definitions(),
-        system_prompt=str(session_config.get("system_prompt", "")),
+        system_prompt=follow_up_context.system_prompt,
         model=str(session_config.get("model", "")) or None,
     )
     print_payload("Follow-up LLM Request After Tool Result", follow_up_payload)

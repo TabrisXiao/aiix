@@ -16,6 +16,7 @@ from aiix.domain.protocol import (
     build_run_response_event,
     build_run_status_event,
     build_session_status_event,
+    build_session_updated_event,
     build_signal_accepted,
     build_tool_call_requested_event,
     build_tool_completed_event,
@@ -265,9 +266,9 @@ def handle_message(request: ProtocolMessage, output_stream: BinaryIO) -> None:
         try:
             event_sink = StdioRuntimeEventSink(request, output_stream)
             if session_id:
-                APP.session_service.get_session(str(session_id))
+                session = APP.session_service.get_session(str(session_id))
                 if session_config:
-                    APP.session_service.update_session_config(str(session_id), session_config)
+                    session = APP.session_service.update_session_config(str(session_id), session_config)
             else:
                 title = str(request.data.get("title") or content.strip()[:40] or "New Session")
                 session = APP.session_service.create_session(title=title, session_config=session_config)
@@ -284,6 +285,29 @@ def handle_message(request: ProtocolMessage, output_stream: BinaryIO) -> None:
             if created_session:
                 event_sink.emit_control_message(
                     build_session_status_event(request, session_id=str(session_id), status="created"),
+                )
+
+            if _should_run_initial_triage(session, session_config):
+                triage_decision = APP.triage_service.triage_first_message(
+                    user_message=content,
+                    session_config=session.session_config,
+                )
+                session = APP.session_service.apply_triage_result(
+                    session_id=str(session_id),
+                    title=triage_decision.session_title,
+                    triage_config={
+                        "agent_category": triage_decision.category,
+                        "instruction_names": triage_decision.instruction_names,
+                    },
+                )
+                event_sink.emit_control_message(
+                    build_session_updated_event(
+                        request,
+                        session_id=str(session_id),
+                        title=session.title,
+                        session_config=session.session_config,
+                        title_source="triage",
+                    )
                 )
 
             result = APP.runtime.run_message_with_config(
@@ -461,3 +485,39 @@ def run_stdio_server(
             emit_message(fallback, active_output)
 
     return 0
+
+
+def _should_run_initial_triage(
+    session,
+    incoming_session_config: dict[str, object] | None,
+) -> bool:
+    """Return whether the backend should classify the session before first run.
+
+    Triage should happen only once per session unless a future explicit
+    change-agent command resets the classification. If the caller already sent
+    an explicit profile or instruction chain, the backend respects that choice.
+    """
+
+    if not hasattr(session, "session_config"):
+        return False
+
+    session_config = session.session_config
+    if isinstance(session_config, dict):
+        existing_category = session_config.get("agent_category")
+        if isinstance(existing_category, str) and existing_category.strip():
+            return False
+
+    if not isinstance(incoming_session_config, dict):
+        return True
+
+    explicit_category = incoming_session_config.get("agent_category")
+    if isinstance(explicit_category, str) and explicit_category.strip():
+        return False
+
+    explicit_instruction_names = incoming_session_config.get("instruction_names")
+    if isinstance(explicit_instruction_names, list) and any(
+        isinstance(item, str) and item.strip() for item in explicit_instruction_names
+    ):
+        return False
+
+    return True

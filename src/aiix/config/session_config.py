@@ -6,10 +6,19 @@ import json
 from importlib import resources
 from typing import Any
 
+from aiix.config.prompt_collection import PromptCollection
 from aiix.security.secret_store import SecretStore
 
 SUPPORTED_PROVIDERS = {"openai"}
-PERSISTED_CONFIG_KEYS = {"provider", "model", "secret_name", "system_prompt", "max_iterations"}
+PERSISTED_CONFIG_KEYS = {
+    "provider",
+    "model",
+    "secret_name",
+    "agent_category",
+    "instruction_names",
+    "user_system_prompt",
+    "max_iterations",
+}
 
 
 class SessionConfigurationError(ValueError):
@@ -24,10 +33,15 @@ class SessionConfigManager:
     session record.
     """
 
-    def __init__(self, secret_store: SecretStore) -> None:
+    def __init__(
+        self,
+        secret_store: SecretStore,
+        prompt_collection: PromptCollection | None = None,
+    ) -> None:
         """Store the secret manager used for transient credential updates."""
 
         self._secret_store = secret_store
+        self._prompt_collection = prompt_collection or PromptCollection()
 
     def load_default_config(self) -> dict[str, Any]:
         """Load the default session config JSON bundled with the package."""
@@ -67,9 +81,31 @@ class SessionConfigManager:
 
         merged["model"] = str(merged.get("model", default_config["model"]))
         merged["secret_name"] = str(merged.get("secret_name", default_config["secret_name"]))
-        merged["system_prompt"] = str(
-            merged.get("system_prompt", default_config["system_prompt"])
-        )
+        agent_category = merged.get("agent_category", default_config.get("agent_category", ""))
+        if agent_category is None:
+            agent_category = ""
+        if not isinstance(agent_category, str):
+            raise SessionConfigurationError("Session config 'agent_category' must be a string.")
+        merged["agent_category"] = agent_category.strip()
+        instruction_names = merged.get("instruction_names", default_config["instruction_names"])
+        if not isinstance(instruction_names, list) or not all(
+            isinstance(item, str) and item.strip() for item in instruction_names
+        ):
+            raise SessionConfigurationError(
+                "Session config 'instruction_names' must be a list of non-empty strings."
+            )
+        for instruction_name in instruction_names:
+            self._prompt_collection.load_prompt(instruction_name)
+        merged["instruction_names"] = [item.strip() for item in instruction_names]
+        if override and "instruction_names" in override and "agent_category" not in override:
+            merged["agent_category"] = "custom"
+
+        user_system_prompt = merged.get("user_system_prompt", default_config.get("user_system_prompt", ""))
+        if user_system_prompt is None:
+            user_system_prompt = ""
+        if not isinstance(user_system_prompt, str):
+            raise SessionConfigurationError("Session config 'user_system_prompt' must be a string.")
+        merged["user_system_prompt"] = user_system_prompt
 
         try:
             max_iterations = int(merged.get("max_iterations", default_config["max_iterations"]))
