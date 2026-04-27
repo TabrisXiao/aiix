@@ -85,10 +85,6 @@ class AgentTriageService:
     ) -> TriageDecision | None:
         """Try model-backed triage and return `None` on any recoverable failure."""
 
-        provider = str(session_config.get("provider", "openai"))
-        if provider != "openai":
-            return None
-
         category_list = "\n".join(
             f"- {profile.name}: {profile.description}"
             for profile in profiles
@@ -101,12 +97,11 @@ class AgentTriageService:
         )
 
         try:
-            response = self._model_gateway.complete(
+            response = self._model_gateway.complete_for_session(
+                session_config=session_config,
                 messages=[ModelMessage(role="user", content=triage_user_prompt)],
                 tools=[],
                 system_prompt=self._prompt_collection.assemble_prompt_chain(["triage_router"]),
-                model=str(session_config.get("model", "")) or None,
-                secret_name=str(session_config.get("secret_name", "")) or None,
             )
         except Exception:
             return None
