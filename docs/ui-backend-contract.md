@@ -189,6 +189,8 @@ Notes:
 - if `session_config.api_key` is provided, it is kept in memory and not persisted
 - the backend also stores a generated `system` message with non-sensitive runtime environment context for the model
 - this generated context is backend-owned and should not be rendered as a normal chat message
+- the initial title sent here may be provisional
+- the backend may rename the session later after first-turn triage by sending `event.session.updated`
 
 Expected backend flow:
 
@@ -217,6 +219,8 @@ Notes:
 - `content` must be a non-empty string
 - if `session_id` is omitted, backend may create a new session automatically
 - optional `session_config` may be provided to override safe session settings
+- on the first message of a new or unclassified session, the backend may rename the session before the normal assistant response is produced
+- the rename is delivered through `event.session.updated`
 
 Expected backend flow:
 
@@ -393,7 +397,24 @@ UI guidance:
 
 - update the visible session title when this event arrives
 - treat this as the backend authority for the session name
+- replace any provisional title already shown for that `session_id`
+- do not create a new session entry when this event arrives; it is an update to the existing session
 - optionally show the selected agent category in UI chrome or session details
+
+Example:
+
+```json
+{
+  "type": "event.session.updated",
+  "session_id": "sess_123",
+  "data": {
+    "title": "Check Python Version on Windows",
+    "title_source": "triage",
+    "agent_category": "coding_assistant",
+    "instruction_names": ["core_identity", "reasoning_loop", "coding_assistant"]
+  }
+}
+```
 
 ### 7.6 `event.run.response`
 
@@ -542,17 +563,18 @@ Example for one tool-using run:
 1. UI sends `request.run.message`
 2. backend sends `signal.accepted`
 3. if this is the first message for a new or unclassified session, backend may send `event.session.updated`
-4. backend sends `event.run.status` with `running`
-5. backend sends `event.agent.inference` with `start`
-6. backend sends `event.agent.inference` with `done`
-7. backend sends `event.tool.call_requested`
-8. backend sends `event.tool.started`
-9. backend sends zero or more `text/plain` stream frames
-10. backend sends `event.tool.completed`
-11. backend sends `event.agent.inference` with `start`
-12. backend sends `event.agent.inference` with `done`
-13. backend sends `event.run.status` with `completed`
-14. backend sends `event.run.response`
+4. UI replaces the provisional session title with the new title from that event
+5. backend sends `event.run.status` with `running`
+6. backend sends `event.agent.inference` with `start`
+7. backend sends `event.agent.inference` with `done`
+8. backend sends `event.tool.call_requested`
+9. backend sends `event.tool.started`
+10. backend sends zero or more `text/plain` stream frames
+11. backend sends `event.tool.completed`
+12. backend sends `event.agent.inference` with `start`
+13. backend sends `event.agent.inference` with `done`
+14. backend sends `event.run.status` with `completed`
+15. backend sends `event.run.response`
 
 ## 11. Session Config Contract
 
@@ -569,6 +591,9 @@ Current safe fields the backend understands:
 - `agent_category`
 - `instruction_names`
 - `user_system_prompt`
+- `enable_session_memory`
+- `enable_user_profile_memory`
+- `enable_long_term_memory`
 - `max_iterations`
 - `api_key`
 
@@ -581,6 +606,9 @@ Notes:
 - `agent_category` is backend-owned for normal triage flows, but may be set to `custom` when explicit instruction names are provided directly
 - `instruction_names` selects backend-owned markdown instructions by name
 - `user_system_prompt` is optional user-provided prompt text layered after the backend instruction chain
+- `enable_session_memory` defaults to on and controls simple session-memory retrieval/write behavior
+- `enable_user_profile_memory` is scaffolded for now and defaults to off
+- `enable_long_term_memory` is scaffolded for now and defaults to off
 
 If `session_config` is omitted, backend uses its default JSON config.
 
@@ -640,6 +668,7 @@ The UI can still wire the prototype now by treating tool confirmation as unsuppo
 - send JSON control messages with the shared envelope
 - correlate everything by `request_id`
 - track `session_id` after `request.session.create`
+- update the existing session title when `event.session.updated` arrives
 - treat `event.run.response` as the final assistant message for a turn
 - render tool lifecycle and stream output separately from assistant chat
 - handle `signal.error` as a request-scoped failure

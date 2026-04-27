@@ -15,10 +15,12 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.config.session_config import SessionConfigManager  # noqa: E402
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer  # noqa: E402
+from aiix.runtime.memory import SimpleMemoryService  # noqa: E402
 from aiix.runtime.model_gateway import ModelMessage, OpenAIModelGateway, RequestedToolCall  # noqa: E402
 from aiix.runtime.runtime_environment import format_runtime_environment_heads_up  # noqa: E402
 from aiix.runtime.shell_tool import build_default_tool_registry  # noqa: E402
 from aiix.security.secret_store import InMemorySecretStore  # noqa: E402
+from aiix.storage.filesystem import FilesystemStorageProvider  # noqa: E402
 
 
 def print_payload(title: str, payload: dict[str, object]) -> None:
@@ -35,7 +37,9 @@ def main() -> int:
     secret_store = InMemorySecretStore()
     config_manager = SessionConfigManager(secret_store)
     session_config = config_manager.resolve_config(None)
-    context_engineer = AgenticContextEngineer()
+    storage = FilesystemStorageProvider(REPO_ROOT / "data-demo-llm-payload")
+    memory_service = SimpleMemoryService(storage=storage)
+    context_engineer = AgenticContextEngineer(memory_service=memory_service)
     tool_registry = build_default_tool_registry()
     gateway = OpenAIModelGateway(
         secret_store=secret_store,
@@ -48,6 +52,7 @@ def main() -> int:
         ModelMessage(role="user", content="what's my python version?"),
     ]
     initial_context = context_engineer.prepare_context(
+        session_id="sess_demo",
         messages=initial_messages,
         session_config=session_config,
     )
@@ -95,6 +100,7 @@ def main() -> int:
         ),
     ]
     follow_up_context = context_engineer.prepare_context(
+        session_id="sess_demo",
         messages=follow_up_messages,
         session_config=session_config,
     )

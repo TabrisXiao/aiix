@@ -10,6 +10,7 @@ from aiix.application.run_service import RunService
 from aiix.application.session_service import SessionService
 from aiix.domain.models import MessageRecord
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
+from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.model_gateway import ModelGateway, ModelMessage, RequestedToolCall
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
 from aiix.runtime.tool_registry import ToolExecutionContext, ToolRegistry, ToolResult
@@ -166,6 +167,7 @@ class AgentRuntime:
         model_gateway: ModelGateway,
         tool_registry: ToolRegistry,
         context_engineer: AgenticContextEngineer | None = None,
+        memory_service: SimpleMemoryService | None = None,
         tool_call_policy: ToolCallPolicy | None = None,
         system_prompt: str | None = None,
         max_iterations: int = 8,
@@ -176,7 +178,10 @@ class AgentRuntime:
         self._run_service = run_service
         self._model_gateway = model_gateway
         self._tool_registry = tool_registry
-        self._context_engineer = context_engineer or AgenticContextEngineer()
+        self._memory_service = memory_service
+        self._context_engineer = context_engineer or AgenticContextEngineer(
+            memory_service=memory_service,
+        )
         self._tool_call_policy = tool_call_policy or AllowAllToolCallPolicy()
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
@@ -195,33 +200,34 @@ class AgentRuntime:
 
         active_event_sink = event_sink or NullRuntimeEventSink()
         session = self._session_service.get_session(session_id)
+        session_config = session.session_config
         run = self._run_service.start_run(session_id)
         self._session_service.save_message(session_id=session_id, role="user", content=user_message)
+        if self._memory_service is not None and bool(session_config.get("enable_session_memory", True)):
+            self._memory_service.capture_session_memory_from_user_message(
+                session_id=session_id,
+                content=user_message,
+            )
         self._run_service.update_run_status(run.run_id, "running")
         active_event_sink.on_run_status(session_id, run.run_id, "running")
 
         conversation = self._build_conversation(session_id)
         tool_call_count = 0
-        session_config = session.session_config
         max_iterations = int(session_config.get("max_iterations", self._max_iterations))
 
         try:
             for _ in range(max_iterations):
-                provider = str(session_config.get("provider", "openai"))
-                if provider != "openai":
-                    raise RuntimeError(f"Unsupported session provider: {provider}")
-
                 prepared_context = self._context_engineer.prepare_context(
+                    session_id=session_id,
                     messages=conversation,
                     session_config=session_config,
                 )
                 active_event_sink.on_agent_inference(session_id, run.run_id, "start")
-                model_response = self._model_gateway.complete(
+                model_response = self._model_gateway.complete_for_session(
+                    session_config=session_config,
                     messages=prepared_context.messages,
                     tools=self._tool_registry.list_definitions(),
                     system_prompt=prepared_context.system_prompt or self._system_prompt,
-                    model=str(session_config.get("model", "")) or None,
-                    secret_name=str(session_config.get("secret_name", "")) or None,
                 )
                 inference_outcome = "tool_call" if model_response.tool_calls else "response"
                 active_event_sink.on_agent_inference(

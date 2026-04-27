@@ -17,6 +17,9 @@ PERSISTED_CONFIG_KEYS = {
     "agent_category",
     "instruction_names",
     "user_system_prompt",
+    "enable_session_memory",
+    "enable_user_profile_memory",
+    "enable_long_term_memory",
     "max_iterations",
 }
 
@@ -107,6 +110,28 @@ class SessionConfigManager:
             raise SessionConfigurationError("Session config 'user_system_prompt' must be a string.")
         merged["user_system_prompt"] = user_system_prompt
 
+        merged["enable_session_memory"] = self._coerce_boolean_config(
+            name="enable_session_memory",
+            value=merged.get(
+                "enable_session_memory",
+                default_config.get("enable_session_memory", True),
+            ),
+        )
+        merged["enable_user_profile_memory"] = self._coerce_boolean_config(
+            name="enable_user_profile_memory",
+            value=merged.get(
+                "enable_user_profile_memory",
+                default_config.get("enable_user_profile_memory", False),
+            ),
+        )
+        merged["enable_long_term_memory"] = self._coerce_boolean_config(
+            name="enable_long_term_memory",
+            value=merged.get(
+                "enable_long_term_memory",
+                default_config.get("enable_long_term_memory", False),
+            ),
+        )
+
         try:
             max_iterations = int(merged.get("max_iterations", default_config["max_iterations"]))
         except (TypeError, ValueError) as exc:
@@ -144,3 +169,10 @@ class SessionConfigManager:
             return
 
         self._secret_store.clear_secret(secret_name)
+
+    def _coerce_boolean_config(self, name: str, value: Any) -> bool:
+        """Validate one boolean config field."""
+
+        if isinstance(value, bool):
+            return value
+        raise SessionConfigurationError(f"Session config '{name}' must be a boolean.")
