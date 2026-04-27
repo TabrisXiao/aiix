@@ -597,6 +597,12 @@ Recommended fields:
   - ordered list of internal prompt instruction names selected from the backend prompt collection
 - `user_system_prompt`
   - user-defined prompt loaded by the context engineering layer before normal chat turns
+- `enable_session_memory`
+  - whether simple session-memory retrieval and write behavior are enabled for this session
+- `enable_user_profile_memory`
+  - whether user-profile memory retrieval is enabled
+- `enable_long_term_memory`
+  - whether long-term memory retrieval is enabled
 - `max_iterations`
   - maximum number of model/tool loop iterations for one run
 
@@ -612,6 +618,8 @@ Prototype rules:
 - prompt layering should be handled by the agentic context engineering layer, not by the transport boundary
 - backend default instructions should live in markdown files under the internal prompt collection, not as inline strings in the default session config
 - first-turn triage may update `agent_category`, `instruction_names`, and the session title before the main runtime loop begins
+- session memory is the only implemented memory layer in the first code pass
+- user-profile memory and long-term memory should stay scaffolded until their retrieval and write paths are implemented
 
 ## 8. Clear Boundary With The Separate UI
 

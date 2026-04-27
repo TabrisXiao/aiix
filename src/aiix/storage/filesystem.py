@@ -6,8 +6,14 @@ import json
 from pathlib import Path
 from typing import Any, TypeVar
 
-from aiix.domain.models import MessageRecord, RunRecord, SessionRecord, UserProfile
-from aiix.storage.base import MessageRepository, ProfileRepository, RunRepository, SessionRepository
+from aiix.domain.models import MemoryRecord, MessageRecord, RunRecord, SessionRecord, UserProfile
+from aiix.storage.base import (
+    MemoryRepository,
+    MessageRepository,
+    ProfileRepository,
+    RunRepository,
+    SessionRepository,
+)
 
 RecordType = TypeVar("RecordType")
 
@@ -27,6 +33,7 @@ class FilesystemLayout:
         self.runs_dir = root / "runs"
         self.messages_dir = root / "messages"
         self.profiles_dir = root / "profiles"
+        self.memories_dir = root / "memories"
 
     def ensure_exists(self) -> None:
         """Create the directory layout if it does not already exist."""
@@ -37,6 +44,7 @@ class FilesystemLayout:
             self.runs_dir,
             self.messages_dir,
             self.profiles_dir,
+            self.memories_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
 
@@ -78,6 +86,11 @@ class FilesystemLayout:
         """Return the storage path for one user profile."""
 
         return self.profiles_dir / f"{user_id}.json"
+
+    def memory_path(self, memory_id: str) -> Path:
+        """Return the storage path for one memory record."""
+
+        return self.memories_dir / f"{memory_id}.json"
 
 
 def _sort_records_by_timestamp(records: list[RecordType], attribute_name: str) -> list[RecordType]:
@@ -206,6 +219,51 @@ class FilesystemProfileRepository(ProfileRepository):
         return UserProfile.from_dict(payload)
 
 
+class FilesystemMemoryRepository(MemoryRepository):
+    """Persist memory records as one JSON file per memory item."""
+
+    def __init__(self, layout: FilesystemLayout) -> None:
+        """Store the shared filesystem layout helper."""
+
+        self._layout = layout
+
+    def save(self, memory: MemoryRecord) -> None:
+        """Write one memory record to disk."""
+
+        self._layout.write_json(self._layout.memory_path(memory.memory_id), memory.to_dict())
+
+    def load(self, memory_id: str) -> MemoryRecord | None:
+        """Load one memory record from disk if it exists."""
+
+        payload = self._layout.read_json(self._layout.memory_path(memory_id))
+        if payload is None:
+            return None
+        return MemoryRecord.from_dict(payload)
+
+    def list_by_session(self, session_id: str) -> list[MemoryRecord]:
+        """Return session-scoped memory records ordered by update time."""
+
+        memories = [
+            MemoryRecord.from_dict(payload)
+            for path in self._layout.list_json_files(self._layout.memories_dir)
+            if (payload := self._layout.read_json(path)) is not None
+            and payload.get("scope") == "session"
+            and payload.get("session_id") == session_id
+        ]
+        return list(reversed(_sort_records_by_timestamp(memories, "updated_at")))
+
+    def list_by_scope(self, scope: str) -> list[MemoryRecord]:
+        """Return memory records for one logical scope ordered by update time."""
+
+        memories = [
+            MemoryRecord.from_dict(payload)
+            for path in self._layout.list_json_files(self._layout.memories_dir)
+            if (payload := self._layout.read_json(path)) is not None
+            and payload.get("scope") == scope
+        ]
+        return list(reversed(_sort_records_by_timestamp(memories, "updated_at")))
+
+
 class FilesystemStorageProvider:
     """Group together JSON-backed repositories for the prototype.
 
@@ -222,6 +280,7 @@ class FilesystemStorageProvider:
         self._runs = FilesystemRunRepository(self.layout)
         self._messages = FilesystemMessageRepository(self.layout)
         self._profiles = FilesystemProfileRepository(self.layout)
+        self._memories = FilesystemMemoryRepository(self.layout)
 
     @property
     def sessions(self) -> FilesystemSessionRepository:
@@ -246,3 +305,9 @@ class FilesystemStorageProvider:
         """Return the configured profile repository."""
 
         return self._profiles
+
+    @property
+    def memories(self) -> FilesystemMemoryRepository:
+        """Return the configured memory repository."""
+
+        return self._memories

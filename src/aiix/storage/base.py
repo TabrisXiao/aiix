@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from aiix.domain.models import MessageRecord, RunRecord, SessionRecord, UserProfile
+from aiix.domain.models import MemoryRecord, MessageRecord, RunRecord, SessionRecord, UserProfile
 
 
 class SessionRepository(Protocol):
@@ -56,6 +56,22 @@ class ProfileRepository(Protocol):
         """Load the local user profile if it exists."""
 
 
+class MemoryRepository(Protocol):
+    """Define how memory records are loaded and saved."""
+
+    def save(self, memory: MemoryRecord) -> None:
+        """Persist one memory record."""
+
+    def load(self, memory_id: str) -> MemoryRecord | None:
+        """Load one memory record if it exists."""
+
+    def list_by_session(self, session_id: str) -> list[MemoryRecord]:
+        """Return stored session memory records for one session."""
+
+    def list_by_scope(self, scope: str) -> list[MemoryRecord]:
+        """Return stored memory records for one logical scope."""
+
+
 class StorageProvider(Protocol):
     """Group together the repositories used by the application."""
 
@@ -74,3 +90,7 @@ class StorageProvider(Protocol):
     @property
     def profiles(self) -> ProfileRepository:
         """Return the configured profile repository."""
+
+    @property
+    def memories(self) -> MemoryRepository:
+        """Return the configured memory repository."""
