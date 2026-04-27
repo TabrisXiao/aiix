@@ -74,6 +74,22 @@ class MockModelGateway:
 
         return ModelResponse(content=f"Mock reply: {latest_user_text}")
 
+    def complete_for_session(
+        self,
+        session_config,
+        messages,
+        tools,
+        system_prompt=None,
+    ) -> ModelResponse:
+        """Mirror the real gateway shape while ignoring provider specifics."""
+
+        _ = session_config
+        return self.complete(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+        )
+
     def _extract_tool_stdout(self, raw_tool_content: str) -> str:
         """Extract the first stdout line from one serialized tool result."""
 
