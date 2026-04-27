@@ -34,6 +34,7 @@ These decisions are currently in scope for the prototype unless later updated.
 - Add clear comments to functions so later refactors are easier.
 - Avoid over-designing persistence or memory before real usage exists.
 - Keep all client-facing communication aligned with the `cliui` request/signal/event contract.
+- Keep all model-specific and API-specific behavior inside the model gateway so the rest of the runtime and application code stays blind to provider details.
 
 ## 4. Initial File/Module Direction
 
@@ -190,6 +191,7 @@ Completed notes:
 - `OpenAIModelGateway` now reads the API key from the in-memory secret store
 - added clear configuration errors for missing secrets or missing package support
 - kept the API surface intentionally small with one simple text-generation method
+- triage and the main runtime loop now rely on the model gateway boundary instead of reading model-provider details directly
 
 ### Task 5: Add shell-command tool support
 
@@ -447,6 +449,7 @@ Notes:
 - tool-call confirmation now goes through a dedicated policy layer with an allow-all default
 - sessions now inject backend-generated runtime environment heads-up context as a `system` message
 - runtime environment inspection is provided as injected context, not as a model-callable tool
+- model-specific and API-specific handling is expected to stay inside the model gateway instead of leaking into runtime or application services
 - interactive confirmation requests still have placeholder backend handling and need the paused-flow implementation
 - recovery metadata is still shallow and should be expanded before full confirmation/resume support is considered complete
 
