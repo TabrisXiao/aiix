@@ -8,12 +8,14 @@ from typing import Protocol
 
 from aiix.application.run_service import RunService
 from aiix.application.session_service import SessionService
+from aiix.domain.protocol import utc_now_iso
 from aiix.domain.models import MessageRecord
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.model_gateway import ModelGateway, ModelMessage, RequestedToolCall
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
 from aiix.runtime.tool_registry import ToolExecutionContext, ToolRegistry, ToolResult
+from aiix.runtime.usage_cost_plugin import UsageSnapshot
 
 
 @dataclass(slots=True)
@@ -25,6 +27,7 @@ class AgentRunResult:
     response_text: str
     tool_call_count: int
     status: str
+    session_metadata: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -88,6 +91,37 @@ class RuntimeEventSink(Protocol):
     def on_tool_failed(self, request: ToolCallRequest, result: ToolResult) -> None:
         """Receive a failed tool result."""
 
+    def on_subagent_started(self, info: "SubagentEventInfo") -> None:
+        """Receive notice that a delegated subagent run has started."""
+
+    def on_subagent_completed(self, info: "SubagentEventInfo") -> None:
+        """Receive notice that a delegated subagent run completed."""
+
+    def on_subagent_failed(self, info: "SubagentEventInfo") -> None:
+        """Receive notice that a delegated subagent run failed."""
+
+
+@dataclass(slots=True)
+class SubagentEventInfo:
+    """Describe one delegated subagent run for observability events.
+
+    The subagent reuses `AgentRuntime` on its own isolated session, so its inner
+    activity is emitted through the normal tool/run/inference events carrying the
+    `subagent_session_id`. These bracket events tie that nested run back to the
+    delegating tool call so a client can group and indent it.
+    """
+
+    parent_session_id: str
+    parent_run_id: str
+    parent_tool_call_id: str
+    subagent_session_id: str
+    subagent_type: str
+    task: str | None = None
+    tool_calls: int = 0
+    reference_count: int = 0
+    confidence: float = 0.0
+    error: str | None = None
+
 
 class NullRuntimeEventSink:
     """Provide a no-op runtime event sink for callers that do not need events."""
@@ -147,6 +181,21 @@ class NullRuntimeEventSink:
 
         _ = request
         _ = result
+
+    def on_subagent_started(self, info: "SubagentEventInfo") -> None:
+        """Ignore a subagent start event."""
+
+        _ = info
+
+    def on_subagent_completed(self, info: "SubagentEventInfo") -> None:
+        """Ignore a subagent completion event."""
+
+        _ = info
+
+    def on_subagent_failed(self, info: "SubagentEventInfo") -> None:
+        """Ignore a subagent failure event."""
+
+        _ = info
 
 
 class AgentRuntime:
@@ -214,6 +263,7 @@ class AgentRuntime:
         conversation = self._build_conversation(session_id)
         tool_call_count = 0
         max_iterations = int(session_config.get("max_iterations", self._max_iterations))
+        usage_snapshots: list[UsageSnapshot] = []
 
         try:
             for _ in range(max_iterations):
@@ -229,6 +279,8 @@ class AgentRuntime:
                     tools=self._tool_registry.list_definitions(),
                     system_prompt=prepared_context.system_prompt or self._system_prompt,
                 )
+                if model_response.usage is not None:
+                    usage_snapshots.append(model_response.usage)
                 inference_outcome = "tool_call" if model_response.tool_calls else "response"
                 active_event_sink.on_agent_inference(
                     session_id,
@@ -245,12 +297,21 @@ class AgentRuntime:
                         content=assistant_text,
                     )
                     self._run_service.complete_run(run.run_id)
+                    updated_session = self._update_conversation_status(
+                        session_id=session_id,
+                        run_id=run.run_id,
+                        run_status="completed",
+                        session_config=session_config,
+                        usage_snapshots=usage_snapshots,
+                        tool_call_count=tool_call_count,
+                    )
                     return AgentRunResult(
                         run_id=run.run_id,
                         session_id=session_id,
                         response_text=assistant_text,
                         tool_call_count=tool_call_count,
                         status="completed",
+                        session_metadata=dict(updated_session.session_metadata),
                     )
 
                 self._run_service.update_run_status(run.run_id, "waiting")
@@ -271,6 +332,7 @@ class AgentRuntime:
                         model_response_content=model_response.content or "",
                         tool_call=tool_call,
                         event_sink=active_event_sink,
+                        session_config=session_config,
                     )
                     conversation.append(
                         ModelMessage(
@@ -289,6 +351,14 @@ class AgentRuntime:
             )
         except Exception:
             self._run_service.fail_run(run.run_id)
+            self._update_conversation_status(
+                session_id=session_id,
+                run_id=run.run_id,
+                run_status="failed",
+                session_config=session_config,
+                usage_snapshots=usage_snapshots,
+                tool_call_count=tool_call_count,
+            )
             raise
 
     def run_message_with_config(
@@ -322,6 +392,7 @@ class AgentRuntime:
         model_response_content: str,
         tool_call: RequestedToolCall,
         event_sink: RuntimeEventSink,
+        session_config: dict[str, object] | None = None,
     ) -> ToolResult:
         """Execute one registered tool and normalize unexpected failures.
 
@@ -379,6 +450,10 @@ class AgentRuntime:
                         channel,
                         content,
                     ),
+                    event_sink=event_sink,
+                    session_id=session_id,
+                    run_id=run_id,
+                    session_config=session_config,
                 ),
             )
             if tool_result.success:
@@ -394,3 +469,99 @@ class AgentRuntime:
             )
             event_sink.on_tool_failed(request, failure)
             return failure
+
+    def _update_conversation_status(
+        self,
+        session_id: str,
+        run_id: str,
+        run_status: str,
+        session_config: dict[str, object],
+        usage_snapshots: list[UsageSnapshot],
+        tool_call_count: int,
+    ):
+        """Persist the latest conversation cost/status summary on the session.
+
+        This keeps the session metadata ready for UI inspection without forcing
+        the UI to reconstruct usage totals from raw run history.
+        """
+
+        session = self._session_service.get_session(session_id)
+        existing_metadata = dict(session.session_metadata)
+        existing_status = existing_metadata.get("conversation_status", {})
+        if not isinstance(existing_status, dict):
+            existing_status = {}
+
+        run_input_tokens = sum(snapshot.input_tokens for snapshot in usage_snapshots)
+        run_cached_input_tokens = sum(snapshot.cached_input_tokens for snapshot in usage_snapshots)
+        run_output_tokens = sum(snapshot.output_tokens for snapshot in usage_snapshots)
+        run_total_tokens = sum(snapshot.total_tokens for snapshot in usage_snapshots)
+        run_estimated_cost_usd = sum(snapshot.estimated_cost_usd for snapshot in usage_snapshots)
+        run_model_call_count = len(usage_snapshots)
+
+        previous_total_calls = self._coerce_int(existing_status.get("total_model_calls"))
+        previous_input_tokens = self._coerce_int(existing_status.get("total_input_tokens"))
+        previous_cached_input_tokens = self._coerce_int(
+            existing_status.get("total_cached_input_tokens")
+        )
+        previous_output_tokens = self._coerce_int(existing_status.get("total_output_tokens"))
+        previous_total_tokens = self._coerce_int(existing_status.get("total_tokens"))
+        previous_estimated_cost = self._coerce_float(existing_status.get("estimated_cost_usd"))
+
+        provider = str(session_config.get("provider", "openai")).strip() or "openai"
+        model = self._resolve_status_model_name(session_config, usage_snapshots)
+
+        existing_metadata["conversation_status"] = {
+            "provider": provider,
+            "model": model,
+            "total_model_calls": previous_total_calls + run_model_call_count,
+            "total_input_tokens": previous_input_tokens + run_input_tokens,
+            "total_cached_input_tokens": previous_cached_input_tokens + run_cached_input_tokens,
+            "total_output_tokens": previous_output_tokens + run_output_tokens,
+            "total_tokens": previous_total_tokens + run_total_tokens,
+            "estimated_cost_usd": round(previous_estimated_cost + run_estimated_cost_usd, 8),
+            "last_run_id": run_id,
+            "last_run_status": run_status,
+            "last_run_model_calls": run_model_call_count,
+            "last_run_tool_calls": tool_call_count,
+            "last_run_input_tokens": run_input_tokens,
+            "last_run_cached_input_tokens": run_cached_input_tokens,
+            "last_run_output_tokens": run_output_tokens,
+            "last_run_total_tokens": run_total_tokens,
+            "last_run_estimated_cost_usd": round(run_estimated_cost_usd, 8),
+            "updated_at": utc_now_iso(),
+        }
+        return self._session_service.update_session_metadata(
+            session_id=session_id,
+            metadata=existing_metadata,
+            merge=False,
+        )
+
+    def _resolve_status_model_name(
+        self,
+        session_config: dict[str, object],
+        usage_snapshots: list[UsageSnapshot],
+    ) -> str:
+        """Return the model name that should be shown in session status."""
+
+        if usage_snapshots:
+            return usage_snapshots[-1].model
+        configured_model = session_config.get("model", "")
+        return str(configured_model).strip()
+
+    def _coerce_int(self, value: object) -> int:
+        """Convert a previously stored numeric status value into an integer."""
+
+        try:
+            resolved_value = int(value) if value is not None else 0
+        except (TypeError, ValueError):
+            return 0
+        return max(resolved_value, 0)
+
+    def _coerce_float(self, value: object) -> float:
+        """Convert a previously stored numeric status value into a float."""
+
+        try:
+            resolved_value = float(value) if value is not None else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+        return max(resolved_value, 0.0)
