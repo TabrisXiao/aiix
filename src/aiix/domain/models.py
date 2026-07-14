@@ -15,6 +15,7 @@ class SessionRecord:
     status: str
     updated_at: str
     session_config: dict[str, Any] = field(default_factory=dict)
+    session_metadata: dict[str, Any] = field(default_factory=dict)
     recovery_payload: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -32,6 +33,7 @@ class SessionRecord:
             status=str(payload["status"]),
             updated_at=str(payload["updated_at"]),
             session_config=dict(payload.get("session_config", {})),
+            session_metadata=dict(payload.get("session_metadata", {})),
             recovery_payload=dict(payload.get("recovery_payload", {})),
         )
 

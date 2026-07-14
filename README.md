@@ -120,6 +120,16 @@ tool-calling Python-version example:
 python scripts\demo_llm_request_payload.py
 ```
 
+### Subagent Context Test
+
+Drives one delegated investigation against the mock backend and prints what the
+major agent's model context looks like versus the subagent's, then asserts the
+subagent's search/read churn never leaks into the major context:
+
+```powershell
+python scripts\test_subagent_context.py
+```
+
 ## Current CLI Behavior
 
 - `aiix>` is the assistant reply.
@@ -133,11 +143,13 @@ python scripts\demo_llm_request_payload.py
 - filesystem storage is the current default
 - secrets are kept in memory only
 - new sessions include a backend-generated runtime environment heads-up message for the model
-- the only default model-callable local function is `shell_command`
-- tool-call confirmation uses a policy layer, and the current default policy allows all calls
+- the major agent can call `shell_command` and `delegate_to_subagent`
+- multi-step investigation is delegated to a `codebase_explorer` subagent that works in an isolated context and returns only a compact summary, keeping the major context tight
+- tool-call confirmation uses a policy layer; `ShellCommandPolicy` classifies read-only shell commands so they run directly
 
 ## More Design Detail
 
 - architecture: [docs/spec.md](C:/Users/Tabris/project/aiix/docs/spec.md)
 - dev plan: [docs/dev.md](C:/Users/Tabris/project/aiix/docs/dev.md)
+- subagent system: [docs/subagent.md](C:/Users/Tabris/project/aiix/docs/subagent.md)
 - smoke-test notes: [docs/smoke-test.md](C:/Users/Tabris/project/aiix/docs/smoke-test.md)

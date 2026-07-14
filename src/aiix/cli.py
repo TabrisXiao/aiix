@@ -302,6 +302,10 @@ class BackendProtocolClient:
             self._log_formatted_tool_event(direction, payload)
             return
 
+        if message_type.startswith("event.subagent."):
+            self._log_formatted_subagent_event(direction, payload)
+            return
+
         log_entry = self._formatted_logs.get(request_id)
         if log_entry is None:
             log_entry = self._create_formatted_log_entry(request_id, direction, payload)
@@ -529,6 +533,25 @@ class BackendProtocolClient:
                 self._write_system_message(f"sys> {tool_name} failed.")
             return
 
+        if message_type == "event.subagent.started":
+            subagent_type = str(data.get("subagent_type", "subagent"))
+            self._write_system_message(f"sys> delegating to {subagent_type} subagent...")
+            return
+
+        if message_type == "event.subagent.completed":
+            subagent_type = str(data.get("subagent_type", "subagent"))
+            self._write_system_message(f"sys> {subagent_type} subagent finished.")
+            return
+
+        if message_type == "event.subagent.failed":
+            subagent_type = str(data.get("subagent_type", "subagent"))
+            error_text = data.get("error")
+            if isinstance(error_text, str) and error_text:
+                self._write_system_message(f"sys> {subagent_type} subagent failed: {error_text}")
+            else:
+                self._write_system_message(f"sys> {subagent_type} subagent failed.")
+            return
+
     def _display_stream_frame(self, headers: dict[str, str], content: str) -> None:
         """Show one streamed tool stdout/stderr chunk in the interactive CLI."""
 
@@ -583,6 +606,38 @@ class BackendProtocolClient:
                 log_entry.steps.append("done")
             self._display_formatted_log_line(log_entry)
             self._active_inference_logs.pop(request_id, None)
+
+    def _log_formatted_subagent_event(self, direction: str, payload: dict[str, Any]) -> None:
+        """Render subagent lifecycle brackets as their own formatted lines.
+
+        Inner subagent inference and tool events still render through the normal
+        formatted handlers, so this only labels the start and end of the nested
+        run. The leading marker visually separates delegated work from the major
+        agent's own activity.
+        """
+
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            data = {}
+
+        message_type = str(payload.get("type", ""))
+        subagent_type = str(data.get("subagent_type", "subagent"))
+
+        if message_type == "event.subagent.started":
+            self._append_plain_formatted_line(f"[{direction}] subagent {subagent_type}: started")
+            return
+
+        if message_type == "event.subagent.completed":
+            confidence = data.get("confidence")
+            suffix = f" (confidence {confidence})" if isinstance(confidence, (int, float)) else ""
+            self._append_plain_formatted_line(
+                f"[{direction}] subagent {subagent_type}: completed{suffix}"
+            )
+            return
+
+        if message_type == "event.subagent.failed":
+            self._append_plain_formatted_line(f"[{direction}] subagent {subagent_type}: failed")
+            return
 
     def _log_formatted_tool_event(self, direction: str, payload: dict[str, Any]) -> None:
         """Render tool-call lifecycle events as separate function-call blocks."""

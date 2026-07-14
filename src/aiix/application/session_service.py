@@ -47,6 +47,7 @@ class SessionService:
             status="active",
             updated_at=timestamp,
             session_config=self._config_manager.resolve_config(session_config),
+            session_metadata={},
             recovery_payload={},
         )
         self._storage.sessions.save(session)
@@ -138,6 +139,36 @@ class SessionService:
 
         session = self.get_session(session_id)
         session.recovery_payload = dict(payload)
+        session.updated_at = utc_now_iso()
+        self._storage.sessions.save(session)
+        return session
+
+    def get_session_metadata(self, session_id: str) -> dict[str, object]:
+        """Return the stored session metadata for one session."""
+
+        session = self.get_session(session_id)
+        return dict(session.session_metadata)
+
+    def update_session_metadata(
+        self,
+        session_id: str,
+        metadata: dict[str, object],
+        *,
+        merge: bool = True,
+    ) -> SessionRecord:
+        """Persist session metadata used by runtime and UI status views.
+
+        The metadata is intentionally flexible so the prototype can add richer
+        session state later without rewriting the whole session record shape.
+        """
+
+        session = self.get_session(session_id)
+        if merge:
+            updated_metadata = dict(session.session_metadata)
+            updated_metadata.update(metadata)
+            session.session_metadata = updated_metadata
+        else:
+            session.session_metadata = dict(metadata)
         session.updated_at = utc_now_iso()
         self._storage.sessions.save(session)
         return session
