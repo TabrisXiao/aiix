@@ -18,12 +18,20 @@ from aiix.domain.protocol import (
     build_session_status_event,
     build_session_updated_event,
     build_signal_accepted,
+    build_subagent_completed_event,
+    build_subagent_failed_event,
+    build_subagent_started_event,
     build_tool_call_requested_event,
     build_tool_completed_event,
     build_tool_failed_event,
     build_tool_started_event,
 )
-from aiix.runtime.agent import RuntimeEventSink, ToolApprovalDecision, ToolCallRequest
+from aiix.runtime.agent import (
+    RuntimeEventSink,
+    SubagentEventInfo,
+    ToolApprovalDecision,
+    ToolCallRequest,
+)
 from aiix.runtime.tool_registry import ToolResult
 
 from .stdio_transport import (
@@ -189,6 +197,53 @@ class StdioRuntimeEventSink(RuntimeEventSink):
             )
         )
 
+    def on_subagent_started(self, info: SubagentEventInfo) -> None:
+        """Emit one event marking the start of a delegated subagent run."""
+
+        self.emit_control_message(
+            build_subagent_started_event(
+                self._request,
+                parent_session_id=info.parent_session_id,
+                parent_run_id=info.parent_run_id,
+                parent_tool_call_id=info.parent_tool_call_id,
+                subagent_session_id=info.subagent_session_id,
+                subagent_type=info.subagent_type,
+                task=info.task,
+            )
+        )
+
+    def on_subagent_completed(self, info: SubagentEventInfo) -> None:
+        """Emit one event marking a completed delegated subagent run."""
+
+        self.emit_control_message(
+            build_subagent_completed_event(
+                self._request,
+                parent_session_id=info.parent_session_id,
+                parent_run_id=info.parent_run_id,
+                parent_tool_call_id=info.parent_tool_call_id,
+                subagent_session_id=info.subagent_session_id,
+                subagent_type=info.subagent_type,
+                tool_calls=info.tool_calls,
+                reference_count=info.reference_count,
+                confidence=info.confidence,
+            )
+        )
+
+    def on_subagent_failed(self, info: SubagentEventInfo) -> None:
+        """Emit one event marking a failed delegated subagent run."""
+
+        self.emit_control_message(
+            build_subagent_failed_event(
+                self._request,
+                parent_session_id=info.parent_session_id,
+                parent_run_id=info.parent_run_id,
+                parent_tool_call_id=info.parent_tool_call_id,
+                subagent_session_id=info.subagent_session_id,
+                subagent_type=info.subagent_type,
+                error=info.error or "Unknown subagent failure.",
+            )
+        )
+
 
 def emit_message(message: ProtocolMessage, output_stream: BinaryIO) -> None:
     """Write one control-plane protocol message as a framed JSON payload."""
@@ -306,6 +361,7 @@ def handle_message(request: ProtocolMessage, output_stream: BinaryIO) -> None:
                         session_id=str(session_id),
                         title=session.title,
                         session_config=session.session_config,
+                        session_metadata=session.session_metadata,
                         title_source="triage",
                     )
                 )
@@ -322,6 +378,17 @@ def handle_message(request: ProtocolMessage, output_stream: BinaryIO) -> None:
                     session_id=result.session_id,
                     run_id=result.run_id,
                     status="completed",
+                )
+            )
+            updated_session = APP.session_service.get_session(result.session_id)
+            event_sink.emit_control_message(
+                build_session_updated_event(
+                    request,
+                    session_id=result.session_id,
+                    title=updated_session.title,
+                    session_config=updated_session.session_config,
+                    session_metadata=result.session_metadata,
+                    title_source="backend",
                 )
             )
             event_sink.emit_control_message(

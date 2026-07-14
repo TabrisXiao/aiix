@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.security.secret_store import SecretStore
+from aiix.runtime.usage_cost_plugin import OpenAIUsageCostPlugin, UsageCostPlugin, UsageSnapshot
 
 DEFAULT_OPENAI_SECRET_NAME = "openai_api_key"
 
@@ -38,6 +39,7 @@ class ModelResponse:
 
     content: str
     tool_calls: list[RequestedToolCall] = field(default_factory=list)
+    usage: UsageSnapshot | None = None
 
 
 class ModelGateway(Protocol):
@@ -79,12 +81,14 @@ class OpenAIModelGateway:
         secret_store: SecretStore,
         model: str = "gpt-4.1-mini",
         secret_name: str = DEFAULT_OPENAI_SECRET_NAME,
+        usage_cost_plugin: UsageCostPlugin | None = None,
     ) -> None:
         """Store the configuration needed for OpenAI requests."""
 
         self._secret_store = secret_store
         self._model = model
         self._secret_name = secret_name
+        self._usage_cost_plugin = usage_cost_plugin or OpenAIUsageCostPlugin()
 
     def has_api_key(self) -> bool:
         """Report whether the configured API key is available."""
@@ -154,7 +158,16 @@ class OpenAIModelGateway:
                     )
                 )
 
-        return ModelResponse(content=message.content or "", tool_calls=tool_calls)
+        resolved_model_name = str(getattr(response, "model", "") or request_payload["model"])
+        usage_snapshot = self._usage_cost_plugin.build_usage_snapshot(
+            model=resolved_model_name,
+            usage=getattr(response, "usage", None),
+        )
+        return ModelResponse(
+            content=message.content or "",
+            tool_calls=tool_calls,
+            usage=usage_snapshot,
+        )
 
     def complete_for_session(
         self,

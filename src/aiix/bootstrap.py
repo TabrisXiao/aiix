@@ -11,12 +11,15 @@ from aiix.application.session_service import SessionService
 from aiix.config.agent_profiles import AgentProfileRegistry
 from aiix.config.prompt_collection import PromptCollection
 from aiix.config.session_config import SessionConfigManager
+from aiix.config.subagent_profiles import SubagentProfileRegistry
 from aiix.runtime.agent import AgentRuntime
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
+from aiix.runtime.delegate_tool import build_delegate_tool
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.mock_gateway import MockModelGateway
 from aiix.runtime.model_gateway import ModelGateway, OpenAIModelGateway
-from aiix.runtime.tool_policy import AllowAllToolCallPolicy
+from aiix.runtime.subagent import SubagentService
+from aiix.runtime.tool_policy import ShellCommandPolicy
 from aiix.runtime.triage import AgentTriageService
 from aiix.runtime.shell_tool import build_default_tool_registry
 from aiix.security.secret_store import InMemorySecretStore
@@ -35,11 +38,19 @@ class ApplicationContext:
     model_gateway: ModelGateway
     triage_service: AgentTriageService
     memory_service: SimpleMemoryService
+    subagent_service: SubagentService
     runtime: AgentRuntime
 
 
-def build_application(data_root: Path | None = None) -> ApplicationContext:
-    """Create the default application wiring for the local prototype."""
+def build_application(
+    data_root: Path | None = None,
+    model_gateway: ModelGateway | None = None,
+) -> ApplicationContext:
+    """Create the default application wiring for the local prototype.
+
+    A `model_gateway` override may be supplied so tests can inject a recording or
+    custom gateway while keeping the rest of the wiring identical to production.
+    """
 
     env_data_root = os.getenv("AIIX_DATA_ROOT")
     if data_root is not None:
@@ -52,30 +63,65 @@ def build_application(data_root: Path | None = None) -> ApplicationContext:
     secret_store = InMemorySecretStore()
     prompt_collection = PromptCollection()
     profile_registry = AgentProfileRegistry(prompt_collection=prompt_collection)
+    subagent_profile_registry = SubagentProfileRegistry(prompt_collection=prompt_collection)
     config_manager = SessionConfigManager(secret_store, prompt_collection=prompt_collection)
     session_service = SessionService(storage=storage, config_manager=config_manager)
     run_service = RunService(storage=storage)
     memory_service = SimpleMemoryService(storage=storage)
-    if os.getenv("AIIX_MODEL_BACKEND") == "mock":
-        model_gateway = MockModelGateway()
+    if model_gateway is not None:
+        resolved_model_gateway: ModelGateway = model_gateway
+    elif os.getenv("AIIX_MODEL_BACKEND") == "mock":
+        resolved_model_gateway = MockModelGateway()
     else:
-        model_gateway = OpenAIModelGateway(secret_store=secret_store)
+        resolved_model_gateway = OpenAIModelGateway(secret_store=secret_store)
     triage_service = AgentTriageService(
-        model_gateway=model_gateway,
+        model_gateway=resolved_model_gateway,
         profile_registry=profile_registry,
         prompt_collection=prompt_collection,
     )
+
+    # One shell policy is shared by the major runtime and the subagent runtime so
+    # read-only commands execute directly in both contexts.
+    shell_policy = ShellCommandPolicy()
+
+    # The subagent reuses a full AgentRuntime, but with a shell-only tool set (no
+    # delegate tool: recursion guard) and memory disabled so it stays a stateless
+    # worker. Its behavior is driven entirely by the profile-derived session it is
+    # given by SubagentService.
+    subagent_runtime = AgentRuntime(
+        session_service=session_service,
+        run_service=run_service,
+        model_gateway=resolved_model_gateway,
+        tool_registry=build_default_tool_registry(),
+        context_engineer=AgenticContextEngineer(
+            prompt_collection=prompt_collection,
+            memory_service=None,
+        ),
+        memory_service=None,
+        tool_call_policy=shell_policy,
+    )
+    subagent_service = SubagentService(
+        subagent_runtime=subagent_runtime,
+        session_service=session_service,
+        profile_registry=subagent_profile_registry,
+    )
+
+    # The major agent gets shell plus the delegate tool.
+    major_tool_registry = build_default_tool_registry()
+    delegate_definition, delegate_handler = build_delegate_tool(subagent_service)
+    major_tool_registry.register(delegate_definition, delegate_handler)
+
     runtime = AgentRuntime(
         session_service=session_service,
         run_service=run_service,
-        model_gateway=model_gateway,
-        tool_registry=build_default_tool_registry(),
+        model_gateway=resolved_model_gateway,
+        tool_registry=major_tool_registry,
         context_engineer=AgenticContextEngineer(
             prompt_collection=prompt_collection,
             memory_service=memory_service,
         ),
         memory_service=memory_service,
-        tool_call_policy=AllowAllToolCallPolicy(),
+        tool_call_policy=shell_policy,
     )
     return ApplicationContext(
         storage=storage,
@@ -83,8 +129,9 @@ def build_application(data_root: Path | None = None) -> ApplicationContext:
         config_manager=config_manager,
         session_service=session_service,
         run_service=run_service,
-        model_gateway=model_gateway,
+        model_gateway=resolved_model_gateway,
         triage_service=triage_service,
         memory_service=memory_service,
+        subagent_service=subagent_service,
         runtime=runtime,
     )

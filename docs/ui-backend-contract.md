@@ -385,6 +385,7 @@ Current prototype use:
 
 - first-turn triage updates the session title
 - first-turn triage sets the session agent category and instruction chain
+- completed or failed runs may update session-owned conversation status metadata
 
 Data:
 
@@ -392,6 +393,32 @@ Data:
 - `title_source`
 - optional `agent_category`
 - optional `instruction_names`
+- optional `session_metadata`
+
+Current `session_metadata` content used by the prototype:
+
+- optional `conversation_status`
+
+Current `conversation_status` fields:
+
+- `provider`
+- `model`
+- `total_model_calls`
+- `total_input_tokens`
+- `total_cached_input_tokens`
+- `total_output_tokens`
+- `total_tokens`
+- `estimated_cost_usd`
+- `last_run_id`
+- `last_run_status`
+- `last_run_model_calls`
+- `last_run_tool_calls`
+- `last_run_input_tokens`
+- `last_run_cached_input_tokens`
+- `last_run_output_tokens`
+- `last_run_total_tokens`
+- `last_run_estimated_cost_usd`
+- `updated_at`
 
 UI guidance:
 
@@ -400,6 +427,9 @@ UI guidance:
 - replace any provisional title already shown for that `session_id`
 - do not create a new session entry when this event arrives; it is an update to the existing session
 - optionally show the selected agent category in UI chrome or session details
+- if `session_metadata.conversation_status` is present, treat it as the latest backend-owned conversation status snapshot for that session
+- the frontend may show token totals and estimated spend from this block
+- `estimated_cost_usd` is an in-app estimate based on API usage and bundled model pricing, not the billing dashboard source of truth
 
 Example:
 
@@ -411,7 +441,29 @@ Example:
     "title": "Check Python Version on Windows",
     "title_source": "triage",
     "agent_category": "coding_assistant",
-    "instruction_names": ["core_identity", "reasoning_loop", "coding_assistant"]
+    "instruction_names": ["core_identity", "reasoning_loop", "coding_assistant"],
+    "session_metadata": {
+      "conversation_status": {
+        "provider": "openai",
+        "model": "gpt-4.1-mini",
+        "total_model_calls": 2,
+        "total_input_tokens": 26,
+        "total_cached_input_tokens": 0,
+        "total_output_tokens": 13,
+        "total_tokens": 39,
+        "estimated_cost_usd": 0.0000312,
+        "last_run_id": "run_123",
+        "last_run_status": "completed",
+        "last_run_model_calls": 2,
+        "last_run_tool_calls": 1,
+        "last_run_input_tokens": 26,
+        "last_run_cached_input_tokens": 0,
+        "last_run_output_tokens": 13,
+        "last_run_total_tokens": 39,
+        "last_run_estimated_cost_usd": 0.0000312,
+        "updated_at": "2026-07-13T23:08:51.878130Z"
+      }
+    }
   }
 }
 ```
@@ -509,6 +561,40 @@ Data:
 - `tool_name`
 - `error`
 - optional `stream_id`
+
+### 7.12 `event.subagent.started` / `event.subagent.completed` / `event.subagent.failed`
+
+Meaning:
+
+- the major agent delegated an investigation to a subagent that runs in an isolated context
+
+The subagent runs on its own isolated `session_id`. Its activity is emitted through the normal `event.run.status`, `event.agent.inference`, and `event.tool.*` events (plus stream frames) carrying that `subagent_session_id`. The bracket events themselves have `source: "subagent"`.
+
+Data (started):
+
+- `subagent_type`
+- `subagent_session_id`
+- `parent_run_id`
+- `parent_tool_call_id`
+- optional `task`
+
+Data (completed):
+
+- `subagent_type`, `subagent_session_id`, `parent_run_id`, `parent_tool_call_id`
+- `tool_calls`
+- `reference_count`
+- `confidence`
+
+Data (failed):
+
+- `subagent_type`, `subagent_session_id`, `parent_run_id`, `parent_tool_call_id`
+- `error`
+
+UI guidance:
+
+- group and indent inner events whose `session_id` matches the `subagent_session_id` from `started`, under the delegating `parent_tool_call_id`
+- treat subagent activity as nested tool/progress display, never as assistant chat text
+- the subagent summary reaches the user only inside the major agent's final `event.run.response`; the intermediate subagent search/read output is informational
 
 ## 8. Stream Frames
 

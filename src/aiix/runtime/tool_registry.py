@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 
 @dataclass(slots=True)
@@ -22,11 +23,21 @@ class ToolExecutionContext:
 
     Tools stay transport-agnostic. They only know they may emit streamed output
     through the provided callback, while the caller decides how to surface it.
+
+    The optional run-correlation fields let coordination tools (such as the
+    delegate tool) spawn nested work and emit nested events without the runtime
+    loop needing to know about those tools specifically. They are typed loosely
+    to avoid importing the runtime event-sink protocol here and creating an
+    import cycle.
     """
 
     tool_call_id: str
     stream_id: str | None = None
     emit_stream: Callable[[str, str], None] | None = None
+    event_sink: Any | None = None
+    session_id: str | None = None
+    run_id: str | None = None
+    session_config: dict[str, object] | None = None
 
 
 @dataclass(slots=True)
