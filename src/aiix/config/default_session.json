@@ -3,7 +3,7 @@
   "model": "gpt-4.1-mini",
   "secret_name": "openai_api_key",
   "agent_category": "",
-  "instruction_names": ["core_identity", "reasoning_loop"],
+  "instruction_names": ["core_identity", "reasoning_loop", "delegation_policy"],
   "user_system_prompt": "",
   "enable_session_memory": true,
   "enable_user_profile_memory": false,

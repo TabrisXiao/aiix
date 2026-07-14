@@ -190,6 +190,7 @@ def build_session_updated_event(
     session_id: str,
     title: str,
     session_config: dict[str, Any],
+    session_metadata: dict[str, Any] | None = None,
     title_source: str = "backend",
 ) -> ProtocolMessage:
     """Build an event describing updated session metadata."""
@@ -204,6 +205,8 @@ def build_session_updated_event(
     instruction_names = session_config.get("instruction_names")
     if isinstance(instruction_names, list):
         data["instruction_names"] = [item for item in instruction_names if isinstance(item, str)]
+    if isinstance(session_metadata, dict) and session_metadata:
+        data["session_metadata"] = session_metadata
 
     return ProtocolMessage(
         schema_version="0.1",
@@ -287,6 +290,112 @@ def build_agent_inference_event(
         run_id=run_id,
         source="backend",
         data=data,
+    )
+
+
+def build_subagent_started_event(
+    request: ProtocolMessage,
+    parent_session_id: str,
+    parent_run_id: str,
+    parent_tool_call_id: str,
+    subagent_session_id: str,
+    subagent_type: str,
+    task: str | None = None,
+) -> ProtocolMessage:
+    """Build an event marking the start of a delegated subagent run.
+
+    The subagent reuses the runtime on its own isolated session, so its inner
+    activity is emitted through the normal run/inference/tool events carrying
+    `subagent_session_id`. This bracket event ties that nested session back to the
+    delegating tool call so a client can group and indent it.
+    """
+
+    data: dict[str, Any] = {
+        "subagent_type": subagent_type,
+        "subagent_session_id": subagent_session_id,
+        "parent_run_id": parent_run_id,
+        "parent_tool_call_id": parent_tool_call_id,
+    }
+    if task:
+        data["task"] = task
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.subagent.started",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=parent_session_id,
+        run_id=parent_run_id,
+        source="subagent",
+        data=data,
+    )
+
+
+def build_subagent_completed_event(
+    request: ProtocolMessage,
+    parent_session_id: str,
+    parent_run_id: str,
+    parent_tool_call_id: str,
+    subagent_session_id: str,
+    subagent_type: str,
+    tool_calls: int,
+    reference_count: int,
+    confidence: float,
+) -> ProtocolMessage:
+    """Build an event marking a completed delegated subagent run."""
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.subagent.completed",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=parent_session_id,
+        run_id=parent_run_id,
+        source="subagent",
+        data={
+            "subagent_type": subagent_type,
+            "subagent_session_id": subagent_session_id,
+            "parent_run_id": parent_run_id,
+            "parent_tool_call_id": parent_tool_call_id,
+            "tool_calls": tool_calls,
+            "reference_count": reference_count,
+            "confidence": confidence,
+        },
+    )
+
+
+def build_subagent_failed_event(
+    request: ProtocolMessage,
+    parent_session_id: str,
+    parent_run_id: str,
+    parent_tool_call_id: str,
+    subagent_session_id: str,
+    subagent_type: str,
+    error: str,
+) -> ProtocolMessage:
+    """Build an event marking a failed delegated subagent run."""
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.subagent.failed",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=parent_session_id,
+        run_id=parent_run_id,
+        source="subagent",
+        data={
+            "subagent_type": subagent_type,
+            "subagent_session_id": subagent_session_id,
+            "parent_run_id": parent_run_id,
+            "parent_tool_call_id": parent_tool_call_id,
+            "error": error,
+        },
     )
 
 
