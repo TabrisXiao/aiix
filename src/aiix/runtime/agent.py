@@ -11,6 +11,7 @@ from aiix.application.session_service import SessionService
 from aiix.domain.protocol import utc_now_iso
 from aiix.domain.models import MessageRecord
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
+from aiix.runtime.cancellation import CancellationToken, RunCancelled
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.model_gateway import ModelGateway, ModelMessage, RequestedToolCall
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
@@ -240,11 +241,14 @@ class AgentRuntime:
         session_id: str,
         user_message: str,
         event_sink: RuntimeEventSink | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> AgentRunResult:
         """Run the iterative model/tool loop for one user message.
 
-        The loop stops only when the model returns a normal assistant message
-        without any function calls.
+        The loop stops when the model returns a normal assistant message without
+        any function calls, or earlier if `cancellation` is signalled. Cancellation
+        is cooperative: the loop only checks the token at safe checkpoints between
+        a model call and a tool call, so storage never stops mid-write.
         """
 
         active_event_sink = event_sink or NullRuntimeEventSink()
@@ -267,6 +271,7 @@ class AgentRuntime:
 
         try:
             for _ in range(max_iterations):
+                self._raise_if_cancelled(cancellation)
                 prepared_context = self._context_engineer.prepare_context(
                     session_id=session_id,
                     messages=conversation,
@@ -288,6 +293,10 @@ class AgentRuntime:
                     "done",
                     outcome=inference_outcome,
                 )
+
+                # Honor a stop that arrived while the (possibly slow) model call
+                # was in flight, before committing to either finalizing or tools.
+                self._raise_if_cancelled(cancellation)
 
                 if not model_response.tool_calls:
                     assistant_text = model_response.content or ""
@@ -314,6 +323,7 @@ class AgentRuntime:
                         session_metadata=dict(updated_session.session_metadata),
                     )
 
+                self._raise_if_cancelled(cancellation)
                 self._run_service.update_run_status(run.run_id, "waiting")
                 active_event_sink.on_run_status(session_id, run.run_id, "waiting")
                 conversation.append(
@@ -325,6 +335,7 @@ class AgentRuntime:
                 )
 
                 for tool_call in model_response.tool_calls:
+                    self._raise_if_cancelled(cancellation)
                     tool_call_count += 1
                     tool_result = self._execute_tool_call(
                         session_id=session_id,
@@ -333,6 +344,7 @@ class AgentRuntime:
                         tool_call=tool_call,
                         event_sink=active_event_sink,
                         session_config=session_config,
+                        cancellation=cancellation,
                     )
                     conversation.append(
                         ModelMessage(
@@ -348,6 +360,25 @@ class AgentRuntime:
 
             raise RuntimeError(
                 f"Agent runtime exceeded the maximum iteration count of {max_iterations}."
+            )
+        except RunCancelled:
+            self._run_service.interrupt_run(run.run_id)
+            active_event_sink.on_run_status(session_id, run.run_id, "interrupted")
+            updated_session = self._update_conversation_status(
+                session_id=session_id,
+                run_id=run.run_id,
+                run_status="interrupted",
+                session_config=session_config,
+                usage_snapshots=usage_snapshots,
+                tool_call_count=tool_call_count,
+            )
+            return AgentRunResult(
+                run_id=run.run_id,
+                session_id=session_id,
+                response_text="",
+                tool_call_count=tool_call_count,
+                status="interrupted",
+                session_metadata=dict(updated_session.session_metadata),
             )
         except Exception:
             self._run_service.fail_run(run.run_id)
@@ -367,12 +398,25 @@ class AgentRuntime:
         user_message: str,
         session_config: dict[str, object] | None,
         event_sink: RuntimeEventSink | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> AgentRunResult:
         """Update session config if provided, then run the message loop."""
 
         if session_config:
             self._session_service.update_session_config(session_id, session_config)
-        return self.run_message(session_id, user_message, event_sink=event_sink)
+        return self.run_message(
+            session_id,
+            user_message,
+            event_sink=event_sink,
+            cancellation=cancellation,
+        )
+
+    @staticmethod
+    def _raise_if_cancelled(cancellation: CancellationToken | None) -> None:
+        """Abort the run loop at a safe checkpoint when cancellation is requested."""
+
+        if cancellation is not None and cancellation.is_cancelled():
+            raise RunCancelled()
 
     def _build_conversation(self, session_id: str) -> list[ModelMessage]:
         """Build model-facing conversation messages from stored session history."""
@@ -393,6 +437,7 @@ class AgentRuntime:
         tool_call: RequestedToolCall,
         event_sink: RuntimeEventSink,
         session_config: dict[str, object] | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> ToolResult:
         """Execute one registered tool and normalize unexpected failures.
 
@@ -454,6 +499,7 @@ class AgentRuntime:
                     session_id=session_id,
                     run_id=run_id,
                     session_config=session_config,
+                    cancellation=cancellation,
                 ),
             )
             if tool_result.success:

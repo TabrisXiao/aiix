@@ -32,6 +32,7 @@ from aiix.runtime.agent import (
     RuntimeEventSink,
     SubagentEventInfo,
 )
+from aiix.runtime.cancellation import CancellationToken
 
 _DEFAULT_CONFIDENCE = 0.5
 _INHERITED_CONFIG_KEYS = ("provider", "model", "secret_name")
@@ -85,8 +86,14 @@ class SubagentService:
         parent_session_id: str,
         parent_run_id: str,
         parent_tool_call_id: str,
+        cancellation: CancellationToken | None = None,
     ) -> SubagentResult:
-        """Run one delegated subagent and emit start/complete/failure brackets."""
+        """Run one delegated subagent and emit start/complete/failure brackets.
+
+        The parent run's `cancellation` token is passed through so interrupting
+        the major run also unwinds any in-flight subagent work at its next
+        checkpoint.
+        """
 
         active_event_sink = event_sink or NullRuntimeEventSink()
         try:
@@ -127,6 +134,7 @@ class SubagentService:
                 session_id=session.session_id,
                 user_message=task_text,
                 event_sink=active_event_sink,
+                cancellation=cancellation,
             )
         except Exception as exc:  # noqa: BLE001
             active_event_sink.on_subagent_failed(_event_info(error=str(exc)))

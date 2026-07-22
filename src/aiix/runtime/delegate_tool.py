@@ -87,6 +87,7 @@ def build_delegate_tool(
             parent_session_id=context.session_id or "",
             parent_run_id=context.run_id or "",
             parent_tool_call_id=context.tool_call_id,
+            cancellation=context.cancellation,
         )
         return ToolResult(
             tool_name=DELEGATE_TOOL_NAME,

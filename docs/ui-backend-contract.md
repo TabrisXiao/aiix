@@ -35,6 +35,26 @@ The UI is responsible for:
 
 The UI should treat the backend as an event-driven engine. A user action becomes a `request.*` message, and the backend answers with `signal.*` and `event.*` messages.
 
+### 2.1 Concurrent Request Handling
+
+The backend keeps listening at all times. It does **not** stop reading input while
+a run is in progress. This has three consequences the UI can rely on:
+
+- **Busy sessions.** A session runs at most one turn at a time. If the UI sends a
+  second `request.run.message` for a session whose run is still active, the
+  backend replies with `signal.busy` (see §7.2.1) instead of `signal.accepted`.
+  The first run keeps going, untouched.
+- **Interrupts land mid-run.** `request.run.stop` is serviced while the run is
+  still executing. The active run unwinds cooperatively and ends with
+  `event.run.status` = `interrupted`.
+- **Independent requests run in parallel.** Requests that do not target the busy
+  session's run — `request.backend.status_check`, `request.secret.*`,
+  `request.session.create`, and stopping a *different* session — are answered
+  immediately even while a run is active.
+
+The UI should therefore keep its composer live during a run: sending more input is
+safe, and the backend will answer each request on its own merits.
+
 ## 3. Transport
 
 ### 3.1 Current Transport
@@ -286,6 +306,62 @@ Current backend behavior:
 
 The UI should not depend on this flow yet.
 
+### 6.7 `request.secret.set`
+
+Purpose:
+
+- store (or clear) a model-provider API key in the backend in-memory secret store
+
+Input:
+
+```json
+{
+  "data": {
+    "value": "sk-...",
+    "secret_name": "openai_api_key"
+  }
+}
+```
+
+Notes:
+
+- `value` is the raw key. A missing, empty, or whitespace-only `value` clears the key.
+- `secret_name` is optional; it defaults to `openai_api_key`.
+- the key is held in process memory only and is never persisted or written to logs.
+
+Expected backend flow:
+
+- `signal.accepted`
+- `event.secret.status`
+
+### 6.8 `request.secret.status`
+
+Purpose:
+
+- report whether a key is available, adopting one from the backend environment if
+  the store is empty (e.g. an exported `OPENAI_API_KEY`)
+
+Input:
+
+```json
+{
+  "data": {
+    "secret_name": "openai_api_key"
+  }
+}
+```
+
+Notes:
+
+- `secret_name` is optional; it defaults to `openai_api_key`.
+- if no key is set, the backend tries to load one from a known environment variable
+  before reporting; it never returns the raw value either way.
+
+Expected backend flow:
+
+- `signal.accepted`
+- `event.secret.status`
+
 ## 7. Control Messages From Backend
 
 ### 7.1 `signal.accepted`
@@ -333,6 +409,44 @@ UI behavior:
 - do not assume the backend process is dead
 - if `recoverable` is true, the UI may allow retry or continue interaction
 
+### 7.2.1 `signal.busy`
+
+Meaning:
+
+- the target session already has an active run, so the new `request.run.message`
+  was not started
+
+This is a first-reply signal, alongside `signal.accepted` and `signal.error`. The
+backend returns exactly one of the three for a `request.run.message`.
+
+Data:
+
+- `request_type`
+- `status` — `busy`
+- `summary`
+- optional `active_run_id` — the run that is currently holding the session
+
+UI behavior:
+
+- do not treat this as an error; the previous run is still healthy and streaming
+- surface a brief "still working…" hint and keep the user's text so they can
+  resend once the active run finishes, or send `request.run.stop` to interrupt it
+
+Example:
+
+```json
+{
+  "type": "signal.busy",
+  "session_id": "sess_123",
+  "data": {
+    "request_type": "request.run.message",
+    "status": "busy",
+    "summary": "The session is busy with an active run.",
+    "active_run_id": "run_123"
+  }
+}
+```
+
 ### 7.3 `event.backend.status`
 
 Meaning:
@@ -342,6 +456,35 @@ Meaning:
 Current values:
 
 - `ready`
+
+### 7.3.1 `event.secret.status`
+
+Meaning:
+
+- reports whether a named secret (API key) is available after a
+  `request.secret.set` or `request.secret.status`
+
+Data:
+
+- `secret_name`
+- `is_set`
+- `masked` — a masked view of the key (trailing characters only), or `null` when
+  no key is set
+
+The raw secret value is never included. The UI should render only the masked form.
+
+Example:
+
+```json
+{
+  "type": "event.secret.status",
+  "data": {
+    "secret_name": "openai_api_key",
+    "is_set": true,
+    "masked": "********************1234"
+  }
+}
+```
 
 ### 7.4 `event.session.status`
 
@@ -479,11 +622,16 @@ Data:
 - `mode`
 - `content`
 
-Current value:
+Current values:
 
-- `mode: "final"`
+- `mode: "final"` — the completed assistant answer for the turn
+- `mode: "interrupted"` — the turn was stopped by `request.run.stop`; `content`
+  holds whatever partial text exists (often empty)
 
-The UI should treat this as the user-facing assistant message for the turn.
+The UI should treat `final` as the user-facing assistant message for the turn. It
+should treat `interrupted` as the terminal event for a stopped `request.run.message`
+so the turn does not appear to hang; the preceding `event.run.status` = `interrupted`
+carries the same news.
 
 ### 7.7 `event.agent.inference`
 
@@ -639,8 +787,10 @@ For each user action:
 
 For `request.run.message`, the terminal UI condition today is:
 
-- receipt of `event.run.response`
+- receipt of `event.run.response` (with `mode` `final` or `interrupted`)
 - or receipt of `signal.error`
+- or receipt of `signal.busy` (the run never started; nothing else will follow
+  for this `request_id`)
 
 ## 10. Typical Chat Flow
 
@@ -746,6 +896,12 @@ These parts are planned but not complete yet:
 - richer recovery and resume payloads
 - broader multi-client coordination rules
 
+Now available (previously listed as gaps):
+
+- mid-run `request.run.stop`: the backend loop is concurrent, so a run can be
+  interrupted while it is still executing (see §2.1)
+- `signal.busy` for a second concurrent run on the same session (see §7.2.1)
+
 The UI can still wire the prototype now by treating tool confirmation as unsupported and using the implemented request flows only.
 
 ## 15. Minimal Wiring Checklist For UI Team
@@ -758,4 +914,7 @@ The UI can still wire the prototype now by treating tool confirmation as unsuppo
 - treat `event.run.response` as the final assistant message for a turn
 - render tool lifecycle and stream output separately from assistant chat
 - handle `signal.error` as a request-scoped failure
+- handle `signal.busy` as a soft "session still working" reply, not a failure
+- keep the composer live during a run; `request.run.stop` can interrupt it and
+  independent requests (status, secrets) are answered in parallel
 - ignore `request.tool.confirm` for now unless backend support is added
