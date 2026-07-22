@@ -248,6 +248,78 @@ Modules:
   - restore backend state from stored recovery payloads
 - `Event Bus`
   - publish structured runtime events from the core to any client adapter
+- `Application Core` (the always-on communication center)
+  - the module that binds the services above into one live loop
+  - hosts the agent runtime and mediates every message between clients and runtime
+  - always listening: services fast requests inline and offloads each run onto a
+    worker thread, so it never blocks on an in-flight run
+  - see §6.2.1 for the concurrency model this enables
+
+### 6.2.1 Always-On Application Core
+
+The application core is the **communication center** between the client and the
+agent runtime. It hosts the runtime and is responsible for staying responsive at
+all times: it can receive input at any moment and take the required action, even
+while a previous run is still executing.
+
+This is a deliberate change from the first prototype, where the transport read
+loop ran each request to completion inline. A `request.run.message` blocked that
+loop for the whole run, so nothing else — not an interrupt, not a status check,
+not a second message — could be serviced until the run finished. The core now
+realizes the shape this document always described (an Interaction Service plus an
+Event Bus): orchestration lives in the core, and the transport is a thin adapter.
+
+Responsibilities:
+
+- accept already-parsed protocol requests through one `handle()` entry point
+- push protocol messages back through an injected `OutputChannel`, so the core
+  stays transport-agnostic (stdio today, another transport later)
+- dispatch each request to the right service or to the runtime
+- own run concurrency and interruption
+
+Concurrency model:
+
+- **One reader, many workers.** The transport calls `handle()` sequentially on a
+  single reader thread; `handle()` must return quickly. Fast requests (status,
+  secrets, session create/stop, interrupt) are serviced inline. A
+  `request.run.message` is validated, accepted, and then handed to a dedicated
+  worker thread that runs the model/tool loop.
+- **One active run per session.** This preserves the run-service rule. A second
+  `request.run.message` for a busy session receives `signal.busy` (not an error
+  and not a queue); the active run is untouched.
+- **Interrupt while running.** `request.run.stop` signals the run's
+  `CancellationToken`. Because stop is handled on the reader thread, it lands
+  while the run is still executing. The runtime checks the token at safe
+  checkpoints between steps (never mid-write) and unwinds to `interrupted`.
+- **Parallel independent services.** Requests that do not touch a busy session's
+  run are answered immediately, in parallel with the active run.
+- **Serialized output.** The `OutputChannel` implementation serializes writes, so
+  frames emitted by the reader thread and by run workers never interleave.
+
+```mermaid
+flowchart TB
+    subgraph CORE["Application Core (always listening)"]
+        H["handle(request) - reader thread"]
+        RC["Run controller<br/>session_id -> cancel token + worker"]
+        OUT["OutputChannel (serialized writes)"]
+    end
+    RD["Transport reader"] --> H
+    H -->|"status / secret / session / stop"| OUT
+    H -->|"run.message (not busy)"| W["Run worker thread<br/>AgentRuntime loop"]
+    H -->|"run.message (busy)"| OUT
+    H -->|"run.stop -> cancel()"| RC
+    RC -.->|"CancellationToken"| W
+    W --> OUT
+    OUT --> WR["Transport writer"]
+```
+
+Cooperative cancellation:
+
+- interruption is cooperative, not a forced kill, so backend state stays
+  consistent: the runtime polls a `CancellationToken` between iterations, after
+  each model call, and before each tool call
+- the same token is threaded into delegated subagent runs, so stopping the major
+  run also unwinds in-flight subagent work at its next checkpoint
 
 ### 6.3 Agent Runtime Layer
 
@@ -797,12 +869,24 @@ The CLI does not need to actively respond when the event is only informational. 
 
 ### 9.4 Stop Flow
 
-1. client sends `request.run.stop`
-2. run service resolves the active run
-3. backend emits `signal.accepted` or `signal.error`
-4. runtime interrupts model/tool work when possible
-5. backend emits `event.run.status` with `interrupted`
+1. client sends `request.run.stop` (accepted even while the run is executing)
+2. core resolves the active run worker for the session
+3. core signals that run's `CancellationToken` and emits `signal.accepted`
+4. the run worker notices the token at its next checkpoint and unwinds
+   cooperatively, without stopping mid-write
+5. runtime emits `event.run.status` with `interrupted`; the core then emits
+   `event.session.updated` and `event.run.response` with `mode: "interrupted"` so
+   the original `request.run.message` also has a terminal event
 6. backend updates recovery state only if durable state changed
+
+### 9.6 Busy Flow
+
+1. client sends `request.run.message` for a session that already has an active run
+2. core detects the live run worker for that session
+3. core replies with `signal.busy` (including the `active_run_id` when known)
+4. the active run is untouched and keeps streaming its own events
+5. the client may resend after the run completes, or send `request.run.stop` to
+   interrupt the active run first
 
 ### 9.5 Tool Approval Flow
 
@@ -1036,6 +1120,9 @@ Recommended boundary:
   - understands message semantics
 - `Application Core`
   - does not know whether the client is connected by stdio, local socket, WebSocket, or in-process CLI
+  - receives already-parsed requests through `handle()` and emits replies through
+    an injected `OutputChannel`; a transport adapter implements that channel over
+    its wire format (see §6.2.1)
 
 For prototype work, this keeps the backend compatible with:
 

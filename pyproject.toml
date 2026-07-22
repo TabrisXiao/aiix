@@ -12,9 +12,15 @@ dependencies = [
   "openai>=1.30.0",
 ]
 
+[project.optional-dependencies]
+tui = [
+  "textual>=0.60",
+]
+
 [project.scripts]
 aiix = "aiix.main:main"
 aiix-cli = "aiix.cli:main"
+aiix-tui = "aiix_tui.app:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
