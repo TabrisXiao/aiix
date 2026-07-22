@@ -38,6 +38,7 @@ class ToolExecutionContext:
     session_id: str | None = None
     run_id: str | None = None
     session_config: dict[str, object] | None = None
+    cancellation: Any | None = None
 
 
 @dataclass(slots=True)

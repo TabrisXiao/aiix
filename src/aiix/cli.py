@@ -6,22 +6,13 @@ import argparse
 import ctypes
 import json
 import os
-import subprocess
 import sys
+import threading
 from copy import deepcopy
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, TextIO
 
-from aiix.boundary.stdio_transport import (
-    JSON_CONTENT_TYPE,
-    TEXT_CONTENT_TYPE,
-    parse_json_frame,
-    parse_text_frame,
-    read_frame,
-    write_json_frame,
-)
-from aiix.domain.protocol import new_message_id, utc_now_iso
+from aiix_interface import InterfaceConfig, InterfaceError, InterfaceProtocol
 
 ORANGE = "\x1b[38;5;214m"
 GRAY = "\x1b[90m"
@@ -61,10 +52,6 @@ class CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
     ]
 
 
-class CLIClientError(RuntimeError):
-    """Raised when the CLI cannot complete an end-to-end backend operation."""
-
-
 @dataclass
 class FormattedRequestLog:
     """Track one formatted request log line so later events can update it in place."""
@@ -77,189 +64,112 @@ class FormattedRequestLog:
     frozen: bool = False
 
 
-class BackendProtocolClient:
-    """Manage one backend subprocess and its stdio protocol conversation.
+class CliRenderer:
+    """Render backend traffic as plain text for the native CLI.
 
-    The CLI uses the same stdio protocol as the UI so manual testing exercises
-    the real transport boundary instead of bypassing it with direct imports.
+    This is the presentation half of the CLI. It implements the interface
+    layer's observer, turning protocol messages and stream chunks into terminal
+    output. All transport, correlation, and run state live in
+    `aiix_interface.InterfaceProtocol`; this class only draws.
+
+    Its callbacks run on two threads (the layer's reader thread for incoming
+    traffic, the main thread for outgoing requests), so writes are serialized by
+    an output lock. Chat presentation is gated behind `set_interactive` so the
+    startup handshake stays quiet.
     """
 
     def __init__(
         self,
-        python_executable: str,
-        repo_root: Path,
         log_mode: str | None = None,
         output_stream: TextIO | None = None,
     ) -> None:
-        """Store process-launch settings and optional protocol log preferences."""
+        """Store presentation preferences and initialize render state."""
 
-        self._python_executable = python_executable
-        self._repo_root = repo_root
         self._log_mode = log_mode
         self._output_stream = output_stream or sys.stdout
-        self._process: subprocess.Popen[bytes] | None = None
-        self._session_id: str | None = None
         self._color_mode = self._detect_color_mode()
         self._formatted_logs: dict[str, FormattedRequestLog] = {}
         self._active_inference_logs: dict[str, FormattedRequestLog] = {}
         self._tool_call_names: dict[str, str] = {}
         self._stream_tool_names: dict[str, str] = {}
+        self._output_lock = threading.Lock()
+        self._interactive = False
 
-    def start(self) -> None:
-        """Launch the backend subprocess in stdio mode."""
+    def set_interactive(self, interactive: bool) -> None:
+        """Enable chat presentation once the startup handshake is complete."""
 
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(self._repo_root / "src")
-        self._process = subprocess.Popen(
-            [self._python_executable, "-m", "aiix.main", "--mode", "stdio"],
-            cwd=self._repo_root,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        self._interactive = interactive
 
-    def stop(self) -> None:
-        """Stop the backend subprocess cleanly when possible."""
+    # -- InterfaceObserver ------------------------------------------------------
 
-        if self._process is None:
+    def on_request_sent(self, request: dict[str, Any]) -> None:
+        """Log one outgoing request when protocol logging is enabled."""
+
+        with self._output_lock:
+            self._log_protocol_message("ui_to_backend", request)
+
+    def on_control_message(self, message: dict[str, Any]) -> None:
+        """Log, show activity for, and present one incoming control message."""
+
+        with self._output_lock:
+            self._log_protocol_message("backend_to_ui", message)
+            self._display_control_message(message)
+            self._present(message)
+
+    def on_stream_chunk(self, headers: dict[str, str], content: str) -> None:
+        """Show one streamed tool stdout/stderr chunk."""
+
+        with self._output_lock:
+            self._display_stream_frame(headers, content)
+
+    def on_backend_closed(self) -> None:
+        """Note an unexpected backend disconnect during interactive use."""
+
+        if self._interactive:
+            with self._output_lock:
+                self._write_system_message("sys> backend connection closed.")
+
+    def _present(self, message: dict[str, Any]) -> None:
+        """Render the user-facing outcome of a chat turn."""
+
+        if not self._interactive:
             return
 
-        if self._session_id:
-            try:
-                self.send_request(
-                    request_type="request.session.stop",
-                    data={"session_id": self._session_id},
-                    session_id=self._session_id,
-                    stop_when=lambda message: message["type"] in {"event.session.status", "signal.error"},
-                )
-            except Exception:
-                # The CLI should still shut down even if the stop request fails.
-                pass
+        message_type = str(message.get("type", ""))
+        data = message.get("data")
+        if not isinstance(data, dict):
+            data = {}
 
-        self._process.terminate()
-        try:
-            self._process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait(timeout=5)
+        if message_type == "signal.busy":
+            self._write_system_message(
+                "sys> the previous message is still running; wait for it to finish or type /stop."
+            )
+            return
 
-    def status_check(self) -> list[dict[str, Any]]:
-        """Run one backend status check to verify the process is ready."""
+        if message_type == "signal.error":
+            self._print_assistant_error(str(data.get("message", "Unknown backend error.")))
+            return
 
-        return self.send_request(
-            request_type="request.backend.status_check",
-            data={},
-            stop_when=lambda message: message["type"] == "event.backend.status",
-        )
+        if message_type == "event.run.response":
+            content = data.get("content")
+            mode = str(data.get("mode", "final"))
+            if mode == "interrupted":
+                suffix = f" {content}" if isinstance(content, str) and content.strip() else ""
+                self._write_system_message(f"sys> run interrupted.{suffix}")
+            else:
+                self._print_assistant(content if isinstance(content, str) else "")
 
-    def create_session(self, api_key: str | None = None) -> str:
-        """Create one backend session and remember its session ID."""
+    def _print_assistant(self, text: str) -> None:
+        """Print one assistant chat response, offset from the live input line."""
 
-        session_config: dict[str, Any] = {}
-        if api_key:
-            session_config["api_key"] = api_key
+        self._output_stream.write(f"\naiix> {text}\n")
+        self._output_stream.flush()
 
-        messages = self.send_request(
-            request_type="request.session.create",
-            data={
-                "title": "CLI Session",
-                "session_config": session_config or None,
-            },
-            stop_when=lambda message: message["type"] in {"event.session.status", "signal.error"},
-        )
-        accepted = self._find_message(messages, "signal.accepted")
-        session_id = accepted.get("session_id")
-        if not isinstance(session_id, str) or not session_id:
-            raise CLIClientError("Backend did not return a session_id for session creation.")
-        self._session_id = session_id
-        return session_id
+    def _print_assistant_error(self, text: str) -> None:
+        """Print one request-scoped error for a chat turn."""
 
-    def send_chat_message(self, content: str) -> str:
-        """Send one chat message and return the final assistant text."""
-
-        if not self._session_id:
-            raise CLIClientError("No active session exists for the CLI client.")
-
-        messages = self.send_request(
-            request_type="request.run.message",
-            data={"content": content},
-            session_id=self._session_id,
-            stop_when=lambda message: message["type"] in {"event.run.response", "signal.error"},
-        )
-        response_event = self._find_message(messages, "event.run.response")
-        final_content = response_event.get("data", {}).get("content")
-        if not isinstance(final_content, str):
-            raise CLIClientError("Backend did not return a final assistant response.")
-        return final_content
-
-    def send_request(
-        self,
-        request_type: str,
-        data: dict[str, Any],
-        stop_when,
-        session_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Send one protocol request and collect messages until a stop condition matches."""
-
-        if self._process is None or self._process.stdin is None or self._process.stdout is None:
-            raise CLIClientError("Backend process is not running.")
-
-        request = {
-            "schema_version": "0.1",
-            "type": request_type,
-            "id": new_message_id("cli"),
-            "timestamp": utc_now_iso(),
-            "direction": "ui_to_backend",
-            "request_id": new_message_id("req"),
-            "data": {key: value for key, value in data.items() if value is not None},
-        }
-        if session_id:
-            request["session_id"] = session_id
-
-        self._log_protocol_message("ui_to_backend", request)
-        write_json_frame(self._process.stdin, request)
-
-        messages: list[dict[str, Any]] = []
-        while True:
-            frame = read_frame(self._process.stdout)
-            if frame is None:
-                stderr_text = ""
-                if self._process.stderr is not None:
-                    stderr_text = self._process.stderr.read().decode("utf-8", errors="replace")
-                raise CLIClientError(
-                    "Backend process exited unexpectedly.\n"
-                    f"stderr:\n{stderr_text}"
-                )
-
-            if frame.content_type == JSON_CONTENT_TYPE:
-                message = parse_json_frame(frame)
-                self._log_protocol_message("backend_to_ui", message)
-                self._display_control_message(message)
-                messages.append(message)
-
-                if message["type"] == "signal.error":
-                    error_data = message.get("data", {})
-                    raise CLIClientError(str(error_data.get("message", "Unknown backend error.")))
-
-                if stop_when(message):
-                    return messages
-
-                continue
-
-            if frame.content_type == TEXT_CONTENT_TYPE:
-                self._display_stream_frame(frame.headers, parse_text_frame(frame))
-                continue
-
-            raise CLIClientError(f"Unsupported frame content type: {frame.content_type}")
-
-    def _find_message(self, messages: list[dict[str, Any]], message_type: str) -> dict[str, Any]:
-        """Return the first message of the requested type or raise a clear error."""
-
-        for message in messages:
-            if message["type"] == message_type:
-                return message
-        raise CLIClientError(f"Did not receive expected protocol message: {message_type}")
+        self._output_stream.write(f"\nerror> {text}\n")
+        self._output_stream.flush()
 
     def _log_protocol_message(self, direction: str, payload: dict[str, Any]) -> None:
         """Print one protocol payload in the requested logging mode.
@@ -930,21 +840,19 @@ class BackendProtocolClient:
 
 
 def run_cli(log_mode: str | None, api_key: str | None) -> int:
-    """Run the interactive CLI loop against the backend subprocess."""
+    """Run the plain-text CLI over the shared interface-protocol layer."""
 
-    repo_root = Path(__file__).resolve().parents[2]
-    client = BackendProtocolClient(
-        python_executable=sys.executable,
-        repo_root=repo_root,
-        log_mode=log_mode,
-    )
-    client.start()
+    config = InterfaceConfig.load(api_key=api_key)
+    renderer = CliRenderer(log_mode=log_mode)
+    protocol = InterfaceProtocol(config, observer=renderer)
+    protocol.start()
 
     try:
-        client.status_check()
-        session_id = client.create_session(api_key=api_key)
+        protocol.check_status()
+        session_id = protocol.create_session()
+        renderer.set_interactive(True)
         print(f"aiix session started: {session_id}")
-        print("Type a message and press Enter. Use /exit to quit.")
+        print("Type a message and press Enter. Use /stop to interrupt a run, /exit to quit.")
 
         while True:
             try:
@@ -953,25 +861,54 @@ def run_cli(log_mode: str | None, api_key: str | None) -> int:
                 print()
                 break
             except KeyboardInterrupt:
+                # Ctrl+C interrupts an active run instead of quitting; press it
+                # again (or use /exit) when nothing is running to leave.
+                if protocol.has_active_work():
+                    print()
+                    protocol.interrupt_run()
+                    continue
                 print()
                 break
 
             if not user_input:
                 continue
-            if user_input.lower() in {"/exit", "exit", "quit"}:
+
+            command = user_input.lower()
+            if command in {"/exit", "exit", "quit"}:
                 break
+            if command in {"/stop", "stop"}:
+                if protocol.has_active_work():
+                    protocol.interrupt_run()
+                else:
+                    print("sys> nothing is running.")
+                continue
+            if command == "/api" or command.startswith("/api "):
+                _handle_api_command(protocol, user_input[len("/api"):].strip())
+                continue
 
             try:
-                response = client.send_chat_message(user_input)
-            except CLIClientError as exc:
+                protocol.send_message(user_input)
+            except InterfaceError as exc:
                 print(f"error> {exc}")
                 continue
 
-            print(f"aiix> {response}")
-
+        # Let any run started right before exit finish streaming its reply so a
+        # piped "message then /exit" still captures the full turn.
+        protocol.drain()
         return 0
     finally:
-        client.stop()
+        protocol.stop()
+
+
+def _handle_api_command(protocol: InterfaceProtocol, key: str) -> None:
+    """Store or clear the model API key through the interface layer."""
+
+    try:
+        status = protocol.set_secret(key)
+    except InterfaceError as exc:
+        print(f"error> {exc}")
+        return
+    print("sys> api key set." if status.get("is_set") else "sys> api key cleared.")
 
 
 def build_parser() -> argparse.ArgumentParser:
