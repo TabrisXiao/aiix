@@ -121,6 +121,42 @@ def build_signal_accepted(
     )
 
 
+def build_busy_signal(
+    request: ProtocolMessage,
+    session_id: str | None = None,
+    active_run_id: str | None = None,
+    summary: str = "The session is busy with an active run.",
+) -> ProtocolMessage:
+    """Build the busy signal returned when a session already has an active run.
+
+    This is a first-reply signal, like `signal.accepted` and `signal.error`. The
+    always-on core returns it instead of accepting a second concurrent run for
+    the same session, so the client can surface a busy state without assuming the
+    backend stalled.
+    """
+
+    data: dict[str, Any] = {
+        "request_type": request.type,
+        "status": "busy",
+        "summary": summary,
+    }
+    if active_run_id:
+        data["active_run_id"] = active_run_id
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="signal.busy",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=session_id or request.session_id,
+        run_id=active_run_id or request.run_id,
+        source="backend",
+        data=data,
+    )
+
+
 def build_error_signal(
     request: ProtocolMessage,
     code: str,
@@ -162,6 +198,35 @@ def build_backend_status_event(request: ProtocolMessage, status: str) -> Protoco
         session_id=request.session_id,
         source="backend",
         data={"status": status},
+    )
+
+
+def build_secret_status_event(
+    request: ProtocolMessage,
+    secret_name: str,
+    is_set: bool,
+    masked: str | None = None,
+) -> ProtocolMessage:
+    """Build an event reporting whether a named secret is available.
+
+    The raw secret value is never included. Only presence and a masked view are
+    returned so a client can confirm a key is set without receiving it.
+    """
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="event.secret.status",
+        id=new_message_id("be"),
+        timestamp=utc_now_iso(),
+        direction="backend_to_ui",
+        request_id=request.request_id,
+        session_id=request.session_id,
+        source="backend",
+        data={
+            "secret_name": secret_name,
+            "is_set": is_set,
+            "masked": masked,
+        },
     )
 
 

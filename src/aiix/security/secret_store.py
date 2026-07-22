@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
+import os
 from typing import Protocol
+
+# Default logical name for the primary model-provider API key. This matches the
+# `secret_name` in the bundled default session config.
+DEFAULT_SECRET_NAME = "openai_api_key"
+
+# Map logical secret names to the environment variables the backend may load them
+# from when a client asks it to load whatever key is already available.
+SECRET_ENVIRONMENT_VARIABLES = {
+    "openai_api_key": "OPENAI_API_KEY",
+}
 
 
 class SecretStore(Protocol):
@@ -74,3 +85,26 @@ class InMemorySecretStore:
         """Delete one secret from memory if it exists."""
 
         self._secrets.pop(name, None)
+
+
+def load_secret_from_environment(store: SecretStore, secret_name: str) -> bool:
+    """Load a secret from a known environment variable if it is not already set.
+
+    This backs the "load whatever key is already available" request: the backend
+    process inherits the launching environment, so a key exported as e.g.
+    `OPENAI_API_KEY` can be adopted into the in-memory store without the client
+    ever sending the raw value. Returns whether the secret is present afterward.
+    """
+
+    if store.has_secret(secret_name):
+        return True
+
+    env_var = SECRET_ENVIRONMENT_VARIABLES.get(secret_name)
+    if not env_var:
+        return False
+
+    value = os.environ.get(env_var)
+    if value and value.strip():
+        store.set_secret(secret_name, value.strip())
+        return True
+    return False
