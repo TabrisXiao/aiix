@@ -12,11 +12,12 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
+from aiix.bootstrap import build_orchestrator
 from aiix_interface import (
+    GatewayClient,
     InterfaceConfig,
     InterfaceError,
     InterfaceIO,
-    InterfaceProtocol,
     IOMessage,
 )
 
@@ -969,27 +970,46 @@ class CliRenderer:
             return False
 
 
-def _printer_loop(io: InterfaceIO, renderer: CliRenderer, stop_event: threading.Event) -> None:
+def _render_output_item(client: GatewayClient, renderer: CliRenderer, item: IOMessage) -> None:
+    """Update run-completion tracking, then render one output-plane item.
+
+    The client is told about each control message *before* rendering so
+    `has_active_work()` clears exactly when the user sees a turn's terminal event.
+    """
+
+    if item.kind == "event":
+        client.note_output(item.payload)
+    renderer.render_item(item)
+
+
+def _printer_loop(
+    client: GatewayClient,
+    io: InterfaceIO,
+    renderer: CliRenderer,
+    stop_event: threading.Event,
+) -> None:
     """Drain the I/O output queue and render each item on one dedicated thread.
 
-    A single consumer is what removes the multi-thread print races: the reader
-    thread and the input path both only *enqueue*; this loop is the only printer.
+    A single consumer is what removes the multi-thread print races: the
+    orchestrator's threads and the input path both only *enqueue*; this loop is the
+    only printer.
     """
 
     while not stop_event.is_set():
         item = io.poll_output(timeout=0.15)
         if item is not None:
-            renderer.render_item(item)
+            _render_output_item(client, renderer, item)
     for item in io.drain_output():
-        renderer.render_item(item)
+        _render_output_item(client, renderer, item)
 
 
 def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int:
-    """Run the CLI over the shared interface-protocol layer.
+    """Run the CLI over the in-process orchestration layer.
 
-    An interactive terminal uses prompt_toolkit so async output can print above a
-    persistent input line without clobbering it. A non-interactive (piped) stdin,
-    or `--raw`, uses a plain sequential loop.
+    The frontend and the orchestrator run in one process and share an in-memory
+    `InterfaceIO`. An interactive terminal uses prompt_toolkit so async output can
+    print above a persistent input line without clobbering it. A non-interactive
+    (piped) stdin, or `--raw`, uses a plain sequential loop.
     """
 
     config = InterfaceConfig.load(api_key=api_key)
@@ -999,16 +1019,25 @@ def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int
     if effective_log_mode is None and config.develop_mode:
         effective_log_mode = "format"
 
+    # The workspace holds the session data root; create it before wiring so the
+    # orchestrator persists sessions under `<workspace>/sessions`.
+    config.ensure_workspace()
     io = InterfaceIO()
-    protocol = InterfaceProtocol(config, io=io)
+    orchestrator, _, _ = build_orchestrator(data_root=config.sessions_dir, io=io)
+    client = GatewayClient(config, io)
 
     interactive = (not raw) and sys.stdin.isatty() and sys.stdout.isatty()
     if interactive:
-        return _run_interactive(protocol, io, effective_log_mode)
-    return _run_batch(protocol, io, effective_log_mode, raw)
+        return _run_interactive(client, io, orchestrator, effective_log_mode)
+    return _run_batch(client, io, orchestrator, effective_log_mode, raw)
 
 
-def _run_interactive(protocol: InterfaceProtocol, io: InterfaceIO, log_mode: str | None) -> int:
+def _run_interactive(
+    client: GatewayClient,
+    io: InterfaceIO,
+    orchestrator,
+    log_mode: str | None,
+) -> int:
     """Drive the CLI with a prompt_toolkit line editor for a real terminal.
 
     `patch_stdout()` makes the printer thread's writes appear *above* a persistent
@@ -1028,12 +1057,13 @@ def _run_interactive(protocol: InterfaceProtocol, io: InterfaceIO, log_mode: str
         def read_line() -> str:
             return session.prompt(">> ")
 
-        return _serve(protocol, io, renderer, read_line, clear_screen=_pt_clear)
+        return _serve(client, io, orchestrator, renderer, read_line, clear_screen=_pt_clear)
 
 
 def _run_batch(
-    protocol: InterfaceProtocol,
+    client: GatewayClient,
     io: InterfaceIO,
+    orchestrator,
     log_mode: str | None,
     raw: bool,
 ) -> int:
@@ -1047,42 +1077,55 @@ def _run_batch(
             raise EOFError
         return line.rstrip("\n")
 
-    return _serve(protocol, io, renderer, read_line, clear_screen=None)
+    return _serve(client, io, orchestrator, renderer, read_line, clear_screen=None)
 
 
 def _serve(
-    protocol: InterfaceProtocol,
+    client: GatewayClient,
     io: InterfaceIO,
+    orchestrator,
     renderer: CliRenderer,
     read_line,
     clear_screen,
 ) -> int:
-    """Run the shared session loop: printer thread, handshake, then read + process.
+    """Run the session loop: start the orchestrator, handshake, then read + process.
 
-    `read_line` returns the next input line (raising EOFError at end / on Ctrl+D
-    and KeyboardInterrupt on Ctrl+C). Processing is serial: one line at a time.
+    The orchestrator dispatch loop runs on its own thread reading the shared IO.
+    The startup handshake (status + create session) drains the output plane
+    directly, so it happens **before** the printer thread starts; the printer then
+    becomes the single consumer for the interactive phase. `read_line` raises
+    EOFError at end / Ctrl+D and KeyboardInterrupt on Ctrl+C.
     """
 
-    stop_event = threading.Event()
-    printer = threading.Thread(
-        target=_printer_loop,
-        args=(io, renderer, stop_event),
-        name="aiix-cli-printer",
+    loop_thread = threading.Thread(
+        target=orchestrator.run_forever,
+        name="aiix-orchestrator",
         daemon=True,
     )
-    printer.start()
-    protocol.start()
+    loop_thread.start()
 
+    stop_event = threading.Event()
+    printer: threading.Thread | None = None
     try:
-        protocol.check_status()
-        session_id = protocol.create_session()
-        renderer.set_interactive(True)
+        client.check_status()
+        session_id = client.create_session()
         if not renderer._raw:
             io.emit_system(f"aiix session started: {session_id}")
-            _report_api_key_status(protocol, io)
+            _report_api_key_status(client, io)
             io.emit_system(
                 "Type a message and press Enter. /help for commands, !<cmd> for shell, /q to quit."
             )
+        renderer.set_interactive(True)
+
+        # Start the single output consumer only after the blocking handshake, so
+        # the two never both drain the output plane.
+        printer = threading.Thread(
+            target=_printer_loop,
+            args=(client, io, renderer, stop_event),
+            name="aiix-cli-printer",
+            daemon=True,
+        )
+        printer.start()
 
         while True:
             try:
@@ -1092,20 +1135,17 @@ def _serve(
             except KeyboardInterrupt:
                 # Ctrl+C interrupts an active run instead of quitting; press it
                 # again (or use /q) when nothing is running to leave.
-                if protocol.has_active_work():
-                    protocol.interrupt_run()
+                if client.has_active_work():
+                    client.interrupt_run()
                     continue
                 break
 
             if not line.strip():
                 continue
 
-            # Input passes through the IO queue; the result is pushed to the output
-            # queue (rendered by the printer). Only the directive is handled here.
-            protocol.feed_input(line)
-            response = protocol.process_next_input()
-            if response is None:
-                continue
+            # Classify + act; the result is pushed to the output plane (rendered by
+            # the printer). Only the directive is handled here.
+            response = client.handle_input(line)
             if response.directive == "quit":
                 break
             if response.directive == "clear" and clear_screen is not None:
@@ -1113,24 +1153,27 @@ def _serve(
 
         # Let any run started right before exit finish streaming its reply so a
         # piped "message then /q" still captures the full turn.
-        protocol.drain()
+        client.drain()
         return 0
     finally:
         stop_event.set()
-        printer.join(timeout=2)
+        if printer is not None:
+            printer.join(timeout=2)
+        # Stop the orchestrator loop, then flush whatever it emitted on the way out.
+        io.close_input()
+        loop_thread.join(timeout=5)
         for item in io.drain_output():
-            renderer.render_item(item)
-        protocol.stop()
+            _render_output_item(client, renderer, item)
 
 
-def _report_api_key_status(protocol: InterfaceProtocol, io: InterfaceIO) -> None:
+def _report_api_key_status(client: GatewayClient, io: InterfaceIO) -> None:
     """Tell the user whether a key was auto-loaded or still needs to be set."""
 
-    status = protocol.refresh_secret_status()
-    store = protocol.secret_store_label
+    status = client.refresh_secret_status()
+    store = client.secret_store_label
     if status.get("is_set"):
         io.emit_system("sys> api key loaded successfully.")
-    elif protocol.secret_store_is_persistent:
+    elif client.secret_store_is_persistent:
         io.emit_system(f"sys> no api key set. Use /api <key> to save one to {store}.")
     else:
         io.emit_system("sys> no api key set. Use /api <key> for this session (not persisted here).")

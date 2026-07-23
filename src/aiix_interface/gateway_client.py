@@ -1,0 +1,484 @@
+"""The frontend-side client for the orchestration layer's gateway conduit.
+
+`GatewayClient` is the thin seam a frontend drives. It replaces the old
+`InterfaceProtocol`: there is no subprocess and no transport anymore — the frontend
+and the orchestrator share one in-process `InterfaceIO`. The client's whole job is
+to turn frontend intent into gateway **contract requests** (envelope dicts with
+`source: "frontend"`) put on the IO input/emergency planes, and to expose the small
+surface the command handlers and the CLI need. Rendering the orchestrator's output
+is the frontend's separate concern (it drains the IO output plane).
+
+Two request styles:
+
+- **Non-blocking** (`send_message`, `interrupt_run`, `stop_session`, `set_secret`):
+  the request is enqueued and the reply renders later as an event on the output
+  plane. This is the normal interactive path.
+- **Blocking** (`check_status`, `create_session`, `refresh_secret_status`): the
+  client puts the request and then drains the output plane itself until the
+  matching reply arrives. These are used only during **startup**, before the
+  frontend's output-draining printer is running — never concurrently with it.
+
+Input classification (`/command`, `!terminal`, plain text) is frontend-local
+(`handle_input`); a plain message becomes a `request.run.message`, while commands
+and terminal calls never touch the runtime.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any, Callable
+
+from aiix.domain.protocol import new_message_id, utc_now_iso
+
+from aiix_interface.commands import (
+    CommandContext,
+    CommandHandler,
+    InterfaceResponse,
+    InternalCommand,
+    build_default_registry,
+    conversation_response,
+    error_response,
+    run_terminal_command,
+)
+from aiix.orchestration.io import InterfaceIO
+
+from aiix_interface.config import InterfaceConfig
+from aiix_interface.secrets import (
+    InMemorySecretStore,
+    SecretStore,
+    SecretStoreError,
+    resolve_secret_store,
+)
+
+SCHEMA_VERSION = "0.1"
+
+# Terminal message types for an in-flight chat request.
+_CHAT_TERMINALS = {"event.run.response", "signal.busy", "signal.error"}
+
+
+class InterfaceError(RuntimeError):
+    """Raised when the client cannot complete a gateway operation."""
+
+
+class GatewayClient:
+    """Turn frontend intent into gateway contract requests over a shared IO."""
+
+    def __init__(
+        self,
+        config: InterfaceConfig,
+        io: InterfaceIO,
+        secret_store: SecretStore | None = None,
+    ) -> None:
+        """Store configuration, the shared IO conduit, and the secret vault."""
+
+        self._config = config
+        self._io = io
+        self._inflight: set[str] = set()
+        self._inflight_lock = threading.Lock()
+        if secret_store is not None:
+            self._secret_store: SecretStore = secret_store
+        elif config.use_credential_store:
+            self._secret_store = resolve_secret_store()
+        else:
+            self._secret_store = InMemorySecretStore()
+        self._session_id: str | None = None
+        self._commands = build_default_registry()
+
+    # -- Configuration ----------------------------------------------------------
+
+    @property
+    def io(self) -> InterfaceIO:
+        """Return the shared IO conduit this client feeds and the frontend drains."""
+
+        return self._io
+
+    @property
+    def config(self) -> InterfaceConfig:
+        """Return the configuration this client was built with."""
+
+        return self._config
+
+    @property
+    def session_id(self) -> str | None:
+        """Return the active session id, once one is created."""
+
+        return self._session_id
+
+    # -- Actions ----------------------------------------------------------------
+
+    def check_status(self) -> None:
+        """Verify the orchestration layer is ready (blocking; startup only)."""
+
+        self._request_blocking(
+            "request.backend.status_check",
+            {},
+            stop_when=lambda message: message["type"] == "event.backend.status",
+        )
+
+    def create_session(self) -> str:
+        """Create one session and remember its id (blocking; startup only).
+
+        If no explicit key was configured, a key stored in the OS credential vault
+        is adopted so it seeds the orchestrator automatically.
+        """
+
+        if self._config.api_key is None:
+            stored_key = self.load_stored_api_key()
+            if stored_key:
+                self._config.api_key = stored_key
+
+        messages = self._request_blocking(
+            "request.session.create",
+            {
+                "title": self._config.session_title,
+                "session_config": self._config.build_session_config(),
+            },
+            stop_when=lambda message: message["type"] in {"event.session.status", "signal.error"},
+        )
+        accepted = self._find(messages, "signal.accepted")
+        session_id = accepted.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise InterfaceError("Orchestrator did not return a session_id for session creation.")
+        self._session_id = session_id
+        return session_id
+
+    def send_message(self, content: str) -> str:
+        """Send one chat message without blocking; return its request id."""
+
+        if not self._session_id:
+            raise InterfaceError("No active session exists.")
+
+        request = self._build_request(
+            "request.run.message",
+            {"content": content},
+            session_id=self._session_id,
+        )
+        request_id = str(request["request_id"])
+        # Mark the turn in flight *before* it is enqueued, so a turn is "active"
+        # from the instant it is sent — closing the race where a shutdown could
+        # fire before the orchestrator has even registered the run.
+        with self._inflight_lock:
+            self._inflight.add(request_id)
+        self._io.put_input(request)
+        return request_id
+
+    def interrupt_run(self) -> None:
+        """Ask the orchestrator to interrupt the active run (emergency plane)."""
+
+        if not self._session_id:
+            return
+        request = self._build_request(
+            "request.run.stop",
+            {"session_id": self._session_id},
+            session_id=self._session_id,
+        )
+        self._io.put_emergency(request)
+
+    def stop_session(self) -> None:
+        """Stop the current session (non-blocking)."""
+
+        if not self._session_id:
+            return
+        request = self._build_request(
+            "request.session.stop",
+            {"session_id": self._session_id},
+            session_id=self._session_id,
+        )
+        self._io.put_input(request)
+
+    def set_secret(
+        self,
+        value: str,
+        secret_name: str | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Store (or clear, when empty) the model API key.
+
+        The vault write is synchronous and local; the orchestrator seeding is sent
+        as a fire-and-forget request whose `event.secret.status` renders through the
+        output plane. The returned status reflects the local vault outcome.
+        """
+
+        name = secret_name or self._config.secret_name
+        normalized = value.strip()
+
+        persisted = False
+        if persist:
+            persisted = self._persist_secret(name, normalized)
+
+        self._config.api_key = normalized or None
+
+        data: dict[str, Any] = {"value": value}
+        if secret_name:
+            data["secret_name"] = secret_name
+        self._io.put_input(self._build_request("request.secret.set", data))
+
+        return {
+            "secret_name": name,
+            "is_set": bool(normalized),
+            "persisted": persisted,
+            "store": self._secret_store.label,
+        }
+
+    def refresh_secret_status(self, secret_name: str | None = None) -> dict[str, Any]:
+        """Ask the orchestrator for key status (blocking; startup only)."""
+
+        data: dict[str, Any] = {}
+        if secret_name:
+            data["secret_name"] = secret_name
+        messages = self._request_blocking(
+            "request.secret.status",
+            data,
+            stop_when=lambda message: message["type"] in {"event.secret.status", "signal.error"},
+        )
+        return self._secret_status(messages)
+
+    def load_stored_api_key(self) -> str | None:
+        """Return the API key saved in the OS credential vault, if any."""
+
+        try:
+            return self._secret_store.get_secret(
+                self._config.credential_service,
+                self._config.secret_name,
+            )
+        except SecretStoreError:
+            return None
+
+    def has_stored_api_key(self) -> bool:
+        """Return whether a persisted API key is available to auto-load."""
+
+        return bool(self.load_stored_api_key())
+
+    @property
+    def secret_store_label(self) -> str:
+        """Return a human-readable name for the active secret store."""
+
+        return self._secret_store.label
+
+    @property
+    def secret_store_is_persistent(self) -> bool:
+        """Return whether the active secret store survives across runs."""
+
+        return bool(getattr(self._secret_store, "is_persistent", False))
+
+    def _persist_secret(self, name: str, normalized_value: str) -> bool:
+        """Write or delete the key in the OS vault; return whether it persisted."""
+
+        try:
+            if normalized_value:
+                self._secret_store.set_secret(self._config.credential_service, name, normalized_value)
+                return True
+            self._secret_store.delete_secret(self._config.credential_service, name)
+            return False
+        except SecretStoreError:
+            return False
+
+    def reinitialize_workspace(self) -> dict[str, Any]:
+        """Recreate the `.aiix` workspace, resetting config.json to the initial one."""
+
+        return self._config.ensure_workspace(force=True)
+
+    # -- Run state --------------------------------------------------------------
+
+    def has_active_work(self) -> bool:
+        """Return whether a chat turn is still awaiting its terminal reply."""
+
+        with self._inflight_lock:
+            return bool(self._inflight)
+
+    def note_output(self, message: dict[str, Any]) -> None:
+        """Clear a chat turn's in-flight state when its terminal event is rendered.
+
+        The frontend's single output consumer (the printer) calls this for each
+        control message, so run-completion tracking stays consistent with what the
+        user actually sees, without the client also draining the output plane.
+        """
+
+        request_id = message.get("request_id")
+        if not isinstance(request_id, str):
+            return
+        if str(message.get("type", "")) in _CHAT_TERMINALS:
+            with self._inflight_lock:
+                self._inflight.discard(request_id)
+
+    def drain(self, timeout: float | None = None) -> bool:
+        """Wait until the active chat turn finishes so batch runs complete."""
+
+        limit = self._config.drain_timeout if timeout is None else timeout
+        deadline = time.monotonic() + limit
+        while time.monotonic() < deadline:
+            if not self.has_active_work():
+                return True
+            time.sleep(0.05)
+        return not self.has_active_work()
+
+    # -- Input handling ---------------------------------------------------------
+
+    def handle_input(self, text: str) -> InterfaceResponse:
+        """Classify one line of input, act on it, and emit the structured result.
+
+        Classification by leading symbol:
+        - no prefix -> a conversation message sent to the orchestration layer
+        - `/`       -> an internal command (executed, or `UNKNOWN_COMMAND`)
+        - `!`       -> a terminal command run in the local shell
+        - `//`/`!!` -> an escape: a literal message starting with `/` or `!`
+
+        The result is pushed onto the IO output plane (so the frontend's single
+        renderer draws it) and also returned.
+        """
+
+        response = self._classify_and_dispatch(text)
+        self._io.emit_response(response.to_dict())
+        return response
+
+    def _classify_and_dispatch(self, text: str) -> InterfaceResponse:
+        """Classify one input line and dispatch it to the right handler."""
+
+        stripped = text.strip()
+        if not stripped:
+            return error_response(text, "Empty input.", code="EMPTY_INPUT")
+
+        if stripped.startswith("//") or stripped.startswith("!!"):
+            return self._dispatch_conversation(text, stripped[1:])
+        if stripped.startswith("/"):
+            return self._dispatch_internal_command(text, stripped[1:])
+        if stripped.startswith("!"):
+            return run_terminal_command(text, stripped[1:].strip())
+        return self._dispatch_conversation(text, stripped)
+
+    def register_command(self, name: str, handler: CommandHandler, summary: str = "") -> None:
+        """Register (or override) an internal command a frontend adds."""
+
+        self._commands.register(name, handler, summary)
+
+    def list_commands(self) -> list[InternalCommand]:
+        """Return the registered internal commands in stable order."""
+
+        return self._commands.all()
+
+    def _dispatch_conversation(self, raw_input: str, content: str) -> InterfaceResponse:
+        """Send one message to the orchestration layer and acknowledge it."""
+
+        try:
+            request_id = self.send_message(content)
+        except InterfaceError as exc:
+            return error_response(raw_input, str(exc), code="SEND_FAILED")
+        return conversation_response(raw_input, request_id, self._session_id)
+
+    def _dispatch_internal_command(self, raw_input: str, body: str) -> InterfaceResponse:
+        """Resolve and run one `/` command, or report that it does not exist."""
+
+        parts = body.split(maxsplit=1)
+        name = parts[0].lower() if parts else ""
+        argument = parts[1] if len(parts) > 1 else ""
+
+        command = self._commands.get(name)
+        if command is None:
+            return error_response(
+                raw_input,
+                f"Unknown command: /{name}. Type /help for a list.",
+                code="UNKNOWN_COMMAND",
+            )
+
+        context = CommandContext(
+            protocol=self,
+            name=name,
+            argument=argument,
+            raw_input=raw_input,
+        )
+        try:
+            return command.handler(context)
+        except InterfaceError as exc:
+            return error_response(raw_input, str(exc), code="COMMAND_FAILED")
+
+    # -- Request internals ------------------------------------------------------
+
+    def _build_request(
+        self,
+        request_type: str,
+        data: dict[str, Any],
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build one gateway request envelope with a fresh request id.
+
+        The `source` signature marks the frontend as the producer, as the gateway
+        contract requires on inbound messages.
+        """
+
+        request: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "type": request_type,
+            "id": new_message_id("ui"),
+            "timestamp": utc_now_iso(),
+            "direction": "ui_to_backend",
+            "request_id": new_message_id("req"),
+            "source": "frontend",
+            "data": {key: value for key, value in data.items() if value is not None},
+        }
+        if session_id:
+            request["session_id"] = session_id
+        return request
+
+    def _request_blocking(
+        self,
+        request_type: str,
+        data: dict[str, Any],
+        stop_when: Callable[[dict[str, Any]], bool],
+        session_id: str | None = None,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Send one request and drain the output plane until its reply arrives.
+
+        Startup-only: this consumes the output plane directly, so it must not run
+        while the frontend's printer is also draining it.
+        """
+
+        request = self._build_request(request_type, data, session_id)
+        request_id = str(request["request_id"])
+        self._io.emit_request(request)
+        self._io.put_input(request)
+
+        wait_timeout = self._config.request_timeout if timeout is None else timeout
+        deadline = time.monotonic() + wait_timeout
+        messages: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            item = self._io.poll_output(timeout=deadline - time.monotonic())
+            if item is None:
+                continue
+            if item.kind != "event":
+                # Startup is quiet; ignore any non-control output (e.g. the trace
+                # of the request we just emitted).
+                continue
+            message = item.payload
+            if message.get("request_id") != request_id:
+                continue
+            messages.append(message)
+            if message.get("type") == "signal.error":
+                raise InterfaceError(
+                    str(message.get("data", {}).get("message", "Unknown orchestrator error."))
+                )
+            if stop_when(message):
+                return messages
+        raise InterfaceError(f"Timed out waiting for a reply to {request_type}.")
+
+    @staticmethod
+    def _secret_status(messages: list[dict[str, Any]]) -> dict[str, Any]:
+        """Extract secret status fields from an event.secret.status message."""
+
+        event = GatewayClient._find(messages, "event.secret.status")
+        data = event.get("data", {})
+        return {
+            "secret_name": data.get("secret_name"),
+            "is_set": bool(data.get("is_set")),
+            "masked": data.get("masked"),
+        }
+
+    @staticmethod
+    def _find(messages: list[dict[str, Any]], message_type: str) -> dict[str, Any]:
+        """Return the first message of the requested type or raise a clear error."""
+
+        for message in messages:
+            if message["type"] == message_type:
+                return message
+        raise InterfaceError(f"Did not receive expected protocol message: {message_type}")

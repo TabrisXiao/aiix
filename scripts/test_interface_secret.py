@@ -1,10 +1,10 @@
-"""Test persistent secret storage in the interface-protocol layer.
+"""Test persistent secret storage in the frontend gateway client.
 
 Covers the two things the feature promises:
 
-1. Auto-load: a key already in the (injected) store seeds the backend on session
-   creation, without the user re-entering it.
-2. Persist-on-set: `set_secret` writes the key to the store and updates the
+1. Auto-load: a key already in the (injected) vault seeds the orchestrator on
+   session creation, without the user re-entering it.
+2. Persist-on-set: `set_secret` writes the key to the vault and updates the
    in-session key, and an empty value clears it.
 
 Also round-trips the real platform store (Windows Credential Manager / macOS
@@ -20,18 +20,17 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from aiix_interface import (  # noqa: E402
     InMemorySecretStore,
     InterfaceConfig,
-    InterfaceProtocol,
     resolve_secret_store,
 )
+from inproc_harness import InProcApp  # noqa: E402
 
 
 def _test_auto_load_and_persist() -> None:
-    os.environ["AIIX_MODEL_BACKEND"] = "mock"
-
     with tempfile.TemporaryDirectory() as temp_dir:
         os.environ["AIIX_HOME"] = temp_dir
 
@@ -41,32 +40,34 @@ def _test_auto_load_and_persist() -> None:
 
         config = InterfaceConfig.load()
         assert config.api_key is None, "no explicit key should be configured"
-        protocol = InterfaceProtocol(config, secret_store=store)
-        protocol.start()
+        app = InProcApp(config, secret_store=store)
+        client = app.client
+        app.start()
         try:
-            protocol.check_status()
-            protocol.create_session()
-
-            # The stored key was adopted and seeded into the backend.
-            status = protocol.refresh_secret_status()
-            assert status.get("is_set") is True, "stored key was not auto-loaded into the backend"
+            # The stored key was adopted and seeded into the orchestrator's store
+            # during the (blocking) session creation.
+            secret_store = app.context.secret_store
+            assert secret_store.has_secret(config.secret_name), (
+                "stored key was not auto-loaded into the orchestrator"
+            )
             print("auto-load stored key: ok")
 
             # Setting a new key persists it and updates the in-session key.
-            set_status = protocol.set_secret("sk-brand-new-key")
+            set_status = client.set_secret("sk-brand-new-key")
             assert set_status.get("is_set") is True
-            assert set_status.get("persisted") is True, "new key was not persisted to the store"
+            assert set_status.get("persisted") is True, "new key was not persisted to the vault"
             assert store.get_secret("aiix", "openai_api_key") == "sk-brand-new-key"
             assert config.api_key == "sk-brand-new-key"
             print("persist on set: ok")
 
-            # An empty value clears both the backend and the store.
-            clear_status = protocol.set_secret("")
+            # An empty value clears the vault and the in-session key.
+            clear_status = client.set_secret("")
             assert clear_status.get("is_set") is False
             assert store.get_secret("aiix", "openai_api_key") is None
+            assert config.api_key is None
             print("clear secret: ok")
         finally:
-            protocol.stop()
+            app.stop()
 
 
 def _test_platform_store_round_trip() -> None:

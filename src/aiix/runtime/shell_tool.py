@@ -100,19 +100,58 @@ def execute_shell_tool(
     stdout_thread.start()
     stderr_thread.start()
 
+    # When the run is interrupted (emergency `request.run.stop`), the orchestrator
+    # cancels the shared token. A watchdog kills the live subprocess the moment
+    # that happens, so a long-running shell command stops mid-flight instead of
+    # blocking the executor until it finishes on its own.
+    finished = threading.Event()
+    cancellation = context.cancellation
+
+    def watch_for_cancel() -> None:
+        """Kill the live subprocess if cancellation fires before it finishes."""
+
+        while not finished.is_set():
+            if cancellation is not None and cancellation.wait(0.1):
+                process.kill()
+                return
+            if cancellation is None:
+                return
+
+    watchdog: threading.Thread | None = None
+    if cancellation is not None:
+        watchdog = threading.Thread(target=watch_for_cancel, daemon=True)
+        watchdog.start()
+
     try:
         return_code = process.wait(timeout=30.0)
     except Exception as exc:  # noqa: BLE001
         process.kill()
         process.wait(timeout=5.0)
+        finished.set()
         return ToolResult(
             tool_name=SHELL_TOOL_NAME,
             success=False,
             error=str(exc),
         )
+    finally:
+        finished.set()
 
     stdout_thread.join(timeout=5.0)
     stderr_thread.join(timeout=5.0)
+
+    if cancellation is not None and cancellation.is_cancelled():
+        return ToolResult(
+            tool_name=SHELL_TOOL_NAME,
+            success=False,
+            return_code=return_code,
+            error="Shell command interrupted.",
+            output={
+                "command": command,
+                "working_directory": str(cwd) if cwd is not None else None,
+                "stdout": "".join(stdout_chunks),
+                "stderr": "".join(stderr_chunks),
+            },
+        )
 
     return ToolResult(
         tool_name=SHELL_TOOL_NAME,

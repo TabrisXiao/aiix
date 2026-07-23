@@ -41,6 +41,16 @@ class CancellationToken:
 
         return self._event.is_set()
 
+    def wait(self, timeout: float | None = None) -> bool:
+        """Block until cancellation is requested or the timeout elapses.
+
+        Returns True if cancellation was requested. A tool executor watchdog uses
+        this to kill a live subprocess the moment its run is interrupted, instead
+        of polling `is_cancelled()` in a busy loop.
+        """
+
+        return self._event.wait(timeout=timeout)
+
     def raise_if_cancelled(self) -> None:
         """Raise `RunCancelled` when cancellation has been requested.
 
