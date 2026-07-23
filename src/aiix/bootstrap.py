@@ -30,7 +30,7 @@ from aiix.security.secret_store import InMemorySecretStore
 from aiix.storage.filesystem import FilesystemStorageProvider
 
 if TYPE_CHECKING:
-    from aiix.orchestration.io import InterfaceIO
+    from aiix.orchestration.event_bus import EventBus
     from aiix.orchestration.orchestrator import Orchestrator
 
 
@@ -58,6 +58,7 @@ def build_application(
     data_root: Path | None = None,
     model_gateway: ModelGateway | None = None,
     tool_gateway: "ToolGateway | None" = None,
+    agent_defaults: dict | None = None,
 ) -> ApplicationContext:
     """Create the default application wiring for the local prototype.
 
@@ -67,7 +68,7 @@ def build_application(
     `tool_gateway` selects how the runtimes execute tools. When omitted, each
     runtime defaults to a `LocalToolGateway` over its own registry (direct,
     in-thread execution — used by standalone callers and tests). The orchestrator
-    passes an `IOToolGateway` so tool calls invert back through the `InterfaceIO`.
+    passes a `BusToolGateway` so tool calls invert back through the `EventBus`.
     """
 
     env_data_root = os.getenv("AIIX_DATA_ROOT")
@@ -82,7 +83,11 @@ def build_application(
     prompt_collection = PromptCollection()
     profile_registry = AgentProfileRegistry(prompt_collection=prompt_collection)
     subagent_profile_registry = SubagentProfileRegistry(prompt_collection=prompt_collection)
-    config_manager = SessionConfigManager(secret_store, prompt_collection=prompt_collection)
+    config_manager = SessionConfigManager(
+        secret_store,
+        prompt_collection=prompt_collection,
+        agent_defaults=agent_defaults,
+    )
     session_service = SessionService(storage=storage, config_manager=config_manager)
     run_service = RunService(storage=storage)
     memory_service = SimpleMemoryService(storage=storage)
@@ -161,27 +166,34 @@ def build_application(
 
 
 def build_orchestrator(
-    data_root: Path | None = None,
     model_gateway: ModelGateway | None = None,
-    io: "InterfaceIO | None" = None,
-) -> "tuple[Orchestrator, InterfaceIO, ApplicationContext]":
+    bus: "EventBus | None" = None,
+) -> "tuple[Orchestrator, EventBus]":
     """Wire the in-process orchestration layer with full tool inversion.
 
-    Creates (or reuses) the shared `InterfaceIO`, builds the services with an
-    `IOToolGateway` so every runtime tool call round-trips through the conduit, and
-    returns the ready orchestrator plus the shared IO the frontend feeds and drains.
+    Creates (or reuses) the shared `EventBus` and returns an **uninitialized**
+    orchestrator: its services are built only once a `request.workspace.init`
+    establishes the workspace, so storage and config are always bound to a real
+    workspace folder. Tool calls round-trip through the bus via `BusToolGateway`.
     """
 
-    from aiix.orchestration.io import InterfaceIO
-    from aiix.orchestration.orchestrator import IOToolGateway, Orchestrator, PendingToolExecs
+    from aiix.orchestration.event_bus import EventBus
+    from aiix.orchestration.orchestrator import BusToolGateway, Orchestrator, PendingToolExecs
 
-    shared_io = io or InterfaceIO()
+    shared_bus = bus or EventBus()
     pending = PendingToolExecs()
-    tool_gateway = IOToolGateway(shared_io, pending)
-    context = build_application(
-        data_root=data_root,
-        model_gateway=model_gateway,
-        tool_gateway=tool_gateway,
-    )
-    orchestrator = Orchestrator(context, shared_io, pending, context.exec_tool_registry)
-    return orchestrator, shared_io, context
+    tool_gateway = BusToolGateway(shared_bus, pending)
+
+    def context_factory(workspace, core_config: dict) -> ApplicationContext:
+        """Build the services bound to one workspace and its `core` config."""
+
+        agent_defaults = core_config.get("agent")
+        return build_application(
+            data_root=workspace.root,
+            model_gateway=model_gateway,
+            tool_gateway=tool_gateway,
+            agent_defaults=agent_defaults if isinstance(agent_defaults, dict) else None,
+        )
+
+    orchestrator = Orchestrator(context_factory, shared_bus, pending)
+    return orchestrator, shared_bus

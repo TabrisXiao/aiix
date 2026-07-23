@@ -18,7 +18,8 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix.cli import _serve  # noqa: E402
-from aiix_interface import GatewayClient, InterfaceConfig, InterfaceIO  # noqa: E402
+from aiix.orchestration.event_contract import Event, EventType  # noqa: E402
+from aiix_interface import EventBus, GatewayClient, InterfaceConfig  # noqa: E402
 
 
 class _RecordingRenderer:
@@ -38,8 +39,8 @@ class _RecordingRenderer:
     def reply_texts(self) -> list[str]:
         texts = []
         for item in self.items:
-            if item.kind == "event" and item.payload.get("type") == "event.run.response":
-                texts.append(item.payload.get("data", {}).get("content", ""))
+            if isinstance(item, Event) and item.type is EventType.RUN_RESPONSE:
+                texts.append(getattr(item.payload, "content", ""))
         return texts
 
 
@@ -55,9 +56,9 @@ def main() -> int:
         os.environ["AIIX_HOME"] = temp_dir
         config = InterfaceConfig.load()
         config.ensure_workspace()
-        io = InterfaceIO()
-        orchestrator, _, _ = build_orchestrator(data_root=config.sessions_dir, io=io)
-        client = GatewayClient(config, io)
+        bus = EventBus()
+        orchestrator, _ = build_orchestrator(bus=bus)
+        client = GatewayClient(config, bus)
         renderer = _RecordingRenderer()
 
         with create_pipe_input() as pipe_input:
@@ -66,7 +67,7 @@ def main() -> int:
                 session: PromptSession = PromptSession()
                 return_code = _serve(
                     client,
-                    io,
+                    bus,
                     orchestrator,
                     renderer,
                     read_line=lambda: session.prompt(">> "),

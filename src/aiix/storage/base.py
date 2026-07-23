@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from aiix.domain.models import MemoryRecord, MessageRecord, RunRecord, SessionRecord, UserProfile
+from aiix.domain.models import MemoryRecord, SessionRecord, UserProfile
 
 
 class SessionRepository(Protocol):
@@ -18,32 +18,6 @@ class SessionRepository(Protocol):
 
     def list_all(self) -> list[SessionRecord]:
         """Return every stored session record."""
-
-
-class RunRepository(Protocol):
-    """Define how run records are loaded and saved."""
-
-    def save(self, run: RunRecord) -> None:
-        """Persist one run record."""
-
-    def load(self, run_id: str) -> RunRecord | None:
-        """Load one run record if it exists."""
-
-    def list_by_session(self, session_id: str) -> list[RunRecord]:
-        """Return stored runs for one session."""
-
-
-class MessageRepository(Protocol):
-    """Define how message records are loaded and saved."""
-
-    def save(self, message: MessageRecord) -> None:
-        """Persist one message record."""
-
-    def load(self, message_id: str) -> MessageRecord | None:
-        """Load one message record if it exists."""
-
-    def list_by_session(self, session_id: str) -> list[MessageRecord]:
-        """Return stored messages for one session."""
 
 
 class ProfileRepository(Protocol):
@@ -77,15 +51,11 @@ class StorageProvider(Protocol):
 
     @property
     def sessions(self) -> SessionRepository:
-        """Return the configured session repository."""
+        """Return the configured session repository.
 
-    @property
-    def runs(self) -> RunRepository:
-        """Return the configured run repository."""
-
-    @property
-    def messages(self) -> MessageRepository:
-        """Return the configured message repository."""
+        Sessions are self-contained: each record carries its own messages and run
+        history, so there are no separate message or run repositories.
+        """
 
     @property
     def profiles(self) -> ProfileRepository:

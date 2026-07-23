@@ -1,12 +1,12 @@
 """In-process smoke test for the always-on Orchestrator.
 
-This drives the orchestrator directly through its `InterfaceIO` (no transport) with
-a gateway that blocks inside the model call, so the three concurrency behaviors can
-be observed deterministically instead of racing on timing:
+This drives the orchestrator directly through its `EventBus` (no transport) with a
+gateway that blocks inside the model call, so the three concurrency behaviors can be
+observed deterministically instead of racing on timing:
 
-1. busy       - a second run.message for a busy session gets `signal.busy`.
+1. busy       - a second RUN_MESSAGE for a busy session gets a BUSY signal.
 2. parallel   - a status check is answered while a run is still active.
-3. interrupt  - run.stop (emergency plane) unwinds the active run to `interrupted`.
+3. interrupt  - RUN_STOP (emergency plane) unwinds the active run to `interrupted`.
 """
 
 from __future__ import annotations
@@ -20,7 +20,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_orchestrator  # noqa: E402
-from aiix.domain.protocol import new_message_id, utc_now_iso  # noqa: E402
+from aiix.domain.protocol import new_message_id  # noqa: E402
+from aiix.orchestration.event_contract import (  # noqa: E402
+    Empty,
+    Event,
+    EventType,
+    Payload,
+    RunMessage,
+    SessionCreate,
+    Source,
+    WorkspaceInit,
+)
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 
 
@@ -48,52 +58,46 @@ class BlockingGateway(MockModelGateway):
         )
 
 
-def _request(io, request_type: str, data: dict, session_id: str | None = None, *, emergency=False):
-    envelope = {
-        "schema_version": "0.1",
-        "type": request_type,
-        "id": new_message_id("test"),
-        "timestamp": utc_now_iso(),
-        "direction": "ui_to_backend",
-        "data": data,
-        "request_id": new_message_id("req"),
-        "source": "frontend",
-    }
-    if session_id:
-        envelope["session_id"] = session_id
-    if emergency:
-        io.put_emergency(envelope)
-    else:
-        io.put_input(envelope)
-    return envelope
+def _send(bus, event_type: EventType, payload: Payload, session_id: str | None = None) -> Event:
+    """Build one frontend event and route it to the plane its type calls for."""
+
+    event = Event(
+        type=event_type,
+        source=Source.FRONTEND,
+        payload=payload,
+        request_id=new_message_id("req"),
+        session_id=session_id,
+    )
+    bus.submit(event)
+    return event
 
 
 class Collector:
-    """Drain the output plane on a thread and record every control message."""
+    """Drain the output plane on a thread and record every contract event."""
 
-    def __init__(self, io) -> None:
-        self._io = io
+    def __init__(self, bus) -> None:
+        self._bus = bus
         self._lock = threading.Lock()
-        self.control: list[dict] = []
+        self.control: list[Event] = []
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            item = self._io.poll_output(timeout=0.1)
-            if item is not None and item.kind == "event":
+            item = self._bus.poll_output(timeout=0.1)
+            if isinstance(item, Event):
                 with self._lock:
-                    self.control.append(item.payload)
+                    self.control.append(item)
 
-    def types(self) -> list[str]:
+    def types(self) -> list[EventType]:
         with self._lock:
-            return [m.get("type") for m in self.control]
+            return [event.type for event in self.control]
 
-    def wait_for_type(self, message_type: str, timeout: float = 5.0) -> bool:
+    def wait_for_type(self, event_type: EventType, timeout: float = 5.0) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if message_type in self.types():
+            if event_type in self.types():
                 return True
             time.sleep(0.01)
         return False
@@ -102,8 +106,8 @@ class Collector:
         deadline = time.time() + timeout
         while time.time() < deadline:
             with self._lock:
-                for m in self.control:
-                    if m.get("data", {}).get("summary") == summary:
+                for event in self.control:
+                    if getattr(event.payload, "summary", None) == summary:
                         return True
             time.sleep(0.01)
         return False
@@ -111,16 +115,16 @@ class Collector:
     def statuses(self) -> list[str]:
         with self._lock:
             return [
-                m.get("data", {}).get("status")
-                for m in self.control
-                if m.get("type") == "event.run.status"
+                getattr(event.payload, "status", None)
+                for event in self.control
+                if event.type is EventType.RUN_STATUS
             ]
 
     def find_session_id(self) -> str:
         with self._lock:
-            for m in self.control:
-                if m.get("type") == "signal.accepted" and m.get("session_id"):
-                    return m["session_id"]
+            for event in self.control:
+                if event.type is EventType.ACCEPTED and event.session_id:
+                    return event.session_id
         raise AssertionError("no accepted session id observed")
 
     def stop(self) -> None:
@@ -132,34 +136,45 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as temp_dir:
         gateway = BlockingGateway()
-        orchestrator, io, _ = build_orchestrator(Path(temp_dir), model_gateway=gateway)
-        collector = Collector(io)
+        orchestrator, bus = build_orchestrator(model_gateway=gateway)
+        collector = Collector(bus)
         loop = threading.Thread(target=orchestrator.run_forever, name="orch", daemon=True)
         loop.start()
 
         try:
-            _request(io, "request.session.create", {"session_config": {"agent_category": "general_assistant"}})
-            assert collector.wait_for_type("event.session.status"), "session was not created"
+            _send(bus, EventType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
+            assert collector.wait_for_type(
+                EventType.WORKSPACE_STATUS
+            ), "workspace was not initialized"
+
+            _send(
+                bus,
+                EventType.SESSION_CREATE,
+                SessionCreate(session_config={"agent_category": "general_assistant"}),
+            )
+            assert collector.wait_for_type(EventType.SESSION_STATUS), "session was not created"
             session_id = collector.find_session_id()
 
-            _request(io, "request.run.message", {"content": "hello"}, session_id)
+            _send(bus, EventType.RUN_MESSAGE, RunMessage(content="hello"), session_id)
             assert gateway.wait_until_in_model_call(), "run worker never reached the model call"
-            assert collector.wait_for_type("event.run.status"), "no run status emitted"
+            assert collector.wait_for_type(EventType.RUN_STATUS), "no run status emitted"
 
-            # 1. Busy: a second run.message for the same session is refused.
-            _request(io, "request.run.message", {"content": "again"}, session_id)
-            assert collector.wait_for_type("signal.busy"), "expected signal.busy for a busy session"
+            # 1. Busy: a second run message for the same session is refused.
+            _send(bus, EventType.RUN_MESSAGE, RunMessage(content="again"), session_id)
+            assert collector.wait_for_type(EventType.BUSY), "expected a busy signal"
             print("busy signal: ok")
 
             # 2. Parallel: a status check is answered while the run is active.
-            _request(io, "request.backend.status_check", {})
-            assert collector.wait_for_type("event.backend.status"), "status check blocked by active run"
+            _send(bus, EventType.STATUS_CHECK, Empty())
+            assert collector.wait_for_type(
+                EventType.BACKEND_STATUS
+            ), "status check blocked by active run"
             print("parallel status check: ok")
 
-            # 3. Interrupt: run.stop on the emergency plane cancels the active run.
+            # 3. Interrupt: RUN_STOP on the emergency plane cancels the active run.
             # Wait for the stop to be acknowledged (token cancelled) before releasing
             # the model call, so the run reliably unwinds at its next checkpoint.
-            _request(io, "request.run.stop", {}, session_id, emergency=True)
+            _send(bus, EventType.RUN_STOP, Empty(), session_id)
             assert collector.wait_for_summary("Run interrupt requested."), "run.stop was not accepted"
             gateway.release()
             deadline = time.time() + 5.0
@@ -176,7 +191,7 @@ def main() -> int:
             return 0
         finally:
             collector.stop()
-            io.close_input()
+            bus.close_input()
             loop.join(timeout=5)
 
 

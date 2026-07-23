@@ -8,7 +8,12 @@ from typing import Any
 
 @dataclass(slots=True)
 class SessionRecord:
-    """Represent one backend session/topic."""
+    """Represent one backend session/topic.
+
+    The session record is self-contained: it holds its own conversation context
+    (`messages`) and run history (`runs`) rather than pointing at separate stores.
+    One session file is therefore everything needed to restore the session.
+    """
 
     session_id: str
     title: str
@@ -17,6 +22,8 @@ class SessionRecord:
     session_config: dict[str, Any] = field(default_factory=dict)
     session_metadata: dict[str, Any] = field(default_factory=dict)
     recovery_payload: dict[str, Any] = field(default_factory=dict)
+    messages: list["MessageRecord"] = field(default_factory=list)
+    runs: list["RunRecord"] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert the record into a plain serializable dictionary."""
@@ -35,6 +42,10 @@ class SessionRecord:
             session_config=dict(payload.get("session_config", {})),
             session_metadata=dict(payload.get("session_metadata", {})),
             recovery_payload=dict(payload.get("recovery_payload", {})),
+            messages=[
+                MessageRecord.from_dict(item) for item in payload.get("messages", []) or []
+            ],
+            runs=[RunRecord.from_dict(item) for item in payload.get("runs", []) or []],
         )
 
 

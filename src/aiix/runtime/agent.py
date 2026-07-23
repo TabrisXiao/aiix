@@ -407,27 +407,6 @@ class AgentRuntime:
             )
             raise
 
-    def run_message_with_config(
-        self,
-        session_id: str,
-        user_message: str,
-        session_config: dict[str, object] | None,
-        event_sink: RuntimeEventSink | None = None,
-        cancellation: CancellationToken | None = None,
-        request_id: str | None = None,
-    ) -> AgentRunResult:
-        """Update session config if provided, then run the message loop."""
-
-        if session_config:
-            self._session_service.update_session_config(session_id, session_config)
-        return self.run_message(
-            session_id,
-            user_message,
-            event_sink=event_sink,
-            cancellation=cancellation,
-            request_id=request_id,
-        )
-
     @staticmethod
     def _raise_if_cancelled(cancellation: CancellationToken | None) -> None:
         """Abort the run loop at a safe checkpoint when cancellation is requested."""

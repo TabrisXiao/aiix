@@ -13,12 +13,12 @@ from dataclasses import dataclass, field
 from typing import Any, TextIO
 
 from aiix.bootstrap import build_orchestrator
+from aiix.orchestration.event_contract import Event, EventType
 from aiix_interface import (
     GatewayClient,
     InterfaceConfig,
     InterfaceError,
-    InterfaceIO,
-    IOMessage,
+    EventBus,
 )
 
 ORANGE = "\x1b[38;5;214m"
@@ -123,21 +123,29 @@ class CliRenderer:
 
     # -- IO item rendering ------------------------------------------------------
 
-    def render_item(self, item: IOMessage) -> None:
-        """Render one output-queue item according to its kind."""
+    def render_item(self, item) -> None:
+        """Render one output-plane item: a contract `Event` or frontend chrome.
+
+        Contract events are converted to their dict view once here — this class is
+        pure presentation, and the formatting below is written against that shape.
+        Everything upstream of the renderer passes typed `Event` objects.
+        """
+
+        if isinstance(item, Event):
+            if item.type is EventType.STREAM_CHUNK:
+                self.on_stream_chunk(item)
+            else:
+                self.on_control_message(item.to_dict())
+            return
 
         kind = item.kind
         payload = item.payload
         if kind == "request":
-            self.on_request_sent(payload)
-        elif kind == "event":
-            self.on_control_message(payload)
-        elif kind == "stream":
-            self.on_stream_chunk(payload.get("headers", {}), str(payload.get("content", "")))
+            self.on_request_sent(payload.to_dict() if isinstance(payload, Event) else payload)
         elif kind == "response":
             self.render_response(payload)
         elif kind == "system":
-            self._render_system(str(payload.get("text", "")))
+            self._render_system(str(payload or ""))
         elif kind == "closed":
             self.on_backend_closed()
 
@@ -174,16 +182,18 @@ class CliRenderer:
             self._display_control_message(message)
             self._present(message)
 
-    def on_stream_chunk(self, headers: dict[str, str], content: str) -> None:
+    def on_stream_chunk(self, event: Event) -> None:
         """Show one streamed tool stdout/stderr chunk."""
 
         if self._raw:
-            self._write_json(
-                {"content_type": "text/plain", "headers": headers, "content": content}
-            )
+            self._write_json(event.to_dict())
             return
+        payload = event.payload
         with self._output_lock:
-            self._display_stream_frame(headers, content)
+            self._display_stream_frame(
+                str(getattr(payload, "channel", "stream")),
+                str(getattr(payload, "content", "")),
+            )
 
     def on_backend_closed(self) -> None:
         """Note an unexpected backend disconnect during interactive use."""
@@ -271,7 +281,7 @@ class CliRenderer:
             self._print_assistant_error(str(data.get("message", "Unknown backend error.")))
             return
 
-        if message_type == "event.run.response":
+        if message_type == "info.run.response":
             content = data.get("content")
             mode = str(data.get("mode", "final"))
             if mode == "interrupted":
@@ -325,15 +335,15 @@ class CliRenderer:
             return
 
         message_type = str(payload.get("type", "unknown"))
-        if message_type == "event.agent.inference":
+        if message_type == "signal.agent.inference":
             self._log_formatted_inference_event(direction, payload)
             return
 
-        if message_type.startswith("event.tool."):
+        if message_type.startswith("signal.tool."):
             self._log_formatted_tool_event(direction, payload)
             return
 
-        if message_type.startswith("event.subagent."):
+        if message_type.startswith("signal.subagent."):
             self._log_formatted_subagent_event(direction, payload)
             return
 
@@ -373,10 +383,10 @@ class CliRenderer:
 
         if message_type.startswith("request."):
             return message_type[len("request.") :]
-        if message_type.startswith("event."):
-            return message_type[len("event.") :]
         if message_type.startswith("signal."):
             return message_type[len("signal.") :]
+        if message_type.startswith("info."):
+            return message_type[len("info.") :]
         return message_type
 
     def _create_formatted_log_entry(
@@ -445,29 +455,29 @@ class CliRenderer:
             if isinstance(error_message, str) and error_message:
                 return f"backend error: {error_message}"
             return "backend error"
-        if message_type == "event.backend.status":
+        if message_type == "signal.backend.status":
             status = data.get("status")
             if isinstance(status, str) and status:
                 return f"backend status: {status}."
             return "backend status updated"
-        if message_type == "event.session.status":
+        if message_type == "signal.session.status":
             status = data.get("status")
             if isinstance(status, str) and status:
                 return f"session status: {status}"
             return "session event received"
-        if message_type == "event.session.updated":
+        if message_type == "signal.session.updated":
             title = data.get("title")
             if isinstance(title, str) and title:
                 return f"session updated: {title}"
             return "session metadata updated"
-        if message_type == "event.run.status":
+        if message_type == "signal.run.status":
             status = data.get("status")
             if isinstance(status, str) and status:
                 if status == "running":
                     return "run status: running ..."
                 return f"run status: {status}"
             return "run event received"
-        if message_type == "event.run.response":
+        if message_type == "info.run.response":
             return "assistant response received"
 
         # Placeholder fallback for protocol message types we have not shaped yet.
@@ -554,12 +564,12 @@ class CliRenderer:
         if not isinstance(data, dict):
             data = {}
 
-        if message_type == "event.tool.completed":
+        if message_type == "signal.tool.completed":
             tool_name = self._format_system_tool_name(str(data.get("tool_name", "tool")))
             self._write_system_message(f"sys> ran {tool_name}.")
             return
 
-        if message_type == "event.tool.failed":
+        if message_type == "signal.tool.failed":
             tool_name = self._format_system_tool_name(str(data.get("tool_name", "tool")))
             error_text = data.get("error")
             if isinstance(error_text, str) and error_text:
@@ -568,17 +578,17 @@ class CliRenderer:
                 self._write_system_message(f"sys> {tool_name} failed.")
             return
 
-        if message_type == "event.subagent.started":
+        if message_type == "signal.subagent.started":
             subagent_type = str(data.get("subagent_type", "subagent"))
             self._write_system_message(f"sys> delegating to {subagent_type} subagent...")
             return
 
-        if message_type == "event.subagent.completed":
+        if message_type == "signal.subagent.completed":
             subagent_type = str(data.get("subagent_type", "subagent"))
             self._write_system_message(f"sys> {subagent_type} subagent finished.")
             return
 
-        if message_type == "event.subagent.failed":
+        if message_type == "signal.subagent.failed":
             subagent_type = str(data.get("subagent_type", "subagent"))
             error_text = data.get("error")
             if isinstance(error_text, str) and error_text:
@@ -587,13 +597,12 @@ class CliRenderer:
                 self._write_system_message(f"sys> {subagent_type} subagent failed.")
             return
 
-    def _display_stream_frame(self, headers: dict[str, str], content: str) -> None:
+    def _display_stream_frame(self, channel: str, content: str) -> None:
         """Show one streamed tool stdout/stderr chunk in the interactive CLI."""
 
         if self._log_mode != "format":
             return
 
-        channel = headers.get("X-Channel", "stream")
         prefix = f"{channel}: "
         normalized_content = content.rstrip("\r\n")
         if not normalized_content:
@@ -658,11 +667,11 @@ class CliRenderer:
         message_type = str(payload.get("type", ""))
         subagent_type = str(data.get("subagent_type", "subagent"))
 
-        if message_type == "event.subagent.started":
+        if message_type == "signal.subagent.started":
             self._append_plain_formatted_line(f"[{direction}] subagent {subagent_type}: started")
             return
 
-        if message_type == "event.subagent.completed":
+        if message_type == "signal.subagent.completed":
             confidence = data.get("confidence")
             suffix = f" (confidence {confidence})" if isinstance(confidence, (int, float)) else ""
             self._append_plain_formatted_line(
@@ -670,7 +679,7 @@ class CliRenderer:
             )
             return
 
-        if message_type == "event.subagent.failed":
+        if message_type == "signal.subagent.failed":
             self._append_plain_formatted_line(f"[{direction}] subagent {subagent_type}: failed")
             return
 
@@ -687,21 +696,21 @@ class CliRenderer:
         if isinstance(tool_call_id, str) and tool_call_id:
             self._tool_call_names[tool_call_id] = tool_name
 
-        if message_type == "event.tool.call_requested":
+        if message_type == "signal.tool.call_requested":
             self._append_plain_formatted_line(f"[{direction}] agent call function: {tool_name}")
             return
 
-        if message_type == "event.tool.started":
+        if message_type == "signal.tool.started":
             stream_id = data.get("stream_id")
             if isinstance(stream_id, str) and stream_id:
                 self._stream_tool_names[stream_id] = tool_name
             return
 
-        if message_type == "event.tool.completed":
+        if message_type == "signal.tool.completed":
             self._append_plain_formatted_line(f"[{direction}] function: {tool_name} done")
             return
 
-        if message_type == "event.tool.failed":
+        if message_type == "signal.tool.failed":
             self._append_plain_formatted_line(f"[{direction}] function: {tool_name} failed")
             return
 
@@ -713,12 +722,12 @@ class CliRenderer:
     ) -> bool:
         """Return whether a request-progress log should stop collecting new steps."""
 
-        if log_entry.request_label == "run.message" and message_type == "event.run.status":
+        if log_entry.request_label == "run.message" and message_type == "signal.run.status":
             data = payload.get("data")
             if isinstance(data, dict) and data.get("status") == "running":
                 return True
 
-        return message_type in {"event.backend.status", "event.session.status", "signal.error"}
+        return message_type in {"signal.backend.status", "signal.session.status", "signal.error"}
 
     def _format_tool_display_name(self, tool_name: str) -> str:
         """Return a user-facing label for one tool name."""
@@ -970,25 +979,25 @@ class CliRenderer:
             return False
 
 
-def _render_output_item(client: GatewayClient, renderer: CliRenderer, item: IOMessage) -> None:
+def _render_output_item(client: GatewayClient, renderer: CliRenderer, item) -> None:
     """Update run-completion tracking, then render one output-plane item.
 
-    The client is told about each control message *before* rendering so
+    The client is told about each contract event *before* rendering so
     `has_active_work()` clears exactly when the user sees a turn's terminal event.
     """
 
-    if item.kind == "event":
-        client.note_output(item.payload)
+    if isinstance(item, Event):
+        client.note_output(item)
     renderer.render_item(item)
 
 
 def _printer_loop(
     client: GatewayClient,
-    io: InterfaceIO,
+    bus: EventBus,
     renderer: CliRenderer,
     stop_event: threading.Event,
 ) -> None:
-    """Drain the I/O output queue and render each item on one dedicated thread.
+    """Drain the event bus output plane and render each item on one dedicated thread.
 
     A single consumer is what removes the multi-thread print races: the
     orchestrator's threads and the input path both only *enqueue*; this loop is the
@@ -996,10 +1005,10 @@ def _printer_loop(
     """
 
     while not stop_event.is_set():
-        item = io.poll_output(timeout=0.15)
+        item = bus.poll_output(timeout=0.15)
         if item is not None:
             _render_output_item(client, renderer, item)
-    for item in io.drain_output():
+    for item in bus.drain_output():
         _render_output_item(client, renderer, item)
 
 
@@ -1007,7 +1016,7 @@ def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int
     """Run the CLI over the in-process orchestration layer.
 
     The frontend and the orchestrator run in one process and share an in-memory
-    `InterfaceIO`. An interactive terminal uses prompt_toolkit so async output can
+    `EventBus`. An interactive terminal uses prompt_toolkit so async output can
     print above a persistent input line without clobbering it. A non-interactive
     (piped) stdin, or `--raw`, uses a plain sequential loop.
     """
@@ -1019,22 +1028,22 @@ def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int
     if effective_log_mode is None and config.develop_mode:
         effective_log_mode = "format"
 
-    # The workspace holds the session data root; create it before wiring so the
-    # orchestrator persists sessions under `<workspace>/sessions`.
+    # The frontend only seeds `config.json`; the orchestrator creates the rest of
+    # the workspace when it handles `request.workspace.init` during startup.
     config.ensure_workspace()
-    io = InterfaceIO()
-    orchestrator, _, _ = build_orchestrator(data_root=config.sessions_dir, io=io)
-    client = GatewayClient(config, io)
+    bus = EventBus()
+    orchestrator, _ = build_orchestrator(bus=bus)
+    client = GatewayClient(config, bus)
 
     interactive = (not raw) and sys.stdin.isatty() and sys.stdout.isatty()
     if interactive:
-        return _run_interactive(client, io, orchestrator, effective_log_mode)
-    return _run_batch(client, io, orchestrator, effective_log_mode, raw)
+        return _run_interactive(client, bus, orchestrator, effective_log_mode)
+    return _run_batch(client, bus, orchestrator, effective_log_mode, raw)
 
 
 def _run_interactive(
     client: GatewayClient,
-    io: InterfaceIO,
+    bus: EventBus,
     orchestrator,
     log_mode: str | None,
 ) -> int:
@@ -1057,12 +1066,12 @@ def _run_interactive(
         def read_line() -> str:
             return session.prompt(">> ")
 
-        return _serve(client, io, orchestrator, renderer, read_line, clear_screen=_pt_clear)
+        return _serve(client, bus, orchestrator, renderer, read_line, clear_screen=_pt_clear)
 
 
 def _run_batch(
     client: GatewayClient,
-    io: InterfaceIO,
+    bus: EventBus,
     orchestrator,
     log_mode: str | None,
     raw: bool,
@@ -1077,12 +1086,12 @@ def _run_batch(
             raise EOFError
         return line.rstrip("\n")
 
-    return _serve(client, io, orchestrator, renderer, read_line, clear_screen=None)
+    return _serve(client, bus, orchestrator, renderer, read_line, clear_screen=None)
 
 
 def _serve(
     client: GatewayClient,
-    io: InterfaceIO,
+    bus: EventBus,
     orchestrator,
     renderer: CliRenderer,
     read_line,
@@ -1090,7 +1099,7 @@ def _serve(
 ) -> int:
     """Run the session loop: start the orchestrator, handshake, then read + process.
 
-    The orchestrator dispatch loop runs on its own thread reading the shared IO.
+    The orchestrator dispatch loop runs on its own thread reading the shared bus.
     The startup handshake (status + create session) drains the output plane
     directly, so it happens **before** the printer thread starts; the printer then
     becomes the single consumer for the interactive phase. `read_line` raises
@@ -1107,12 +1116,15 @@ def _serve(
     stop_event = threading.Event()
     printer: threading.Thread | None = None
     try:
+        # Establish the workspace first: the orchestrator has no services until it
+        # succeeds, and stops outright if it fails.
+        client.init_workspace()
         client.check_status()
         session_id = client.create_session()
         if not renderer._raw:
-            io.emit_system(f"aiix session started: {session_id}")
-            _report_api_key_status(client, io)
-            io.emit_system(
+            bus.emit_system(f"aiix session started: {session_id}")
+            _report_api_key_status(client, bus)
+            bus.emit_system(
                 "Type a message and press Enter. /help for commands, !<cmd> for shell, /q to quit."
             )
         renderer.set_interactive(True)
@@ -1121,7 +1133,7 @@ def _serve(
         # the two never both drain the output plane.
         printer = threading.Thread(
             target=_printer_loop,
-            args=(client, io, renderer, stop_event),
+            args=(client, bus, renderer, stop_event),
             name="aiix-cli-printer",
             daemon=True,
         )
@@ -1160,23 +1172,23 @@ def _serve(
         if printer is not None:
             printer.join(timeout=2)
         # Stop the orchestrator loop, then flush whatever it emitted on the way out.
-        io.close_input()
+        bus.close_input()
         loop_thread.join(timeout=5)
-        for item in io.drain_output():
+        for item in bus.drain_output():
             _render_output_item(client, renderer, item)
 
 
-def _report_api_key_status(client: GatewayClient, io: InterfaceIO) -> None:
+def _report_api_key_status(client: GatewayClient, bus: EventBus) -> None:
     """Tell the user whether a key was auto-loaded or still needs to be set."""
 
     status = client.refresh_secret_status()
     store = client.secret_store_label
     if status.get("is_set"):
-        io.emit_system("sys> api key loaded successfully.")
+        bus.emit_system("sys> api key loaded successfully.")
     elif client.secret_store_is_persistent:
-        io.emit_system(f"sys> no api key set. Use /api <key> to save one to {store}.")
+        bus.emit_system(f"sys> no api key set. Use /api <key> to save one to {store}.")
     else:
-        io.emit_system("sys> no api key set. Use /api <key> for this session (not persisted here).")
+        bus.emit_system("sys> no api key set. Use /api <key> for this session (not persisted here).")
 
 
 def build_parser() -> argparse.ArgumentParser:
