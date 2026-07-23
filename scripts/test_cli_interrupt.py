@@ -2,7 +2,7 @@
 
 Drives `InterfaceProtocol` (the shared CLI/TUI core) directly against a real
 backend subprocess whose shell tool is made slow, so the run stays active long
-enough to observe:
+enough to observe, by draining the IO output queue:
 
 - `signal.busy` when a second message is sent during an active run
 - an interrupted run when `interrupt_run()` lands mid-run
@@ -22,30 +22,35 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from aiix_interface import InterfaceConfig, InterfaceProtocol  # noqa: E402
 
 
-class RecordingObserver:
-    """Collect control message types so the test can assert on backend replies."""
+class OutputCollector:
+    """Drain the protocol's IO output queue on a thread and record events."""
 
-    def __init__(self) -> None:
+    def __init__(self, io) -> None:
+        self._io = io
         self._lock = threading.Lock()
-        self.control: list[dict] = []
+        self.events: list[dict] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
 
-    def on_request_sent(self, request: dict) -> None:
-        _ = request
+    def start(self) -> None:
+        self._thread.start()
 
-    def on_control_message(self, message: dict) -> None:
-        with self._lock:
-            self.control.append(message)
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2)
 
-    def on_stream_chunk(self, headers: dict, content: str) -> None:
-        _ = headers
-        _ = content
-
-    def on_backend_closed(self) -> None:
-        return
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            item = self._io.poll_output(timeout=0.1)
+            if item is None:
+                continue
+            if item.kind == "event":
+                with self._lock:
+                    self.events.append(item.payload)
 
     def has(self, message_type: str, **data_match) -> bool:
         with self._lock:
-            for message in self.control:
+            for message in self.events:
                 if message.get("type") != message_type:
                     continue
                 data = message.get("data", {})
@@ -73,10 +78,11 @@ def main() -> int:
     import tempfile
 
     with tempfile.TemporaryDirectory() as temp_dir:
-        os.environ["AIIX_DATA_ROOT"] = temp_dir
-        observer = RecordingObserver()
+        os.environ["AIIX_HOME"] = temp_dir
         config = InterfaceConfig.load()
-        protocol = InterfaceProtocol(config, observer=observer)
+        protocol = InterfaceProtocol(config)
+        collector = OutputCollector(protocol.io)
+        collector.start()
         protocol.start()
         try:
             protocol.check_status()
@@ -90,7 +96,7 @@ def main() -> int:
 
             # A second message while busy must come back as signal.busy.
             protocol.send_message("second message while busy")
-            assert _wait_until(lambda: observer.has("signal.busy")), (
+            assert _wait_until(lambda: collector.has("signal.busy")), (
                 "expected signal.busy for the second message"
             )
             print("interface busy reply: ok")
@@ -98,11 +104,11 @@ def main() -> int:
             # Interrupt the active run mid-flight.
             protocol.interrupt_run()
             assert _wait_until(
-                lambda: observer.has("event.run.status", status="interrupted"), timeout=10.0
+                lambda: collector.has("event.run.status", status="interrupted"), timeout=10.0
             ), "interrupt_run did not interrupt the active run"
             print("interface interrupt: ok")
 
-            assert not observer.has("event.run.response", content="Mock stream tool finished."), (
+            assert not collector.has("event.run.response", content="Mock stream tool finished."), (
                 "interrupted run should not have produced its final reply"
             )
 
@@ -110,6 +116,7 @@ def main() -> int:
             print("interface interrupt test passed")
             return 0
         finally:
+            collector.stop()
             protocol.stop()
 
 

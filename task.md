@@ -113,6 +113,146 @@ plain-text frontend and the TUI (future) is a rendered frontend over the same co
 - ⬜ Migrate the TUI off its private `aiix_tui/client.py` onto `InterfaceProtocol`
   (removes the duplicated transport client; gains always-on behavior for free)
 
+## Phase 2c — Persistent OS-native secret storage ✅
+
+Store the API key once in the OS credential vault and auto-load it on later runs,
+so the user does not re-enter it every launch (backend still never persists it).
+
+- ✅ New module `src/aiix_interface/secrets.py`
+  - `SecretStore` protocol + `resolve_secret_store()`
+  - `WindowsCredentialStore` (ctypes `advapi32` `CredRead/Write/Delete`), verified
+    against the real Credential Manager on Windows
+  - `MacOSKeychainStore` (via the `security` CLI)
+  - `InMemorySecretStore` fallback (non-persistent; also used in tests)
+- ✅ `InterfaceConfig` — `secret_name` / `credential_service` / `use_credential_store`
+  (+ a `secrets` block in `~/.aiix_cli/config.json`)
+- ✅ `InterfaceProtocol` — injectable `secret_store`; `create_session()` auto-loads a
+  stored key into `session_config.api_key`; `set_secret(persist=True)` saves/clears
+  it in the vault and reports `persisted` + `store`; `load_stored_api_key` /
+  `has_stored_api_key` / `secret_store_label` helpers
+- ✅ CLI — startup line reports whether a key was loaded or where to save one; `/api`
+  says where the key was persisted
+- ✅ `scripts/test_interface_secret.py` — auto-load + persist-on-set (injected store)
+  and a real platform round-trip (self-cleaning)
+- (dropped) Linux Secret Service backend — not needed for now; Linux falls back to
+  the non-persistent in-memory store
+
+## Phase 2d — Input parsing & structured responses ✅
+
+`InterfaceProtocol` receives a line of text, classifies it, acts, and returns a
+structured JSON result the CLI/TUI render.
+
+- ✅ New module `src/aiix_interface/commands.py`
+  - `InterfaceResponse` (sections: `status`, `message`, `data`, `directive`) with
+    `to_dict()` / `to_json()`
+  - `CommandRegistry` + built-in `/help`, `/stop`, `/status`, `/api`, `/exit`
+    (+`/quit`), `/clear`; `/exit` and `/clear` carry a frontend `directive`
+  - `run_terminal_command` — `!` commands via the shell, stdin detached, output
+    captured into the result
+- ✅ `InterfaceProtocol.handle_input(text)` — classifies by prefix:
+  plain → conversation (core), `/` → internal command, `!` → terminal command,
+  `//`/`!!` → escape to a literal message; plus `register_command` / `list_commands`
+- ✅ CLI rewired — `run_cli` sends every line through `handle_input` and renders the
+  result via `CliRenderer.render_response`, honoring `quit`/`clear` directives; no
+  command parsing left in the CLI
+- ✅ `scripts/test_interface_input.py` — conversation / internal / unknown / terminal
+  (incl. non-zero exit) / directive / escape, and the JSON section contract
+- ✅ CLI `--raw` flag — prints the structured JSON (each `handle_input` result plus
+  backend events/stream frames) indented instead of rendered text, for a direct
+  visual check; startup chrome suppressed so output stays pure JSON
+
+## Phase 2e — `.aiix` workspace ✅
+
+The interface layer owns a per-user `.aiix` workspace and points the backend at it.
+
+- ✅ `InterfaceConfig` — `workspace` field (`~/.aiix`, or `$AIIX_HOME`), derived
+  `config_path` / `sessions_dir` / `temp_dir`; `ensure_workspace()` creates
+  `.aiix/{config.json, sessions/, temp/}` (config.json from a template, only if
+  absent); config loads from `<workspace>/config.json`
+- ✅ `build_backend_env()` sets `AIIX_WORKSPACE`, `AIIX_DATA_ROOT`
+  (=`<workspace>/sessions`), `AIIX_TEMP_DIR` for the backend subprocess
+- ✅ `InterfaceProtocol.start()` calls `ensure_workspace()` before launch
+- ✅ Backend honors `AIIX_DATA_ROOT` — `stdio_server` no longer hardcodes `cwd/data`
+  (passes through to `bootstrap`), so backend session data persists under
+  `.aiix/sessions` and is restorable
+- ✅ Tests isolate via `$AIIX_HOME` = temp dir (interface-based scripts); direct
+  backend scripts keep using `AIIX_DATA_ROOT`
+- ✅ Docs — `docs/interface-protocol.md` §6 (workspace), `docs/tui.md` folder rename
+- ⬜ Backend consumption of `AIIX_TEMP_DIR` for tool scratch/artifacts (provisioned
+  now; not yet used by any backend code)
+- ✅ Bundled initial config — `src/aiix_interface/default_config.json` ships with the
+  package (added to pyproject package-data); a fresh workspace copies it verbatim to
+  `<workspace>/config.json`, and it is the source of first-run defaults before the
+  copy is written
+- ✅ `/reinit` command — `InterfaceProtocol.reinitialize_workspace()` recreates the
+  workspace and resets config.json to the bundled initial (`ensure_workspace(force=True)`);
+  session data is preserved. Covered by `scripts/test_interface_input.py`
+- ✅ config.json holds no session info; a `cli` section carries interface behavior.
+  First option `cli.develop_mode` (bool) → `InterfaceConfig.develop_mode`; when on,
+  the CLI enables the protocol trace log by default (explicit `--log` still wins)
+- ✅ Fixed trace-log/print race: `_on_control_message` enqueues each event *before*
+  releasing a blocking waiter's `done`, so each handshake's trace is queued before
+  the synchronous call returns
+
+## Phase 2f — `InterfaceIO` (queue-based I/O conduit) ✅
+
+Replace the push-observer with a single queue-based I/O object so the protocol
+never prints or reads the terminal directly.
+
+- ✅ New module `src/aiix_interface/io.py` — `InterfaceIO` (output queue + input
+  queue) and `IOMessage(kind, payload)`; kinds `request`/`event`/`stream`/
+  `response`/`system`/`closed`
+- ✅ `InterfaceProtocol` emits ALL output to `io` (requests, backend events, tool
+  streams, `handle_input` responses, closed) and reads input from `io`
+  (`feed_input` + `process_next_input`); `handle_input` still returns the response
+  for directive handling. Removed `InterfaceObserver` / `NullObserver`; added the
+  `io` property. Chat state is cleared only *after* the terminal event is enqueued
+  so a reply is queued before `has_active_work()` reports idle.
+- ✅ CLI runs one **printer thread** draining `io` (single consumer → no multi-thread
+  print race); `CliRenderer.render_item(IOMessage)` dispatches by kind; chrome is
+  routed through the queue as `system` items to stay ordered with the trace
+- ✅ `scripts/test_cli_interrupt.py` retargeted to drain the IO output queue
+- ⬜ Terminal prompt (`>> `) still interleaves with printer output on a live console
+  (inherent to `input()` blocking) — a later polish, not a race
+
+## Phase 2g — Concurrent input intake ✅
+
+Let the input queue drain while the user keeps adding input, by splitting the
+producer (input reading) from the consumer (processing) onto separate threads.
+
+- ✅ CLI: an **input thread** reads `input()` and only `put_input`s; the **main
+  thread** is the consumer looping `process_next_input(timeout=0.2)` (draining the
+  queue one line at a time, staying Ctrl+C-responsive via the poll). A slow command
+  or long `!terminal` no longer blocks input intake — new lines queue and are
+  processed after.
+- ✅ `InterfaceIO.read_input(timeout)` now raises `queue.Empty` on timeout (vs None
+  for real EOF) so the consumer can poll without confusing timeout with end-of-input
+- ⬜ Still single-consumer: a slow command delays *subsequent queued* items (they
+  wait their turn). Offloading commands/terminal to a worker pool (so they run
+  concurrently) is the separate "execution module" idea, not done here.
+
+## Phase 2h — prompt_toolkit line editor (prompt/output coherence) ✅
+
+Fix async output clobbering the input line (e.g. `>> ` printing after a typed `/q`).
+
+- ✅ Added `prompt_toolkit>=3.0` dependency (pyproject)
+- ✅ CLI split: `_run_interactive` (real tty) uses a `PromptSession` under
+  `patch_stdout()` — printer output prints *above* a persistent, redrawn `>> `
+  prompt; `_run_batch` (piped / non-tty / `--raw`) uses a plain sequential
+  `readline` loop. Both share `_serve` (read → `feed_input`/`process_next_input` →
+  directive).
+- ✅ `CliRenderer(simple=True)` for the interactive path: **plain text**, append-only
+  logs, no Win32 console cursor/color (which fought prompt_toolkit and caused the
+  in-place-rewrite races). Plain because `patch_stdout` prints writes literally and
+  does not interpret embedded ANSI escapes — they'd show as `?[90m` junk. (Colored
+  interactive output would need routing through prompt_toolkit's `ANSI`/formatted
+  printing — a later polish.)
+- ✅ `scripts/test_cli_prompt.py` drives the real `PromptSession` via prompt_toolkit's
+  pipe-input harness (message + `/q`)
+- Note: interactive processing is serial on the main thread (accepted: single
+  execution module, one-by-one); a message streams above the prompt because its
+  send is non-blocking, but a long `!terminal` pauses the prompt until it finishes.
+
 ## Phase 3 — Deeper interruption ⬜
 
 - ⬜ Interrupt a run blocked **inside** a model call (today cancellation is noticed

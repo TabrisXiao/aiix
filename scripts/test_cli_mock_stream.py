@@ -18,7 +18,7 @@ def main() -> int:
     env["AIIX_MOCK_STREAM_COMMAND"] = "echo mock stdout && echo mock stderr 1>&2 && echo mock done"
 
     with tempfile.TemporaryDirectory() as temp_dir:
-        env["AIIX_DATA_ROOT"] = temp_dir
+        env["AIIX_HOME"] = temp_dir
         completed = subprocess.run(
             [sys.executable, "aiix.cli", "--log"],
             cwd=repo_root,

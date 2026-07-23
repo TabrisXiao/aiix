@@ -1,0 +1,10 @@
+{
+  "cli": {
+    "develop_mode": false
+  },
+  "secrets": {
+    "service": "aiix",
+    "name": "openai_api_key",
+    "use_credential_store": true
+  }
+}
