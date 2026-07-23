@@ -41,6 +41,9 @@ TEMP_DIRNAME = "temp"
 # cannot be read (e.g. an unusual install layout).
 BUNDLED_CONFIG_RESOURCE = "default_config.json"
 _FALLBACK_CONFIG_TEXT = """{
+  "core": {
+    "debug_log": false
+  },
   "cli": {
     "develop_mode": false
   },
@@ -58,7 +61,7 @@ def bundled_config_text() -> str:
 
     try:
         return (
-            resources.files("aiix_interface")
+            resources.files("aiix.config")
             .joinpath(BUNDLED_CONFIG_RESOURCE)
             .read_text(encoding="utf-8")
         )
@@ -195,27 +198,26 @@ class InterfaceConfig:
         return self.workspace / TEMP_DIRNAME
 
     def ensure_workspace(self, force: bool = False) -> dict[str, Any]:
-        """Create the `.aiix` workspace structure, returning what was (re)created.
+        """Ensure the workspace folder exists and holds a `config.json`.
 
-        Lays out `<workspace>/{config.json, sessions/, temp/}`. `config.json` is a
-        verbatim copy of the bundled initial config, written only when absent (so a
-        user's edits are never overwritten) — unless `force` is set, which the
-        `/reinit` command uses to reset the config to the initial one.
+        The frontend owns only `config.json` — it is a verbatim copy of the bundled
+        initial config, written when absent (so a user's edits are never
+        overwritten) or rewritten when `force` is set, which `/reinit` uses.
+
+        The **orchestrator** creates the rest of the layout (`temp/`, `sessions/`,
+        `profiles/`, `memories/`) when it handles `request.workspace.init`, since
+        that state belongs to it.
         """
 
         created: dict[str, Any] = {"workspace": str(self.workspace)}
         created["workspace_created"] = not self.workspace.exists()
-
-        for path in (self.workspace, self.sessions_dir, self.temp_dir):
-            path.mkdir(parents=True, exist_ok=True)
+        self.workspace.mkdir(parents=True, exist_ok=True)
 
         write_config = force or not self.config_path.exists()
         if write_config:
             self.config_path.write_text(bundled_config_text(), encoding="utf-8")
         created["config_written"] = write_config
         created["config_path"] = str(self.config_path)
-        created["sessions_dir"] = str(self.sessions_dir)
-        created["temp_dir"] = str(self.temp_dir)
         return created
 
     def build_session_config(self) -> dict[str, Any] | None:

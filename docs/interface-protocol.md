@@ -8,7 +8,7 @@
 > `InterfaceProtocol` is **dissolved** — its correlation/run-state/dispatch moved
 > into the orchestrator, and its frontend-facing surface is now
 > `aiix_interface.GatewayClient` (build contract requests, blocking startup,
-> send/interrupt, secrets). `InterfaceIO` moved to `aiix.orchestration.io` and is
+> send/interrupt, secrets). `EventBus` moved to `aiix.orchestration.event_bus` and is
 > the shared **gateway conduit** with three planes (input, emergency, output);
 > input now carries **contract dicts**, not raw lines. Sections about launching a
 > subprocess and framed stdio no longer apply (single process). Input
@@ -55,10 +55,10 @@ flowchart LR
 | Reader thread (stay responsive during a run) | layer |
 | Request correlation, busy/active-run/inflight state | layer |
 | Customizable settings (backend command, session defaults, key) | layer (`InterfaceConfig`) |
-| Buffering all output and input on queues (`InterfaceIO`) | layer |
+| Buffering all output and input on queues (`EventBus`) | layer |
 | Turning queued output into text/widgets/colors; feeding terminal input | frontend |
 
-All I/O crosses the boundary through one `InterfaceIO` (§5): the protocol pushes
+All I/O crosses the boundary through one `EventBus` (§5): the protocol pushes
 every structured output onto its output queue and reads input from its input queue.
 A frontend never receives push-callbacks — it drains the output queue and feeds the
 input queue on its own terms.
@@ -69,7 +69,7 @@ helpers). It never imports `aiix.runtime` / `aiix.application` / `aiix.storage`.
 
 ## 3. `InterfaceProtocol` API
 
-Construct with an `InterfaceConfig` and (optionally) an `InterfaceIO`, then drive it:
+Construct with an `InterfaceConfig` and (optionally) an `EventBus`, then drive it:
 
 **Lifecycle**
 
@@ -102,7 +102,7 @@ Construct with an `InterfaceConfig` and (optionally) an `InterfaceIO`, then driv
 
 **Input / IO**
 
-- `io` — the `InterfaceIO` conduit (§5); a frontend drains `io.poll_output()` and
+- `io` — the `EventBus` conduit (§5); a frontend drains `io.poll_output()` and
   feeds `io.put_input()` (or uses the helpers below)
 - `handle_input(text) -> InterfaceResponse` — classify one line, act on it (see §4),
   push the result onto the IO output queue, and return it
@@ -169,19 +169,19 @@ A `CommandRegistry` maps names to handlers. Built-ins: `/help`, `/stop`,
 the `.aiix` workspace — see §6). Frontends add their own with `register_command`,
 so the command set is the single seam where UI- or plugin-defined commands plug in.
 
-## 5. `InterfaceIO`
+## 5. `EventBus`
 
-`InterfaceIO` is the queue-based conduit for all I/O between the protocol and a
+`EventBus` is the queue-based conduit for all I/O between the protocol and a
 frontend. The protocol never prints or reads the terminal itself; it goes through
 this object.
 
-**Output queue** — the protocol pushes an `IOMessage(kind, payload)` for everything
+**Output queue** — the protocol pushes an `BusItem(kind, payload)` for everything
 it produces; a frontend drains it (`poll_output(block, timeout)` /
 `drain_output()`). Kinds:
 
 - `request` — an outgoing protocol request envelope (for a trace/inspector)
-- `event` — an incoming backend control message (`event.run.*`, `signal.*`,
-  `event.tool.*`, `event.subagent.*`, …)
+- `event` — an incoming backend control message (`signal.run.*`, `signal.*`,
+  `signal.tool.*`, `signal.subagent.*`, …)
 - `stream` — a tool stdout/stderr chunk: `{"headers": {...}, "content": "..."}`
 - `response` — an `InterfaceResponse.to_dict()` from `handle_input`
 - `system` — frontend chrome text a frontend chose to route through the queue
@@ -197,9 +197,9 @@ releasing a blocking waiter, so a handshake's trace is queued ahead of any chrom
 synchronous caller emits next, and the single consumer renders them in order.
 
 Message types a frontend typically renders (contract in
-[ui-backend-contract.md](ui-backend-contract.md)): `event.run.response`
-(`final` / `interrupted`), `signal.busy`, `signal.error`, `event.run.status`,
-`event.agent.inference`, `event.tool.*`, `event.subagent.*`.
+[ui-backend-contract.md](ui-backend-contract.md)): `info.run.response`
+(`final` / `interrupted`), `signal.busy`, `signal.error`, `signal.run.status`,
+`signal.agent.inference`, `signal.tool.*`, `signal.subagent.*`.
 
 ## 6. `InterfaceConfig` and the `.aiix` workspace
 
@@ -302,11 +302,11 @@ adoption (`OPENAI_API_KEY`). A `SecretStore` may be injected into
 
 [src/aiix/cli.py](../src/aiix/cli.py) is now presentation-only:
 
-- `CliRenderer.render_item(IOMessage)` turns each output-queue item into terminal
+- `CliRenderer.render_item(BusItem)` turns each output-queue item into terminal
   text: `request`/`event` → the `--log` trace and Windows-console colors, `stream`
   → tool output, `response` → command/terminal/error text, `system` → chrome. The
   assistant reply, busy hint, and interrupted notice come from `event` items.
-- `run_cli` builds an `InterfaceIO` + `InterfaceProtocol(config, io=io)` and starts
+- `run_cli` builds an `EventBus` + `InterfaceProtocol(config, io=io)` and starts
   a **printer thread** that drains `io`'s output queue — the single consumer that
   removes the multi-thread print races. Input has two paths:
   - **Interactive terminal** (`_run_interactive`): a **prompt_toolkit**
@@ -339,7 +339,7 @@ the wire; startup chrome is suppressed so the output stays pure JSON.
 ## 9. How the TUI will use it (future)
 
 The TUI keeps its own presentation (Textual widgets) but replaces its private
-`aiix_tui/client.py` with an `InterfaceProtocol` whose `InterfaceIO` output queue a
+`aiix_tui/client.py` with an `InterfaceProtocol` whose `EventBus` output queue a
 widget loop drains (and whose input queue it feeds). That gets it the always-on
 behavior (busy, mid-run stop) for free and removes the duplicated transport client. Until then the TUI runs on its own synchronous client
 and this migration is tracked in [../task.md](../task.md). It also inherits the

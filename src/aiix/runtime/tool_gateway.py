@@ -10,8 +10,8 @@ defines that seam:
   It preserves the pre-inversion behavior for callers that run a runtime without
   an orchestrator (tests, scripts, standalone use).
 
-The orchestrated implementation (`IOToolGateway`) lives in `aiix.orchestration`
-because it round-trips through `InterfaceIO`; keeping it out of this module avoids
+The orchestrated implementation (`BusToolGateway`) lives in `aiix.orchestration`
+because it round-trips through the `EventBus`; keeping it out of this module avoids
 a runtime→orchestration import cycle.
 """
 
@@ -59,7 +59,7 @@ class ToolGateway(Protocol):
 class LocalToolGateway:
     """Execute tools directly, in the calling thread, over a `ToolRegistry`.
 
-    This is the non-orchestrated path: no `InterfaceIO`, no worker hop. It builds
+    This is the non-orchestrated path: no `EventBus`, no worker hop. It builds
     the same `ToolExecutionContext` the runtime used before inversion, so tool
     streaming and the delegate tool keep working when a runtime runs standalone.
     """

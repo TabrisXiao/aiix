@@ -98,7 +98,7 @@ class BackendClient:
                 self._request(
                     "request.session.stop",
                     {"session_id": self._session_id},
-                    stop_when=lambda m: m["type"] in {"event.session.status", "signal.error"},
+                    stop_when=lambda m: m["type"] in {"signal.session.status", "signal.error"},
                     session_id=self._session_id,
                 )
             except Exception:
@@ -132,12 +132,12 @@ class BackendClient:
         messages = self._request(
             "request.run.message",
             {"content": content},
-            stop_when=lambda m: m["type"] in {"event.run.response", "signal.error"},
+            stop_when=lambda m: m["type"] in {"info.run.response", "signal.error"},
             session_id=self._session_id,
             on_control=on_control,
             on_stream=on_stream,
         )
-        response = self._find(messages, "event.run.response")
+        response = self._find(messages, "info.run.response")
         text = response.get("data", {}).get("content")
         if not isinstance(text, str):
             raise BackendError("Backend did not return a final assistant response.")
@@ -149,7 +149,7 @@ class BackendClient:
         messages = self._request(
             "request.secret.set",
             {"value": value},
-            stop_when=lambda m: m["type"] in {"event.secret.status", "signal.error"},
+            stop_when=lambda m: m["type"] in {"signal.secret.status", "signal.error"},
         )
         return self._secret_status(messages)
 
@@ -159,7 +159,7 @@ class BackendClient:
         messages = self._request(
             "request.secret.status",
             {},
-            stop_when=lambda m: m["type"] in {"event.secret.status", "signal.error"},
+            stop_when=lambda m: m["type"] in {"signal.secret.status", "signal.error"},
         )
         return self._secret_status(messages)
 
@@ -169,7 +169,7 @@ class BackendClient:
         self._request(
             "request.backend.status_check",
             {},
-            stop_when=lambda m: m["type"] == "event.backend.status",
+            stop_when=lambda m: m["type"] == "signal.backend.status",
         )
 
     def _create_session(self) -> None:
@@ -182,7 +182,7 @@ class BackendClient:
         messages = self._request(
             "request.session.create",
             {"title": "TUI Session", "session_config": session_config or None},
-            stop_when=lambda m: m["type"] in {"event.session.status", "signal.error"},
+            stop_when=lambda m: m["type"] in {"signal.session.status", "signal.error"},
         )
         accepted = self._find(messages, "signal.accepted")
         session_id = accepted.get("session_id")
@@ -269,9 +269,9 @@ class BackendClient:
 
     @staticmethod
     def _secret_status(messages: list[dict[str, Any]]) -> dict[str, Any]:
-        """Extract the secret status fields from an event.secret.status message."""
+        """Extract the secret status fields from an signal.secret.status message."""
 
-        event = BackendClient._find(messages, "event.secret.status")
+        event = BackendClient._find(messages, "signal.secret.status")
         data = event.get("data", {})
         return {
             "secret_name": data.get("secret_name"),

@@ -2,7 +2,7 @@
 
 Status: **approved, decisions locked** (see §7). This plan renames the application
 core to an **orchestration layer** and folds the interface-protocol responsibilities
-into it so the orchestration owns one bidirectional gateway conduit (`InterfaceIO`).
+into it so the orchestration owns one bidirectional gateway conduit (`EventBus`).
 A frontend is reduced to *parse input → contract* and *render contract → text*.
 
 ---
@@ -16,7 +16,7 @@ Today the system is two cooperating halves with duplicated machinery:
   injected `OutputChannel`; transport is framed stdio (`boundary/stdio_server.py`).
 - **Interface** (`aiix_interface.InterfaceProtocol`) — the *client* half: launches
   the backend subprocess, speaks framed stdio, owns correlation/run-state,
-  input classification, commands, secrets, and the queue conduit `InterfaceIO`.
+  input classification, commands, secrets, and the queue conduit `EventBus`.
 - **Frontend** (`aiix/cli.py`) — pure presentation over the interface layer.
 
 Two problems this refactor targets:
@@ -25,14 +25,14 @@ Two problems this refactor targets:
    the runtime. Rename to **orchestration** (the layer that orchestrates services
    + runtime + I/O).
 2. **Two half-protocols.** `OutputChannel`+`handle()` on one side and
-   `InterfaceIO`+correlation on the other are two spellings of the same gateway
-   contract. Unify them: the **orchestration owns one `InterfaceIO`** that carries
+   `EventBus`+correlation on the other are two spellings of the same gateway
+   contract. Unify them: the **orchestration owns one `EventBus`** that carries
    the gateway contract in *both* directions. The frontend only formats and renders.
 
 ## 2. Target shape
 
 Single process. The frontend and the orchestration run in one process and share an
-in-memory `InterfaceIO`. There is **no subprocess and no framed stdio** on the run
+in-memory `EventBus`. There is **no subprocess and no framed stdio** on the run
 path (decision **[D1]**).
 
 ```mermaid
@@ -47,7 +47,7 @@ flowchart LR
         RT["Agent Runtime (run-worker thread)"]
         TX["Tool executor threads<br/>(hold live subprocess handles)"]
     end
-    IO(["InterfaceIO<br/>input · emergency · output — gateway contract, both ways"])
+    IO(["EventBus<br/>input · emergency · output — gateway contract, both ways"])
     P -->|put_input / put_emergency| IO
     RT -->|request.tool.exec put_input| IO
     IO -->|read_next| GW
@@ -59,7 +59,7 @@ flowchart LR
     IO -->|poll_output| R
 ```
 
-Core idea: **`InterfaceIO` is the single seam.** Everything the orchestration
+Core idea: **`EventBus` is the single seam.** Everything the orchestration
 receives (user requests, runtime→orchestration tool requests, emergency interrupts)
 arrives on the IO input planes; everything it produces (signals, events, stream
 frames, final responses) leaves on the IO output plane. Every message carries a
@@ -71,20 +71,20 @@ frames, final responses) leaves on the IO output plane. Every message carries a
 | --- | --- |
 | `aiix/application/core.py` (`ApplicationCore`) | `aiix/orchestration/orchestrator.py` (`Orchestrator`) |
 | `aiix/application/session_service.py`, `run_service.py` | `aiix/orchestration/session_service.py`, `run_service.py` |
-| `OutputChannel` + `CoreRuntimeEventSink` | `aiix/orchestration/event_sink.py` (`GatewayEventSink`, writes to `InterfaceIO`) |
-| `aiix_interface/io.py` (`InterfaceIO`) | `aiix/orchestration/io.py` — the shared gateway conduit owned by orchestration |
+| `OutputChannel` + `CoreRuntimeEventSink` | `aiix/orchestration/event_sink.py` (`GatewayEventSink`, writes to `EventBus`) |
+| `aiix_interface/io.py` (`InterfaceIO`) | `aiix/orchestration/event_bus.py` (`EventBus`) — the shared event bus owned by orchestration |
 | `aiix_interface/protocol.py` (`InterfaceProtocol`) | **dissolved**: correlation/run-state/dispatch → `Orchestrator`; contract-building + blocking startup → `aiix_interface/gateway_client.py` (`GatewayClient`); input classification/commands/secrets → stay frontend-side (**[D3]**) |
 | `aiix/boundary/stdio_server.py`, `stdio_transport.py` | **retired** from the run path (**[D1]**). Files may remain unused for a possible future external-UI bridge but are not wired in. |
 | `aiix/main.py` (stdio entry) | runs the in-process orchestrator, or is folded into the CLI entry |
-| `aiix/cli.py` | frontend: parse→contract + render; shares the orchestration's `InterfaceIO` via `GatewayClient` |
+| `aiix/cli.py` | frontend: parse→contract + render; shares the orchestration's `EventBus` via `GatewayClient` |
 
 `aiix/application/` is retired as a package; its services move under
 `orchestration/` (class names unchanged). Importers updated: `runtime/agent.py`,
 `runtime/subagent.py`, `bootstrap.py`, scripts, tests.
 
-## 3. `InterfaceIO` as the gateway conduit
+## 3. `EventBus` as the gateway conduit
 
-`InterfaceIO` gains a third plane and a symmetric contract:
+`EventBus` gains a third plane and a symmetric contract:
 
 - **input plane** — normal inbound gateway requests: frontend user turns **and**
   runtime→orchestration tool-exec requests. FIFO.
@@ -107,8 +107,8 @@ io.read_next(timeout=None) -> dict | None   # emergency-first; None at EOF
 # outbound (producer: orchestrator; consumer: frontend)
 io.emit_control(message: dict)       # signals + events (was emit_event)
 io.emit_stream(headers, content)
-io.poll_output(block, timeout) -> IOMessage | None
-io.drain_output() -> list[IOMessage]
+io.poll_output(block, timeout) -> BusItem | None
+io.drain_output() -> list[BusItem]
 ```
 
 `read_next` returns any emergency item first (non-blocking check), otherwise blocks
@@ -156,7 +156,7 @@ tool **definitions** (schemas) to advertise to the model.
 
 ## 5. Contract / doc changes (`ui-backend-contract.md`)
 
-- Describe the boundary as the **`InterfaceIO` gateway conduit** with three planes
+- Describe the boundary as the **`EventBus` gateway conduit** with three planes
   (input, emergency, output); note framed stdio is retired from the run path.
 - Add **`source`** semantics to the envelope section: enumerated producers,
   required on inbound messages.
@@ -165,7 +165,7 @@ tool **definitions** (schemas) to advertise to the model.
   subprocesses); document the ordering guarantee.
 - Add `request.tool.exec` as the **internal orchestration↔runtime** contract
   (runtime → orchestrator), marked internal / not part of the external UI surface.
-- Keep all existing `request.*`/`signal.*`/`event.*` names and semantics.
+- Keep all existing `request.*`/`signal.*` names and semantics.
 
 Also update `spec.md` §6.2 / §13 and `interface-protocol.md` for the naming
 (application core → orchestration) and the single-process, IO-as-seam shape.
@@ -173,34 +173,34 @@ Also update `spec.md` §6.2 / §13 and `interface-protocol.md` for the naming
 ## 6. Phased implementation
 
 1. **Scaffold `aiix/orchestration/`**: move `session_service.py`, `run_service.py`;
-   add `io.py` (promoted `InterfaceIO` + emergency plane + `read_next`).
+   add `event_bus.py` (promoted `EventBus` + emergency plane + `read_next`).
 2. **`GatewayEventSink`** (`event_sink.py`): IO-backed sink, same event coverage,
    `source: "agent_runtime"`.
 3. **`ToolGateway` + inversion**: runtime executes tools via the gateway; add
    `request.tool.exec` producer + orchestrator executor threads + pending waiters +
    live-subprocess kill.
-4. **`Orchestrator`** (`orchestrator.py`): dispatch loop reading `InterfaceIO`
+4. **`Orchestrator`** (`orchestrator.py`): dispatch loop reading `EventBus`
    (emergency-first), folding `ApplicationCore._dispatch` + run/exec management.
 5. **`GatewayClient`** (`aiix_interface/gateway_client.py`): frontend-side thin
    client — build contract requests, blocking startup (status + create session),
    send conversation/emergency; input classification stays in `commands.py`.
-6. **Frontend split**: `cli.py` constructs the orchestrator + shared `InterfaceIO`
+6. **Frontend split**: `cli.py` constructs the orchestrator + shared `EventBus`
    in-process, runs the dispatch loop on a thread, and renders output. Commands /
    `!terminal` / secrets stay frontend-local.
 7. **Bootstrap / main**: `build_application` unchanged for services; add tool
    registry ownership on the orchestrator; `main.py` runs the in-process app.
 8. **Docs**: `ui-backend-contract.md` (§5), `spec.md`, `interface-protocol.md`.
 9. **Scripts + smoke tests**: rewrite `scripts/*` that used stdio/subprocess to
-   drive the in-process orchestrator through `InterfaceIO`.
+   drive the in-process orchestrator through `EventBus`.
 
 Keep the smoke scripts green between phases.
 
 ## 7. Decisions (locked)
 
 - **[D1] Process topology.** Single process; drop stdio. Frontend + orchestration
-  share the in-memory `InterfaceIO`. Framed stdio retired from the run path.
+  share the in-memory `EventBus`. Framed stdio retired from the run path.
 - **[D2] Tool execution.** Full inversion: the runtime asks the orchestrator to run
-  tools via `request.tool.exec` over `InterfaceIO` and blocks for the result;
+  tools via `request.tool.exec` over `EventBus` and blocks for the result;
   execution + live-subprocess kill live in the orchestrator.
 - **[D3] Local commands.** Frontend-local: the frontend classifies raw input and
   only sends contract requests; `/help`, `/api`, `!shell` never touch the runtime.

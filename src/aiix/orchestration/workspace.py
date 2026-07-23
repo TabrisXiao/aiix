@@ -1,0 +1,192 @@
+"""The orchestrator's workspace: its folder layout and integrated configuration.
+
+The workspace is a local folder the orchestrator uses to store everything it owns.
+It is established once, at startup, by a `request.workspace.init` event carrying the
+folder path — see `Orchestrator._handle_workspace_init`.
+
+Layout the orchestrator creates inside the given path::
+
+    <workspace>/
+      config.json   # NOT created here — the user or the CLI writes it (see below)
+      temp/         # temp files / scratch scripts
+      sessions/     # one self-contained file per session (config, context, runs)
+      profiles/     # cross-session user profile records
+      memories/     # cross-session memory records
+
+Sessions are self-contained — each session file carries its own messages and run
+history — so there is no separate message or run store.
+
+Configuration
+-------------
+`config.json` is an **integrated** file shared by the whole application: the
+orchestrator reads its own settings from the `core` section, while a frontend reads
+its own (`cli`, `secrets`) from the same file. The orchestrator only ever *reads* it.
+
+Resolution layers the shipped defaults under the workspace file, so a `config.json`
+that sets only one key keeps every other default:
+
+1. the bundled `aiix/config/default_config.json` (`core` section)
+2. `<workspace>/config.json` (`core` section), when present and readable
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+BUNDLED_CONFIG_PACKAGE = "aiix.config"
+BUNDLED_CONFIG_RESOURCE = "default_config.json"
+
+CONFIG_FILENAME = "config.json"
+TEMP_DIRNAME = "temp"
+SESSIONS_DIRNAME = "sessions"
+PROFILES_DIRNAME = "profiles"
+MEMORIES_DIRNAME = "memories"
+
+
+class WorkspaceError(RuntimeError):
+    """Raised when the workspace cannot be created or read."""
+
+
+@dataclass(slots=True, frozen=True)
+class Workspace:
+    """One resolved workspace folder and the paths inside it."""
+
+    root: Path
+
+    @property
+    def config_path(self) -> Path:
+        """Return the integrated config file path (written by the user/frontend)."""
+
+        return self.root / CONFIG_FILENAME
+
+    @property
+    def temp_dir(self) -> Path:
+        """Return the scratch folder for temp files and scripts."""
+
+        return self.root / TEMP_DIRNAME
+
+    @property
+    def sessions_dir(self) -> Path:
+        """Return the folder holding one self-contained file per session."""
+
+        return self.root / SESSIONS_DIRNAME
+
+    @property
+    def profiles_dir(self) -> Path:
+        """Return the cross-session user-profile folder."""
+
+        return self.root / PROFILES_DIRNAME
+
+    @property
+    def memories_dir(self) -> Path:
+        """Return the cross-session memory folder."""
+
+        return self.root / MEMORIES_DIRNAME
+
+    def to_dict(self) -> dict[str, str]:
+        """Return the resolved paths for reporting back to a frontend."""
+
+        return {
+            "root": str(self.root),
+            "config_path": str(self.config_path),
+            "temp_dir": str(self.temp_dir),
+            "sessions_dir": str(self.sessions_dir),
+            "profiles_dir": str(self.profiles_dir),
+            "memories_dir": str(self.memories_dir),
+        }
+
+
+def bundled_config() -> dict[str, Any]:
+    """Return the shipped default configuration as a mapping."""
+
+    try:
+        raw = (
+            resources.files(BUNDLED_CONFIG_PACKAGE)
+            .joinpath(BUNDLED_CONFIG_RESOURCE)
+            .read_text(encoding="utf-8")
+        )
+    except (FileNotFoundError, OSError, ModuleNotFoundError) as exc:
+        raise WorkspaceError(f"Could not read the bundled default config: {exc}") from exc
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise WorkspaceError(f"Bundled default config is not valid JSON: {exc}") from exc
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def initialize_workspace(path: str | Path) -> Workspace:
+    """Create the workspace folder structure at `path` and return it.
+
+    `config.json` is deliberately **not** created here: it is owned by the user or
+    the frontend. Raises `WorkspaceError` when the folders cannot be created.
+    """
+
+    if not str(path).strip():
+        raise WorkspaceError("A workspace path is required.")
+
+    workspace = Workspace(root=Path(path).expanduser())
+    try:
+        for folder in (
+            workspace.root,
+            workspace.temp_dir,
+            workspace.sessions_dir,
+            workspace.profiles_dir,
+            workspace.memories_dir,
+        ):
+            folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise WorkspaceError(f"Could not create workspace at '{workspace.root}': {exc}") from exc
+    return workspace
+
+
+def load_core_config(workspace: Workspace) -> dict[str, Any]:
+    """Return the orchestrator's `core` settings for one workspace.
+
+    The shipped defaults are layered under the workspace file, so a partial
+    `config.json` keeps every default it does not mention. A missing or unreadable
+    workspace config is not an error — the bundled defaults are used.
+    """
+
+    core = _as_dict(bundled_config().get("core"))
+
+    file_config = _read_json(workspace.config_path)
+    if file_config is not None:
+        core = _merge(core, _as_dict(file_config.get("core")))
+    return core
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    """Read one JSON file, returning None when absent or unreadable."""
+
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    """Return `value` as a dict, or an empty dict when it is not one."""
+
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Return `base` with `override` layered on top, merging nested mappings."""
+
+    merged = dict(base)
+    for key, value in override.items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = _merge(current, value)
+        else:
+            merged[key] = value
+    return merged
