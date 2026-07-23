@@ -24,7 +24,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 
 from aiix.boundary.stdio_transport import (
     JSON_CONTENT_TYPE,
@@ -36,7 +36,25 @@ from aiix.boundary.stdio_transport import (
 )
 from aiix.domain.protocol import new_message_id, utc_now_iso
 
+from aiix_interface.commands import (
+    CommandContext,
+    CommandHandler,
+    InterfaceResponse,
+    InternalCommand,
+    build_default_registry,
+    command_response,
+    conversation_response,
+    error_response,
+    run_terminal_command,
+)
 from aiix_interface.config import InterfaceConfig
+from aiix_interface.io import InterfaceIO
+from aiix_interface.secrets import (
+    InMemorySecretStore,
+    SecretStore,
+    SecretStoreError,
+    resolve_secret_store,
+)
 
 SCHEMA_VERSION = "0.1"
 
@@ -46,44 +64,6 @@ _CHAT_TERMINALS = {"event.run.response", "signal.busy", "signal.error"}
 
 class InterfaceError(RuntimeError):
     """Raised when the interface layer cannot complete a backend operation."""
-
-
-class InterfaceObserver(Protocol):
-    """Receive backend traffic and lifecycle notices for presentation.
-
-    All callbacks may run on the layer's reader thread (control/stream/closed) or
-    on the caller's thread (request_sent). Implementations should be quick and
-    thread-aware; they must not call back into blocking layer methods.
-    """
-
-    def on_request_sent(self, request: dict[str, Any]) -> None:
-        """Observe one outgoing request frame (useful for a protocol inspector)."""
-
-    def on_control_message(self, message: dict[str, Any]) -> None:
-        """Present one incoming control-plane protocol message."""
-
-    def on_stream_chunk(self, headers: dict[str, str], content: str) -> None:
-        """Present one incoming stdout/stderr stream chunk."""
-
-    def on_backend_closed(self) -> None:
-        """React to the backend stream closing."""
-
-
-class NullObserver:
-    """An observer that ignores everything, for headless or test use."""
-
-    def on_request_sent(self, request: dict[str, Any]) -> None:
-        _ = request
-
-    def on_control_message(self, message: dict[str, Any]) -> None:
-        _ = message
-
-    def on_stream_chunk(self, headers: dict[str, str], content: str) -> None:
-        _ = headers
-        _ = content
-
-    def on_backend_closed(self) -> None:
-        return
 
 
 @dataclass
@@ -102,14 +82,28 @@ class InterfaceProtocol:
     def __init__(
         self,
         config: InterfaceConfig,
-        observer: InterfaceObserver | None = None,
+        io: InterfaceIO | None = None,
+        secret_store: SecretStore | None = None,
     ) -> None:
-        """Store configuration and the observer that will present backend traffic."""
+        """Store configuration, the I/O conduit, and the secret store.
+
+        Everything the protocol prints or reads goes through `io`: outputs are
+        pushed onto its output queue and input is read from its input queue. The
+        secret store persists the API key in the OS credential vault so it loads
+        automatically on later runs. Tests may inject an in-memory store.
+        """
 
         self._config = config
-        self._observer: InterfaceObserver = observer or NullObserver()
+        self._io = io or InterfaceIO()
+        if secret_store is not None:
+            self._secret_store: SecretStore = secret_store
+        elif config.use_credential_store:
+            self._secret_store = resolve_secret_store()
+        else:
+            self._secret_store = InMemorySecretStore()
         self._process: subprocess.Popen[bytes] | None = None
         self._session_id: str | None = None
+        self._commands = build_default_registry()
 
         self._reader_thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
@@ -121,10 +115,11 @@ class InterfaceProtocol:
 
     # -- Configuration ----------------------------------------------------------
 
-    def set_observer(self, observer: InterfaceObserver | None) -> None:
-        """Replace the presentation observer."""
+    @property
+    def io(self) -> InterfaceIO:
+        """Return the I/O conduit the protocol prints to and reads from."""
 
-        self._observer = observer or NullObserver()
+        return self._io
 
     @property
     def config(self) -> InterfaceConfig:
@@ -148,8 +143,14 @@ class InterfaceProtocol:
     # -- Backend lifecycle ------------------------------------------------------
 
     def start(self) -> None:
-        """Launch the backend subprocess and its reader thread."""
+        """Ensure the workspace exists, then launch the backend and reader thread.
 
+        Creating the `.aiix` workspace before launch means the backend already has
+        its sessions/temp folders, and its data root (set via the environment)
+        points inside the workspace.
+        """
+
+        self._config.ensure_workspace()
         self._process = subprocess.Popen(
             self._config.backend_command,
             cwd=str(self._config.backend_cwd),
@@ -194,6 +195,16 @@ class InterfaceProtocol:
 
         return self._process is not None and self._process.poll() is None
 
+    def reinitialize_workspace(self) -> dict[str, Any]:
+        """Recreate the `.aiix` workspace, resetting config.json to the initial one.
+
+        Backs the `/reinit` command: missing folders are recreated and config.json
+        is rewritten from the bundled initial config. Existing session data under
+        `sessions/` is left untouched.
+        """
+
+        return self._config.ensure_workspace(force=True)
+
     # -- Actions ----------------------------------------------------------------
 
     def check_status(self) -> None:
@@ -206,7 +217,17 @@ class InterfaceProtocol:
         )
 
     def create_session(self) -> str:
-        """Create one backend session and remember its id (blocking)."""
+        """Create one backend session and remember its id (blocking).
+
+        If no explicit key was configured, a key stored in the OS credential
+        vault is adopted here so it seeds the backend automatically — the user
+        does not re-enter it on every launch.
+        """
+
+        if self._config.api_key is None:
+            stored_key = self.load_stored_api_key()
+            if stored_key:
+                self._config.api_key = stored_key
 
         messages = self._request(
             "request.session.create",
@@ -269,8 +290,29 @@ class InterfaceProtocol:
             session_id=self._session_id,
         )
 
-    def set_secret(self, value: str, secret_name: str | None = None) -> dict[str, Any]:
-        """Store (or clear, when empty) the model API key (blocking)."""
+    def set_secret(
+        self,
+        value: str,
+        secret_name: str | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Store (or clear, when empty) the model API key (blocking).
+
+        By default the value is also persisted to the OS credential vault so it
+        auto-loads on later runs; a new value overwrites the stored one. The
+        returned status includes `persisted` and `store` so a frontend can tell
+        the user where the key was saved.
+        """
+
+        name = secret_name or self._config.secret_name
+        normalized = value.strip()
+
+        persisted = False
+        if persist:
+            persisted = self._persist_secret(name, normalized)
+
+        # Keep the in-session key in sync so a later session creation reuses it.
+        self._config.api_key = normalized or None
 
         data: dict[str, Any] = {"value": value}
         if secret_name:
@@ -280,7 +322,52 @@ class InterfaceProtocol:
             data,
             stop_when=lambda message: message["type"] in {"event.secret.status", "signal.error"},
         )
-        return self._secret_status(messages)
+        status = self._secret_status(messages)
+        status["persisted"] = persisted
+        status["store"] = self._secret_store.label
+        return status
+
+    def load_stored_api_key(self) -> str | None:
+        """Return the API key saved in the OS credential vault, if any."""
+
+        try:
+            return self._secret_store.get_secret(
+                self._config.credential_service,
+                self._config.secret_name,
+            )
+        except SecretStoreError:
+            return None
+
+    def has_stored_api_key(self) -> bool:
+        """Return whether a persisted API key is available to auto-load."""
+
+        return bool(self.load_stored_api_key())
+
+    @property
+    def secret_store_label(self) -> str:
+        """Return a human-readable name for the active secret store."""
+
+        return self._secret_store.label
+
+    @property
+    def secret_store_is_persistent(self) -> bool:
+        """Return whether the active secret store survives across runs."""
+
+        return bool(getattr(self._secret_store, "is_persistent", False))
+
+    def _persist_secret(self, name: str, normalized_value: str) -> bool:
+        """Write or delete the key in the OS vault; return whether it persisted."""
+
+        try:
+            if normalized_value:
+                self._secret_store.set_secret(
+                    self._config.credential_service, name, normalized_value
+                )
+                return True
+            self._secret_store.delete_secret(self._config.credential_service, name)
+            return False
+        except SecretStoreError:
+            return False
 
     def refresh_secret_status(self, secret_name: str | None = None) -> dict[str, Any]:
         """Ask the backend to load any available key and report its status (blocking)."""
@@ -294,6 +381,106 @@ class InterfaceProtocol:
             stop_when=lambda message: message["type"] in {"event.secret.status", "signal.error"},
         )
         return self._secret_status(messages)
+
+    # -- Input handling ---------------------------------------------------------
+
+    def feed_input(self, text: str) -> None:
+        """Push one input line onto the I/O input queue for the protocol to read."""
+
+        self._io.put_input(text)
+
+    def process_next_input(self, timeout: float | None = None) -> InterfaceResponse | None:
+        """Read the next input line from the I/O queue and handle it.
+
+        Returns the structured result (also pushed to the output queue), or None
+        at end-of-input. With `timeout` set, raises `queue.Empty` when the wait
+        expires so a caller can poll. This is the "protocol reads input from the IO
+        object" path; a frontend feeds the queue (`feed_input` / `io.put_input`)
+        from another thread so input can keep arriving while this drains it.
+        """
+
+        text = self._io.read_input(timeout=timeout)
+        if text is None:
+            return None
+        return self.handle_input(text)
+
+    def handle_input(self, text: str) -> InterfaceResponse:
+        """Parse one line of input, act on it, and emit the structured result.
+
+        Classification by leading symbol:
+        - no prefix -> a conversation message sent to the application core
+        - `/`       -> an internal command (executed, or `UNKNOWN_COMMAND`)
+        - `!`       -> a terminal command run in the local shell
+        - `//`/`!!` -> an escape: a literal message starting with `/` or `!`
+
+        The result is pushed onto the I/O output queue and also returned. A
+        conversation result is only an acknowledgement — the assistant reply
+        arrives later as backend events on the same queue.
+        """
+
+        response = self._classify_and_dispatch(text)
+        self._io.emit_response(response.to_dict())
+        return response
+
+    def _classify_and_dispatch(self, text: str) -> InterfaceResponse:
+        """Classify one input line and dispatch it to the right handler."""
+
+        stripped = text.strip()
+        if not stripped:
+            return error_response(text, "Empty input.", code="EMPTY_INPUT")
+
+        if stripped.startswith("//") or stripped.startswith("!!"):
+            return self._dispatch_conversation(text, stripped[1:])
+        if stripped.startswith("/"):
+            return self._dispatch_internal_command(text, stripped[1:])
+        if stripped.startswith("!"):
+            return run_terminal_command(text, stripped[1:].strip())
+        return self._dispatch_conversation(text, stripped)
+
+    def register_command(self, name: str, handler: CommandHandler, summary: str = "") -> None:
+        """Register (or override) an internal command a frontend adds."""
+
+        self._commands.register(name, handler, summary)
+
+    def list_commands(self) -> list[InternalCommand]:
+        """Return the registered internal commands in stable order."""
+
+        return self._commands.all()
+
+    def _dispatch_conversation(self, raw_input: str, content: str) -> InterfaceResponse:
+        """Send one message to the core and acknowledge it."""
+
+        try:
+            request_id = self.send_message(content)
+        except InterfaceError as exc:
+            return error_response(raw_input, str(exc), code="SEND_FAILED")
+        return conversation_response(raw_input, request_id, self._session_id)
+
+    def _dispatch_internal_command(self, raw_input: str, body: str) -> InterfaceResponse:
+        """Resolve and run one `/` command, or report that it does not exist."""
+
+        parts = body.split(maxsplit=1)
+        name = parts[0].lower() if parts else ""
+        argument = parts[1] if len(parts) > 1 else ""
+
+        command = self._commands.get(name)
+        if command is None:
+            return error_response(
+                raw_input,
+                f"Unknown command: /{name}. Type /help for a list.",
+                code="UNKNOWN_COMMAND",
+            )
+
+        context = CommandContext(
+            protocol=self,
+            name=name,
+            argument=argument,
+            raw_input=raw_input,
+        )
+        try:
+            return command.handler(context)
+        except InterfaceError as exc:
+            return error_response(raw_input, str(exc), code="COMMAND_FAILED")
 
     # -- Run state --------------------------------------------------------------
 
@@ -368,12 +555,12 @@ class InterfaceProtocol:
         return request
 
     def _write_request(self, request: dict[str, Any]) -> None:
-        """Notify the observer and write one request frame under the write lock."""
+        """Emit the request to the I/O queue and write it under the write lock."""
 
         if self._process is None or self._process.stdin is None:
             raise InterfaceError("Backend process is not running.")
 
-        self._observer.on_request_sent(request)
+        self._io.emit_request(request)
         with self._write_lock:
             try:
                 write_json_frame(self._process.stdin, request)
@@ -399,7 +586,7 @@ class InterfaceProtocol:
                 if frame.content_type == JSON_CONTENT_TYPE:
                     self._on_control_message(parse_json_frame(frame))
                 elif frame.content_type == TEXT_CONTENT_TYPE:
-                    self._observer.on_stream_chunk(frame.headers, parse_text_frame(frame))
+                    self._io.emit_stream(frame.headers, parse_text_frame(frame))
             except Exception:
                 # One malformed frame must not kill the reader.
                 continue
@@ -407,28 +594,39 @@ class InterfaceProtocol:
         self._on_reader_stopped()
 
     def _on_control_message(self, message: dict[str, Any]) -> None:
-        """Update correlation/run state, then hand the message to the observer."""
+        """Emit one message to the output queue, then release any blocking waiter.
+
+        The event is enqueued *before* a blocking request's `done` event is set, so
+        that when a synchronous caller (e.g. `check_status`) returns and the main
+        thread enqueues its own follow-up output, this message is already ahead of
+        it in the single output queue — the consumer then renders them in order.
+        """
 
         request_id = message.get("request_id")
+        pending: _PendingRequest | None = None
+        is_chat = False
         if isinstance(request_id, str):
             with self._state_lock:
                 pending = self._pending.get(request_id)
                 is_chat = request_id in self._inflight
-
             if pending is not None:
                 pending.messages.append(message)
-                if message["type"] == "signal.error":
-                    pending.error = str(
-                        message.get("data", {}).get("message", "Unknown backend error.")
-                    )
-                    pending.done.set()
-                elif pending.stop_when(message):
-                    pending.done.set()
 
-            if is_chat:
-                self._update_chat_state(request_id, message)
+        self._io.emit_event(message)
 
-        self._observer.on_control_message(message)
+        # Clear chat state only after the event is queued, so a run's terminal
+        # reply is on the output queue before `has_active_work()` reports idle.
+        if isinstance(request_id, str) and is_chat:
+            self._update_chat_state(request_id, message)
+
+        if pending is not None:
+            if message["type"] == "signal.error":
+                pending.error = str(
+                    message.get("data", {}).get("message", "Unknown backend error.")
+                )
+                pending.done.set()
+            elif pending.stop_when(message):
+                pending.done.set()
 
     def _update_chat_state(self, request_id: str, message: dict[str, Any]) -> None:
         """Track when an accepted chat run starts and when the turn ends."""
@@ -454,7 +652,7 @@ class InterfaceProtocol:
                 pending.error = "Backend process exited unexpectedly."
                 pending.done.set()
         if not self._stopping:
-            self._observer.on_backend_closed()
+            self._io.emit_closed()
 
     @staticmethod
     def _secret_status(messages: list[dict[str, Any]]) -> dict[str, Any]:
