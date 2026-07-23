@@ -1,33 +1,20 @@
-"""Application entry point for the aiix prototype backend."""
+"""Application entry point for the aiix prototype.
+
+The backend is no longer a separate stdio subprocess: the orchestration layer runs
+in-process with the frontend, sharing one `InterfaceIO` (see docs/spec.md §6.2 and
+docs/interface-protocol.md). `python -m aiix.main` therefore launches the CLI
+frontend, which wires and hosts the orchestrator itself.
+"""
 
 from __future__ import annotations
 
-import argparse
-
-from aiix.boundary.stdio_server import run_stdio_server
+from aiix.cli import main as cli_main
 
 
 def main() -> int:
-    """Run the selected backend interface for the prototype.
+    """Run the aiix CLI frontend over the in-process orchestration layer."""
 
-    The prototype only supports `stdio` right now because the UI contract
-    is transport-agnostic and the user asked for a simple stdio backend first.
-    """
-
-    parser = argparse.ArgumentParser(description="aiix prototype backend")
-    parser.add_argument(
-        "--mode",
-        default="stdio",
-        choices=["stdio"],
-        help="Select which boundary interface to run.",
-    )
-    args = parser.parse_args()
-
-    if args.mode == "stdio":
-        return run_stdio_server()
-
-    # This branch should not be reachable because argparse constrains the input.
-    raise ValueError(f"Unsupported mode: {args.mode}")
+    return cli_main()
 
 
 if __name__ == "__main__":

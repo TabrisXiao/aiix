@@ -309,28 +309,30 @@ def _cmd_stop(ctx: CommandContext) -> InterfaceResponse:
 
 
 def _cmd_status(ctx: CommandContext) -> InterfaceResponse:
-    """Report session, run, and secret status."""
+    """Report session, run, and secret status.
 
-    protocol = ctx.protocol
-    try:
-        secret = protocol.refresh_secret_status()
-    except Exception:  # noqa: BLE001
-        secret = {}
-    running = protocol.has_active_work()
-    key_state = "set" if secret.get("is_set") else "not set"
+    All fields are read client-side so the command never blocks on the output
+    plane while the frontend's renderer is draining it. Key presence comes from the
+    local vault; the orchestrator's own view is available at startup instead.
+    """
+
+    client = ctx.protocol
+    running = client.has_active_work()
+    has_key = client.has_stored_api_key() or bool(getattr(client.config, "api_key", None))
+    key_state = "set" if has_key else "not set"
     lines = [
-        f"session: {protocol.session_id or '(none)'}",
+        f"session: {client.session_id or '(none)'}",
         f"run:     {'active' if running else 'idle'}",
-        f"api key: {key_state} ({secret.get('masked') or '-'})",
-        f"store:   {protocol.secret_store_label}",
+        f"api key: {key_state}",
+        f"store:   {client.secret_store_label}",
     ]
     return command_response(
         ctx.raw_input,
         "\n".join(lines),
         data={
-            "session_id": protocol.session_id,
+            "session_id": client.session_id,
             "running": running,
-            "secret": secret,
+            "api_key_set": has_key,
         },
     )
 

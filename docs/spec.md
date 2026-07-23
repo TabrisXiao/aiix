@@ -37,8 +37,8 @@ This design is aligned with the `cliui` backend communication contract, especial
 - tool and function execution
 - backend-owned memory and user profile storage
 - recovery metadata generation for session resume
-- backend protocol handling for external clients
-- CLI interface built on the same backend core
+- gateway contract handling for frontends
+- CLI frontend built on the same orchestration layer
 - local persistence for backend state
 
 ### Out Of Scope For `aiix`
@@ -50,13 +50,19 @@ This design is aligned with the `cliui` backend communication contract, especial
 
 ## 4. Architecture Principles
 
-### One Core, Multiple Clients
+### One Core, Multiple Frontends
 
-The UI and CLI should both use the same application core. They should differ only in how they send user intents in and render events out.
+Every frontend uses the same orchestration layer. They differ only in how they turn
+user intent into gateway requests and render the events that come back.
 
-### Protocol First
+### One Gateway Conduit
 
-The UI/backend boundary should follow one message envelope and one request/signal/event lifecycle so `cliui`, mock clients, and the real backend remain compatible.
+The frontend/orchestration boundary is a single bidirectional conduit, `InterfaceIO`,
+carrying one message envelope and one request/signal/event lifecycle. The frontend
+and the orchestration layer run in one process and share that conduit; a
+separate-process client (such as `cliui`) connects by bridging the same conduit over
+a wire. Either way the message contract is identical, so mock clients and the real
+frontend stay compatible.
 
 ### Session-Centric Execution
 
@@ -74,15 +80,15 @@ Local persistence should be the default for backend state in the prototype. Clou
 
 ```mermaid
 flowchart LR
-    UI["Separate UI Client<br/>cliui or future app"] --> PG["Protocol Gateway"]
-    CLI["CLI Client"] --> CC["CLI Command Layer"]
-    PG --> APP["Application Core"]
-    CC --> APP
+    CLI["CLI Frontend<br/>(in-process)"] --> IO["InterfaceIO<br/>gateway conduit"]
+    UI["Separate UI Client<br/>cliui or future app"] -.->|transport bridge| IO
+    IO --> APP["Orchestration Layer"]
     APP --> AGENT["Agent Runtime"]
     APP --> SESS["Session Service"]
     APP --> MEM["Memory Service"]
     APP --> TOOL["Tool Registry / Executor"]
     APP --> MODEL["Model Gateway"]
+    AGENT -.->|request.tool.exec| IO
     SESS --> STORE["Local Storage"]
     MEM --> STORE
     TOOL --> EXT["Local / External Functions"]
@@ -91,37 +97,42 @@ flowchart LR
 
 ### 5.1 Architecture Layout Diagram
 
-The diagram below shows the internal layout more explicitly, including the client boundary, shared application core, agent runtime, and pluggable storage module.
+The diagram below shows the internal layout more explicitly, including the frontend,
+the `InterfaceIO` gateway conduit, the orchestration layer, the agent runtime, and
+the pluggable storage module.
 
 ```mermaid
 flowchart TB
-    subgraph CLIENTS["Clients"]
-        UI["Separate UI"]
-        CLI["CLI"]
+    subgraph FRONTENDS["Frontends (presentation only)"]
+        CLI["CLI (in-process)"]
+        UI["Separate UI (via transport bridge)"]
     end
 
-    subgraph BOUNDARY["Boundary Layer"]
-        PG["Protocol Gateway"]
-        CL["CLI Command Layer"]
+    subgraph IO["InterfaceIO — gateway conduit"]
+        IN["input plane"]
+        EM["emergency plane"]
+        OUT["output plane"]
     end
 
-    subgraph APP["Application Core"]
+    subgraph APP["Orchestration Layer"]
+        DL["Dispatch loop"]
         SS["Session Service"]
         RS["Run Service"]
         CS["Conversation Service"]
         IS["Interaction Service"]
         RCS["Recovery Service"]
-        EB["Event Bus"]
+        ES["Gateway Event Sink"]
+        TE["Tool Executor"]
     end
 
-    subgraph RUNTIME["Agent Runtime"]
+    subgraph RUNTIME["Agent Runtime (run-worker thread)"]
         TA["Triage Agent"]
-        ORCH["Planner / Orchestrator"]
+        ORCH["Planner / Reasoning Loop"]
         ACE["Agentic Context Engineering"]
         MG["Model Gateway"]
         MR["Memory Retrieval"]
-        TR["Tool Registry"]
-        TE["Tool Executor"]
+        TR["Tool Registry (definitions)"]
+        TG["Tool Gateway (inversion)"]
     end
 
     subgraph STORAGE["Storage Module"]
@@ -145,23 +156,25 @@ flowchart TB
         TOOLS["Local / External Tools"]
     end
 
-    UI --> PG
-    CLI --> CL
+    CLI --> IN
+    CLI --> EM
+    UI -.->|transport bridge| IN
+    OUT --> CLI
+    OUT -.-> UI
 
-    PG --> SS
-    PG --> RS
-    PG --> EB
-    CL --> SS
-    CL --> RS
-    CL --> EB
+    IN --> DL
+    EM --> DL
+    DL --> SS
+    DL --> RS
+    DL --> TE
+    DL -->|run.message| ORCH
+    ES --> OUT
 
     SS --> CS
     SS --> RCS
     RS --> TA
     RS --> ORCH
     CS --> ORCH
-    IS --> EB
-    RCS --> EB
 
     TA --> MG
     TA --> ACE
@@ -169,8 +182,10 @@ flowchart TB
     ACE --> MG
     ACE --> MR
     ORCH --> TR
-    TR --> TE
+    ORCH -->|request.tool.exec| TG
+    TG --> IN
     TE --> TOOLS
+    TE --> ES
     MG --> LLM
 
     SS --> SREP
@@ -190,44 +205,53 @@ flowchart TB
     SP --> SQLITE
     SP --> FILES
     SP --> OTHER
-
-    EB --> PG
-    EB --> CL
 ```
 
 ### 5.2 Reading The Diagram
 
 - clients enter through either the UI protocol or the CLI layer
-- both client paths use the same application core
-- the application core delegates reasoning work to the agent runtime
-- the runtime talks to LLM APIs and tools, but not directly to client code
+- every frontend reaches the orchestration layer through the same `InterfaceIO`
+  conduit: user turns and interrupts go in on the input/emergency planes, and all
+  results come back on the output plane
+- the orchestration layer's dispatch loop delegates reasoning work to the agent
+  runtime on a per-run worker thread
+- the runtime does not run tools itself: it raises `request.tool.exec` back onto the
+  conduit and the orchestration layer's tool executor runs them (and holds the
+  interrupt/kill handle)
+- the runtime talks to LLM APIs, but never directly to frontend code
 - all persistence goes through the storage module and its repository contracts
 - the storage provider selects concrete adapters such as filesystem, SQLite, or another backend later
-- runtime and application events return through the event bus to the active client
+- runtime and orchestration events return through the gateway event sink onto the
+  output plane, which the frontend renders
 
 ## 6. High-Level Module Design
 
-The recommended shape is a layered backend with a thin boundary layer and a shared core.
+The shape is a layered backend with a thin frontend, one gateway conduit, and the
+orchestration layer that owns the services and hosts the runtime.
 
-### 6.1 Client Boundary Layer
+### 6.1 Frontend and the Gateway Conduit
 
-This layer accepts input from clients and translates it into internal application commands.
+A frontend is presentation only. It parses user input into gateway **contract
+requests** and puts them on the `InterfaceIO` conduit, then renders the messages it
+drains back from the conduit's output plane.
 
-Modules:
+- `Frontend` (e.g. the CLI)
+  - classifies input (plain text → a chat turn; `/command`; `!terminal`) frontend-side
+  - builds request envelopes with a `source: "frontend"` signature and a stable
+    `request_id`
+  - puts chat/lifecycle requests on the **input plane** and interrupts on the
+    **emergency plane**; renders `signal.*` / `event.*` / stream chunks from the
+    **output plane**
+  - holds no agent, session, or transport logic
+- `InterfaceIO` (the gateway conduit)
+  - the single seam every message crosses, in both directions (see §13)
+  - three planes: input, emergency (preemptive), output
+  - the same contract a future separate-process UI would bridge over a wire
 
-- `Protocol Gateway`
-  - handles backend messages from external UI clients
-  - validates the shared message envelope
-  - preserves `request_id`, `session_id`, and `run_id`
-  - emits `signal.*` and `event.*` messages according to the `cliui` contract
-- `CLI Command Layer`
-  - provides a terminal-first way to create sessions, send messages, stop runs, and inspect state
-  - should call the same internal services as the protocol gateway
-  - should not contain separate agent logic
+### 6.2 Orchestration Layer
 
-### 6.2 Application Core
-
-This layer owns use cases and orchestration.
+This layer owns use cases and orchestration, and hosts the agent runtime. It is the
+always-on communication center (see §6.2.1).
 
 Modules:
 
@@ -246,80 +270,95 @@ Modules:
 - `Recovery Service`
   - produce durable session metadata for resume
   - restore backend state from stored recovery payloads
-- `Event Bus`
-  - publish structured runtime events from the core to any client adapter
-- `Application Core` (the always-on communication center)
-  - the module that binds the services above into one live loop
-  - hosts the agent runtime and mediates every message between clients and runtime
+- `Gateway Event Sink`
+  - translate structured runtime events into protocol messages on the conduit's
+    output plane (the outbound half of `InterfaceIO`)
+- `Tool Executor`
+  - execute the tools the runtime requests via `request.tool.exec`, stream their
+    stdout/stderr, and hold the live-subprocess handle so a run stop can kill them
+- `Orchestrator` (the always-on communication center)
+  - the module that binds the services above into one live dispatch loop
+  - hosts the agent runtime and mediates every message between the frontend and the
+    runtime
   - always listening: services fast requests inline and offloads each run onto a
     worker thread, so it never blocks on an in-flight run
   - see §6.2.1 for the concurrency model this enables
 
-### 6.2.1 Always-On Application Core
+### 6.2.1 Always-On Orchestration Layer
 
-The application core is the **communication center** between the client and the
-agent runtime. It hosts the runtime and is responsible for staying responsive at
-all times: it can receive input at any moment and take the required action, even
-while a previous run is still executing.
+The orchestration layer is the **communication center** between the frontend and the
+agent runtime. It hosts the runtime and stays responsive at all times: it can
+receive input at any moment and take the required action, even while a previous run
+is still executing.
 
-This is a deliberate change from the first prototype, where the transport read
-loop ran each request to completion inline. A `request.run.message` blocked that
-loop for the whole run, so nothing else — not an interrupt, not a status check,
-not a second message — could be serviced until the run finished. The core now
-realizes the shape this document always described (an Interaction Service plus an
-Event Bus): orchestration lives in the core, and the transport is a thin adapter.
+Because a `request.run.message` runs on its own worker thread rather than inline,
+the dispatch loop is never blocked by an in-flight run — an interrupt, a status
+check, or a second message are all serviced immediately. This is what makes the
+layer always-on.
 
 Responsibilities:
 
-- accept already-parsed protocol requests through one `handle()` entry point
-- push protocol messages back through an injected `OutputChannel`, so the core
-  stays transport-agnostic (stdio today, another transport later)
-- dispatch each request to the right service or to the runtime
-- own run concurrency and interruption
+- read inbound requests from the `InterfaceIO` conduit — **emergency plane first,
+  then input** — through one dispatch loop
+- push protocol messages back onto the conduit's output plane through the
+  `Gateway Event Sink`
+- dispatch each request to the right service, to the runtime, or to a tool executor
+- own run concurrency, interruption, and tool execution
 
 Concurrency model:
 
-- **One reader, many workers.** The transport calls `handle()` sequentially on a
-  single reader thread; `handle()` must return quickly. Fast requests (status,
-  secrets, session create/stop, interrupt) are serviced inline. A
-  `request.run.message` is validated, accepted, and then handed to a dedicated
-  worker thread that runs the model/tool loop.
+- **One dispatch loop, many workers.** The loop reads requests sequentially and
+  returns each to its handler quickly. Fast requests (status, secrets, session
+  create/stop, interrupt) are serviced inline. A `request.run.message` is validated,
+  accepted, and handed to a dedicated worker thread that runs the model/tool loop.
 - **One active run per session.** This preserves the run-service rule. A second
-  `request.run.message` for a busy session receives `signal.busy` (not an error
-  and not a queue); the active run is untouched.
-- **Interrupt while running.** `request.run.stop` signals the run's
-  `CancellationToken`. Because stop is handled on the reader thread, it lands
-  while the run is still executing. The runtime checks the token at safe
-  checkpoints between steps (never mid-write) and unwinds to `interrupted`.
-- **Parallel independent services.** Requests that do not touch a busy session's
-  run are answered immediately, in parallel with the active run.
-- **Serialized output.** The `OutputChannel` implementation serializes writes, so
-  frames emitted by the reader thread and by run workers never interleave.
+  `request.run.message` for a busy session receives `signal.busy` (not an error and
+  not a queue); the active run is untouched.
+- **Tool inversion on its own threads.** A run worker does not run tools; it raises
+  `request.tool.exec` onto the input plane and blocks. The dispatch loop hands each
+  exec to a tool-executor thread, so the loop stays free to service an emergency
+  stop even while a shell command is running.
+- **Interrupt while running.** `request.run.stop` arrives on the emergency plane and
+  is drained ahead of queued input. It signals the run's `CancellationToken`, which
+  unwinds the run loop at its next safe checkpoint (never mid-write) *and* lets a
+  live shell subprocess be killed at once.
+- **Parallel independent services.** Requests that do not touch a busy session's run
+  are answered immediately, in parallel with the active run.
+- **Serialized output.** The conduit's output plane is a single queue drained by one
+  renderer, so messages emitted by the dispatch loop, run workers, and tool
+  executors never interleave.
 
 ```mermaid
 flowchart TB
-    subgraph CORE["Application Core (always listening)"]
-        H["handle(request) - reader thread"]
+    subgraph CORE["Orchestration Layer (always listening)"]
+        DL["dispatch loop<br/>read_next: emergency, then input"]
         RC["Run controller<br/>session_id -> cancel token + worker"]
-        OUT["OutputChannel (serialized writes)"]
+        TX["Tool executor threads<br/>(live subprocess handles)"]
+        ES["Gateway Event Sink"]
     end
-    RD["Transport reader"] --> H
-    H -->|"status / secret / session / stop"| OUT
-    H -->|"run.message (not busy)"| W["Run worker thread<br/>AgentRuntime loop"]
-    H -->|"run.message (busy)"| OUT
-    H -->|"run.stop -> cancel()"| RC
+    IN["InterfaceIO input"] --> DL
+    EM["InterfaceIO emergency"] --> DL
+    DL -->|"status / secret / session / busy"| ES
+    DL -->|"run.message (not busy)"| W["Run worker thread<br/>AgentRuntime loop"]
+    DL -->|"run.stop -> cancel()"| RC
+    DL -->|"tool.exec"| TX
+    W -.->|"request.tool.exec"| IN
     RC -.->|"CancellationToken"| W
-    W --> OUT
-    OUT --> WR["Transport writer"]
+    RC -.->|"kill"| TX
+    W --> ES
+    TX --> ES
+    ES --> OUT["InterfaceIO output"]
 ```
 
 Cooperative cancellation:
 
-- interruption is cooperative, not a forced kill, so backend state stays
-  consistent: the runtime polls a `CancellationToken` between iterations, after
+- interruption is cooperative, not a forced kill of the run loop, so backend state
+  stays consistent: the runtime polls a `CancellationToken` between iterations, after
   each model call, and before each tool call
-- the same token is threaded into delegated subagent runs, so stopping the major
-  run also unwinds in-flight subagent work at its next checkpoint
+- the same token is shared into tool execution, so a live shell command's watchdog
+  kills its subprocess the instant the token is cancelled
+- the token is threaded into delegated subagent runs, so stopping the major run also
+  unwinds in-flight subagent work at its next checkpoint
 
 ### 6.3 Agent Runtime Layer
 
@@ -327,10 +366,11 @@ This layer performs actual agent work.
 
 Modules:
 
-- `Planner / Orchestrator`
+- `Planner / Reasoning Loop`
   - decides the next step in a run
   - calls the model
   - decides whether to answer directly, call a function, or request user interaction
+  - runs on a per-run worker thread hosted by the orchestration layer
 - `Triage Agent`
   - classifies the first user request in a new session against a fixed set of candidate agent categories
   - selects the instruction chain that should configure the session
@@ -346,12 +386,18 @@ Modules:
   - handles retries, timeouts, streaming, and usage capture
 - `Tool Registry`
   - exposes available functions/tools with schemas, permissions, and execution policies
+  - the runtime holds the tool *definitions* it advertises to the model
 - `Tool Call Policy`
   - decides whether a requested tool call needs confirmation before execution
   - keeps approval rules separate from transport and tool implementation
-- `Tool Executor`
-  - executes backend functions and returns normalized results to the runtime
-  - emits tool lifecycle events and exposes stdout/stderr stream handles when supported
+- `Tool Gateway`
+  - the runtime does not execute tools itself: it raises `request.tool.exec` onto the
+    `InterfaceIO` conduit (`source: "agent_runtime"`) and blocks for the result
+  - a local, in-thread gateway is used when a runtime runs standalone (tests)
+- `Tool Executor` (in the orchestration layer)
+  - executes the requested functions and returns normalized results to the runtime
+  - emits tool lifecycle events and streams stdout/stderr, and holds the live
+    subprocess handle so an interrupt can kill a running command
 - `Memory Retrieval`
   - fetches relevant long-term memory and user profile context before or during runs
 
@@ -435,33 +481,41 @@ Modules:
 
 ## 7. Recommended Logical Components
 
-### 7.1 Protocol Gateway
+### 7.1 Gateway Contract
 
-The protocol gateway is the backend-facing implementation of the contract described in the `cliui` docs.
+The gateway contract is the set of messages that cross the `InterfaceIO` conduit,
+aligned with the `cliui` docs. The orchestration layer's dispatch loop is its
+backend-facing implementation.
 
 Responsibilities:
 
-- accept `request.*` messages
+- accept `request.*` messages from the conduit's input/emergency planes
 - return exactly one first response:
   - `signal.accepted`
+  - `signal.busy` (for a second run on a busy session)
   - or `signal.error`
-- stream follow-up `event.*` messages only after acceptance
-- keep request correlation stable
-- remain transport-agnostic internally
+- emit follow-up `event.*` messages and stream chunks only after acceptance, on the
+  output plane
+- keep request correlation stable, and honor the `source` signature on inbound
+  messages (`frontend`, `agent_runtime`)
+- stay conduit-agnostic internally (in-process today, a transport bridge later)
 
-The gateway should support at least:
+The contract supports at least:
 
 - `request.backend.status_check`
 - `request.run.message`
-- `request.run.stop`
+- `request.run.stop` (emergency plane)
 - `request.tool.confirm`
+- `request.tool.exec` (internal: runtime → orchestrator)
 - `request.session.create`
 - `request.session.create_with_metadata`
 - `request.session.stop`
 
-### 7.2 CLI Command Layer
+### 7.2 CLI Frontend
 
-The CLI should be a thin shell over the same application services used by the UI protocol.
+The CLI is a thin frontend over the `InterfaceIO` conduit. It hosts the
+orchestration layer in-process and drives it through the conduit like any other
+frontend.
 
 Suggested CLI responsibilities:
 
@@ -470,10 +524,12 @@ Suggested CLI responsibilities:
 - send a user message
 - stream assistant output in terminal form
 - show tool call progress and stream tool output
-- stop an active run
-- inspect basic backend status
+- stop an active run (via the emergency plane)
+- inspect basic status
 
-The CLI should not bypass session, memory, or recovery logic.
+The CLI should not bypass session, memory, or recovery logic, and holds no agent,
+transport, or correlation logic of its own — it parses input into gateway requests
+and renders the conduit's output plane through a single printer.
 
 ### 7.3 Session Service
 
@@ -825,12 +881,12 @@ The CLI does not need to actively respond when the event is only informational. 
 
 ### 9.1 Message Run Flow
 
-1. client sends a message for a session
-2. boundary layer validates and routes the request
+1. frontend sends a message for a session on the input plane
+2. the orchestration dispatch loop validates and routes the request
 3. session service resolves or creates the target session
 4. session config is resolved from default config plus any request override
 5. run service creates a new run
-6. protocol gateway emits `signal.accepted`
+6. the orchestrator emits `signal.accepted`
 7. if the session does not yet have a working agent category, the triage agent classifies the first message, updates the session title and instruction chain, and emits `event.session.updated`
 8. conversation service builds context from:
    - UI-supplied context
@@ -869,23 +925,25 @@ The CLI does not need to actively respond when the event is only informational. 
 
 ### 9.4 Stop Flow
 
-1. client sends `request.run.stop` (accepted even while the run is executing)
-2. core resolves the active run worker for the session
-3. core signals that run's `CancellationToken` and emits `signal.accepted`
-4. the run worker notices the token at its next checkpoint and unwinds
-   cooperatively, without stopping mid-write
-5. runtime emits `event.run.status` with `interrupted`; the core then emits
-   `event.session.updated` and `event.run.response` with `mode: "interrupted"` so
-   the original `request.run.message` also has a terminal event
-6. backend updates recovery state only if durable state changed
+1. frontend sends `request.run.stop` on the **emergency plane** (serviced ahead of
+   queued input, even while the run is executing)
+2. the orchestrator resolves the active run worker for the session
+3. the orchestrator signals that run's `CancellationToken` and emits `signal.accepted`
+4. the run worker notices the token at its next checkpoint and unwinds cooperatively,
+   without stopping mid-write; any live shell subprocess is killed by its watchdog on
+   the same token
+5. runtime emits `event.run.status` with `interrupted`; the orchestrator then emits
+   `event.session.updated` and `event.run.response` with `mode: "interrupted"` so the
+   original `request.run.message` also has a terminal event
+6. recovery state is updated only if durable state changed
 
 ### 9.6 Busy Flow
 
-1. client sends `request.run.message` for a session that already has an active run
-2. core detects the live run worker for that session
-3. core replies with `signal.busy` (including the `active_run_id` when known)
+1. frontend sends `request.run.message` for a session that already has an active run
+2. the orchestrator detects the live run worker for that session
+3. the orchestrator replies with `signal.busy` (including the `active_run_id` when known)
 4. the active run is untouched and keeps streaming its own events
-5. the client may resend after the run completes, or send `request.run.stop` to
+5. the frontend may resend after the run completes, or send `request.run.stop` to
    interrupt the active run first
 
 ### 9.5 Tool Approval Flow
@@ -1109,48 +1167,49 @@ Recommended rule:
 
 ## 13. Transport Design
 
-The backend core should not depend on a single transport.
+The orchestration layer talks through one conduit, `InterfaceIO`, and does not know
+whether a frontend is in-process or bridged over a wire.
 
-Recommended boundary:
+The conduit:
 
-- `ClientTransportAdapter`
-  - receives protocol messages
-  - emits protocol messages
-- `Protocol Gateway`
-  - understands message semantics
-- `Application Core`
-  - does not know whether the client is connected by stdio, local socket, WebSocket, or in-process CLI
-  - receives already-parsed requests through `handle()` and emits replies through
-    an injected `OutputChannel`; a transport adapter implements that channel over
-    its wire format (see §6.2.1)
+- `InterfaceIO`
+  - the single seam every message crosses, in both directions
+  - the orchestration layer reads inbound requests from it and emits replies onto it;
+    it does not know the frontend's presentation or wire format (see §6.2.1)
 
-For prototype work, this keeps the backend compatible with:
+Today the CLI frontend and the orchestration layer run in one process and share the
+conduit directly (messages are in-memory dicts). A separate-process client connects
+by bridging the same conduit over a wire — the message contract does not change. This
+keeps the design compatible with:
 
-- separate UI process
-- mock UI testing
-- CLI shell
+- an in-process CLI (today)
+- a separate UI process, over a transport bridge
+- mock frontend testing
 
-### 13.1 Two-Plane Transport Model
+### 13.1 Three-Plane Conduit Model
 
-The transport should be split into two logical planes:
+`InterfaceIO` is split into three logical planes:
 
-- `Control Plane`
-  - carries normal protocol envelopes such as `request.*`, `signal.*`, and `event.*`
-  - used for session state, run state, tool metadata, confirmations, and final responses
-- `Stream Plane`
-  - carries streaming payloads such as tool stdout and stderr
-  - should not be forced into the normal line-delimited JSON event shape
+- `Input Plane`
+  - normal inbound requests: frontend user turns and the runtime's own
+    `request.tool.exec`
+- `Emergency Plane`
+  - highest-priority inbound control (`request.run.stop`), drained ahead of the input
+    plane on every dispatch tick so interrupts preempt queued messages
+- `Output Plane`
+  - all outbound messages: `signal.*`, `event.*`, and stream chunks, drained by the
+    frontend's single renderer
 
-This keeps the request lifecycle readable while letting stream data move efficiently.
+Control envelopes (`request.*`, `signal.*`, `event.*`) and stream chunks (tool
+stdout/stderr) travel on these planes without being forced into one shape: streams
+carry their own headers so they are not wrapped in heavy JSON.
 
-### 13.2 Recommended Streaming Direction
+### 13.2 A Wire Bridge For a Separate UI
 
-Recommended rule:
-
-- keep JSON envelopes for control messages
-- use framed transport messages for stream payloads
-
-For `stdio`, the recommended next step is to replace pure newline-delimited JSON with a framed message format similar to LSP:
+A separate-process UI is not wired today. When one is added, its transport bridge
+maps the conduit onto a wire — reading inbound envelopes onto the input/emergency
+planes and writing the output plane back out. A framed, LSP-like format is a natural
+fit: replace newline-delimited JSON with a framed message format:
 
 - headers
   - `Content-Type`
@@ -1231,45 +1290,34 @@ This design is recommended because it:
 - preserves chunk order with sequence numbers
 - can later map cleanly onto WebSocket or HTTP streaming transports
 
-## 14. Suggested Repository Shape
+## 14. Repository Shape
 
-This is a planning shape, not a locked final layout.
+The current layout. The backend package (`aiix`) hosts the orchestration layer and
+the runtime; `aiix_interface` is the frontend-side toolkit; `aiix_tui` is a second
+frontend (pending migration onto the in-process conduit).
 
 ```text
 aiix/
   docs/
     spec.md
+  scripts/            # smoke tests + in-process harness
   src/
-    boundary/
-      protocol/
-      cli/
-    application/
-      sessions/
-      runs/
-      conversations/
-      recovery/
-      interactions/
-    runtime/
-      agent/
-      model/
-      tools/
-      memory/
-    security/
-      secret_store.py
-    infrastructure/
-      storage/
-        contracts/
-        adapters/
-          sqlite/
-          memory/
-          filesystem/
-      transport/
-      providers/
-      logging/
-    domain/
-      entities/
-      value_objects/
-      contracts/
+    aiix/
+      orchestration/  # orchestrator.py, io.py (InterfaceIO), event_sink.py,
+                      # session_service.py, run_service.py
+      runtime/        # agent.py, tool_gateway.py, tool_registry.py, tool_policy.py,
+                      # shell_tool.py, delegate_tool.py, subagent.py, triage.py,
+                      # model_gateway.py, agentic_context_engineering.py, memory.py,
+                      # cancellation.py
+      config/         # session config, prompt collection, agent/subagent profiles
+      domain/         # protocol.py (envelope + builders), models.py
+      security/       # secret_store.py
+      storage/        # base.py, filesystem.py (storage provider + repositories)
+      bootstrap.py    # build_application / build_orchestrator wiring
+      cli.py          # CLI frontend (presentation only)
+      main.py         # entry point -> runs the CLI
+    aiix_interface/   # gateway_client.py, commands.py, config.py, secrets.py
+    aiix_tui/         # separate TUI frontend (migration pending)
 ```
 
 ## 15. V1 Implementation Priorities
@@ -1278,14 +1326,14 @@ The first backend milestone should focus on a narrow but complete vertical slice
 
 ### V1 Must Have
 
-- protocol gateway implementing the `cliui` request/signal/event contract
+- gateway contract implementing the `cliui` request/signal/event lifecycle over `InterfaceIO`
 - session creation and switching
 - single-run message execution per session
 - model gateway for one LLM provider
-- tool registry for a small starter function set
+- tool registry for a small starter function set, executed through tool inversion
 - local session/message storage
 - local user profile and memory storage
-- CLI shell using the same application core
+- CLI frontend over the in-process orchestration layer
 
 ### V1 Can Wait
 
@@ -1307,14 +1355,16 @@ The first backend milestone should focus on a narrow but complete vertical slice
 
 ## 17. Summary
 
-The proposed architecture for `aiix` is:
+The architecture for `aiix` is:
 
-- one shared backend core
-- one protocol boundary for separate UIs
-- one thin CLI shell for local use
-- one session-centered agent runtime
+- one orchestration layer that hosts the runtime and owns the services
+- one `InterfaceIO` gateway conduit (input, emergency, output) between every frontend
+  and the orchestration layer
+- one thin CLI frontend for local use, in-process with the orchestration layer
+- one session-centered agent runtime, with tools executed through inversion
 - one model gateway for external LLM APIs
 - one tool/function layer for agent actions
 - one local persistence layer for sessions, memory, and user personality/profile
 
-This gives us a stable frame for implementation while keeping room to refine transport, storage details, and deeper agent behavior later.
+This gives us a stable frame for implementation while keeping room to refine the wire
+bridge for a separate UI, storage details, and deeper agent behavior later.

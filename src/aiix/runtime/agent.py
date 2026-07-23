@@ -6,16 +6,17 @@ import json
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from aiix.application.run_service import RunService
-from aiix.application.session_service import SessionService
+from aiix.orchestration.run_service import RunService
+from aiix.orchestration.session_service import SessionService
 from aiix.domain.protocol import utc_now_iso
 from aiix.domain.models import MessageRecord
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.cancellation import CancellationToken, RunCancelled
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.model_gateway import ModelGateway, ModelMessage, RequestedToolCall
+from aiix.runtime.tool_gateway import LocalToolGateway, ToolExecRequest, ToolGateway
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
-from aiix.runtime.tool_registry import ToolExecutionContext, ToolRegistry, ToolResult
+from aiix.runtime.tool_registry import ToolRegistry, ToolResult
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
 
 
@@ -219,15 +220,23 @@ class AgentRuntime:
         context_engineer: AgenticContextEngineer | None = None,
         memory_service: SimpleMemoryService | None = None,
         tool_call_policy: ToolCallPolicy | None = None,
+        tool_gateway: ToolGateway | None = None,
         system_prompt: str | None = None,
         max_iterations: int = 8,
     ) -> None:
-        """Store the runtime dependencies needed for one loop execution."""
+        """Store the runtime dependencies needed for one loop execution.
+
+        `tool_registry` supplies the tool *definitions* advertised to the model.
+        Tool *execution* goes through `tool_gateway`; when none is given it
+        defaults to a `LocalToolGateway` over the same registry, so a runtime built
+        without an orchestrator still executes tools directly (tests, scripts).
+        """
 
         self._session_service = session_service
         self._run_service = run_service
         self._model_gateway = model_gateway
         self._tool_registry = tool_registry
+        self._tool_gateway = tool_gateway or LocalToolGateway(tool_registry)
         self._memory_service = memory_service
         self._context_engineer = context_engineer or AgenticContextEngineer(
             memory_service=memory_service,
@@ -242,8 +251,13 @@ class AgentRuntime:
         user_message: str,
         event_sink: RuntimeEventSink | None = None,
         cancellation: CancellationToken | None = None,
+        request_id: str | None = None,
     ) -> AgentRunResult:
         """Run the iterative model/tool loop for one user message.
+
+        `request_id` is the originating gateway request; it is threaded onto each
+        tool-exec request so the orchestrator can correlate streamed tool output
+        (and nested subagent activity) back to this run.
 
         The loop stops when the model returns a normal assistant message without
         any function calls, or earlier if `cancellation` is signalled. Cancellation
@@ -345,6 +359,7 @@ class AgentRuntime:
                         event_sink=active_event_sink,
                         session_config=session_config,
                         cancellation=cancellation,
+                        request_id=request_id,
                     )
                     conversation.append(
                         ModelMessage(
@@ -399,6 +414,7 @@ class AgentRuntime:
         session_config: dict[str, object] | None,
         event_sink: RuntimeEventSink | None = None,
         cancellation: CancellationToken | None = None,
+        request_id: str | None = None,
     ) -> AgentRunResult:
         """Update session config if provided, then run the message loop."""
 
@@ -409,6 +425,7 @@ class AgentRuntime:
             user_message,
             event_sink=event_sink,
             cancellation=cancellation,
+            request_id=request_id,
         )
 
     @staticmethod
@@ -438,11 +455,14 @@ class AgentRuntime:
         event_sink: RuntimeEventSink,
         session_config: dict[str, object] | None = None,
         cancellation: CancellationToken | None = None,
+        request_id: str | None = None,
     ) -> ToolResult:
-        """Execute one registered tool and normalize unexpected failures.
+        """Request execution of one tool through the gateway and normalize failures.
 
-        The tool registry usually returns structured results already, but this
-        wrapper ensures the runtime can continue even if a tool raises.
+        Under inversion the runtime does not run the tool itself: it emits the
+        lifecycle events, then hands the call to `self._tool_gateway`, which routes
+        it to the orchestration layer (or runs it locally when standalone). The
+        wrapper still guarantees the runtime can continue even if execution raises.
         """
 
         tool_name = tool_call.name
@@ -483,24 +503,21 @@ class AgentRuntime:
                 return rejected_result
 
         event_sink.on_tool_started(request)
+        exec_request = ToolExecRequest(
+            tool_call_id=tool_call.id,
+            tool_name=tool_name,
+            arguments=payload,
+            session_id=session_id,
+            run_id=run_id,
+            stream_id=request.stream_id,
+            request_id=request_id,
+        )
         try:
-            tool_result = self._tool_registry.call(
-                tool_name,
-                payload,
-                context=ToolExecutionContext(
-                    tool_call_id=tool_call.id,
-                    stream_id=request.stream_id,
-                    emit_stream=lambda channel, content: event_sink.on_tool_stream(
-                        request,
-                        channel,
-                        content,
-                    ),
-                    event_sink=event_sink,
-                    session_id=session_id,
-                    run_id=run_id,
-                    session_config=session_config,
-                    cancellation=cancellation,
-                ),
+            tool_result = self._tool_gateway.execute(
+                exec_request,
+                event_sink=event_sink,
+                session_config=session_config,
+                cancellation=cancellation,
             )
             if tool_result.success:
                 event_sink.on_tool_completed(request, tool_result)

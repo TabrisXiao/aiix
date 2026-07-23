@@ -95,6 +95,43 @@ class ProtocolMessage:
         )
 
 
+def build_tool_exec_request(
+    exec_id: str,
+    tool_call_id: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    session_id: str,
+    run_id: str,
+    stream_id: str | None = None,
+    request_id: str | None = None,
+) -> ProtocolMessage:
+    """Build the internal runtime→orchestration request to execute one tool.
+
+    This message travels the InterfaceIO input plane like any inbound request, but
+    its `source` is `agent_runtime` rather than a frontend. It is an internal
+    orchestration↔runtime contract, not part of the external UI surface.
+    """
+
+    return ProtocolMessage(
+        schema_version="0.1",
+        type="request.tool.exec",
+        id=new_message_id("rt"),
+        timestamp=utc_now_iso(),
+        direction="runtime_to_orchestration",
+        request_id=request_id,
+        session_id=session_id,
+        run_id=run_id,
+        source="agent_runtime",
+        data={
+            "exec_id": exec_id,
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "arguments": arguments,
+            "stream_id": stream_id,
+        },
+    )
+
+
 def build_signal_accepted(
     request: ProtocolMessage,
     session_id: str | None = None,
