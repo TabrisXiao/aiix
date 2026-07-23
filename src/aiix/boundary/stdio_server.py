@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import sys
 import threading
-from pathlib import Path
 from typing import BinaryIO
 
 from aiix.application.core import ApplicationCore, OutputChannel
@@ -69,7 +68,10 @@ def run_stdio_server(
     active_output = output_stream or sys.stdout.buffer
 
     channel = StdioOutputChannel(active_output)
-    core = ApplicationCore(build_application(Path.cwd() / "data"), channel)
+    # data_root is left to bootstrap so `AIIX_DATA_ROOT` (set by the interface
+    # layer to the workspace's sessions folder) is honored; it falls back to
+    # `cwd/data` when unset.
+    core = ApplicationCore(build_application(), channel)
 
     try:
         while True:

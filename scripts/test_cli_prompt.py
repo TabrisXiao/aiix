@@ -1,0 +1,81 @@
+"""Test the interactive (prompt_toolkit) CLI path with a piped key stream.
+
+Uses prompt_toolkit's own test harness (`create_pipe_input` + `create_app_session`
++ `DummyOutput`) to feed keystrokes into a real `PromptSession`, then runs the
+shared CLI loop (`_serve`) and asserts it processes a message and quits on `/q`.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from aiix.cli import _serve  # noqa: E402
+from aiix_interface import InterfaceConfig, InterfaceProtocol  # noqa: E402
+
+
+class _RecordingRenderer:
+    """Minimal renderer that records rendered IO items instead of printing."""
+
+    _raw = False
+
+    def __init__(self) -> None:
+        self.items: list = []
+
+    def set_interactive(self, value: bool) -> None:
+        _ = value
+
+    def render_item(self, item) -> None:
+        self.items.append(item)
+
+    def reply_texts(self) -> list[str]:
+        texts = []
+        for item in self.items:
+            if item.kind == "event" and item.payload.get("type") == "event.run.response":
+                texts.append(item.payload.get("data", {}).get("content", ""))
+        return texts
+
+
+def main() -> int:
+    os.environ["AIIX_MODEL_BACKEND"] = "mock"
+
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        os.environ["AIIX_HOME"] = temp_dir
+        config = InterfaceConfig.load()
+        protocol = InterfaceProtocol(config)
+        renderer = _RecordingRenderer()
+
+        with create_pipe_input() as pipe_input:
+            pipe_input.send_text("hi there\n/q\n")
+            with create_app_session(input=pipe_input, output=DummyOutput()):
+                session: PromptSession = PromptSession()
+                return_code = _serve(
+                    protocol,
+                    protocol.io,
+                    renderer,
+                    read_line=lambda: session.prompt(">> "),
+                    clear_screen=None,
+                )
+
+        assert return_code == 0, "interactive loop did not exit cleanly"
+        replies = renderer.reply_texts()
+        assert any("Mock reply: hi there" in text for text in replies), (
+            f"expected the mock reply to be rendered; got {replies}"
+        )
+        print("prompt_toolkit read a message and /q quit: ok")
+        print("cli prompt test passed")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

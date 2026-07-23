@@ -82,7 +82,7 @@ flowchart LR
 ```
 
 Two concerns cut across the stages: configuration (§6) and slash commands (§7).
-A minimal config load exists from Stage 1; the full `~/.aiix_cli/` folder,
+A minimal config load exists from Stage 1; the full `~/.aiix/` folder,
 `/configure`, and the rest of the slash-command set fill in through Stages 1–3.
 Secret handling (the API key) is deferred — see §8.
 
@@ -197,7 +197,7 @@ Keep it small. Grow the folders only when a stage needs them.
 src/aiix_tui/
   app.py        # Textual App + entry point (all of Stage 1 lives here)
   client.py     # subprocess + framed stdio (added in Stage 2)
-  config.py     # load/save ~/.aiix_cli/ settings (§6)
+  config.py     # load/save ~/.aiix/ settings (§6)
   commands.py   # slash-command registry (§7)
   widgets/      # transcript, activity, header, status (split out as stages need)
   styles.tcss   # default theme (Stage 4)
@@ -212,10 +212,10 @@ backend. A one-line CI check ("no `import aiix.` beyond the framing module insid
 The TUI is meant to be **fully customizable**. All customization lives in one
 folder in the user's home directory, created on first run:
 
-`~/.aiix_cli/`  (Windows: `%USERPROFILE%\.aiix_cli\`)
+`~/.aiix/`  (Windows: `%USERPROFILE%\.aiix\`)
 
 ```text
-~/.aiix_cli/
+~/.aiix/
   config.json       # settings (provider/model defaults, theme, behavior)
   keybindings.json  # optional key remaps
   themes/           # optional custom .tcss themes
@@ -257,7 +257,7 @@ folder in the user's home directory, created on first run:
 Load precedence (later wins):
 
 1. built-in defaults
-2. `~/.aiix_cli/config.json`
+2. `~/.aiix/config.json`
 3. environment variables
 4. command-line flags
 5. runtime `/`-commands (e.g. `/model`, `/theme`)
@@ -284,7 +284,7 @@ Built-in commands (starter set):
 | --- | --- |
 | `/api <key>` | store the model API key in the backend secret store (§8) — ✅ implemented |
 | `/help` | list commands and current keybindings |
-| `/configure` | edit `~/.aiix_cli/config.json` (provider, model, theme, …) |
+| `/configure` | edit `~/.aiix/config.json` (provider, model, theme, …) |
 | `/model <name>` | change the model for later runs (updates `session_config`) |
 | `/provider <name>` | change the provider |
 | `/theme <name>` | switch theme live |
@@ -302,7 +302,7 @@ Design notes:
 - Commands that change `session_config` (`/model`, `/provider`) apply on the next
   session; the TUI re-sends config on the next `request.run.message` if the backend
   honors per-message overrides, or offers `/new` to apply cleanly.
-- `/configure` and `/theme` read and write the `~/.aiix_cli/` folder, keeping
+- `/configure` and `/theme` read and write the `~/.aiix/` folder, keeping
   runtime changes and on-disk config in sync.
 
 ## 8. Secrets (API keys)
@@ -324,7 +324,7 @@ Implemented now (via a small secret protocol, contract §6.7–6.8, §7.3.1):
 Still deferred (a later pass):
 
 - On-disk persistence — no key is written to disk today; it lives only in the backend
-  process memory for the session. An opt-in `~/.aiix_cli/secrets.json` or an OS
+  process memory for the session. An opt-in `~/.aiix/secrets.json` or an OS
   keyring is the likely future shape, behind the same `/api` command.
 - Clearing/rotating UX beyond `/api` with an empty value (which clears the key).
 
@@ -370,7 +370,7 @@ safely (contract §13).
 Start with a one-file chat client over `stdio` (Stage 1). Add live activity, then
 session info, then an inspector, then confirmation — one layer per stage, each
 runnable. The TUI stays single-session throughout. Customization lives in a
-`~/.aiix_cli/` folder and is driven by `/`-commands like `/configure`; secret
+`~/.aiix/` folder and is driven by `/`-commands like `/configure`; secret
 handling is deferred to a later pass (§8). The TUI never imports backend internals;
 the only shared surface is the wire format. That gives `aiix` a clean
 frontend/backend split without a heavy frontend.
