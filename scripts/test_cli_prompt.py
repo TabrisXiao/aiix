@@ -2,7 +2,8 @@
 
 Uses prompt_toolkit's own test harness (`create_pipe_input` + `create_app_session`
 + `DummyOutput`) to feed keystrokes into a real `PromptSession`, then runs the
-shared CLI loop (`_serve`) and asserts it processes a message and quits on `/q`.
+shared CLI loop (`_serve`) over the in-process orchestrator and asserts it processes
+a message and quits on `/q`.
 """
 
 from __future__ import annotations
@@ -15,8 +16,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix.cli import _serve  # noqa: E402
-from aiix_interface import InterfaceConfig, InterfaceProtocol  # noqa: E402
+from aiix_interface import GatewayClient, InterfaceConfig, InterfaceIO  # noqa: E402
 
 
 class _RecordingRenderer:
@@ -52,7 +54,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         os.environ["AIIX_HOME"] = temp_dir
         config = InterfaceConfig.load()
-        protocol = InterfaceProtocol(config)
+        config.ensure_workspace()
+        io = InterfaceIO()
+        orchestrator, _, _ = build_orchestrator(data_root=config.sessions_dir, io=io)
+        client = GatewayClient(config, io)
         renderer = _RecordingRenderer()
 
         with create_pipe_input() as pipe_input:
@@ -60,8 +65,9 @@ def main() -> int:
             with create_app_session(input=pipe_input, output=DummyOutput()):
                 session: PromptSession = PromptSession()
                 return_code = _serve(
-                    protocol,
-                    protocol.io,
+                    client,
+                    io,
+                    orchestrator,
                     renderer,
                     read_line=lambda: session.prompt(">> "),
                     clear_screen=None,

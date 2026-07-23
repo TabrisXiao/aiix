@@ -1,49 +1,42 @@
-"""The always-on application core for the aiix backend.
+"""The always-on orchestration layer for aiix.
 
-The core is the communication center between clients and the agent runtime. It is
-transport-agnostic: it receives already-parsed protocol requests through
-`handle()` and pushes protocol messages back through an injected `OutputChannel`.
-A boundary adapter (such as the stdio server) owns the wire format and simply
-feeds requests in and writes frames out.
+The orchestrator is the communication center between a frontend and the agent
+runtime. It reads every inbound gateway request from one `InterfaceIO` (emergency
+plane first, then input) and pushes every reply back onto the same conduit's output
+plane. It hosts the session, run, memory, and secret services and owns run
+concurrency, interruption, and tool execution.
 
-Why this exists
----------------
-The earlier prototype ran every request to completion inline on the transport's
-read loop. A `request.run.message` blocked that loop for the whole run, so the
-backend could not read anything else until the run finished — no interrupt, no
-status check, no second message. This realizes the shape the spec always
-intended (an Interaction Service plus an Event Bus): the core keeps listening at
-all times and offloads each run onto its own worker thread.
+This replaces the old `ApplicationCore` + `OutputChannel` + stdio boundary. There
+is no transport: the frontend and the orchestrator share the in-memory
+`InterfaceIO` in one process.
 
 Concurrency model
 -----------------
-- `handle()` is called sequentially by the transport's single reader thread and
-  must return quickly. Fast requests (status, secrets, session create/stop,
+- **One dispatch loop.** `run_forever` reads requests sequentially and returns each
+  to a handler quickly. Fast requests (status, secrets, session create/stop,
   interrupt) are serviced inline; a `request.run.message` is validated, accepted,
-  and then handed to a dedicated worker thread.
-- Each session may have at most one active run (matching the run-service rule). A
-  second `request.run.message` for a busy session gets a `signal.busy` reply
-  instead of being queued or rejected as an error.
-- `request.run.stop` signals the run's `CancellationToken`; the worker unwinds at
-  its next checkpoint and the runtime emits the interrupted status. Because stop
-  is handled on the reader thread, it works while a run is mid-flight.
-- Requests that do not touch the busy session's run (status checks, secret
-  operations, creating other sessions) are serviced immediately in parallel with
-  an active run. The `OutputChannel` is responsible for serializing writes so
-  frames from the reader thread and worker threads never interleave.
+  and handed to a run-worker thread.
+- **One active run per session.** A second `request.run.message` for a busy session
+  gets `signal.busy`.
+- **Full tool inversion.** A run worker does not execute tools; it emits
+  `request.tool.exec` back onto the input plane and blocks for the result. The
+  dispatch loop hands each `request.tool.exec` to a tool-executor thread, so the
+  loop is never blocked by tool work and can still service an emergency stop.
+- **Emergency stop.** `request.run.stop` arrives on the emergency plane and is
+  serviced ahead of queued input. It cancels the run's `CancellationToken`, which
+  both unwinds the run loop at its next checkpoint and lets a live shell
+  subprocess's watchdog kill it mid-flight.
 """
 
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
-from typing import Protocol
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from aiix.bootstrap import ApplicationContext
 from aiix.config.session_config import SessionConfigurationError
 from aiix.domain.protocol import (
     ProtocolMessage,
-    build_agent_inference_event,
     build_backend_status_event,
     build_busy_signal,
     build_error_signal,
@@ -53,38 +46,17 @@ from aiix.domain.protocol import (
     build_session_status_event,
     build_session_updated_event,
     build_signal_accepted,
-    build_subagent_completed_event,
-    build_subagent_failed_event,
-    build_subagent_started_event,
-    build_tool_call_requested_event,
-    build_tool_completed_event,
-    build_tool_failed_event,
-    build_tool_started_event,
+    build_tool_exec_request,
 )
-from aiix.runtime.agent import (
-    RuntimeEventSink,
-    SubagentEventInfo,
-    ToolApprovalDecision,
-    ToolCallRequest,
-)
+from aiix.orchestration.event_sink import GatewayEventSink
+from aiix.orchestration.io import InterfaceIO
 from aiix.runtime.cancellation import CancellationToken
-from aiix.runtime.tool_registry import ToolResult
+from aiix.runtime.tool_gateway import ToolExecRequest
+from aiix.runtime.tool_registry import ToolExecutionContext, ToolRegistry, ToolResult
 from aiix.security.secret_store import DEFAULT_SECRET_NAME, load_secret_from_environment
 
-
-class OutputChannel(Protocol):
-    """Push protocol messages and stream chunks back toward the client.
-
-    A boundary adapter implements this over its transport. Implementations must
-    be safe to call from multiple threads at once, because the core services fast
-    requests on the reader thread while run workers emit events concurrently.
-    """
-
-    def send_control(self, message: ProtocolMessage) -> None:
-        """Write one control-plane protocol message."""
-
-    def send_stream(self, headers: dict[str, str], content: str) -> None:
-        """Write one stream-plane stdout/stderr chunk with the given headers."""
+if TYPE_CHECKING:
+    from aiix.bootstrap import ApplicationContext
 
 
 @dataclass(slots=True)
@@ -93,242 +65,154 @@ class _ActiveRun:
 
     thread: threading.Thread
     cancellation: CancellationToken
+    request_id: str | None
 
 
-class CoreRuntimeEventSink(RuntimeEventSink):
-    """Translate runtime events into protocol messages on the output channel.
+@dataclass
+class _ToolExecWaiter:
+    """Correlate one `request.tool.exec` with the executor thread's result."""
 
-    One sink instance is created per run and bound to that run's originating
-    request for correlation. A run's shell tools stream stdout/stderr from helper
-    threads, so this sink guards its sequence counter and writes with a lock to
-    keep chunk ordering and control messages consistent.
-    """
+    done: threading.Event = field(default_factory=threading.Event)
+    result: ToolResult | None = None
 
-    def __init__(self, request: ProtocolMessage, output: OutputChannel) -> None:
-        """Store the request correlation and output channel for this run."""
 
-        self._request = request
-        self._output = output
-        self._sequence = 1
+class PendingToolExecs:
+    """Thread-safe registry pairing an `exec_id` with its result waiter."""
+
+    def __init__(self) -> None:
+        """Create an empty pending-exec registry."""
+
         self._lock = threading.Lock()
+        self._waiters: dict[str, _ToolExecWaiter] = {}
 
-    def emit_control_message(self, message: ProtocolMessage) -> None:
-        """Write one control-plane protocol message with a stable sequence number."""
+    def register(self, exec_id: str) -> _ToolExecWaiter:
+        """Register and return a fresh waiter for one tool exec."""
+
+        waiter = _ToolExecWaiter()
+        with self._lock:
+            self._waiters[exec_id] = waiter
+        return waiter
+
+    def resolve(self, exec_id: str, result: ToolResult) -> None:
+        """Deliver the executed tool's result and wake the waiting run worker."""
 
         with self._lock:
-            message.sequence = self._sequence
-            self._sequence += 1
-            self._output.send_control(message)
+            waiter = self._waiters.pop(exec_id, None)
+        if waiter is not None:
+            waiter.result = result
+            waiter.done.set()
 
-    def emit_stream_chunk(
-        self,
-        request: ToolCallRequest,
-        channel: str,
-        content: str,
-    ) -> None:
-        """Write one stream-plane stdout/stderr chunk frame."""
+    def fail_all(self, error: str) -> None:
+        """Resolve every outstanding waiter with a failure (used on shutdown)."""
 
         with self._lock:
-            headers = {
-                "X-Stream-Id": request.stream_id or f"stream_{request.tool_call_id}",
-                "X-Tool-Call-Id": request.tool_call_id,
-                "X-Channel": channel,
-                "X-Sequence": str(self._sequence),
-                "X-Request-Id": str(self._request.request_id or ""),
-                "X-Session-Id": request.session_id,
-                "X-Run-Id": request.run_id,
-            }
-            self._sequence += 1
-            self._output.send_stream(headers, content)
-
-    def on_run_status(self, session_id: str, run_id: str, status: str) -> None:
-        """Emit a run status event while the runtime is active."""
-
-        self.emit_control_message(
-            build_run_status_event(
-                self._request,
-                session_id=session_id,
-                run_id=run_id,
-                status=status,
-            )
-        )
-
-    def on_agent_inference(
-        self,
-        session_id: str,
-        run_id: str,
-        phase: str,
-        outcome: str | None = None,
-    ) -> None:
-        """Emit one agent inference lifecycle event."""
-
-        self.emit_control_message(
-            build_agent_inference_event(
-                self._request,
-                session_id=session_id,
-                run_id=run_id,
-                phase=phase,
-                outcome=outcome,
-            )
-        )
-
-    def on_tool_call_requested(self, request: ToolCallRequest) -> None:
-        """Emit one event describing the model's requested tool call."""
-
-        self.emit_control_message(
-            build_tool_call_requested_event(
-                self._request,
-                session_id=request.session_id,
-                run_id=request.run_id,
-                tool_call_id=request.tool_call_id,
-                tool_name=request.tool_name,
-                arguments=request.arguments,
-                agent_message=request.agent_message,
-                requires_confirmation=request.requires_confirmation,
-                confirmation_options=request.confirmation_options,
-            )
-        )
-
-    def await_tool_confirmation(self, request: ToolCallRequest) -> ToolApprovalDecision:
-        """Return a placeholder decision until interactive confirmation is implemented."""
-
-        _ = request
-        return ToolApprovalDecision(
-            approved=False,
-            message="Interactive tool confirmation is not implemented in the core yet.",
-        )
-
-    def on_tool_started(self, request: ToolCallRequest) -> None:
-        """Emit one event describing a tool execution start."""
-
-        self.emit_control_message(
-            build_tool_started_event(
-                self._request,
-                session_id=request.session_id,
-                run_id=request.run_id,
-                tool_call_id=request.tool_call_id,
-                tool_name=request.tool_name,
-                stream_id=request.stream_id,
-            )
-        )
-
-    def on_tool_stream(
-        self,
-        request: ToolCallRequest,
-        channel: str,
-        content: str,
-    ) -> None:
-        """Emit one stdout/stderr stream chunk for a running tool."""
-
-        self.emit_stream_chunk(request, channel, content)
-
-    def on_tool_completed(self, request: ToolCallRequest, result: ToolResult) -> None:
-        """Emit one event describing a successful or completed tool execution."""
-
-        self.emit_control_message(
-            build_tool_completed_event(
-                self._request,
-                session_id=request.session_id,
-                run_id=request.run_id,
-                tool_call_id=request.tool_call_id,
-                tool_name=request.tool_name,
-                return_code=result.return_code,
-                stream_id=request.stream_id,
-            )
-        )
-
-    def on_tool_failed(self, request: ToolCallRequest, result: ToolResult) -> None:
-        """Emit one event describing a failed tool execution."""
-
-        self.emit_control_message(
-            build_tool_failed_event(
-                self._request,
-                session_id=request.session_id,
-                run_id=request.run_id,
-                tool_call_id=request.tool_call_id,
-                tool_name=request.tool_name,
-                error=result.error or "Unknown tool failure.",
-                stream_id=request.stream_id,
-            )
-        )
-
-    def on_subagent_started(self, info: SubagentEventInfo) -> None:
-        """Emit one event marking the start of a delegated subagent run."""
-
-        self.emit_control_message(
-            build_subagent_started_event(
-                self._request,
-                parent_session_id=info.parent_session_id,
-                parent_run_id=info.parent_run_id,
-                parent_tool_call_id=info.parent_tool_call_id,
-                subagent_session_id=info.subagent_session_id,
-                subagent_type=info.subagent_type,
-                task=info.task,
-            )
-        )
-
-    def on_subagent_completed(self, info: SubagentEventInfo) -> None:
-        """Emit one event marking a completed delegated subagent run."""
-
-        self.emit_control_message(
-            build_subagent_completed_event(
-                self._request,
-                parent_session_id=info.parent_session_id,
-                parent_run_id=info.parent_run_id,
-                parent_tool_call_id=info.parent_tool_call_id,
-                subagent_session_id=info.subagent_session_id,
-                subagent_type=info.subagent_type,
-                tool_calls=info.tool_calls,
-                reference_count=info.reference_count,
-                confidence=info.confidence,
-            )
-        )
-
-    def on_subagent_failed(self, info: SubagentEventInfo) -> None:
-        """Emit one event marking a failed delegated subagent run."""
-
-        self.emit_control_message(
-            build_subagent_failed_event(
-                self._request,
-                parent_session_id=info.parent_session_id,
-                parent_run_id=info.parent_run_id,
-                parent_tool_call_id=info.parent_tool_call_id,
-                subagent_session_id=info.subagent_session_id,
-                subagent_type=info.subagent_type,
-                error=info.error or "Unknown subagent failure.",
-            )
-        )
+            waiters = list(self._waiters.items())
+            self._waiters.clear()
+        for _, waiter in waiters:
+            if not waiter.done.is_set():
+                waiter.result = ToolResult(tool_name="tool", success=False, error=error)
+                waiter.done.set()
 
 
-class ApplicationCore:
-    """Route protocol requests to services and the agent runtime concurrently.
+class IOToolGateway:
+    """Runtime-facing tool gateway that round-trips through the `InterfaceIO`.
 
-    The core hosts the runtime and never blocks its caller: it answers fast
-    requests inline and runs each conversation turn on its own worker thread, so
-    it can keep accepting input — interrupts, status checks, other sessions —
-    while a run is still going.
+    The runtime calls `execute`; this gateway emits a `request.tool.exec` onto the
+    input plane (`source: agent_runtime`) and blocks on a pending waiter that the
+    orchestrator's executor fills. The `event_sink`/`session_config`/`cancellation`
+    arguments are accepted for interface parity with `LocalToolGateway` but are
+    reconstructed orchestrator-side from the exec envelope, so they are not sent.
     """
 
-    def __init__(self, context: ApplicationContext, output: OutputChannel) -> None:
-        """Store the shared services and the output channel used for replies."""
+    def __init__(self, io: InterfaceIO, pending: PendingToolExecs) -> None:
+        """Store the conduit and the pending-exec registry."""
+
+        self._io = io
+        self._pending = pending
+
+    def execute(
+        self,
+        exec_request: ToolExecRequest,
+        *,
+        event_sink: object,
+        session_config: dict[str, object] | None,
+        cancellation: object,
+    ) -> ToolResult:
+        """Ask the orchestrator to run one tool and block for its result."""
+
+        from aiix.domain.protocol import new_message_id
+
+        exec_id = new_message_id("exec")
+        waiter = self._pending.register(exec_id)
+        envelope = build_tool_exec_request(
+            exec_id=exec_id,
+            tool_call_id=exec_request.tool_call_id,
+            tool_name=exec_request.tool_name,
+            arguments=exec_request.arguments,
+            session_id=exec_request.session_id,
+            run_id=exec_request.run_id,
+            stream_id=exec_request.stream_id,
+            request_id=exec_request.request_id,
+        )
+        self._io.put_input(envelope.to_dict())
+        waiter.done.wait()
+        if waiter.result is not None:
+            return waiter.result
+        return ToolResult(
+            tool_name=exec_request.tool_name,
+            success=False,
+            error="Tool execution returned no result.",
+        )
+
+
+class Orchestrator:
+    """Route gateway requests to services and the runtime through one `InterfaceIO`."""
+
+    def __init__(
+        self,
+        context: ApplicationContext,
+        io: InterfaceIO,
+        pending: PendingToolExecs,
+        exec_tool_registry: ToolRegistry,
+    ) -> None:
+        """Store the shared services, the conduit, and the execution tool registry."""
 
         self._ctx = context
-        self._output = output
+        self._io = io
+        self._pending = pending
+        self._exec_tools = exec_tool_registry
         self._active_runs: dict[str, _ActiveRun] = {}
+        self._run_tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
 
-    def handle(self, request: ProtocolMessage) -> None:
-        """Dispatch one incoming request, converting failures into error signals.
+    # -- Dispatch loop ----------------------------------------------------------
 
-        This is the single entry point the transport calls per request. It must
-        return promptly; only quick work runs here, while runs are offloaded to
-        worker threads.
-        """
+    def run_forever(self) -> None:
+        """Read inbound requests (emergency first) and dispatch until end-of-input."""
 
+        try:
+            while True:
+                message = self._io.read_next(timeout=None)
+                if message is None:
+                    break
+                self._handle_message(message)
+        finally:
+            self.shutdown()
+
+    def _handle_message(self, message: dict) -> None:
+        """Parse one inbound envelope and dispatch it, guarding against failures."""
+
+        try:
+            request = ProtocolMessage.from_dict(message)
+        except Exception as exc:  # noqa: BLE001
+            self._io.emit_event(
+                ProtocolMessage.build_standalone_error("INVALID_MESSAGE", str(exc)).to_dict()
+            )
+            return
         try:
             self._dispatch(request)
         except Exception as exc:  # noqa: BLE001
-            self._output.send_control(
+            self._emit(
                 build_error_signal(
                     request=request,
                     code="REQUEST_FAILED",
@@ -338,12 +222,13 @@ class ApplicationCore:
             )
 
     def shutdown(self) -> None:
-        """Cancel and join any in-flight runs so the process can exit cleanly."""
+        """Cancel in-flight runs, fail pending tool execs, and join run workers."""
 
         with self._lock:
             active_runs = list(self._active_runs.values())
         for active_run in active_runs:
             active_run.cancellation.cancel()
+        self._pending.fail_all("Orchestrator is shutting down.")
         for active_run in active_runs:
             active_run.thread.join(timeout=5.0)
 
@@ -359,10 +244,11 @@ class ApplicationCore:
             "request.secret.set": self._handle_secret_set,
             "request.secret.status": self._handle_secret_status,
             "request.tool.confirm": self._handle_tool_confirm,
+            "request.tool.exec": self._handle_tool_exec,
         }
         handler = handlers.get(request.type)
         if handler is None:
-            self._output.send_control(
+            self._emit(
                 build_error_signal(
                     request=request,
                     code="NOT_IMPLEMENTED",
@@ -373,16 +259,21 @@ class ApplicationCore:
             return
         handler(request)
 
+    def _emit(self, message: ProtocolMessage) -> None:
+        """Push one control message onto the output plane."""
+
+        self._io.emit_event(message.to_dict())
+
     # -- Fast, runtime-independent requests -------------------------------------
 
     def _handle_status_check(self, request: ProtocolMessage) -> None:
-        """Confirm the backend is alive and ready."""
+        """Confirm the orchestration layer is alive and ready."""
 
-        self._output.send_control(build_signal_accepted(request))
-        self._output.send_control(build_backend_status_event(request, status="ready"))
+        self._emit(build_signal_accepted(request))
+        self._emit(build_backend_status_event(request, status="ready"))
 
     def _handle_session_create(self, request: ProtocolMessage) -> None:
-        """Create one new backend session."""
+        """Create one new session."""
 
         session_config = request.data.get("session_config")
         if session_config is not None and not isinstance(session_config, dict):
@@ -394,14 +285,10 @@ class ApplicationCore:
             title=title,
             session_config=session_config,
         )
-        self._output.send_control(
-            build_signal_accepted(
-                request,
-                session_id=session.session_id,
-                summary="Session created.",
-            )
+        self._emit(
+            build_signal_accepted(request, session_id=session.session_id, summary="Session created.")
         )
-        self._output.send_control(
+        self._emit(
             build_session_status_event(request, session_id=session.session_id, status="created")
         )
 
@@ -420,10 +307,10 @@ class ApplicationCore:
             self._reject(request, str(exc), code="REQUEST_FAILED")
             return
 
-        self._output.send_control(
+        self._emit(
             build_signal_accepted(request, session_id=str(session_id), summary="Session stopped.")
         )
-        self._output.send_control(
+        self._emit(
             build_session_status_event(request, session_id=str(session_id), status="stopped")
         )
 
@@ -443,8 +330,8 @@ class ApplicationCore:
             self._ctx.secret_store.clear_secret(secret_name)
             summary = "Secret cleared."
 
-        self._output.send_control(build_signal_accepted(request, summary=summary))
-        self._output.send_control(
+        self._emit(build_signal_accepted(request, summary=summary))
+        self._emit(
             build_secret_status_event(
                 request,
                 secret_name=secret_name,
@@ -457,13 +344,10 @@ class ApplicationCore:
         """Report whether a named secret is available, adopting one from the env."""
 
         secret_name = str(request.data.get("secret_name") or DEFAULT_SECRET_NAME)
-        # Adopt whatever key is already available in the environment (e.g. a shell
-        # `OPENAI_API_KEY`) so a freshly launched client can start without asking
-        # the user to re-enter a key they already have configured.
         load_secret_from_environment(self._ctx.secret_store, secret_name)
 
-        self._output.send_control(build_signal_accepted(request, summary="Secret status."))
-        self._output.send_control(
+        self._emit(build_signal_accepted(request, summary="Secret status."))
+        self._emit(
             build_secret_status_event(
                 request,
                 secret_name=secret_name,
@@ -483,12 +367,21 @@ class ApplicationCore:
 
     # -- Run control ------------------------------------------------------------
 
+    def has_active_run(self, session_id: str | None) -> bool:
+        """Return whether a live run worker is active for the given session."""
+
+        if not session_id:
+            return False
+        with self._lock:
+            active_run = self._active_runs.get(session_id)
+        return active_run is not None and active_run.thread.is_alive()
+
     def _handle_run_stop(self, request: ProtocolMessage) -> None:
         """Interrupt the active run for one session.
 
-        Because this runs on the reader thread rather than the run worker, it can
-        signal cancellation while a run is still executing. The worker emits the
-        terminal `interrupted` run status as it unwinds.
+        Serviced on the dispatch loop (emergency plane), so it fires the run's
+        `CancellationToken` while the run is still executing. The token both unwinds
+        the run loop and lets any live shell subprocess be killed at once.
         """
 
         session_id = request.session_id or request.data.get("session_id")
@@ -503,7 +396,7 @@ class ApplicationCore:
         stored_run = self._ctx.run_service.get_active_run(session_id)
         if active_run is not None and active_run.thread.is_alive():
             active_run.cancellation.cancel()
-            self._output.send_control(
+            self._emit(
                 build_signal_accepted(
                     request,
                     session_id=session_id,
@@ -514,10 +407,8 @@ class ApplicationCore:
             return
 
         if stored_run is not None:
-            # No live worker owns this run (e.g. it was left active by a prior
-            # process), so interrupt it directly and emit the terminal status.
             self._ctx.run_service.interrupt_run(stored_run.run_id)
-            self._output.send_control(
+            self._emit(
                 build_signal_accepted(
                     request,
                     session_id=session_id,
@@ -525,7 +416,7 @@ class ApplicationCore:
                     summary="Run interrupted.",
                 )
             )
-            self._output.send_control(
+            self._emit(
                 build_run_status_event(
                     request,
                     session_id=session_id,
@@ -552,14 +443,12 @@ class ApplicationCore:
 
         session_id = request.session_id or request.data.get("session_id")
 
-        # A session already running a turn is busy. Reply with a busy signal
-        # rather than queueing or failing, so the client can surface the state.
         if session_id:
             with self._lock:
                 active_run = self._active_runs.get(str(session_id))
             if active_run is not None and active_run.thread.is_alive():
                 stored_run = self._ctx.run_service.get_active_run(str(session_id))
-                self._output.send_control(
+                self._emit(
                     build_busy_signal(
                         request,
                         session_id=str(session_id),
@@ -587,11 +476,9 @@ class ApplicationCore:
             return
 
         session_id = str(session_id)
-        self._output.send_control(
-            build_signal_accepted(request, session_id=session_id, summary="Run accepted.")
-        )
+        self._emit(build_signal_accepted(request, session_id=session_id, summary="Run accepted."))
         if created_session:
-            self._output.send_control(
+            self._emit(
                 build_session_status_event(request, session_id=session_id, status="created")
             )
 
@@ -603,7 +490,13 @@ class ApplicationCore:
             daemon=True,
         )
         with self._lock:
-            self._active_runs[session_id] = _ActiveRun(thread=worker, cancellation=cancellation)
+            self._active_runs[session_id] = _ActiveRun(
+                thread=worker,
+                cancellation=cancellation,
+                request_id=request.request_id,
+            )
+            if request.request_id:
+                self._run_tokens[request.request_id] = cancellation
         worker.start()
 
     def _execute_run(
@@ -616,7 +509,7 @@ class ApplicationCore:
     ) -> None:
         """Run one conversation turn to completion on a worker thread."""
 
-        event_sink = CoreRuntimeEventSink(request, self._output)
+        event_sink = GatewayEventSink(request, self._io)
         try:
             session = self._ctx.session_service.get_session(session_id)
             if _should_run_initial_triage(session, session_config):
@@ -628,13 +521,11 @@ class ApplicationCore:
                 session_config=session_config,
                 event_sink=event_sink,
                 cancellation=cancellation,
+                request_id=request.request_id,
             )
 
             updated_session = self._ctx.session_service.get_session(result.session_id)
             if result.status == "interrupted":
-                # The runtime already emitted the interrupted run status while
-                # unwinding; close out the request so a client waiting on this
-                # turn does not hang.
                 event_sink.emit_control_message(
                     build_session_updated_event(
                         request,
@@ -703,13 +594,83 @@ class ApplicationCore:
         finally:
             with self._lock:
                 self._active_runs.pop(session_id, None)
+                if request.request_id:
+                    self._run_tokens.pop(request.request_id, None)
+
+    # -- Tool execution (inversion) ---------------------------------------------
+
+    def _handle_tool_exec(self, request: ProtocolMessage) -> None:
+        """Run one runtime-requested tool on a dedicated executor thread.
+
+        The executor is its own thread so the dispatch loop is never blocked by
+        tool work — an emergency stop can still land while a shell command runs.
+        """
+
+        worker = threading.Thread(
+            target=self._execute_tool,
+            args=(request,),
+            name="aiix-tool-exec",
+            daemon=True,
+        )
+        worker.start()
+
+    def _execute_tool(self, request: ProtocolMessage) -> None:
+        """Execute one tool for a `request.tool.exec` and resolve its waiter."""
+
+        data = request.data
+        exec_id = str(data.get("exec_id") or "")
+        tool_name = str(data.get("tool_name") or "")
+        tool_call_id = str(data.get("tool_call_id") or "")
+        arguments = data.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        stream_id = data.get("stream_id")
+        session_id = request.session_id or ""
+        run_id = request.run_id or ""
+
+        # A fresh sink bound to the parent request correlates stream frames (and
+        # any nested subagent events) back to the originating run.
+        sink = GatewayEventSink(request, self._io)
+        token = self._run_tokens.get(request.request_id) if request.request_id else None
+
+        session_config: dict[str, object] | None = None
+        try:
+            session_config = self._ctx.session_service.get_session(session_id).session_config
+        except Exception:  # noqa: BLE001
+            session_config = None
+
+        exec_ref = ToolExecRequest(
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            session_id=session_id,
+            run_id=run_id,
+            stream_id=stream_id if isinstance(stream_id, str) else None,
+            request_id=request.request_id,
+        )
+        context = ToolExecutionContext(
+            tool_call_id=tool_call_id,
+            stream_id=exec_ref.stream_id,
+            emit_stream=lambda channel, content: sink.on_tool_stream(exec_ref, channel, content),
+            event_sink=sink,
+            session_id=session_id,
+            run_id=run_id,
+            session_config=session_config,
+            cancellation=token,
+            request_id=request.request_id,
+        )
+        try:
+            result = self._exec_tools.call(tool_name, arguments, context)
+        except Exception as exc:  # noqa: BLE001
+            result = ToolResult(tool_name=tool_name or "tool", success=False, error=str(exc))
+        self._pending.resolve(exec_id, result)
 
     def _run_initial_triage(
         self,
         request: ProtocolMessage,
         session_id: str,
         content: str,
-        event_sink: CoreRuntimeEventSink,
+        event_sink: GatewayEventSink,
     ) -> None:
         """Classify a new session and emit the resulting metadata update."""
 
@@ -755,20 +716,18 @@ class ApplicationCore:
     ) -> None:
         """Send one recoverable error signal for a rejected request."""
 
-        self._output.send_control(
-            build_error_signal(request=request, code=code, message=message, recoverable=True)
-        )
+        self._emit(build_error_signal(request=request, code=code, message=message, recoverable=True))
 
 
 def _should_run_initial_triage(
     session,
     incoming_session_config: dict[str, object] | None,
 ) -> bool:
-    """Return whether the backend should classify the session before first run.
+    """Return whether the orchestrator should classify the session before first run.
 
-    Triage should happen only once per session unless a future explicit
-    change-agent command resets the classification. If the caller already sent
-    an explicit profile or instruction chain, the backend respects that choice.
+    Triage runs only once per session unless a future explicit change-agent command
+    resets the classification. An explicit profile or instruction chain from the
+    caller is respected instead of triaging.
     """
 
     if not hasattr(session, "session_config"):

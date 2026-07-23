@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from aiix.application.session_service import SessionService
+from aiix.orchestration.session_service import SessionService
 from aiix.config.subagent_profiles import SubagentProfile, SubagentProfileRegistry
 from aiix.runtime.agent import (
     AgentRuntime,
@@ -87,12 +87,14 @@ class SubagentService:
         parent_run_id: str,
         parent_tool_call_id: str,
         cancellation: CancellationToken | None = None,
+        request_id: str | None = None,
     ) -> SubagentResult:
         """Run one delegated subagent and emit start/complete/failure brackets.
 
         The parent run's `cancellation` token is passed through so interrupting
         the major run also unwinds any in-flight subagent work at its next
-        checkpoint.
+        checkpoint. `request_id` is the parent gateway request; threading it keeps
+        the subagent's own tool-exec requests correlated to the same run.
         """
 
         active_event_sink = event_sink or NullRuntimeEventSink()
@@ -135,6 +137,7 @@ class SubagentService:
                 user_message=task_text,
                 event_sink=active_event_sink,
                 cancellation=cancellation,
+                request_id=request_id,
             )
         except Exception as exc:  # noqa: BLE001
             active_event_sink.on_subagent_failed(_event_info(error=str(exc)))

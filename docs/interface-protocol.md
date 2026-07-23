@@ -2,8 +2,22 @@
 
 ## 1. Purpose
 
+> **Orchestration refactor (current).** This document predates the orchestration
+> refactor and describes the earlier two-process design. What changed: the backend
+> is now the in-process **orchestration layer** (`aiix.orchestration.Orchestrator`);
+> `InterfaceProtocol` is **dissolved** — its correlation/run-state/dispatch moved
+> into the orchestrator, and its frontend-facing surface is now
+> `aiix_interface.GatewayClient` (build contract requests, blocking startup,
+> send/interrupt, secrets). `InterfaceIO` moved to `aiix.orchestration.io` and is
+> the shared **gateway conduit** with three planes (input, emergency, output);
+> input now carries **contract dicts**, not raw lines. Sections about launching a
+> subprocess and framed stdio no longer apply (single process). Input
+> classification, the `/command` registry, `!terminal`, config, and the OS secret
+> vault remain frontend-side, as described below. See [../draft.md](../draft.md).
+
 `aiix_interface` is the **shared frontend core** that sits between an aiix frontend
-and the backend's always-on `ApplicationCore` (see [spec.md](spec.md) §6.2.1).
+and the orchestration layer's always-on `Orchestrator` (formerly `ApplicationCore`;
+see [spec.md](spec.md) §6.2.1).
 
 Every frontend needs the same things: launch the backend, speak framed stdio, stay
 responsive while a run streams, correlate requests, track session/run state, and
