@@ -16,13 +16,13 @@ This document describes the current prototype contract in this repository as of 
 
 > **Orchestration refactor (current).** The backend is now the **orchestration
 > layer** (formerly the "application core"), and it runs **in-process** with the
-> frontend, sharing one bidirectional `InterfaceIO` gateway conduit. There is no
+> frontend, sharing one bidirectional `EventBus` gateway conduit. There is no
 > subprocess and no framed stdio on the run path anymore (see §3). The message
 > *shapes* below are unchanged; what changed is the transport (§3), an inbound
 > `source` signature (§4), an emergency control plane for interrupts (§7.2.2), and
 > an internal `request.tool.exec` contract between the runtime and the orchestrator
 > (§6.9). A separate external UI would need a new transport bridge built on top of
-> the same `InterfaceIO` contract.
+> the same `EventBus` contract.
 
 ## 2. Boundary Summary
 
@@ -43,7 +43,7 @@ The UI is responsible for:
 - keeping request correlation in the UI
 - later, sending tool confirmation responses when confirmation is implemented
 
-The UI should treat the backend as an event-driven engine. A user action becomes a `request.*` message, and the backend answers with `signal.*` and `event.*` messages.
+The UI should treat the backend as an event-driven engine. A user action becomes a `request.*` message, and the backend answers with `signal.*` messages (workflow-activity indicators — handshakes, status, progress), `info.*` messages (content results, e.g. the assistant's `info.run.response`), and stream chunks.
 
 ### 2.1 Concurrent Request Handling
 
@@ -57,7 +57,7 @@ a run is in progress. This has three consequences the UI can rely on:
 - **Interrupts land mid-run.** `request.run.stop` is sent on the **emergency
   plane** (§7.2.2) and is serviced ahead of any queued input while the run is still
   executing. The active run unwinds cooperatively — and any live shell subprocess
-  is killed — ending with `event.run.status` = `interrupted`.
+  is killed — ending with `signal.run.status` = `interrupted`.
 - **Independent requests run in parallel.** Requests that do not target the busy
   session's run — `request.backend.status_check`, `request.secret.*`,
   `request.session.create`, and stopping a *different* session — are answered
@@ -68,14 +68,14 @@ safe, and the backend will answer each request on its own merits.
 
 ## 3. Transport
 
-### 3.1 Current Transport — the `InterfaceIO` gateway conduit
+### 3.1 Current Transport — the `EventBus` gateway conduit
 
 The current prototype runs the orchestration layer **in-process** with the
-frontend. They share one `InterfaceIO`, a queue-based conduit that carries the
+frontend. They share one `EventBus`, a queue-based conduit that carries the
 gateway contract in both directions. There is **no subprocess and no framed
 stdio** on the run path.
 
-`InterfaceIO` has three planes:
+`EventBus` has three planes:
 
 - **input plane** — normal inbound gateway requests. The frontend puts user turns
   here (`put_input`); the runtime also puts its internal `request.tool.exec` here
@@ -109,7 +109,7 @@ X-Run-Id: run_1
 ### 3.2 A future external transport
 
 A separate-process UI (e.g. `cliui`) is not wired today. Adding one means bridging
-the same `InterfaceIO` contract over a wire — for example a framed stdio or
+the same `EventBus` contract over a wire — for example a framed stdio or
 WebSocket adapter that reads inbound envelopes onto the input/emergency planes and
 writes the output plane back out. The message contract in this document is exactly
 what such a bridge would carry, so it does not change.
@@ -189,6 +189,35 @@ For rendering, the safest key order is:
 
 These request types are implemented in the current prototype.
 
+### 6.0 `request.workspace.init`
+
+Purpose:
+
+- establish the orchestrator's workspace folder. **This must be the first request**
+
+Input:
+
+```json
+{
+  "data": { "path": "/home/you/.aiix" }
+}
+```
+
+Notes:
+
+- the orchestrator starts uninitialized; every other request is rejected with
+  `signal.error` (`code: NOT_INITIALIZED`) until this succeeds
+- it creates `<path>/{temp,sessions,profiles,memories}` and loads its `core` config
+  from `<path>/config.json` (which the user or the UI owns — the orchestrator only
+  reads it), layered over the shipped defaults
+- **on failure the orchestrator emits `signal.error` (`code: INIT_FAILED`) and
+  stops**, so a UI should treat that as a fatal startup error
+
+Expected backend flow:
+
+- `signal.accepted`
+- `signal.workspace.status` with `status: "ready"`, `root`, and the resolved `paths`
+
 ### 6.1 `request.backend.status_check`
 
 Purpose:
@@ -206,7 +235,7 @@ Input:
 Expected backend flow:
 
 - `signal.accepted`
-- `event.backend.status`
+- `signal.backend.status`
 
 ### 6.2 `request.session.create`
 
@@ -237,12 +266,12 @@ Notes:
 - the backend also stores a generated `system` message with non-sensitive runtime environment context for the model
 - this generated context is backend-owned and should not be rendered as a normal chat message
 - the initial title sent here may be provisional
-- the backend may rename the session later after first-turn triage by sending `event.session.updated`
+- the backend may rename the session later after first-turn triage by sending `signal.session.updated`
 
 Expected backend flow:
 
 - `signal.accepted`
-- `event.session.status` with `created`
+- `signal.session.status` with `created`
 
 ### 6.3 `request.run.message`
 
@@ -267,15 +296,15 @@ Notes:
 - if `session_id` is omitted, backend may create a new session automatically
 - optional `session_config` may be provided to override safe session settings
 - on the first message of a new or unclassified session, the backend may rename the session before the normal assistant response is produced
-- the rename is delivered through `event.session.updated`
+- the rename is delivered through `signal.session.updated`
 
 Expected backend flow:
 
 - `signal.accepted`
-- zero or more `event.run.status`
-- zero or more `event.agent.inference`
+- zero or more `signal.run.status`
+- zero or more `signal.agent.inference`
 - zero or more tool events and stream frames
-- `event.run.response`
+- `info.run.response`
 
 ### 6.4 `request.session.stop`
 
@@ -297,7 +326,7 @@ Input:
 Expected backend flow:
 
 - `signal.accepted`
-- `event.session.status` with `stopped`
+- `signal.session.status` with `stopped`
 
 ### 6.5 `request.run.stop`
 
@@ -319,7 +348,7 @@ Input:
 Expected backend flow:
 
 - `signal.accepted`
-- `event.run.status` with `interrupted`
+- `signal.run.status` with `interrupted`
 
 ### 6.6 `request.tool.confirm`
 
@@ -359,7 +388,7 @@ Notes:
 Expected backend flow:
 
 - `signal.accepted`
-- `event.secret.status`
+- `signal.secret.status`
 
 ### 6.8 `request.secret.status`
 
@@ -387,7 +416,7 @@ Notes:
 Expected backend flow:
 
 - `signal.accepted`
-- `event.secret.status`
+- `signal.secret.status`
 
 ### 6.9 `request.tool.exec` (internal: runtime → orchestrator)
 
@@ -403,7 +432,7 @@ the result to the waiting run. This inversion is what lets the orchestrator hold
 kill handle for a running shell command (§7.2.2).
 
 A UI never sends or receives this message. It is documented here so the full set of
-messages crossing the `InterfaceIO` conduit is accounted for.
+messages crossing the `EventBus` conduit is accounted for.
 
 Data:
 
@@ -506,10 +535,10 @@ guarantee: a stop is serviced before messages already queued behind it.
 When a stop lands during an active run, the orchestrator cancels that run's
 cancellation token, which both unwinds the run loop at its next safe checkpoint and
 kills any live shell subprocess the run started (its watchdog watches the same
-token). The run ends with `event.run.status` = `interrupted` followed by
-`event.run.response` with `mode: "interrupted"` (§7.6).
+token). The run ends with `signal.run.status` = `interrupted` followed by
+`info.run.response` with `mode: "interrupted"` (§7.6).
 
-### 7.3 `event.backend.status`
+### 7.3 `signal.backend.status`
 
 Meaning:
 
@@ -519,7 +548,7 @@ Current values:
 
 - `ready`
 
-### 7.3.1 `event.secret.status`
+### 7.3.1 `signal.secret.status`
 
 Meaning:
 
@@ -539,7 +568,7 @@ Example:
 
 ```json
 {
-  "type": "event.secret.status",
+  "type": "signal.secret.status",
   "data": {
     "secret_name": "openai_api_key",
     "is_set": true,
@@ -548,7 +577,7 @@ Example:
 }
 ```
 
-### 7.4 `event.session.status`
+### 7.4 `signal.session.status`
 
 Meaning:
 
@@ -559,7 +588,7 @@ Current values used by prototype:
 - `created`
 - `stopped`
 
-### 7.5 `event.run.status`
+### 7.5 `signal.run.status`
 
 Meaning:
 
@@ -580,7 +609,7 @@ UI guidance:
 
 - treat unknown status values as displayable but non-breaking
 
-### 7.5.1 `event.session.updated`
+### 7.5.1 `signal.session.updated`
 
 Meaning:
 
@@ -640,7 +669,7 @@ Example:
 
 ```json
 {
-  "type": "event.session.updated",
+  "type": "signal.session.updated",
   "session_id": "sess_123",
   "data": {
     "title": "Check Python Version on Windows",
@@ -673,7 +702,7 @@ Example:
 }
 ```
 
-### 7.6 `event.run.response`
+### 7.6 `info.run.response`
 
 Meaning:
 
@@ -692,10 +721,10 @@ Current values:
 
 The UI should treat `final` as the user-facing assistant message for the turn. It
 should treat `interrupted` as the terminal event for a stopped `request.run.message`
-so the turn does not appear to hang; the preceding `event.run.status` = `interrupted`
+so the turn does not appear to hang; the preceding `signal.run.status` = `interrupted`
 carries the same news.
 
-### 7.7 `event.agent.inference`
+### 7.7 `signal.agent.inference`
 
 Meaning:
 
@@ -713,7 +742,7 @@ Current values used by CLI formatting:
 
 This is mainly useful for progress display or debugging.
 
-### 7.8 `event.tool.call_requested`
+### 7.8 `signal.tool.call_requested`
 
 Meaning:
 
@@ -734,7 +763,7 @@ UI guidance:
 - if `requires_confirmation` is `false`, UI does not need to reply
 - if `requires_confirmation` becomes `true` in a future version, UI should pause user-facing progress and gather a decision
 
-### 7.9 `event.tool.started`
+### 7.9 `signal.tool.started`
 
 Meaning:
 
@@ -746,7 +775,7 @@ Data:
 - `tool_name`
 - optional `stream_id`
 
-### 7.10 `event.tool.completed`
+### 7.10 `signal.tool.completed`
 
 Meaning:
 
@@ -759,7 +788,7 @@ Data:
 - `return_code`
 - optional `stream_id`
 
-### 7.11 `event.tool.failed`
+### 7.11 `signal.tool.failed`
 
 Meaning:
 
@@ -772,13 +801,13 @@ Data:
 - `error`
 - optional `stream_id`
 
-### 7.12 `event.subagent.started` / `event.subagent.completed` / `event.subagent.failed`
+### 7.12 `signal.subagent.started` / `signal.subagent.completed` / `signal.subagent.failed`
 
 Meaning:
 
 - the major agent delegated an investigation to a subagent that runs in an isolated context
 
-The subagent runs on its own isolated `session_id`. Its activity is emitted through the normal `event.run.status`, `event.agent.inference`, and `event.tool.*` events (plus stream frames) carrying that `subagent_session_id`. The bracket events themselves have `source: "subagent"`.
+The subagent runs on its own isolated `session_id`. Its activity is emitted through the normal `signal.run.status`, `signal.agent.inference`, and `signal.tool.*` events (plus stream frames) carrying that `subagent_session_id`. The bracket events themselves have `source: "subagent"`.
 
 Data (started):
 
@@ -804,7 +833,7 @@ UI guidance:
 
 - group and indent inner events whose `session_id` matches the `subagent_session_id` from `started`, under the delegating `parent_tool_call_id`
 - treat subagent activity as nested tool/progress display, never as assistant chat text
-- the subagent summary reaches the user only inside the major agent's final `event.run.response`; the intermediate subagent search/read output is informational
+- the subagent summary reaches the user only inside the major agent's final `info.run.response`; the intermediate subagent search/read output is informational
 
 ## 8. Stream Frames
 
@@ -844,12 +873,12 @@ For each user action:
 1. create a new `request_id`
 2. send one `request.*` control message
 3. wait for `signal.accepted` or `signal.error`
-4. if accepted, keep listening for follow-up `event.*` messages and stream frames
+4. if accepted, keep listening for follow-up `signal.*` / `info.*` messages and stream frames
 5. complete the UI turn when the terminal event for that request arrives
 
 For `request.run.message`, the terminal UI condition today is:
 
-- receipt of `event.run.response` (with `mode` `final` or `interrupted`)
+- receipt of `info.run.response` (with `mode` `final` or `interrupted`)
 - or receipt of `signal.error`
 - or receipt of `signal.busy` (the run never started; nothing else will follow
   for this `request_id`)
@@ -860,19 +889,19 @@ Example for one tool-using run:
 
 1. UI sends `request.run.message`
 2. backend sends `signal.accepted`
-3. if this is the first message for a new or unclassified session, backend may send `event.session.updated`
+3. if this is the first message for a new or unclassified session, backend may send `signal.session.updated`
 4. UI replaces the provisional session title with the new title from that event
-5. backend sends `event.run.status` with `running`
-6. backend sends `event.agent.inference` with `start`
-7. backend sends `event.agent.inference` with `done`
-8. backend sends `event.tool.call_requested`
-9. backend sends `event.tool.started`
+5. backend sends `signal.run.status` with `running`
+6. backend sends `signal.agent.inference` with `start`
+7. backend sends `signal.agent.inference` with `done`
+8. backend sends `signal.tool.call_requested`
+9. backend sends `signal.tool.started`
 10. backend sends zero or more `text/plain` stream frames
-11. backend sends `event.tool.completed`
-12. backend sends `event.agent.inference` with `start`
-13. backend sends `event.agent.inference` with `done`
-14. backend sends `event.run.status` with `completed`
-15. backend sends `event.run.response`
+11. backend sends `signal.tool.completed`
+12. backend sends `signal.agent.inference` with `start`
+13. backend sends `signal.agent.inference` with `done`
+14. backend sends `signal.run.status` with `completed`
+15. backend sends `info.run.response`
 
 ## 11. Session Config Contract
 
@@ -925,9 +954,9 @@ The UI should separate these display classes:
 Recommended behaviors:
 
 - filter or hide backend-generated `system` messages from normal chat history
-- render `event.run.response` as assistant text
-- render `event.run.status` and `event.agent.inference` as progress state, not as assistant text
-- render `event.tool.*` as system/tool activity, not as assistant text
+- render `info.run.response` as assistant text
+- render `signal.run.status` and `signal.agent.inference` as progress state, not as assistant text
+- render `signal.tool.*` as system/tool activity, not as assistant text
 - render stream output in a tool log or expandable inspector
 - ignore unknown message types safely and log them for inspection
 
@@ -968,15 +997,15 @@ The UI can still wire the prototype now by treating tool confirmation as unsuppo
 
 ## 15. Minimal Wiring Checklist For UI Team
 
-- drive the shared `InterfaceIO` conduit: put requests on the input plane, put
+- drive the shared `EventBus` conduit: put requests on the input plane, put
   `request.run.stop` on the emergency plane, drain the output plane (§3). A
   separate-process UI first bridges this conduit over a wire.
 - set `source: "frontend"` on every request you send (§4.1)
 - send JSON control messages with the shared envelope
 - correlate everything by `request_id`
 - track `session_id` after `request.session.create`
-- update the existing session title when `event.session.updated` arrives
-- treat `event.run.response` as the final assistant message for a turn
+- update the existing session title when `signal.session.updated` arrives
+- treat `info.run.response` as the final assistant message for a turn
 - render tool lifecycle and stream output separately from assistant chat
 - handle `signal.error` as a request-scoped failure
 - handle `signal.busy` as a soft "session still working" reply, not a failure

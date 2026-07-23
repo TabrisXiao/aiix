@@ -5,20 +5,21 @@ former transport/correlation client (`InterfaceProtocol`) is gone. What remains 
 the presentation-adjacent toolkit a frontend needs:
 
 - `GatewayClient` — turns frontend intent into gateway contract requests on the
-  shared `InterfaceIO`, and exposes the small surface the CLI and command handlers
+  shared `EventBus`, and exposes the small surface the CLI and command handlers
   use. It is the thin seam that replaced `InterfaceProtocol`.
 - `InterfaceConfig` — resolved settings and the `.aiix` workspace.
 - input classification, the `/command` registry, and `!terminal` execution
   (`commands`), plus the `InterfaceResponse` render contract.
 - the persistent OS credential vault (`secrets`).
 
-`InterfaceIO` / `IOMessage` are the gateway conduit; they are owned by the
-orchestration layer and re-exported here for frontend convenience.
+`EventBus`, the typed `Event` contract, and the frontend-local `RenderNotice` are
+owned by the orchestration layer and re-exported here for frontend convenience.
 """
 
 from __future__ import annotations
 
-from aiix.orchestration.io import InterfaceIO, IOMessage
+from aiix.orchestration.event_bus import EventBus, RenderNotice
+from aiix.orchestration.event_contract import Event, EventType
 
 from aiix_interface.commands import (
     CommandContext,
@@ -39,8 +40,10 @@ from aiix_interface.secrets import (
 __all__ = [
     "InterfaceConfig",
     "InterfaceError",
-    "InterfaceIO",
-    "IOMessage",
+    "EventBus",
+    "RenderNotice",
+    "Event",
+    "EventType",
     "GatewayClient",
     "InterfaceResponse",
     "CommandContext",

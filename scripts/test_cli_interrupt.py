@@ -20,17 +20,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+from aiix.orchestration.event_contract import EventType  # noqa: E402
 from aiix_interface import InterfaceConfig  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
 
-def _has(app, message_type: str, **data_match) -> bool:
+def _has(app, event_type: EventType, **payload_match) -> bool:
     with app._lock:  # noqa: SLF001 - test reads the collected events directly
-        for message in app.events:
-            if message.get("type") != message_type:
+        for event in app.events:
+            if event.type is not event_type:
                 continue
-            data = message.get("data", {})
-            if all(data.get(key) == value for key, value in data_match.items()):
+            if all(
+                getattr(event.payload, key, None) == value
+                for key, value in payload_match.items()
+            ):
                 return True
     return False
 
@@ -62,12 +65,12 @@ def main() -> int:
             # Start a run; the shell tool holds it active for ~4s.
             client.send_message("run mock stream tool")
             assert _wait_until(
-                lambda: _has(app, "event.run.status", status="running")
+                lambda: _has(app, EventType.RUN_STATUS, status="running")
             ), "orchestrator never reported an active run"
 
             # A second message while busy must come back as signal.busy.
             client.send_message("second message while busy")
-            assert _wait_until(lambda: _has(app, "signal.busy")), (
+            assert _wait_until(lambda: _has(app, EventType.BUSY)), (
                 "expected signal.busy for the second message"
             )
             print("busy reply: ok")
@@ -75,11 +78,11 @@ def main() -> int:
             # Interrupt the active run mid-flight; the shell subprocess is killed.
             client.interrupt_run()
             assert _wait_until(
-                lambda: _has(app, "event.run.status", status="interrupted"), timeout=10.0
+                lambda: _has(app, EventType.RUN_STATUS, status="interrupted"), timeout=10.0
             ), "interrupt_run did not interrupt the active run"
             print("interrupt + shell kill: ok")
 
-            assert not _has(app, "event.run.response", content="Mock stream tool finished."), (
+            assert not _has(app, EventType.RUN_RESPONSE, content="Mock stream tool finished."), (
                 "interrupted run should not have produced its final reply"
             )
 

@@ -6,12 +6,10 @@ import json
 from pathlib import Path
 from typing import Any, TypeVar
 
-from aiix.domain.models import MemoryRecord, MessageRecord, RunRecord, SessionRecord, UserProfile
+from aiix.domain.models import MemoryRecord, SessionRecord, UserProfile
 from aiix.storage.base import (
     MemoryRepository,
-    MessageRepository,
     ProfileRepository,
-    RunRepository,
     SessionRepository,
 )
 
@@ -21,17 +19,17 @@ RecordType = TypeVar("RecordType")
 class FilesystemLayout:
     """Manage filesystem paths for the first storage adapter.
 
-    This keeps all path decisions in one place so repository code can stay
-    focused on reading and writing records.
+    The root is the orchestrator's **workspace** folder. Sessions are
+    self-contained (each session file carries its own messages and runs), so there
+    are no separate message or run stores — only the cross-session profile and
+    memory stores sit alongside `sessions/`.
     """
 
     def __init__(self, root: Path) -> None:
-        """Store the root path for all backend data files."""
+        """Store the workspace root for all backend data files."""
 
         self.root = root
         self.sessions_dir = root / "sessions"
-        self.runs_dir = root / "runs"
-        self.messages_dir = root / "messages"
         self.profiles_dir = root / "profiles"
         self.memories_dir = root / "memories"
 
@@ -41,8 +39,6 @@ class FilesystemLayout:
         for path in (
             self.root,
             self.sessions_dir,
-            self.runs_dir,
-            self.messages_dir,
             self.profiles_dir,
             self.memories_dir,
         ):
@@ -71,16 +67,6 @@ class FilesystemLayout:
         """Return the storage path for one session record."""
 
         return self.sessions_dir / f"{session_id}.json"
-
-    def run_path(self, run_id: str) -> Path:
-        """Return the storage path for one run record."""
-
-        return self.runs_dir / f"{run_id}.json"
-
-    def message_path(self, message_id: str) -> Path:
-        """Return the storage path for one message record."""
-
-        return self.messages_dir / f"{message_id}.json"
 
     def profile_path(self, user_id: str) -> Path:
         """Return the storage path for one user profile."""
@@ -129,72 +115,6 @@ class FilesystemSessionRepository(SessionRepository):
             if (payload := self._layout.read_json(path)) is not None
         ]
         return list(reversed(_sort_records_by_timestamp(sessions, "updated_at")))
-
-
-class FilesystemRunRepository(RunRepository):
-    """Persist run records as one JSON file per run."""
-
-    def __init__(self, layout: FilesystemLayout) -> None:
-        """Store the shared filesystem layout helper."""
-
-        self._layout = layout
-
-    def save(self, run: RunRecord) -> None:
-        """Write one run record to disk."""
-
-        self._layout.write_json(self._layout.run_path(run.run_id), run.to_dict())
-
-    def load(self, run_id: str) -> RunRecord | None:
-        """Load one run record from disk if it exists."""
-
-        payload = self._layout.read_json(self._layout.run_path(run_id))
-        if payload is None:
-            return None
-        return RunRecord.from_dict(payload)
-
-    def list_by_session(self, session_id: str) -> list[RunRecord]:
-        """Return runs for one session ordered by start time."""
-
-        runs = [
-            RunRecord.from_dict(payload)
-            for path in self._layout.list_json_files(self._layout.runs_dir)
-            if (payload := self._layout.read_json(path)) is not None
-            and payload.get("session_id") == session_id
-        ]
-        return _sort_records_by_timestamp(runs, "started_at")
-
-
-class FilesystemMessageRepository(MessageRepository):
-    """Persist message records as one JSON file per message."""
-
-    def __init__(self, layout: FilesystemLayout) -> None:
-        """Store the shared filesystem layout helper."""
-
-        self._layout = layout
-
-    def save(self, message: MessageRecord) -> None:
-        """Write one message record to disk."""
-
-        self._layout.write_json(self._layout.message_path(message.message_id), message.to_dict())
-
-    def load(self, message_id: str) -> MessageRecord | None:
-        """Load one message record from disk if it exists."""
-
-        payload = self._layout.read_json(self._layout.message_path(message_id))
-        if payload is None:
-            return None
-        return MessageRecord.from_dict(payload)
-
-    def list_by_session(self, session_id: str) -> list[MessageRecord]:
-        """Return messages for one session ordered by creation time."""
-
-        messages = [
-            MessageRecord.from_dict(payload)
-            for path in self._layout.list_json_files(self._layout.messages_dir)
-            if (payload := self._layout.read_json(path)) is not None
-            and payload.get("session_id") == session_id
-        ]
-        return _sort_records_by_timestamp(messages, "created_at")
 
 
 class FilesystemProfileRepository(ProfileRepository):
@@ -277,8 +197,6 @@ class FilesystemStorageProvider:
         self.layout = FilesystemLayout(root=root)
         self.layout.ensure_exists()
         self._sessions = FilesystemSessionRepository(self.layout)
-        self._runs = FilesystemRunRepository(self.layout)
-        self._messages = FilesystemMessageRepository(self.layout)
         self._profiles = FilesystemProfileRepository(self.layout)
         self._memories = FilesystemMemoryRepository(self.layout)
 
@@ -287,18 +205,6 @@ class FilesystemStorageProvider:
         """Return the configured session repository."""
 
         return self._sessions
-
-    @property
-    def runs(self) -> FilesystemRunRepository:
-        """Return the configured run repository."""
-
-        return self._runs
-
-    @property
-    def messages(self) -> FilesystemMessageRepository:
-        """Return the configured message repository."""
-
-        return self._messages
 
     @property
     def profiles(self) -> FilesystemProfileRepository:

@@ -186,7 +186,7 @@ class SessionService:
         yet have a dedicated conversation service implementation.
         """
 
-        self.get_session(session_id)
+        session = self.get_session(session_id)
         message = MessageRecord(
             message_id=message_id or f"msg_{uuid4().hex[:12]}",
             session_id=session_id,
@@ -194,8 +194,9 @@ class SessionService:
             content=content,
             created_at=utc_now_iso(),
         )
-        self._storage.messages.save(message)
-        self.touch_session(session_id)
+        session.messages.append(message)
+        session.updated_at = utc_now_iso()
+        self._storage.sessions.save(session)
         return message
 
     def _save_session_start_heads_up(self, session_id: str) -> MessageRecord:
@@ -206,18 +207,13 @@ class SessionService:
         should treat `system` messages as backend context.
         """
 
-        message = MessageRecord(
-            message_id=f"msg_{uuid4().hex[:12]}",
+        return self.save_message(
             session_id=session_id,
             role="system",
             content=format_runtime_environment_heads_up(),
-            created_at=utc_now_iso(),
         )
-        self._storage.messages.save(message)
-        return message
 
     def list_messages(self, session_id: str) -> list[MessageRecord]:
-        """Return stored messages for a session in chronological order."""
+        """Return the session's conversation context in chronological order."""
 
-        self.get_session(session_id)
-        return self._storage.messages.list_by_session(session_id)
+        return list(self.get_session(session_id).messages)

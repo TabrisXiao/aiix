@@ -40,18 +40,32 @@ class SessionConfigManager:
         self,
         secret_store: SecretStore,
         prompt_collection: PromptCollection | None = None,
+        agent_defaults: dict[str, Any] | None = None,
     ) -> None:
-        """Store the secret manager used for transient credential updates."""
+        """Store the secret manager and the workspace's agent defaults.
+
+        `agent_defaults` is the `core.agent` section of the workspace's integrated
+        config (already layered over the shipped defaults by the workspace loader).
+        When omitted, the bundled defaults are read directly so a runtime built
+        without a workspace still resolves sessions.
+        """
 
         self._secret_store = secret_store
         self._prompt_collection = prompt_collection or PromptCollection()
+        self._agent_defaults = dict(agent_defaults) if agent_defaults else None
 
     def load_default_config(self) -> dict[str, Any]:
-        """Load the default session config JSON bundled with the package."""
+        """Return the default session config for this workspace."""
 
-        resource = resources.files("aiix.config").joinpath("default_session.json")
+        if self._agent_defaults is not None:
+            return dict(self._agent_defaults)
+
+        resource = resources.files("aiix.config").joinpath("default_config.json")
         with resource.open("r", encoding="utf-8") as handle:
-            return json.load(handle)
+            bundled = json.load(handle)
+        core = bundled.get("core") if isinstance(bundled, dict) else {}
+        agent = core.get("agent") if isinstance(core, dict) else {}
+        return dict(agent) if isinstance(agent, dict) else {}
 
     def resolve_config(
         self,

@@ -374,49 +374,49 @@ class AiixApp(App[None]):
         if not isinstance(data, dict):
             data = {}
 
-        if message_type == "event.run.status":
+        if message_type == "signal.run.status":
             self._set_run_state(self._describe_run_status(str(data.get("status", ""))))
             return
-        if message_type == "event.agent.inference":
+        if message_type == "signal.agent.inference":
             if data.get("phase") == "start":
                 self._set_run_state("thinking...")
             return
-        if message_type == "event.session.updated":
+        if message_type == "signal.session.updated":
             self._apply_session_update(data)
             return
-        if message_type == "event.tool.call_requested":
+        if message_type == "signal.tool.call_requested":
             label, detail = self._describe_tool(data)
             self._activity(f"> {label}: {detail}".rstrip(), style="cyan")
             self._set_run_state(f"running {label}...")
             return
-        if message_type == "event.tool.completed":
+        if message_type == "signal.tool.completed":
             label, _ = self._describe_tool(data)
             return_code = data.get("return_code")
             suffix = f" (exit {return_code})" if return_code is not None else ""
             self._activity(f"  {label} done{suffix}", style="green")
             return
-        if message_type == "event.tool.failed":
+        if message_type == "signal.tool.failed":
             label, _ = self._describe_tool(data)
             error = str(data.get("error") or "failed")
             self._activity(f"  {label} FAILED: {error}", style="red")
             return
-        if message_type == "event.subagent.started":
+        if message_type == "signal.subagent.started":
             subagent = str(data.get("subagent_type", "subagent"))
             self._activity(f"> delegating to {subagent}...", style="cyan")
             self._activity_indent += 1
             self._set_run_state(f"delegating to {subagent}...")
             return
-        if message_type == "event.subagent.completed":
+        if message_type == "signal.subagent.completed":
             subagent = str(data.get("subagent_type", "subagent"))
             self._activity_indent = max(0, self._activity_indent - 1)
             self._activity(f"{subagent} done", style="green")
             return
-        if message_type == "event.subagent.failed":
+        if message_type == "signal.subagent.failed":
             subagent = str(data.get("subagent_type", "subagent"))
             self._activity_indent = max(0, self._activity_indent - 1)
             self._activity(f"{subagent} FAILED", style="red")
             return
-        # event.run.response, session.status, signal.accepted: not shown as activity.
+        # info.run.response, session.status, signal.accepted: not shown as activity.
 
     def _on_stream_chunk(self, headers: dict[str, str], text: str) -> None:
         """Render one streamed tool stdout/stderr chunk in the activity panel."""

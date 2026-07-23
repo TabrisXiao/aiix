@@ -57,8 +57,8 @@ user intent into gateway requests and render the events that come back.
 
 ### One Gateway Conduit
 
-The frontend/orchestration boundary is a single bidirectional conduit, `InterfaceIO`,
-carrying one message envelope and one request/signal/event lifecycle. The frontend
+The frontend/orchestration boundary is a single bidirectional conduit, `EventBus`,
+carrying one message envelope and one request/signal/info lifecycle. The frontend
 and the orchestration layer run in one process and share that conduit; a
 separate-process client (such as `cliui`) connects by bridging the same conduit over
 a wire. Either way the message contract is identical, so mock clients and the real
@@ -80,7 +80,7 @@ Local persistence should be the default for backend state in the prototype. Clou
 
 ```mermaid
 flowchart LR
-    CLI["CLI Frontend<br/>(in-process)"] --> IO["InterfaceIO<br/>gateway conduit"]
+    CLI["CLI Frontend<br/>(in-process)"] --> IO["EventBus<br/>gateway conduit"]
     UI["Separate UI Client<br/>cliui or future app"] -.->|transport bridge| IO
     IO --> APP["Orchestration Layer"]
     APP --> AGENT["Agent Runtime"]
@@ -98,7 +98,7 @@ flowchart LR
 ### 5.1 Architecture Layout Diagram
 
 The diagram below shows the internal layout more explicitly, including the frontend,
-the `InterfaceIO` gateway conduit, the orchestration layer, the agent runtime, and
+the `EventBus` gateway conduit, the orchestration layer, the agent runtime, and
 the pluggable storage module.
 
 ```mermaid
@@ -108,7 +108,7 @@ flowchart TB
         UI["Separate UI (via transport bridge)"]
     end
 
-    subgraph IO["InterfaceIO — gateway conduit"]
+    subgraph IO["EventBus — gateway conduit"]
         IN["input plane"]
         EM["emergency plane"]
         OUT["output plane"]
@@ -210,7 +210,7 @@ flowchart TB
 ### 5.2 Reading The Diagram
 
 - clients enter through either the UI protocol or the CLI layer
-- every frontend reaches the orchestration layer through the same `InterfaceIO`
+- every frontend reaches the orchestration layer through the same `EventBus`
   conduit: user turns and interrupts go in on the input/emergency planes, and all
   results come back on the output plane
 - the orchestration layer's dispatch loop delegates reasoning work to the agent
@@ -232,7 +232,7 @@ orchestration layer that owns the services and hosts the runtime.
 ### 6.1 Frontend and the Gateway Conduit
 
 A frontend is presentation only. It parses user input into gateway **contract
-requests** and puts them on the `InterfaceIO` conduit, then renders the messages it
+requests** and puts them on the `EventBus` conduit, then renders the messages it
 drains back from the conduit's output plane.
 
 - `Frontend` (e.g. the CLI)
@@ -240,10 +240,10 @@ drains back from the conduit's output plane.
   - builds request envelopes with a `source: "frontend"` signature and a stable
     `request_id`
   - puts chat/lifecycle requests on the **input plane** and interrupts on the
-    **emergency plane**; renders `signal.*` / `event.*` / stream chunks from the
+    **emergency plane**; renders `signal.*` / stream chunks from the
     **output plane**
   - holds no agent, session, or transport logic
-- `InterfaceIO` (the gateway conduit)
+- `EventBus` (the gateway conduit)
   - the single seam every message crosses, in both directions (see §13)
   - three planes: input, emergency (preemptive), output
   - the same contract a future separate-process UI would bridge over a wire
@@ -272,7 +272,7 @@ Modules:
   - restore backend state from stored recovery payloads
 - `Gateway Event Sink`
   - translate structured runtime events into protocol messages on the conduit's
-    output plane (the outbound half of `InterfaceIO`)
+    output plane (the outbound half of `EventBus`)
 - `Tool Executor`
   - execute the tools the runtime requests via `request.tool.exec`, stream their
     stdout/stderr, and hold the live-subprocess handle so a run stop can kill them
@@ -298,7 +298,7 @@ layer always-on.
 
 Responsibilities:
 
-- read inbound requests from the `InterfaceIO` conduit — **emergency plane first,
+- read inbound requests from the `EventBus` conduit — **emergency plane first,
   then input** — through one dispatch loop
 - push protocol messages back onto the conduit's output plane through the
   `Gateway Event Sink`
@@ -336,8 +336,8 @@ flowchart TB
         TX["Tool executor threads<br/>(live subprocess handles)"]
         ES["Gateway Event Sink"]
     end
-    IN["InterfaceIO input"] --> DL
-    EM["InterfaceIO emergency"] --> DL
+    IN["EventBus input"] --> DL
+    EM["EventBus emergency"] --> DL
     DL -->|"status / secret / session / busy"| ES
     DL -->|"run.message (not busy)"| W["Run worker thread<br/>AgentRuntime loop"]
     DL -->|"run.stop -> cancel()"| RC
@@ -347,7 +347,7 @@ flowchart TB
     RC -.->|"kill"| TX
     W --> ES
     TX --> ES
-    ES --> OUT["InterfaceIO output"]
+    ES --> OUT["EventBus output"]
 ```
 
 Cooperative cancellation:
@@ -392,7 +392,7 @@ Modules:
   - keeps approval rules separate from transport and tool implementation
 - `Tool Gateway`
   - the runtime does not execute tools itself: it raises `request.tool.exec` onto the
-    `InterfaceIO` conduit (`source: "agent_runtime"`) and blocks for the result
+    `EventBus` conduit (`source: "agent_runtime"`) and blocks for the result
   - a local, in-thread gateway is used when a runtime runs standalone (tests)
 - `Tool Executor` (in the orchestration layer)
   - executes the requested functions and returns normalized results to the runtime
@@ -483,9 +483,23 @@ Modules:
 
 ### 7.1 Gateway Contract
 
-The gateway contract is the set of messages that cross the `InterfaceIO` conduit,
+The gateway contract is the set of messages that cross the `EventBus` conduit,
 aligned with the `cliui` docs. The orchestration layer's dispatch loop is its
 backend-facing implementation.
+
+Messages fall into four families by role:
+
+- **`request.*`** — inbound: a party asks the orchestrator to act (frontend turns;
+  the runtime's `request.tool.exec`).
+- **`signal.*`** — outbound **workflow-activity indicators**: the orchestrator's
+  internal communication and workflow tracing surfaced to observers — handshakes
+  (`accepted`/`busy`/`error`), status/lifecycle enums (`run.status`,
+  `session.status`, …), and progress (`agent.inference`, `tool.*`, `subagent.*`). A
+  signal indicates *what the workflow is doing*, not the substantive result.
+- **`info.*`** — outbound **content carriers**: the actual message/content the
+  client consumes as the result — today `info.run.response` (the assistant's
+  answer). Not an indicator, so not a signal.
+- **`stream.chunk`** — outbound streamed tool stdout/stderr on the stream plane.
 
 Responsibilities:
 
@@ -494,7 +508,8 @@ Responsibilities:
   - `signal.accepted`
   - `signal.busy` (for a second run on a busy session)
   - or `signal.error`
-- emit follow-up `event.*` messages and stream chunks only after acceptance, on the
+- emit follow-up `signal.*` (workflow indicators), `info.*` (content results), and
+  stream chunks only after acceptance, on the
   output plane
 - keep request correlation stable, and honor the `source` signature on inbound
   messages (`frontend`, `agent_runtime`)
@@ -513,7 +528,7 @@ The contract supports at least:
 
 ### 7.2 CLI Frontend
 
-The CLI is a thin frontend over the `InterfaceIO` conduit. It hosts the
+The CLI is a thin frontend over the `EventBus` conduit. It hosts the
 orchestration layer in-process and drives it through the conduit like any other
 frontend.
 
@@ -795,7 +810,7 @@ The backend should trust the UI as the sender of explicit chat context, but the 
 - one first reply per request:
   - `signal.accepted`
   - or `signal.error`
-- `event.*` for runtime progress after acceptance
+- `signal.*` for runtime progress after acceptance
 
 The backend should preserve:
 
@@ -810,23 +825,23 @@ When the agent decides to call a function, the backend should inform the client 
 
 Recommended control events:
 
-- `event.tool.call_requested`
+- `signal.tool.call_requested`
   - emitted when the model returns a tool call
   - includes the agent-visible tool request payload
-- `event.tool.started`
+- `signal.tool.started`
   - emitted when execution actually begins
-- `event.tool.completed`
+- `signal.tool.completed`
   - emitted when execution ends successfully
-- `event.tool.failed`
+- `signal.tool.failed`
   - emitted when execution fails
 
 Related session metadata event:
 
-- `event.session.updated`
+- `signal.session.updated`
   - emitted when backend-owned session metadata changes during runtime setup
   - used for first-turn triage updates such as title and selected agent category
 
-Recommended fields for `event.tool.call_requested`:
+Recommended fields for `signal.tool.call_requested`:
 
 - `tool_call_id`
   - stable ID for this one tool call
@@ -869,8 +884,8 @@ Recommended payload:
 
 Recommended behavior:
 
-1. backend emits `event.tool.call_requested`
-2. if confirmation is required, backend emits `event.run.status` with `waiting_instruction`
+1. backend emits `signal.tool.call_requested`
+2. if confirmation is required, backend emits `signal.run.status` with `waiting_instruction`
 3. UI gathers user choice and sends `request.tool.confirm`
 4. backend emits `signal.accepted` or `signal.error` for that confirmation request
 5. backend resumes the run from the paused tool decision point
@@ -887,18 +902,18 @@ The CLI does not need to actively respond when the event is only informational. 
 4. session config is resolved from default config plus any request override
 5. run service creates a new run
 6. the orchestrator emits `signal.accepted`
-7. if the session does not yet have a working agent category, the triage agent classifies the first message, updates the session title and instruction chain, and emits `event.session.updated`
+7. if the session does not yet have a working agent category, the triage agent classifies the first message, updates the session title and instruction chain, and emits `signal.session.updated`
 8. conversation service builds context from:
    - UI-supplied context
    - backend session state
    - retrieved memory
    - user profile
 9. agent runtime reads the session config and calls the configured model provider
-10. if the model requests a tool, backend emits `event.tool.call_requested`
-11. if the tool requires confirmation, backend emits `event.run.status` with `waiting_instruction` and waits for `request.tool.confirm`
-12. if the tool is allowed to continue, backend emits `event.tool.started`
+10. if the model requests a tool, backend emits `signal.tool.call_requested`
+11. if the tool requires confirmation, backend emits `signal.run.status` with `waiting_instruction` and waits for `request.tool.confirm`
+12. if the tool is allowed to continue, backend emits `signal.tool.started`
 13. tool execution may stream stdout/stderr to the client through the stream plane
-14. backend emits `event.tool.completed` or `event.tool.failed`
+14. backend emits `signal.tool.completed` or `signal.tool.failed`
 15. runtime continues the model/tool loop until there are no more tool calls
 16. runtime streams assistant output and status events
 17. recovery service updates durable session metadata
@@ -911,7 +926,7 @@ The CLI does not need to actively respond when the event is only informational. 
 3. triage agent selects the best-fit category
 4. backend maps that category to the profile instruction chain
 5. backend updates the session title and session config
-6. backend emits `event.session.updated`
+6. backend emits `signal.session.updated`
 7. backend reuses the same initial user message as the first message for the selected agent profile
 
 ### 9.3 Session Resume Flow
@@ -920,8 +935,8 @@ The CLI does not need to actively respond when the event is only informational. 
 2. backend validates the payload and emits `signal.accepted` or `signal.error`
 3. recovery service reconstructs backend session state
 4. session service marks the session as `resumed`
-5. backend emits `event.session.status`
-6. backend emits `event.session.recovery_updated` if recovery state changed
+5. backend emits `signal.session.status`
+6. backend emits `signal.session.recovery_updated` if recovery state changed
 
 ### 9.4 Stop Flow
 
@@ -932,8 +947,8 @@ The CLI does not need to actively respond when the event is only informational. 
 4. the run worker notices the token at its next checkpoint and unwinds cooperatively,
    without stopping mid-write; any live shell subprocess is killed by its watchdog on
    the same token
-5. runtime emits `event.run.status` with `interrupted`; the orchestrator then emits
-   `event.session.updated` and `event.run.response` with `mode: "interrupted"` so the
+5. runtime emits `signal.run.status` with `interrupted`; the orchestrator then emits
+   `signal.session.updated` and `info.run.response` with `mode: "interrupted"` so the
    original `request.run.message` also has a terminal event
 6. recovery state is updated only if durable state changed
 
@@ -949,17 +964,17 @@ The CLI does not need to actively respond when the event is only informational. 
 ### 9.5 Tool Approval Flow
 
 1. runtime receives a tool call from the model
-2. backend emits `event.tool.call_requested`
+2. backend emits `signal.tool.call_requested`
 3. backend checks the tool confirmation policy
 4. if confirmation is required:
-   - backend emits `event.run.status` with `waiting_instruction`
+   - backend emits `signal.run.status` with `waiting_instruction`
    - backend stores the pending tool interaction in backend state
    - backend waits for `request.tool.confirm`
 5. if the tool is approved or does not need confirmation:
-   - backend emits `event.tool.started`
+   - backend emits `signal.tool.started`
    - backend executes the tool
    - backend streams stdout/stderr if the tool supports streaming
-   - backend emits `event.tool.completed` or `event.tool.failed`
+   - backend emits `signal.tool.completed` or `signal.tool.failed`
 6. runtime feeds the tool result back into the model loop
 
 ## 10. Data Model Frame
@@ -1035,17 +1050,16 @@ This makes it easier to switch between:
 Use one storage module with:
 
 - `StorageProvider`
-  - top-level backend storage entry point
+  - top-level backend storage entry point; its root is the orchestrator's workspace
 - `SessionRepository`
-  - read and write session records
-- `RunRepository`
-  - read and write run records
-- `MessageRepository`
-  - read and write message records
+  - read and write session records. A session record is **self-contained**: it
+    carries its own conversation context (`messages`) and run history (`runs`), so
+    one session file is everything needed to restore the session. There are no
+    separate message or run repositories.
 - `ProfileRepository`
-  - read and write user profile records
+  - read and write user profile records (cross-session)
 - `MemoryRepository`
-  - read and write memory records
+  - read and write memory records (cross-session)
 - `ArtifactStore`
   - store larger files when needed
 
@@ -1070,16 +1084,27 @@ Filesystem should be the default prototype adapter, not the only supported desig
 
 ### Storage Domains
 
+The storage root is the orchestrator's **workspace** folder, established once at
+startup by `request.workspace.init` (see [EventContract.md](../EventContract.md) §4.2):
+
+```text
+<workspace>/
+  config.json   # integrated config; user/frontend-owned, orchestrator reads `core`
+  temp/         # scratch files and scripts
+  sessions/     # session_store — one self-contained file per session
+  profiles/     # profile_store — user personality and preference records
+  memories/     # memory_store — retrievable memory entries
+```
+
 - `session_store`
-  - session metadata and recovery payloads
-- `message_store`
-  - persisted user and final assistant messages
-- `run_store`
-  - run state and traces
+  - session metadata, config, recovery payload, **conversation context, and runs**
 - `profile_store`
-  - user personality and preference records
+  - user personality and preference records (cross-session)
 - `memory_store`
-  - retrievable memory entries
+  - retrievable memory entries (cross-session)
+
+Messages and runs are not separate stores: they live inside their session record,
+because they *are* the state needed to restore that session.
 
 ### Adapter Examples
 
@@ -1167,12 +1192,12 @@ Recommended rule:
 
 ## 13. Transport Design
 
-The orchestration layer talks through one conduit, `InterfaceIO`, and does not know
+The orchestration layer talks through one conduit, `EventBus`, and does not know
 whether a frontend is in-process or bridged over a wire.
 
 The conduit:
 
-- `InterfaceIO`
+- `EventBus`
   - the single seam every message crosses, in both directions
   - the orchestration layer reads inbound requests from it and emits replies onto it;
     it does not know the frontend's presentation or wire format (see §6.2.1)
@@ -1188,7 +1213,7 @@ keeps the design compatible with:
 
 ### 13.1 Three-Plane Conduit Model
 
-`InterfaceIO` is split into three logical planes:
+`EventBus` is split into three logical planes:
 
 - `Input Plane`
   - normal inbound requests: frontend user turns and the runtime's own
@@ -1197,10 +1222,10 @@ keeps the design compatible with:
   - highest-priority inbound control (`request.run.stop`), drained ahead of the input
     plane on every dispatch tick so interrupts preempt queued messages
 - `Output Plane`
-  - all outbound messages: `signal.*`, `event.*`, and stream chunks, drained by the
+  - all outbound messages: `signal.*` and stream chunks, drained by the
     frontend's single renderer
 
-Control envelopes (`request.*`, `signal.*`, `event.*`) and stream chunks (tool
+Control envelopes (`request.*`, `signal.*`) and stream chunks (tool
 stdout/stderr) travel on these planes without being forced into one shape: streams
 carry their own headers so they are not wrapped in heavy JSON.
 
@@ -1243,9 +1268,9 @@ Recommended metadata for one stream chunk:
 
 Recommended stream lifecycle:
 
-1. backend emits `event.tool.started` with `stream_id`
+1. backend emits `signal.tool.started` with `stream_id`
 2. backend sends stream chunks on the stream plane
-3. backend emits `event.tool.completed` or `event.tool.failed`
+3. backend emits `signal.tool.completed` or `signal.tool.failed`
 
 ### 13.4 Example Framed Transport
 
@@ -1255,7 +1280,7 @@ Control message frame:
 Content-Type: application/json
 Content-Length: 178
 
-{"type":"event.tool.started","request_id":"req_1","run_id":"run_1","data":{"tool_call_id":"tool_1","tool_name":"shell_command","stream_id":"stream_1"}}
+{"type":"signal.tool.started","request_id":"req_1","run_id":"run_1","data":{"tool_call_id":"tool_1","tool_name":"shell_command","stream_id":"stream_1"}}
 ```
 
 Stream chunk frame:
@@ -1277,7 +1302,7 @@ Completion stays on the control plane:
 Content-Type: application/json
 Content-Length: 173
 
-{"type":"event.tool.completed","request_id":"req_1","run_id":"run_1","data":{"tool_call_id":"tool_1","stream_id":"stream_1","exit_code":0}}
+{"type":"signal.tool.completed","request_id":"req_1","run_id":"run_1","data":{"tool_call_id":"tool_1","stream_id":"stream_1","exit_code":0}}
 ```
 
 ### 13.5 Why This Is Preferred
@@ -1303,7 +1328,7 @@ aiix/
   scripts/            # smoke tests + in-process harness
   src/
     aiix/
-      orchestration/  # orchestrator.py, io.py (InterfaceIO), event_sink.py,
+      orchestration/  # orchestrator.py, event_bus.py (EventBus), event_sink.py,
                       # session_service.py, run_service.py
       runtime/        # agent.py, tool_gateway.py, tool_registry.py, tool_policy.py,
                       # shell_tool.py, delegate_tool.py, subagent.py, triage.py,
@@ -1326,7 +1351,7 @@ The first backend milestone should focus on a narrow but complete vertical slice
 
 ### V1 Must Have
 
-- gateway contract implementing the `cliui` request/signal/event lifecycle over `InterfaceIO`
+- gateway contract implementing the `cliui` request/signal/info lifecycle over `EventBus`
 - session creation and switching
 - single-run message execution per session
 - model gateway for one LLM provider
@@ -1358,7 +1383,7 @@ The first backend milestone should focus on a narrow but complete vertical slice
 The architecture for `aiix` is:
 
 - one orchestration layer that hosts the runtime and owns the services
-- one `InterfaceIO` gateway conduit (input, emergency, output) between every frontend
+- one `EventBus` gateway conduit (input, emergency, output) between every frontend
   and the orchestration layer
 - one thin CLI frontend for local use, in-process with the orchestration layer
 - one session-centered agent runtime, with tools executed through inversion
