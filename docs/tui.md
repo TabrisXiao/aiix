@@ -94,7 +94,7 @@ The minimum viable TUI: one session, send a message, see the reply.
 - For now, pass the API key through the existing `--api_key` flag / env var like
   the CLI does; proper secret handling is deferred (§8).
 - Screen = transcript (scrollable) + input box.
-- Send `request.run.message`; show the assistant text from `event.run.response`.
+- Send `request.run.message`; show the assistant text from `info.run.response`.
 - Ignore every other event for now (tolerated and dropped).
 
 ```text
@@ -115,13 +115,13 @@ Now show what the agent is doing while it works, instead of just the final reply
 
 - Stream each backend frame to the UI (via a worker) instead of blocking on the reply.
 - Add a **status line**: run status (`running`/`completed`) and agent-inference
-  phases (`thinking...`) from `event.run.status` / `event.agent.inference`.
-- Add an **activity panel** for tool events (`event.tool.*`), subagent brackets,
+  phases (`thinking...`) from `signal.run.status` / `signal.agent.inference`.
+- Add an **activity panel** for tool events (`signal.tool.*`), subagent brackets,
   and their streamed stdout/stderr (`text/plain` frames).
 - **Stop-run now available:** the backend loop is concurrent (spec §6.2.1), so
   `request.run.stop` is serviced mid-run. `[^c]` can send it while a run streams;
-  the run ends with `event.run.status` = `interrupted` and an `interrupted`
-  `event.run.response`. Sending a new message while a run is active gets
+  the run ends with `signal.run.status` = `interrupted` and an `interrupted`
+  `info.run.response`. Sending a new message while a run is active gets
   `signal.busy` back (contract §7.2.1) — keep the composer live and surface that
   as a soft "still working…" hint.
 
@@ -148,7 +148,7 @@ This is where the internal split first appears: a **reader** (frames in) and the
 Still one session — just surface what the backend knows about it.
 
 - Add a header showing the backend-assigned title and agent category. Handle
-  `event.session.updated` to replace the provisional title when triage renames it.
+  `signal.session.updated` to replace the provisional title when triage renames it.
 - Add a status bar with tokens + estimated cost from `conversation_status`.
 - Optionally a small config modal for `session_config` (provider/model) at startup.
 
@@ -182,7 +182,7 @@ A debug overlay for the seam.
 
 Wire the flows the backend is still growing into (dev-plan Tasks 11–12).
 
-- `event.tool.call_requested` with `requires_confirmation: true` → a modal that
+- `signal.tool.call_requested` with `requires_confirmation: true` → a modal that
   replies with `request.tool.confirm`.
 - Paused-run (`waiting_instruction`) resume.
 
@@ -314,7 +314,7 @@ never imports the secret module, and never reads a key back in the clear.
 Implemented now (via a small secret protocol, contract §6.7–6.8, §7.3.1):
 
 - **`/api <key>`** sends `request.secret.set { value }`; the backend stores it under
-  `secret_name` (default `openai_api_key`) and replies with `event.secret.status`
+  `secret_name` (default `openai_api_key`) and replies with `signal.secret.status`
   (`is_set` + masked tail only). The raw key is never echoed into the transcript.
 - **Startup key load** — on launch the TUI sends `request.secret.status`; the backend
   adopts any key already available in its environment (e.g. `OPENAI_API_KEY`) and
@@ -335,15 +335,15 @@ safely (contract §13).
 
 | Backend message | Handled from | UI effect |
 | --- | --- | --- |
-| `event.run.response` | Stage 1 | assistant chat bubble (`mode` `final` or `interrupted`) |
+| `info.run.response` | Stage 1 | assistant chat bubble (`mode` `final` or `interrupted`) |
 | `signal.error` | Stage 1 | error line on the turn |
 | `signal.busy` | Stage 2 | soft "still working…" hint; keep the composer text |
-| `event.run.status` | Stage 2 | status line + spinner |
-| `event.agent.inference` | Stage 2 | thinking indicator |
-| `event.tool.*` | Stage 2 | activity item |
+| `signal.run.status` | Stage 2 | status line + spinner |
+| `signal.agent.inference` | Stage 2 | thinking indicator |
+| `signal.tool.*` | Stage 2 | activity item |
 | `text/plain` stream frames | Stage 2 | stdout/stderr under the tool item |
-| `event.session.updated` | Stage 3 | header title + category + cost |
-| `event.subagent.*` | Stage 3 | nested activity group |
+| `signal.session.updated` | Stage 3 | header title + category + cost |
+| `signal.subagent.*` | Stage 3 | nested activity group |
 | backend `system` message | (never) | hidden from chat |
 
 ## 10. Testing

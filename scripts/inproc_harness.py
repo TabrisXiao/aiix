@@ -1,7 +1,7 @@
 """Shared in-process harness for the interface/CLI smoke tests.
 
 Since the orchestration layer now runs in-process with the frontend (no subprocess,
-no stdio), these tests spin up an `Orchestrator` on a thread, share an `InterfaceIO`
+no stdio), these tests spin up an `Orchestrator` on a thread, share an `EventBus`
 with a `GatewayClient`, and drain the output plane on a background thread that also
 feeds `client.note_output` — exactly what the CLI's printer does. That keeps
 `has_active_work()`/`drain()` behaving as they do in the real CLI.
@@ -18,7 +18,8 @@ import time
 from typing import Any, Callable
 
 from aiix.bootstrap import build_orchestrator
-from aiix.orchestration.io import InterfaceIO
+from aiix.orchestration.event_bus import EventBus
+from aiix.orchestration.event_contract import Event, EventType
 from aiix_interface import GatewayClient, InterfaceConfig
 
 
@@ -36,14 +37,12 @@ class InProcApp:
         os.environ["AIIX_MODEL_BACKEND"] = model_backend
         config.ensure_workspace()
         self.config = config
-        self.io = InterfaceIO()
-        self.orchestrator, _, self.context = build_orchestrator(
-            data_root=config.sessions_dir, io=self.io
-        )
-        self.client = GatewayClient(config, self.io, secret_store=secret_store)
+        self.bus = EventBus()
+        self.orchestrator, _ = build_orchestrator(bus=self.bus)
+        self.client = GatewayClient(config, self.bus, secret_store=secret_store)
 
-        self.events: list[dict[str, Any]] = []
-        self.streams: list[dict[str, Any]] = []
+        self.events: list[Event] = []
+        self.streams: list[Event] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._loop = threading.Thread(target=self.orchestrator.run_forever, daemon=True)
@@ -53,6 +52,9 @@ class InProcApp:
         """Start the loop, run the blocking handshake, then start the drainer."""
 
         self._loop.start()
+        self.client.init_workspace()
+        # Services exist only after the workspace is established.
+        self.context = self.orchestrator.context
         self.client.check_status()
         session_id = self.client.create_session()
         self._drainer = threading.Thread(target=self._drain, daemon=True)
@@ -63,24 +65,25 @@ class InProcApp:
         """Drain the output plane, feeding run tracking like the CLI printer does."""
 
         while not self._stop.is_set():
-            item = self.io.poll_output(timeout=0.1)
+            item = self.bus.poll_output(timeout=0.1)
             if item is None:
                 continue
-            if item.kind == "event":
-                self.client.note_output(item.payload)
-                with self._lock:
-                    self.events.append(item.payload)
-            elif item.kind == "stream":
-                with self._lock:
-                    self.streams.append(item.payload)
+            if not isinstance(item, Event):
+                continue  # frontend-local chrome
+            self.client.note_output(item)
+            with self._lock:
+                if item.type is EventType.STREAM_CHUNK:
+                    self.streams.append(item)
+                else:
+                    self.events.append(item)
 
     def types(self) -> list[str]:
         """Return the collected event types in arrival order."""
 
         with self._lock:
-            return [event.get("type") for event in self.events]
+            return [event.type.value for event in self.events]
 
-    def wait_for(self, predicate: Callable[[dict[str, Any]], bool], timeout: float = 10.0) -> bool:
+    def wait_for(self, predicate: Callable[[Event], bool], timeout: float = 10.0) -> bool:
         """Wait until any collected event matches `predicate`."""
 
         deadline = time.time() + timeout
@@ -91,10 +94,10 @@ class InProcApp:
             time.sleep(0.02)
         return False
 
-    def wait_for_type(self, message_type: str, timeout: float = 10.0) -> bool:
+    def wait_for_type(self, event_type: EventType, timeout: float = 10.0) -> bool:
         """Wait until an event of the given type is collected."""
 
-        return self.wait_for(lambda event: event.get("type") == message_type, timeout)
+        return self.wait_for(lambda event: event.type is event_type, timeout)
 
     def stop(self) -> None:
         """Stop the drainer and the orchestrator loop cleanly."""
@@ -102,5 +105,5 @@ class InProcApp:
         self._stop.set()
         if self._drainer is not None:
             self._drainer.join(timeout=2)
-        self.io.close_input()
+        self.bus.close_input()
         self._loop.join(timeout=5)

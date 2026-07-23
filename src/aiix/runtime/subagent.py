@@ -55,7 +55,7 @@ class SubagentService:
     """Run delegated subagents by reusing a dedicated `AgentRuntime`.
 
     The service owns profile resolution, isolated-session seeding, the
-    `event.subagent.*` brackets, result parsing, and error handling. The actual
+    `signal.subagent.*` brackets, result parsing, and error handling. The actual
     inference loop belongs to the injected `subagent_runtime`.
     """
 

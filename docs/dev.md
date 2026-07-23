@@ -101,7 +101,7 @@ Completed notes:
 - added shared protocol envelope helpers in `src/aiix/domain/protocol.py`
 - added simple domain records in `src/aiix/domain/models.py`
 - added the first `stdio` boundary loop in `src/aiix/boundary/stdio_server.py`
-- verified `request.backend.status_check` returns `signal.accepted` and `event.backend.status`
+- verified `request.backend.status_check` returns `signal.accepted` and `signal.backend.status`
 
 ### Task 2: Implement filesystem storage module
 

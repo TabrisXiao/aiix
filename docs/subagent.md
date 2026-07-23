@@ -65,7 +65,7 @@ flowchart TD
     MC --> MA["Major agent answers the user from the compact summary"]
 ```
 
-Observability events (the subagent's full event stream plus `event.subagent.*` brackets) flow to the UI/CLI in parallel. They never enter the major model conversation.
+Observability events (the subagent's full event stream plus `signal.subagent.*` brackets) flow to the UI/CLI in parallel. They never enter the major model conversation.
 
 ## 6. Major Loop Flow With Delegation
 
@@ -192,13 +192,13 @@ class SubagentService:
         #      inherited from the parent session
         # 3. create_session(...) -> a fresh, isolated session; this also
         #      injects the environment heads-up as a system message
-        # 4. emit event.subagent.started (keyed by the subagent session id)
+        # 4. emit signal.subagent.started (keyed by the subagent session id)
         # 5. subagent_runtime.run_message(subagent_session_id, task, event_sink)
         #      -> the reused loop drives inference/tools and emits the full
         #         lifecycle through the same event sink
         # 6. parse the final SUMMARY / REFERENCES / CONFIDENCE reply
         #      (Section 8.9) into SubagentResult; truncate to summary_budget
-        # 7. emit event.subagent.completed / failed
+        # 7. emit signal.subagent.completed / failed
 ```
 
 Why this shape:
@@ -279,19 +279,19 @@ Subagent activity is surfaced to the UI/CLI using the **same event types the maj
 
 Emitted for each subagent run, in parallel with the major run:
 
-- `event.subagent.started` — bracket open, `source: "subagent"`: `{subagent_type, subagent_session_id, parent_run_id, parent_tool_call_id, task}` (new builder in [protocol.py](C:/Users/Tabris/project/aiix/src/aiix/domain/protocol.py)). Emitted before `run_message`, so it names the isolated session that the inner events will carry.
+- `signal.subagent.started` — bracket open, `source: "subagent"`: `{subagent_type, subagent_session_id, parent_run_id, parent_tool_call_id, task}` (new builder in [protocol.py](C:/Users/Tabris/project/aiix/src/aiix/domain/protocol.py)). Emitted before `run_message`, so it names the isolated session that the inner events will carry.
 - The full inner lifecycle, from the reused runtime, carrying the subagent's own `session_id` and `run_id`:
-  - `event.run.status` (subagent run states)
-  - `event.agent.inference` (each subagent reasoning pass)
-  - `event.tool.call_requested` / `event.tool.started` / `event.tool.completed` / `event.tool.failed` (every shell command the subagent runs)
+  - `signal.run.status` (subagent run states)
+  - `signal.agent.inference` (each subagent reasoning pass)
+  - `signal.tool.call_requested` / `signal.tool.started` / `signal.tool.completed` / `signal.tool.failed` (every shell command the subagent runs)
   - `text/plain` stream frames for the subagent's shell stdout/stderr
-- `event.subagent.completed` / `event.subagent.failed` — bracket close: `{subagent_type, subagent_session_id, parent_run_id, parent_tool_call_id, tool_calls, reference_count, confidence}` or `{... error}`.
+- `signal.subagent.completed` / `signal.subagent.failed` — bracket close: `{subagent_type, subagent_session_id, parent_run_id, parent_tool_call_id, tool_calls, reference_count, confidence}` or `{... error}`.
 
 Grouping: the `started` bracket announces `subagent_session_id`. Inner events for that subagent carry the same `session_id` (different from the major session), so a client groups and indents them under the delegate call by matching that id. None of this enters the major model conversation.
 
 ### 8.8 Changed: stdio sink and CLI
 
-- `src/aiix/boundary/stdio_server.py`: `StdioRuntimeEventSink` implements the `on_subagent_*` methods to emit the `event.subagent.*` brackets. The inner events already flow through the existing tool/run/inference emitters, carrying the subagent session id.
+- `src/aiix/boundary/stdio_server.py`: `StdioRuntimeEventSink` implements the `on_subagent_*` methods to emit the `signal.subagent.*` brackets. The inner events already flow through the existing tool/run/inference emitters, carrying the subagent session id.
 - `src/aiix/cli.py`: render subagent brackets as their own labeled lines and let inner tool/inference events render through the existing handlers, so the operator sees the subagent searching and reading in real time. Per the UI contract, unknown event types are already tolerated, so this is additive.
 
 ### 8.9 New: prompt files
@@ -427,7 +427,7 @@ A future task should implement in this order, keeping each step independently te
 - Add `delegation_policy.md` to the default and profile chains.
 
 ### Phase 4 — Event parity and rendering
-- Add `event.subagent.*` builders in `protocol.py` and `on_subagent_*` methods on the event sink.
+- Add `signal.subagent.*` builders in `protocol.py` and `on_subagent_*` methods on the event sink.
 - Emit the brackets from the stdio sink; inner events flow through the reused runtime carrying the subagent session id.
 - Render subagent brackets in `cli.py`.
 
