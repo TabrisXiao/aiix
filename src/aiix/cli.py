@@ -12,7 +12,13 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
-from aiix_interface import InterfaceConfig, InterfaceError, InterfaceProtocol
+from aiix_interface import (
+    InterfaceConfig,
+    InterfaceError,
+    InterfaceIO,
+    InterfaceProtocol,
+    IOMessage,
+)
 
 ORANGE = "\x1b[38;5;214m"
 GRAY = "\x1b[90m"
@@ -82,10 +88,24 @@ class CliRenderer:
         self,
         log_mode: str | None = None,
         output_stream: TextIO | None = None,
+        raw: bool = False,
+        simple: bool = False,
     ) -> None:
-        """Store presentation preferences and initialize render state."""
+        """Store presentation preferences and initialize render state.
+
+        In `raw` mode the renderer prints the protocol's structured JSON — each
+        `handle_input` result and each backend event/stream frame — indented,
+        instead of the human-facing text. It is a direct visual check of the
+        wire and the interface contract.
+
+        In `simple` mode it uses plain ANSI output with append-only logs and no
+        Win32 console cursor tricks, so it composes with a line editor
+        (prompt_toolkit) that owns the terminal.
+        """
 
         self._log_mode = log_mode
+        self._raw = raw
+        self._simple = simple
         self._output_stream = output_stream or sys.stdout
         self._color_mode = self._detect_color_mode()
         self._formatted_logs: dict[str, FormattedRequestLog] = {}
@@ -100,17 +120,54 @@ class CliRenderer:
 
         self._interactive = interactive
 
-    # -- InterfaceObserver ------------------------------------------------------
+    # -- IO item rendering ------------------------------------------------------
+
+    def render_item(self, item: IOMessage) -> None:
+        """Render one output-queue item according to its kind."""
+
+        kind = item.kind
+        payload = item.payload
+        if kind == "request":
+            self.on_request_sent(payload)
+        elif kind == "event":
+            self.on_control_message(payload)
+        elif kind == "stream":
+            self.on_stream_chunk(payload.get("headers", {}), str(payload.get("content", "")))
+        elif kind == "response":
+            self.render_response(payload)
+        elif kind == "system":
+            self._render_system(str(payload.get("text", "")))
+        elif kind == "closed":
+            self.on_backend_closed()
+
+    def _render_system(self, text: str) -> None:
+        """Render one frontend chrome line."""
+
+        if not text:
+            return
+        if self._raw:
+            self._write_json({"system": text})
+            return
+        with self._output_lock:
+            self._write_system_message(text)
+
+    # -- Item handlers ----------------------------------------------------------
 
     def on_request_sent(self, request: dict[str, Any]) -> None:
         """Log one outgoing request when protocol logging is enabled."""
 
+        if self._raw:
+            self._write_json(request)
+            return
         with self._output_lock:
             self._log_protocol_message("ui_to_backend", request)
 
     def on_control_message(self, message: dict[str, Any]) -> None:
         """Log, show activity for, and present one incoming control message."""
 
+        if self._raw:
+            self._write_json(message)
+            return
         with self._output_lock:
             self._log_protocol_message("backend_to_ui", message)
             self._display_control_message(message)
@@ -119,15 +176,78 @@ class CliRenderer:
     def on_stream_chunk(self, headers: dict[str, str], content: str) -> None:
         """Show one streamed tool stdout/stderr chunk."""
 
+        if self._raw:
+            self._write_json(
+                {"content_type": "text/plain", "headers": headers, "content": content}
+            )
+            return
         with self._output_lock:
             self._display_stream_frame(headers, content)
 
     def on_backend_closed(self) -> None:
         """Note an unexpected backend disconnect during interactive use."""
 
+        if self._raw:
+            self._write_json({"event": "backend_closed"})
+            return
         if self._interactive:
             with self._output_lock:
                 self._write_system_message("sys> backend connection closed.")
+
+    def _write_json(self, payload: object) -> None:
+        """Print one payload as indented JSON for the raw inspection mode."""
+
+        rendered = json.dumps(payload, indent=2, ensure_ascii=True)
+        with self._output_lock:
+            self._output_stream.write(rendered + "\n")
+            self._output_stream.flush()
+
+    def render_response(self, response: dict[str, Any]) -> None:
+        """Render one structured `handle_input` result (its `to_dict()` form).
+
+        In raw mode the full response JSON is printed. Otherwise: conversation
+        acks render nothing — the assistant reply streams in as backend events —
+        while commands and terminal output render their message section;
+        directives (quit/clear) are handled by the input loop.
+        """
+
+        if self._raw:
+            self._write_json(response)
+            return
+
+        kind = response.get("kind")
+        if kind == "conversation":
+            return
+        if kind == "terminal_command":
+            self._render_terminal_response(response)
+            return
+
+        message = response.get("message") or {}
+        text = str(message.get("text", ""))
+        role = str(message.get("role", "system"))
+        if not text:
+            return
+        with self._output_lock:
+            if role == "error":
+                self._output_stream.write(f"error> {text}\n")
+                self._output_stream.flush()
+            else:
+                self._write_system_message(text)
+
+    def _render_terminal_response(self, response: dict[str, Any]) -> None:
+        """Render a terminal command's captured output and exit status."""
+
+        data = response.get("data") or {}
+        stdout = str(data.get("stdout", ""))
+        stderr = str(data.get("stderr", ""))
+        return_code = data.get("return_code")
+        with self._output_lock:
+            if stdout:
+                self._output_stream.write(stdout if stdout.endswith("\n") else stdout + "\n")
+            if stderr:
+                self._output_stream.write(stderr if stderr.endswith("\n") else stderr + "\n")
+            self._output_stream.flush()
+            self._write_system_message(f"sys> [exit {return_code}]")
 
     def _present(self, message: dict[str, Any]) -> None:
         """Render the user-facing outcome of a chat turn."""
@@ -385,6 +505,10 @@ class CliRenderer:
     def _rewrite_formatted_log_line(self, row: int, line_text: str) -> bool:
         """Rewrite one existing formatted log line in place when the console supports it."""
 
+        if self._simple:
+            # Append-only: never move the cursor, so a line editor's rendering
+            # (prompt_toolkit) is never disturbed.
+            return False
         if os.name == "nt":
             return self._rewrite_win32_console_line(row, line_text)
         return False
@@ -644,6 +768,12 @@ class CliRenderer:
         color so logs still stand out.
         """
 
+        if self._simple:
+            # A line editor (prompt_toolkit) owns the terminal. Its patch_stdout
+            # prints writes as literal text and does NOT interpret embedded ANSI
+            # escapes (they would show up as `?[90m` junk), so emit plain text.
+            return "plain"
+
         if not self._stream_supports_color():
             return "plain"
 
@@ -839,76 +969,171 @@ class CliRenderer:
             return False
 
 
-def run_cli(log_mode: str | None, api_key: str | None) -> int:
-    """Run the plain-text CLI over the shared interface-protocol layer."""
+def _printer_loop(io: InterfaceIO, renderer: CliRenderer, stop_event: threading.Event) -> None:
+    """Drain the I/O output queue and render each item on one dedicated thread.
+
+    A single consumer is what removes the multi-thread print races: the reader
+    thread and the input path both only *enqueue*; this loop is the only printer.
+    """
+
+    while not stop_event.is_set():
+        item = io.poll_output(timeout=0.15)
+        if item is not None:
+            renderer.render_item(item)
+    for item in io.drain_output():
+        renderer.render_item(item)
+
+
+def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int:
+    """Run the CLI over the shared interface-protocol layer.
+
+    An interactive terminal uses prompt_toolkit so async output can print above a
+    persistent input line without clobbering it. A non-interactive (piped) stdin,
+    or `--raw`, uses a plain sequential loop.
+    """
 
     config = InterfaceConfig.load(api_key=api_key)
-    renderer = CliRenderer(log_mode=log_mode)
-    protocol = InterfaceProtocol(config, observer=renderer)
+    # `develop_mode` in the config's `cli` section turns on the protocol trace log
+    # by default; an explicit `--log` flag still wins.
+    effective_log_mode = log_mode
+    if effective_log_mode is None and config.develop_mode:
+        effective_log_mode = "format"
+
+    io = InterfaceIO()
+    protocol = InterfaceProtocol(config, io=io)
+
+    interactive = (not raw) and sys.stdin.isatty() and sys.stdout.isatty()
+    if interactive:
+        return _run_interactive(protocol, io, effective_log_mode)
+    return _run_batch(protocol, io, effective_log_mode, raw)
+
+
+def _run_interactive(protocol: InterfaceProtocol, io: InterfaceIO, log_mode: str | None) -> int:
+    """Drive the CLI with a prompt_toolkit line editor for a real terminal.
+
+    `patch_stdout()` makes the printer thread's writes appear *above* a persistent
+    `>> ` prompt and redraws the prompt (with whatever the user has typed) below —
+    so streamed output never clobbers the input line.
+    """
+
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.patch_stdout import patch_stdout
+    from prompt_toolkit.shortcuts import clear as _pt_clear
+
+    session: PromptSession = PromptSession()
+    with patch_stdout():
+        # Created inside patch_stdout so it writes through the patched stdout.
+        renderer = CliRenderer(log_mode=log_mode, simple=True)
+
+        def read_line() -> str:
+            return session.prompt(">> ")
+
+        return _serve(protocol, io, renderer, read_line, clear_screen=_pt_clear)
+
+
+def _run_batch(
+    protocol: InterfaceProtocol,
+    io: InterfaceIO,
+    log_mode: str | None,
+    raw: bool,
+) -> int:
+    """Drive the CLI sequentially for piped input or `--raw` (no line editor)."""
+
+    renderer = CliRenderer(log_mode=log_mode, raw=raw)
+
+    def read_line() -> str:
+        line = sys.stdin.readline()
+        if line == "":
+            raise EOFError
+        return line.rstrip("\n")
+
+    return _serve(protocol, io, renderer, read_line, clear_screen=None)
+
+
+def _serve(
+    protocol: InterfaceProtocol,
+    io: InterfaceIO,
+    renderer: CliRenderer,
+    read_line,
+    clear_screen,
+) -> int:
+    """Run the shared session loop: printer thread, handshake, then read + process.
+
+    `read_line` returns the next input line (raising EOFError at end / on Ctrl+D
+    and KeyboardInterrupt on Ctrl+C). Processing is serial: one line at a time.
+    """
+
+    stop_event = threading.Event()
+    printer = threading.Thread(
+        target=_printer_loop,
+        args=(io, renderer, stop_event),
+        name="aiix-cli-printer",
+        daemon=True,
+    )
+    printer.start()
     protocol.start()
 
     try:
         protocol.check_status()
         session_id = protocol.create_session()
         renderer.set_interactive(True)
-        print(f"aiix session started: {session_id}")
-        print("Type a message and press Enter. Use /stop to interrupt a run, /exit to quit.")
+        if not renderer._raw:
+            io.emit_system(f"aiix session started: {session_id}")
+            _report_api_key_status(protocol, io)
+            io.emit_system(
+                "Type a message and press Enter. /help for commands, !<cmd> for shell, /q to quit."
+            )
 
         while True:
             try:
-                user_input = input("you> ").strip()
+                line = read_line()
             except EOFError:
-                print()
                 break
             except KeyboardInterrupt:
                 # Ctrl+C interrupts an active run instead of quitting; press it
-                # again (or use /exit) when nothing is running to leave.
+                # again (or use /q) when nothing is running to leave.
                 if protocol.has_active_work():
-                    print()
                     protocol.interrupt_run()
                     continue
-                print()
                 break
 
-            if not user_input:
+            if not line.strip():
                 continue
 
-            command = user_input.lower()
-            if command in {"/exit", "exit", "quit"}:
+            # Input passes through the IO queue; the result is pushed to the output
+            # queue (rendered by the printer). Only the directive is handled here.
+            protocol.feed_input(line)
+            response = protocol.process_next_input()
+            if response is None:
+                continue
+            if response.directive == "quit":
                 break
-            if command in {"/stop", "stop"}:
-                if protocol.has_active_work():
-                    protocol.interrupt_run()
-                else:
-                    print("sys> nothing is running.")
-                continue
-            if command == "/api" or command.startswith("/api "):
-                _handle_api_command(protocol, user_input[len("/api"):].strip())
-                continue
-
-            try:
-                protocol.send_message(user_input)
-            except InterfaceError as exc:
-                print(f"error> {exc}")
-                continue
+            if response.directive == "clear" and clear_screen is not None:
+                clear_screen()
 
         # Let any run started right before exit finish streaming its reply so a
-        # piped "message then /exit" still captures the full turn.
+        # piped "message then /q" still captures the full turn.
         protocol.drain()
         return 0
     finally:
+        stop_event.set()
+        printer.join(timeout=2)
+        for item in io.drain_output():
+            renderer.render_item(item)
         protocol.stop()
 
 
-def _handle_api_command(protocol: InterfaceProtocol, key: str) -> None:
-    """Store or clear the model API key through the interface layer."""
+def _report_api_key_status(protocol: InterfaceProtocol, io: InterfaceIO) -> None:
+    """Tell the user whether a key was auto-loaded or still needs to be set."""
 
-    try:
-        status = protocol.set_secret(key)
-    except InterfaceError as exc:
-        print(f"error> {exc}")
-        return
-    print("sys> api key set." if status.get("is_set") else "sys> api key cleared.")
+    status = protocol.refresh_secret_status()
+    store = protocol.secret_store_label
+    if status.get("is_set"):
+        io.emit_system("sys> api key loaded successfully.")
+    elif protocol.secret_store_is_persistent:
+        io.emit_system(f"sys> no api key set. Use /api <key> to save one to {store}.")
+    else:
+        io.emit_system("sys> no api key set. Use /api <key> for this session (not persisted here).")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -926,6 +1151,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--api_key",
         help="Override the OpenAI API key for this session.",
     )
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="Print the protocol's structured JSON (handle_input results and backend "
+        "events) as indented JSON instead of rendered text — a direct visual check.",
+    )
     return parser
 
 
@@ -934,7 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
-    return run_cli(log_mode=args.log, api_key=args.api_key)
+    return run_cli(log_mode=args.log, api_key=args.api_key, raw=args.raw)
 
 
 if __name__ == "__main__":
