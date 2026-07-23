@@ -39,6 +39,9 @@ class ToolExecutionContext:
     run_id: str | None = None
     session_config: dict[str, object] | None = None
     cancellation: Any | None = None
+    # The originating gateway request id, so coordination tools (the delegate
+    # tool) can thread run correlation into nested subagent runs.
+    request_id: str | None = None
 
 
 @dataclass(slots=True)

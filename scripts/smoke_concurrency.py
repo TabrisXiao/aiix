@@ -1,12 +1,12 @@
-"""In-process smoke test for the always-on ApplicationCore.
+"""In-process smoke test for the always-on Orchestrator.
 
-This drives the core directly (no subprocess) with a gateway that blocks inside
-the model call, so the three concurrency behaviors can be observed
-deterministically instead of racing on timing:
+This drives the orchestrator directly through its `InterfaceIO` (no transport) with
+a gateway that blocks inside the model call, so the three concurrency behaviors can
+be observed deterministically instead of racing on timing:
 
 1. busy       - a second run.message for a busy session gets `signal.busy`.
 2. parallel   - a status check is answered while a run is still active.
-3. interrupt  - run.stop unwinds the active run to `interrupted`.
+3. interrupt  - run.stop (emergency plane) unwinds the active run to `interrupted`.
 """
 
 from __future__ import annotations
@@ -19,9 +19,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from aiix.application.core import ApplicationCore  # noqa: E402
-from aiix.bootstrap import build_application  # noqa: E402
-from aiix.domain.protocol import ProtocolMessage, new_message_id, utc_now_iso  # noqa: E402
+from aiix.bootstrap import build_orchestrator  # noqa: E402
+from aiix.domain.protocol import new_message_id, utc_now_iso  # noqa: E402
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 
 
@@ -40,8 +39,6 @@ class BlockingGateway(MockModelGateway):
 
     def complete_for_session(self, session_config, messages, tools, system_prompt=None):
         self._entered.set()
-        # Hold the run inside the model call so the driver can observe an active
-        # run, then fall through to the normal mock reply once released.
         self._release.wait(timeout=5.0)
         return super().complete_for_session(
             session_config=session_config,
@@ -51,25 +48,47 @@ class BlockingGateway(MockModelGateway):
         )
 
 
-class CollectingChannel:
-    """Thread-safe OutputChannel that records every emitted control message."""
+def _request(io, request_type: str, data: dict, session_id: str | None = None, *, emergency=False):
+    envelope = {
+        "schema_version": "0.1",
+        "type": request_type,
+        "id": new_message_id("test"),
+        "timestamp": utc_now_iso(),
+        "direction": "ui_to_backend",
+        "data": data,
+        "request_id": new_message_id("req"),
+        "source": "frontend",
+    }
+    if session_id:
+        envelope["session_id"] = session_id
+    if emergency:
+        io.put_emergency(envelope)
+    else:
+        io.put_input(envelope)
+    return envelope
 
-    def __init__(self) -> None:
+
+class Collector:
+    """Drain the output plane on a thread and record every control message."""
+
+    def __init__(self, io) -> None:
+        self._io = io
         self._lock = threading.Lock()
         self.control: list[dict] = []
-        self.stream: list[tuple[dict, str]] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
 
-    def send_control(self, message) -> None:
-        with self._lock:
-            self.control.append(message.to_dict())
-
-    def send_stream(self, headers, content) -> None:
-        with self._lock:
-            self.stream.append((dict(headers), content))
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            item = self._io.poll_output(timeout=0.1)
+            if item is not None and item.kind == "event":
+                with self._lock:
+                    self.control.append(item.payload)
 
     def types(self) -> list[str]:
         with self._lock:
-            return [message["type"] for message in self.control]
+            return [m.get("type") for m in self.control]
 
     def wait_for_type(self, message_type: str, timeout: float = 5.0) -> bool:
         deadline = time.time() + timeout
@@ -79,18 +98,33 @@ class CollectingChannel:
             time.sleep(0.01)
         return False
 
+    def wait_for_summary(self, summary: str, timeout: float = 5.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self._lock:
+                for m in self.control:
+                    if m.get("data", {}).get("summary") == summary:
+                        return True
+            time.sleep(0.01)
+        return False
 
-def _request(request_type: str, data: dict, session_id: str | None = None) -> ProtocolMessage:
-    return ProtocolMessage(
-        schema_version="0.1",
-        type=request_type,
-        id=new_message_id("test"),
-        timestamp=utc_now_iso(),
-        direction="ui_to_backend",
-        data=data,
-        request_id=new_message_id("req"),
-        session_id=session_id,
-    )
+    def statuses(self) -> list[str]:
+        with self._lock:
+            return [
+                m.get("data", {}).get("status")
+                for m in self.control
+                if m.get("type") == "event.run.status"
+            ]
+
+    def find_session_id(self) -> str:
+        with self._lock:
+            for m in self.control:
+                if m.get("type") == "signal.accepted" and m.get("session_id"):
+                    return m["session_id"]
+        raise AssertionError("no accepted session id observed")
+
+    def stop(self) -> None:
+        self._stop.set()
 
 
 def main() -> int:
@@ -98,48 +132,40 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as temp_dir:
         gateway = BlockingGateway()
-        context = build_application(Path(temp_dir), model_gateway=gateway)
-        channel = CollectingChannel()
-        core = ApplicationCore(context, channel)
+        orchestrator, io, _ = build_orchestrator(Path(temp_dir), model_gateway=gateway)
+        collector = Collector(io)
+        loop = threading.Thread(target=orchestrator.run_forever, name="orch", daemon=True)
+        loop.start()
 
         try:
-            # Create a session up front so triage does not run during the turn.
-            core.handle(
-                _request(
-                    "request.session.create",
-                    {"session_config": {"agent_category": "general_assistant"}},
-                )
-            )
-            accepted = next(m for m in channel.control if m["type"] == "signal.accepted")
-            session_id = accepted["session_id"]
+            _request(io, "request.session.create", {"session_config": {"agent_category": "general_assistant"}})
+            assert collector.wait_for_type("event.session.status"), "session was not created"
+            session_id = collector.find_session_id()
 
-            # Start a run; the gateway blocks inside the model call.
-            core.handle(_request("request.run.message", {"content": "hello"}, session_id))
+            _request(io, "request.run.message", {"content": "hello"}, session_id)
             assert gateway.wait_until_in_model_call(), "run worker never reached the model call"
-            assert channel.wait_for_type("event.run.status"), "no run status emitted"
+            assert collector.wait_for_type("event.run.status"), "no run status emitted"
 
             # 1. Busy: a second run.message for the same session is refused.
-            core.handle(_request("request.run.message", {"content": "again"}, session_id))
-            assert channel.wait_for_type("signal.busy"), "expected signal.busy for a busy session"
+            _request(io, "request.run.message", {"content": "again"}, session_id)
+            assert collector.wait_for_type("signal.busy"), "expected signal.busy for a busy session"
             print("busy signal: ok")
 
             # 2. Parallel: a status check is answered while the run is active.
-            core.handle(_request("request.backend.status_check", {}))
-            assert channel.wait_for_type("event.backend.status"), "status check blocked by active run"
+            _request(io, "request.backend.status_check", {})
+            assert collector.wait_for_type("event.backend.status"), "status check blocked by active run"
             print("parallel status check: ok")
 
-            # 3. Interrupt: run.stop cancels the active run.
-            core.handle(_request("request.run.stop", {}, session_id))
+            # 3. Interrupt: run.stop on the emergency plane cancels the active run.
+            # Wait for the stop to be acknowledged (token cancelled) before releasing
+            # the model call, so the run reliably unwinds at its next checkpoint.
+            _request(io, "request.run.stop", {}, session_id, emergency=True)
+            assert collector.wait_for_summary("Run interrupt requested."), "run.stop was not accepted"
             gateway.release()
             deadline = time.time() + 5.0
             interrupted = False
             while time.time() < deadline:
-                statuses = [
-                    m["data"].get("status")
-                    for m in channel.control
-                    if m["type"] == "event.run.status"
-                ]
-                if "interrupted" in statuses:
+                if "interrupted" in collector.statuses():
                     interrupted = True
                     break
                 time.sleep(0.01)
@@ -149,7 +175,9 @@ def main() -> int:
             print("concurrency smoke test passed")
             return 0
         finally:
-            core.shutdown()
+            collector.stop()
+            io.close_input()
+            loop.join(timeout=5)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,16 @@ It is intentionally narrower than [spec.md](C:/Users/Tabris/project/aiix/docs/sp
 
 This document describes the current prototype contract in this repository as of schema version `0.1`.
 
+> **Orchestration refactor (current).** The backend is now the **orchestration
+> layer** (formerly the "application core"), and it runs **in-process** with the
+> frontend, sharing one bidirectional `InterfaceIO` gateway conduit. There is no
+> subprocess and no framed stdio on the run path anymore (see §3). The message
+> *shapes* below are unchanged; what changed is the transport (§3), an inbound
+> `source` signature (§4), an emergency control plane for interrupts (§7.2.2), and
+> an internal `request.tool.exec` contract between the runtime and the orchestrator
+> (§6.9). A separate external UI would need a new transport bridge built on top of
+> the same `InterfaceIO` contract.
+
 ## 2. Boundary Summary
 
 The backend is responsible for:
@@ -44,9 +54,10 @@ a run is in progress. This has three consequences the UI can rely on:
   second `request.run.message` for a session whose run is still active, the
   backend replies with `signal.busy` (see §7.2.1) instead of `signal.accepted`.
   The first run keeps going, untouched.
-- **Interrupts land mid-run.** `request.run.stop` is serviced while the run is
-  still executing. The active run unwinds cooperatively and ends with
-  `event.run.status` = `interrupted`.
+- **Interrupts land mid-run.** `request.run.stop` is sent on the **emergency
+  plane** (§7.2.2) and is serviced ahead of any queued input while the run is still
+  executing. The active run unwinds cooperatively — and any live shell subprocess
+  is killed — ending with `event.run.status` = `interrupted`.
 - **Independent requests run in parallel.** Requests that do not target the busy
   session's run — `request.backend.status_check`, `request.secret.*`,
   `request.session.create`, and stopping a *different* session — are answered
@@ -57,39 +68,35 @@ safe, and the backend will answer each request on its own merits.
 
 ## 3. Transport
 
-### 3.1 Current Transport
+### 3.1 Current Transport — the `InterfaceIO` gateway conduit
 
-The current prototype transport is framed `stdio`.
+The current prototype runs the orchestration layer **in-process** with the
+frontend. They share one `InterfaceIO`, a queue-based conduit that carries the
+gateway contract in both directions. There is **no subprocess and no framed
+stdio** on the run path.
 
-The UI client should launch the backend process and communicate through:
+`InterfaceIO` has three planes:
 
-- `stdin`
-- `stdout`
+- **input plane** — normal inbound gateway requests. The frontend puts user turns
+  here (`put_input`); the runtime also puts its internal `request.tool.exec` here
+  (§6.9).
+- **emergency plane** — highest-priority inbound control (`put_emergency`),
+  drained ahead of the input plane on every dispatch tick. Used for
+  `request.run.stop` (§7.2.2).
+- **output plane** — outbound control messages and stream chunks, drained by the
+  frontend's single renderer (`poll_output`).
 
-The framing is not plain newline JSON. Each payload is sent as a frame with headers and a body.
+A frontend's job is exactly: **parse** user input into a contract request and put
+it on the right inbound plane, and **render** the messages it drains from the
+output plane. Correlation, run state, session/run lifecycle, and concurrency all
+live in the orchestration layer.
 
-### 3.2 Frame Format
-
-Each frame uses:
-
-- `Content-Type`
-- `Content-Length`
-
-Then a blank line, then the raw body bytes.
-
-Example JSON control frame:
-
-```text
-Content-Type: application/json
-Content-Length: 178
-
-{"schema_version":"0.1","type":"request.backend.status_check","id":"cli_1","timestamp":"2026-04-20T10:00:00Z","direction":"ui_to_backend","request_id":"req_1","data":{}}
-```
-
-Example text stream frame:
+The message payloads are the same JSON envelopes described below; they are passed
+as in-memory dicts rather than serialized frames. Stream chunks travel as
+`{"headers": {...}, "content": "..."}` on the output plane, with the same headers
+the framed transport used:
 
 ```text
-Content-Type: text/plain
 X-Stream-Id: stream_tool_1
 X-Tool-Call-Id: tool_1
 X-Channel: stdout
@@ -97,10 +104,15 @@ X-Sequence: 8
 X-Request-Id: req_3
 X-Session-Id: sess_1
 X-Run-Id: run_1
-Content-Length: 14
-
-Python 3.14.4
 ```
+
+### 3.2 A future external transport
+
+A separate-process UI (e.g. `cliui`) is not wired today. Adding one means bridging
+the same `InterfaceIO` contract over a wire — for example a framed stdio or
+WebSocket adapter that reads inbound envelopes onto the input/emergency planes and
+writes the output plane back out. The message contract in this document is exactly
+what such a bridge would carry, so it does not change.
 
 ## 4. Message Envelope
 
@@ -122,6 +134,21 @@ Optional correlation fields:
 - `run_id`
 - `sequence`
 - `source`
+
+### 4.1 The `source` signature
+
+Every message carries a `source` naming the module that produced it. On **inbound**
+messages the gateway contract expects it set by the producer:
+
+- `frontend` — a user-driven request from the frontend (chat turns, commands,
+  secrets, session lifecycle, `request.run.stop`)
+- `agent_runtime` — an internal `request.tool.exec` the runtime raised so the
+  orchestrator executes a tool on its behalf (§6.9)
+
+On **outbound** messages the orchestration layer sets `source` too — `backend` for
+orchestrator/service replies and run events, `subagent` for the delegated-subagent
+bracket events (§7.12). A frontend routes by `request_id` first and may use
+`source` for grouping or display.
 
 Example:
 
@@ -362,6 +389,28 @@ Expected backend flow:
 - `signal.accepted`
 - `event.secret.status`
 
+### 6.9 `request.tool.exec` (internal: runtime → orchestrator)
+
+Status:
+
+- internal orchestration↔runtime contract, **not** part of the external UI surface
+
+The runtime does not execute side-effecting tools itself. When the model calls a
+tool, the runtime raises a `request.tool.exec` onto the IO **input plane** with
+`source: "agent_runtime"` and blocks for the result; the orchestrator runs the tool
+on an executor thread, streams its stdout/stderr on the output plane, and returns
+the result to the waiting run. This inversion is what lets the orchestrator hold the
+kill handle for a running shell command (§7.2.2).
+
+A UI never sends or receives this message. It is documented here so the full set of
+messages crossing the `InterfaceIO` conduit is accounted for.
+
+Data:
+
+- `exec_id` — correlates the exec request with its result
+- `tool_call_id`, `tool_name`, `arguments`
+- `stream_id` — the stdout/stderr stream this exec will produce
+
 ## 7. Control Messages From Backend
 
 ### 7.1 `signal.accepted`
@@ -446,6 +495,19 @@ Example:
   }
 }
 ```
+
+### 7.2.2 Emergency control (`request.run.stop`)
+
+`request.run.stop` is an **emergency-plane** request. The frontend puts it on the
+IO emergency plane, and the orchestrator's dispatch loop drains emergency ahead of
+any queued normal input on every tick. This gives interrupts a preemptive ordering
+guarantee: a stop is serviced before messages already queued behind it.
+
+When a stop lands during an active run, the orchestrator cancels that run's
+cancellation token, which both unwinds the run loop at its next safe checkpoint and
+kills any live shell subprocess the run started (its watchdog watches the same
+token). The run ends with `event.run.status` = `interrupted` followed by
+`event.run.response` with `mode: "interrupted"` (§7.6).
 
 ### 7.3 `event.backend.status`
 
@@ -906,7 +968,10 @@ The UI can still wire the prototype now by treating tool confirmation as unsuppo
 
 ## 15. Minimal Wiring Checklist For UI Team
 
-- implement framed `stdio` parsing and writing
+- drive the shared `InterfaceIO` conduit: put requests on the input plane, put
+  `request.run.stop` on the emergency plane, drain the output plane (§3). A
+  separate-process UI first bridges this conduit over a wire.
+- set `source: "frontend"` on every request you send (§4.1)
 - send JSON control messages with the shared envelope
 - correlate everything by `request_id`
 - track `session_id` after `request.session.create`
