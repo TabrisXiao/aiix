@@ -47,7 +47,7 @@ def _test_auto_load_and_persist() -> None:
             # The stored key was adopted and seeded into the orchestrator's store
             # during the (blocking) session creation.
             secret_store = app.context.secret_store
-            assert secret_store.has_secret(config.secret_name), (
+            assert secret_store.has_secret(config.credential_name), (
                 "stored key was not auto-loaded into the orchestrator"
             )
             print("auto-load stored key: ok")

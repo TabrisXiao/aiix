@@ -1,14 +1,14 @@
-"""Application entry point for the aiix prototype.
+"""Compatibility entry point for the aiix prototype.
 
-The backend is no longer a separate stdio subprocess: the orchestration layer runs
-in-process with the frontend, sharing one `EventBus` (see docs/spec.md §6.2 and
-docs/interface-protocol.md). `python -m aiix.main` therefore launches the CLI
-frontend, which wires and hosts the orchestrator itself.
+The native CLI frontend now lives in its own top-level package, `aiix_cli`, so the
+backend package (`aiix`) no longer contains frontend code. This module remains only
+as a thin launcher so `python -m aiix.main` and the `aiix` console script keep
+working; new callers should prefer `python -m aiix_cli` (or `aiix-cli`).
 """
 
 from __future__ import annotations
 
-from aiix.cli import main as cli_main
+from aiix_cli.app import main as cli_main
 
 
 def main() -> int:

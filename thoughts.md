@@ -25,7 +25,7 @@ For the core configuration:
 ```
 {
   "core":{
-    "debug_log": false,
+    "stream_activity": false,
     "agent"{
       "model":"gpt-4"
     }

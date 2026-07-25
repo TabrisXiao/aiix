@@ -350,8 +350,9 @@ class RunResponse(Payload):
 class StreamChunk(Payload):
     """One tool stdout/stderr chunk — the highest-volume payload.
 
-    Correlation (`request_id`/`session_id`/`run_id`) and ordering (`seq`) live on the
-    envelope, so no per-chunk headers dict is built.
+    Correlation (`request_id`/`session_id`/`run_id`) lives on the envelope, so no
+    per-chunk headers dict is built. In-process, chunk order is preserved by the
+    single-consumer output queue; a wire bridge would re-add a `seq` header (§7).
     """
 
     stream_id: str
@@ -373,26 +374,13 @@ class Event:
     request_id: str | None = None
     session_id: str | None = None
     run_id: str | None = None
-    seq: int | None = None
-
-    def with_seq(self, seq: int) -> "Event":
-        """Return a copy stamped with an ordering sequence number."""
-
-        return Event(
-            type=self.type,
-            source=self.source,
-            payload=self.payload,
-            request_id=self.request_id,
-            session_id=self.session_id,
-            run_id=self.run_id,
-            seq=seq,
-        )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a minimal serializable view for tracing, `--raw`, or a wire bridge.
 
         Only the in-process contract fields are emitted. A wire bridge is what adds
-        `schema_version` / `id` / `timestamp` / `direction` at the boundary.
+        the wire-only fields at the boundary: `schema_version` / `id` / `timestamp` /
+        `direction`, plus a `seq` for stream-chunk ordering (see §7).
         """
 
         payload: dict[str, Any] = {
@@ -406,8 +394,6 @@ class Event:
             payload["session_id"] = self.session_id
         if self.run_id is not None:
             payload["run_id"] = self.run_id
-        if self.seq is not None:
-            payload["seq"] = self.seq
         return payload
 
 

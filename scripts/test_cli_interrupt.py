@@ -65,8 +65,8 @@ def main() -> int:
             # Start a run; the shell tool holds it active for ~4s.
             client.send_message("run mock stream tool")
             assert _wait_until(
-                lambda: _has(app, EventType.RUN_STATUS, status="running")
-            ), "orchestrator never reported an active run"
+                lambda: _has(app, EventType.TOOL_STARTED)
+            ), "run never started its (long-running) tool"
 
             # A second message while busy must come back as signal.busy.
             client.send_message("second message while busy")
@@ -78,7 +78,7 @@ def main() -> int:
             # Interrupt the active run mid-flight; the shell subprocess is killed.
             client.interrupt_run()
             assert _wait_until(
-                lambda: _has(app, EventType.RUN_STATUS, status="interrupted"), timeout=10.0
+                lambda: _has(app, EventType.RUN_RESPONSE, mode="interrupted"), timeout=10.0
             ), "interrupt_run did not interrupt the active run"
             print("interrupt + shell kill: ok")
 

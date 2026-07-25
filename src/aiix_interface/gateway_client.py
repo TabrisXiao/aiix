@@ -120,10 +120,11 @@ class GatewayClient:
     def init_workspace(self, path: str | None = None) -> dict[str, Any]:
         """Establish the orchestrator's workspace (blocking; first startup step).
 
-        The orchestrator creates the folder structure and loads its `core` config
-        from `<workspace>/config.json`. This must succeed before any other request:
-        on failure the orchestrator reports the error and stops, and the raised
-        `InterfaceError` should end startup here too.
+        The frontend has already written `<workspace>/config.json` (see
+        `InterfaceConfig.ensure_workspace`); this tells the backend to create its
+        runtime subfolders and load that `core` config. It must succeed before any
+        other request: on failure the orchestrator reports the error and stops, and
+        the raised `InterfaceError` should end startup here too.
         """
 
         workspace_path = path or str(self._config.workspace)
@@ -132,6 +133,8 @@ class GatewayClient:
             stop_when=lambda event: event.type in {EventType.WORKSPACE_STATUS, EventType.ERROR},
         )
         status = self._find(events, EventType.WORKSPACE_STATUS)
+        # `config.json` was prepared up front by `ensure_workspace` before the backend
+        # started, so there is nothing to write here — the backend has just loaded it.
         return {
             "status": getattr(status.payload, "status", None),
             "root": getattr(status.payload, "root", None),
@@ -226,7 +229,7 @@ class GatewayClient:
         output plane. The returned status reflects the local vault outcome.
         """
 
-        name = secret_name or self._config.secret_name
+        name = secret_name or self._config.credential_name
         normalized = value.strip()
 
         persisted = False
@@ -265,7 +268,7 @@ class GatewayClient:
         try:
             return self._secret_store.get_secret(
                 self._config.credential_service,
-                self._config.secret_name,
+                self._config.credential_name,
             )
         except SecretStoreError:
             return None

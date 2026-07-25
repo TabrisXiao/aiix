@@ -728,12 +728,11 @@ Purpose:
 
 Recommended fields:
 
-- `provider`
-  - backend provider name such as `openai`
 - `model`
-  - model identifier for that provider
-- `secret_name`
-  - logical secret key used by the secret store
+  - model identifier for the backend model provider
+- `credential_name`
+  - logical name of the credential (API key) the secret store looks up for this
+    model; it matches an entry `name` in the integrated config's `secrets` list
 - `agent_category`
   - selected triage category for the session, or `custom` when explicit instruction names are supplied directly
 - `instruction_names`
@@ -1089,12 +1088,20 @@ startup by `request.workspace.init` (see [EventContract.md](../EventContract.md)
 
 ```text
 <workspace>/
-  config.json   # integrated config; user/frontend-owned, orchestrator reads `core`
+  config.json   # integrated config; written by the frontend before init, read by the backend
   temp/         # scratch files and scripts
   sessions/     # session_store — one self-contained file per session
   profiles/     # profile_store — user personality and preference records
   memories/     # memory_store — retrievable memory entries
 ```
+
+`config.json` is prepared by the frontend **before** it starts the backend: it
+combines the backend's own default `core` section (from
+`aiix.orchestration.workspace.default_core_config()`, the tool the backend provides)
+with its own `cli` / `secrets` sections (from `aiix_interface/default_config.json`)
+and writes the whole file. On `request.workspace.init` the orchestrator creates its
+runtime subfolders and only *reads* `core`. The write is skipped when `config.json`
+already exists, so user edits survive a restart.
 
 - `session_store`
   - session metadata, config, recovery payload, **conversation context, and runs**
@@ -1318,8 +1325,10 @@ This design is recommended because it:
 ## 14. Repository Shape
 
 The current layout. The backend package (`aiix`) hosts the orchestration layer and
-the runtime; `aiix_interface` is the frontend-side toolkit; `aiix_tui` is a second
-frontend (pending migration onto the in-process conduit).
+the runtime; `aiix_interface` is the shared frontend-side toolkit; `aiix_cli` and
+`aiix_tui` are two frontends built on it (the TUI's migration onto the in-process
+conduit is pending). Each frontend is its own top-level package, so the backend
+package holds no frontend code.
 
 ```text
 aiix/
@@ -1329,7 +1338,7 @@ aiix/
   src/
     aiix/
       orchestration/  # orchestrator.py, event_bus.py (EventBus), event_sink.py,
-                      # session_service.py, run_service.py
+                      # session_service.py, run_service.py, workspace.py
       runtime/        # agent.py, tool_gateway.py, tool_registry.py, tool_policy.py,
                       # shell_tool.py, delegate_tool.py, subagent.py, triage.py,
                       # model_gateway.py, agentic_context_engineering.py, memory.py,
@@ -1339,9 +1348,9 @@ aiix/
       security/       # secret_store.py
       storage/        # base.py, filesystem.py (storage provider + repositories)
       bootstrap.py    # build_application / build_orchestrator wiring
-      cli.py          # CLI frontend (presentation only)
-      main.py         # entry point -> runs the CLI
+      main.py         # compatibility entry point -> delegates to aiix_cli
     aiix_interface/   # gateway_client.py, commands.py, config.py, secrets.py
+    aiix_cli/         # CLI frontend: app.py (session loop + main), renderer.py
     aiix_tui/         # separate TUI frontend (migration pending)
 ```
 
