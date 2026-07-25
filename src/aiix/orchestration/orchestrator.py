@@ -41,6 +41,7 @@ from aiix.orchestration.event_contract import (
     EventType,
     RunResponse,
     SecretStatus,
+    SessionConfigUpdate,
     SessionStatus,
     SessionUpdated,
     Source,
@@ -58,6 +59,7 @@ from aiix.runtime.cancellation import CancellationToken
 from aiix.runtime.tool_gateway import ToolExecRequest
 from aiix.runtime.tool_registry import ToolExecutionContext, ToolRegistry, ToolResult
 from aiix.security.secret_store import DEFAULT_SECRET_NAME, load_secret_from_environment
+from aiix.unit import AiixUnit
 
 if TYPE_CHECKING:
     from aiix.bootstrap import ApplicationContext
@@ -172,7 +174,7 @@ class BusToolGateway:
         )
 
 
-class Orchestrator:
+class Orchestrator(AiixUnit):
     """Route contract events to services and the runtime through one `EventBus`."""
 
     def __init__(
@@ -188,6 +190,7 @@ class Orchestrator:
         Every other request is rejected until then.
         """
 
+        super().__init__()
         self._context_factory = context_factory
         self._bus = bus
         self._pending = pending
@@ -201,6 +204,7 @@ class Orchestrator:
         # When `core.stream_activity` is on, every inbound event is echoed onto the
         # output plane so a frontend can trace the workflow. Set at workspace init.
         self._stream_activity = False
+        self.start()
 
     @property
     def workspace(self) -> Workspace | None:
@@ -226,7 +230,23 @@ class Orchestrator:
                     break
                 self.handle(event)
         finally:
-            self.shutdown()
+            self.stop()
+
+    def _on_start(self) -> None:
+        """Make the dispatch controller ready to serve requests."""
+
+        self._bus.start()
+        if self._ctx is not None:
+            self._ctx.start()
+        self._stop_requested = False
+
+    def _on_stop(self) -> None:
+        """Stop dispatch, active workers, and workspace-bound child units."""
+
+        self._stop_requested = True
+        self._bus.close_input()
+        self.shutdown()
+        self._bus.stop()
 
     def handle(self, event: Event) -> None:
         """Dispatch one inbound event, converting failures into error signals.
@@ -254,12 +274,17 @@ class Orchestrator:
         self._pending.fail_all("Orchestrator is shutting down.")
         for active_run in active_runs:
             active_run.thread.join(timeout=5.0)
+        if self._ctx is not None:
+            self._ctx.stop()
 
     def _dispatch(self, event: Event) -> None:
         """Route one event to its handler based on the contract type."""
 
         if event.type is EventType.WORKSPACE_INIT:
             self._handle_workspace_init(event)
+            return
+        if event.type is EventType.STATUS_CHECK:
+            self._handle_status_check(event)
             return
 
         if self._ctx is None:
@@ -271,8 +296,8 @@ class Orchestrator:
             return
 
         handlers = {
-            EventType.STATUS_CHECK: self._handle_status_check,
             EventType.SESSION_CREATE: self._handle_session_create,
+            EventType.SESSION_CONFIG_UPDATE: self._handle_session_config_update,
             EventType.RUN_MESSAGE: self._handle_run_message,
             EventType.RUN_STOP: self._handle_run_stop,
             EventType.SESSION_STOP: self._handle_session_stop,
@@ -378,8 +403,35 @@ class Orchestrator:
     def _handle_status_check(self, request: Event) -> None:
         """Confirm the orchestration layer is alive and ready."""
 
+        own_status = self.check_status()
+        units: dict[str, dict[str, str]] = {
+            "communicate_io": self._bus.check_status().to_dict(),
+            "orchestrator": own_status.to_dict(),
+        }
+        if self._ctx is None:
+            absent = {"status": "None", "message": ""}
+            units.update(
+                {
+                    name: dict(absent)
+                    for name in (
+                        "agent_runtime",
+                        "storage_service",
+                        "memory_system",
+                        "model_gateway",
+                        "tool_runtime",
+                    )
+                }
+            )
+            readiness = "uninitialized"
+        else:
+            units.update(self._ctx.unit_statuses())
+            readiness = "ready"
         self._accept(request, "Request accepted.")
-        self._reply(request, EventType.BACKEND_STATUS, BackendStatus(status="ready"))
+        self._reply(
+            request,
+            EventType.BACKEND_STATUS,
+            BackendStatus(status=readiness, message=own_status.message, units=units),
+        )
 
     def _handle_session_create(self, request: Event) -> None:
         """Create one new session."""
@@ -395,6 +447,44 @@ class Orchestrator:
             EventType.SESSION_STATUS,
             SessionStatus(status="created"),
             session_id=session.session_id,
+        )
+
+    def _handle_session_config_update(self, request: Event) -> None:
+        """Merge a validated configuration update into an existing session."""
+
+        session_id = request.session_id
+        if not session_id:
+            self._reject(request, "A session_id is required to update session config.")
+            return
+        payload = request.payload
+        if not isinstance(payload, SessionConfigUpdate):
+            self._reject(request, "A session_config object is required.")
+            return
+        if self.has_active_run(session_id):
+            self._reply(
+                request,
+                EventType.BUSY,
+                Busy(
+                    request_type=request.type.value,
+                    active_run_id=(
+                        active.run_id
+                        if (active := self._ctx.run_service.get_active_run(session_id))
+                        else None
+                    ),
+                ),
+                session_id=session_id,
+            )
+            return
+        session = self._ctx.session_service.update_session_config(
+            session_id,
+            payload.session_config,
+        )
+        self._accept(request, "Session configuration updated.", session_id=session_id)
+        self._reply(
+            request,
+            EventType.SESSION_UPDATED,
+            _session_updated_payload(session, title_source="frontend"),
+            session_id=session_id,
         )
 
     def _handle_session_stop(self, request: Event) -> None:
@@ -755,6 +845,7 @@ def _session_updated_payload(
             else ()
         ),
         session_metadata=dict(session_metadata) if session_metadata else None,
+        model=str(config.get("model")) if config.get("model") else None,
     )
 
 

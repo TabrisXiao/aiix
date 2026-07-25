@@ -18,6 +18,7 @@ from aiix.runtime.tool_gateway import LocalToolGateway, ToolExecRequest, ToolGat
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
 from aiix.runtime.tool_registry import ToolRegistry, ToolResult
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
+from aiix.unit import AiixUnit
 
 
 @dataclass(slots=True)
@@ -200,7 +201,7 @@ class NullRuntimeEventSink:
         _ = info
 
 
-class AgentRuntime:
+class AgentRuntime(AiixUnit):
     """Coordinate model calls, tool execution, and response generation.
 
     The runtime follows a simple iterative loop:
@@ -232,6 +233,7 @@ class AgentRuntime:
         without an orchestrator still executes tools directly (tests, scripts).
         """
 
+        super().__init__()
         self._session_service = session_service
         self._run_service = run_service
         self._model_gateway = model_gateway
@@ -244,6 +246,7 @@ class AgentRuntime:
         self._tool_call_policy = tool_call_policy or AllowAllToolCallPolicy()
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
+        self.start()
 
     def run_message(
         self,
@@ -265,6 +268,8 @@ class AgentRuntime:
         a model call and a tool call, so storage never stops mid-write.
         """
 
+        if self.check_status().status.value != "Good":
+            raise RuntimeError("Agent runtime is not started.")
         active_event_sink = event_sink or NullRuntimeEventSink()
         session = self._session_service.get_session(session_id)
         session_config = session.session_config

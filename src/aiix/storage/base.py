@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Protocol
 
 from aiix.domain.models import MemoryRecord, SessionRecord, UserProfile
+from aiix.unit import UnitStatus
 
 
 class SessionRepository(Protocol):
@@ -48,6 +49,18 @@ class MemoryRepository(Protocol):
 
 class StorageProvider(Protocol):
     """Group together the repositories used by the application."""
+
+    def check_status(self) -> UnitStatus:
+        """Return storage health."""
+
+    def start(self) -> UnitStatus:
+        """Initialize storage."""
+
+    def stop(self) -> UnitStatus:
+        """Release storage."""
+
+    def reset(self) -> UnitStatus:
+        """Restart storage."""
 
     @property
     def sessions(self) -> SessionRepository:

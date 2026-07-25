@@ -12,6 +12,7 @@ from aiix.storage.base import (
     ProfileRepository,
     SessionRepository,
 )
+from aiix.unit import AiixUnit
 
 RecordType = TypeVar("RecordType")
 
@@ -184,7 +185,7 @@ class FilesystemMemoryRepository(MemoryRepository):
         return list(reversed(_sort_records_by_timestamp(memories, "updated_at")))
 
 
-class FilesystemStorageProvider:
+class FilesystemStorageProvider(AiixUnit):
     """Group together JSON-backed repositories for the prototype.
 
     The provider owns the directory layout and exposes repositories through a
@@ -194,11 +195,17 @@ class FilesystemStorageProvider:
     def __init__(self, root: Path) -> None:
         """Create the storage layout and ready-to-use repositories."""
 
+        super().__init__()
         self.layout = FilesystemLayout(root=root)
-        self.layout.ensure_exists()
         self._sessions = FilesystemSessionRepository(self.layout)
         self._profiles = FilesystemProfileRepository(self.layout)
         self._memories = FilesystemMemoryRepository(self.layout)
+        self.start()
+
+    def _on_start(self) -> None:
+        """Ensure the configured filesystem layout exists."""
+
+        self.layout.ensure_exists()
 
     @property
     def sessions(self) -> FilesystemSessionRepository:

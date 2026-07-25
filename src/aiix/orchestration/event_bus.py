@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from aiix.orchestration.event_contract import Event
+from aiix.unit import AiixUnit
 
 # Sentinel placed on the input queue to signal end-of-input to the dispatch loop.
 _INPUT_EOF = object()
@@ -56,15 +57,29 @@ class RenderNotice:
     payload: Any = None
 
 
-class EventBus:
+class EventBus(AiixUnit):
     """Own the inbound (input + emergency) and outbound (output) event queues."""
 
     def __init__(self) -> None:
         """Create empty input, emergency, and output queues."""
 
-        self._input: queue.Queue[Any] = queue.Queue()
-        self._emergency: queue.Queue[Event] = queue.Queue()
-        self._output: queue.Queue[Any] = queue.Queue()
+        super().__init__()
+        self._input: queue.Queue[Any]
+        self._emergency: queue.Queue[Event]
+        self._output: queue.Queue[Any]
+        self.start()
+
+    def _on_start(self) -> None:
+        """Create fresh communication planes."""
+
+        self._input = queue.Queue()
+        self._emergency = queue.Queue()
+        self._output = queue.Queue()
+
+    def _on_stop(self) -> None:
+        """Wake and end the input consumer."""
+
+        self.close_input()
 
     # -- Inbound: a producer emits, the orchestrator consumes -------------------
 
