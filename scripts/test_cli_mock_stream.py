@@ -1,7 +1,13 @@
-"""Test that the CLI prints streamed tool output from the mock backend."""
+"""Test the CLI activity trace and streamed tool output from the mock backend.
+
+Enables `core.stream_activity` so the orchestrator echoes each inbound request onto
+the output plane; the CLI (`--log`) then renders the one-line `[trace] ...` activity
+log, updating it in place as each signal arrives.
+"""
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -10,7 +16,7 @@ from pathlib import Path
 
 
 def main() -> int:
-    """Run the CLI against the mock backend and assert stream output is visible."""
+    """Run the CLI against the mock backend and assert the trace + stream output."""
 
     repo_root = Path(__file__).resolve().parents[1]
     env = dict(os.environ)
@@ -19,6 +25,11 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as temp_dir:
         env["AIIX_HOME"] = temp_dir
+        # Turn on the orchestrator's input echo so the CLI gets the tracing stream.
+        # A partial config is enough: the backend layers its `core` defaults under it.
+        (Path(temp_dir) / "config.json").write_text(
+            json.dumps({"core": {"stream_activity": True}}), encoding="utf-8"
+        )
         completed = subprocess.run(
             [sys.executable, "aiix.cli", "--log"],
             cwd=repo_root,
@@ -37,12 +48,16 @@ def main() -> int:
         )
 
     required_fragments = [
-        "[backend_to_ui] agent inference: start --> done",
-        "[backend_to_ui] agent call function: shell",
+        # A request couples with its handshake; other signals stand on their own line.
+        "[trace] run.message --> accepted",
+        "[trace] agent.inference(start)",
+        "[trace] tool.call_requested(shell_command)",
+        "[trace] tool.completed(shell_command)",
+        "[trace] run.response",
+        # Streamed tool output still renders as its own lines.
         "stdout: mock stdout",
         "stdout: mock done",
         "stderr: mock stderr",
-        "[backend_to_ui] function: shell done",
         "aiix> Mock stream tool finished.",
     ]
     missing = [fragment for fragment in required_fragments if fragment not in completed.stdout]

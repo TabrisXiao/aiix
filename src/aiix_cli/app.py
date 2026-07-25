@@ -1,0 +1,289 @@
+"""The native CLI frontend's session loop and entry point.
+
+This module wires and hosts the in-process orchestration layer, runs the startup
+handshake, and drives the read/render loop. Presentation is delegated to
+`aiix_cli.renderer.CliRenderer`; transport, correlation, and run state live in
+`aiix_interface.GatewayClient`. This module holds only the frontend's own loop.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import threading
+
+from aiix.bootstrap import build_orchestrator
+from aiix.orchestration.event_contract import Event
+from aiix_interface import (
+    EventBus,
+    GatewayClient,
+    InterfaceConfig,
+)
+
+from aiix_cli.renderer import CliRenderer
+
+
+def _render_output_item(client: GatewayClient, renderer: CliRenderer, item) -> None:
+    """Update run-completion tracking, then render one output-plane item.
+
+    The client is told about each contract event *before* rendering so
+    `has_active_work()` clears exactly when the user sees a turn's terminal event.
+    """
+
+    if isinstance(item, Event):
+        client.note_output(item)
+    renderer.render_item(item)
+
+
+def _printer_loop(
+    client: GatewayClient,
+    bus: EventBus,
+    renderer: CliRenderer,
+    stop_event: threading.Event,
+) -> None:
+    """Drain the event bus output plane and render each item on one dedicated thread.
+
+    A single consumer is what removes the multi-thread print races: the
+    orchestrator's threads and the input path both only *enqueue*; this loop is the
+    only printer.
+    """
+
+    while not stop_event.is_set():
+        item = bus.poll_output(timeout=0.15)
+        if item is not None:
+            _render_output_item(client, renderer, item)
+    for item in bus.drain_output():
+        _render_output_item(client, renderer, item)
+
+
+def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int:
+    """Run the CLI over the in-process orchestration layer.
+
+    The frontend and the orchestrator run in one process and share an in-memory
+    `EventBus`. An interactive terminal uses prompt_toolkit so async output can
+    print above a persistent input line without clobbering it. A non-interactive
+    (piped) stdin, or `--raw`, uses a plain sequential loop.
+    """
+
+    config = InterfaceConfig.load(api_key=api_key)
+    # `develop_mode` in the config's `cli` section turns on the protocol trace log
+    # by default; an explicit `--log` flag still wins.
+    effective_log_mode = log_mode
+    if effective_log_mode is None and config.develop_mode:
+        effective_log_mode = "format"
+
+    # Prepare the workspace before starting the backend: create `~/.aiix` and write
+    # a full `config.json` (backend `core` default + the frontend's `cli`/`secrets`).
+    # The orchestrator then just loads it on `request.workspace.init`.
+    config.ensure_workspace()
+    bus = EventBus()
+    orchestrator, _ = build_orchestrator(bus=bus)
+    client = GatewayClient(config, bus)
+
+    interactive = (not raw) and sys.stdin.isatty() and sys.stdout.isatty()
+    if interactive:
+        return _run_interactive(client, bus, orchestrator, effective_log_mode)
+    return _run_batch(client, bus, orchestrator, effective_log_mode, raw)
+
+
+def _run_interactive(
+    client: GatewayClient,
+    bus: EventBus,
+    orchestrator,
+    log_mode: str | None,
+) -> int:
+    """Drive the CLI with a prompt_toolkit line editor for a real terminal.
+
+    `patch_stdout()` makes the printer thread's writes appear *above* a persistent
+    `>> ` prompt and redraws the prompt (with whatever the user has typed) below —
+    so streamed output never clobbers the input line.
+    """
+
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.patch_stdout import patch_stdout
+    from prompt_toolkit.shortcuts import clear as _pt_clear
+
+    from aiix_cli.clipboard import read_clipboard_text
+
+    # prompt_toolkit's built-in clipboard is in-memory only, so Ctrl+V would paste
+    # nothing. Bind it to the real OS clipboard so the input line pastes like a
+    # native text field. Terminals that intercept Ctrl+V for their own paste (e.g.
+    # Windows Terminal) still work through bracketed paste; this covers the rest.
+    key_bindings = KeyBindings()
+
+    @key_bindings.add("c-v")
+    def _paste_from_clipboard(event) -> None:
+        """Insert the OS clipboard's text at the cursor."""
+
+        text = read_clipboard_text()
+        if text:
+            event.current_buffer.insert_text(text)
+
+    session: PromptSession = PromptSession(key_bindings=key_bindings)
+    with patch_stdout():
+        # Created inside patch_stdout so it writes through the patched stdout.
+        renderer = CliRenderer(log_mode=log_mode, simple=True)
+
+        def read_line() -> str:
+            return session.prompt(">> ")
+
+        return _serve(client, bus, orchestrator, renderer, read_line, clear_screen=_pt_clear)
+
+
+def _run_batch(
+    client: GatewayClient,
+    bus: EventBus,
+    orchestrator,
+    log_mode: str | None,
+    raw: bool,
+) -> int:
+    """Drive the CLI sequentially for piped input or `--raw` (no line editor)."""
+
+    renderer = CliRenderer(log_mode=log_mode, raw=raw)
+
+    def read_line() -> str:
+        line = sys.stdin.readline()
+        if line == "":
+            raise EOFError
+        return line.rstrip("\n")
+
+    return _serve(client, bus, orchestrator, renderer, read_line, clear_screen=None)
+
+
+def _serve(
+    client: GatewayClient,
+    bus: EventBus,
+    orchestrator,
+    renderer: CliRenderer,
+    read_line,
+    clear_screen,
+) -> int:
+    """Run the session loop: start the orchestrator, handshake, then read + process.
+
+    The orchestrator dispatch loop runs on its own thread reading the shared bus.
+    The startup handshake (status + create session) drains the output plane
+    directly, so it happens **before** the printer thread starts; the printer then
+    becomes the single consumer for the interactive phase. `read_line` raises
+    EOFError at end / Ctrl+D and KeyboardInterrupt on Ctrl+C.
+    """
+
+    loop_thread = threading.Thread(
+        target=orchestrator.run_forever,
+        name="aiix-orchestrator",
+        daemon=True,
+    )
+    loop_thread.start()
+
+    stop_event = threading.Event()
+    printer: threading.Thread | None = None
+    try:
+        # Establish the workspace first: the orchestrator has no services until it
+        # succeeds, and stops outright if it fails.
+        client.init_workspace()
+        client.check_status()
+        session_id = client.create_session()
+        if not renderer._raw:
+            bus.emit_system(f"aiix session started: {session_id}")
+            _report_api_key_status(client, bus)
+            bus.emit_system(
+                "Type a message and press Enter. /help for commands, !<cmd> for shell, /q to quit."
+            )
+        renderer.set_interactive(True)
+
+        # Start the single output consumer only after the blocking handshake, so
+        # the two never both drain the output plane.
+        printer = threading.Thread(
+            target=_printer_loop,
+            args=(client, bus, renderer, stop_event),
+            name="aiix-cli-printer",
+            daemon=True,
+        )
+        printer.start()
+
+        while True:
+            try:
+                line = read_line()
+            except EOFError:
+                break
+            except KeyboardInterrupt:
+                # Ctrl+C interrupts an active run instead of quitting; press it
+                # again (or use /q) when nothing is running to leave.
+                if client.has_active_work():
+                    client.interrupt_run()
+                    continue
+                break
+
+            if not line.strip():
+                continue
+
+            # Classify + act; the result is pushed to the output plane (rendered by
+            # the printer). Only the directive is handled here.
+            response = client.handle_input(line)
+            if response.directive == "quit":
+                break
+            if response.directive == "clear" and clear_screen is not None:
+                clear_screen()
+
+        # Let any run started right before exit finish streaming its reply so a
+        # piped "message then /q" still captures the full turn.
+        client.drain()
+        return 0
+    finally:
+        stop_event.set()
+        if printer is not None:
+            printer.join(timeout=2)
+        # Stop the orchestrator loop, then flush whatever it emitted on the way out.
+        bus.close_input()
+        loop_thread.join(timeout=5)
+        for item in bus.drain_output():
+            _render_output_item(client, renderer, item)
+
+
+def _report_api_key_status(client: GatewayClient, bus: EventBus) -> None:
+    """Tell the user whether a key was auto-loaded or still needs to be set."""
+
+    status = client.refresh_secret_status()
+    store = client.secret_store_label
+    if status.get("is_set"):
+        bus.emit_system("sys> api key loaded successfully.")
+    elif client.secret_store_is_persistent:
+        bus.emit_system(f"sys> no api key set. Use /api <key> to save one to {store}.")
+    else:
+        bus.emit_system("sys> no api key set. Use /api <key> for this session (not persisted here).")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser."""
+
+    parser = argparse.ArgumentParser(description="Interactive aiix CLI client")
+    parser.add_argument(
+        "--log",
+        nargs="?",
+        const="format",
+        choices=("raw", "format"),
+        help="Print protocol messages in orange. Use 'raw' or 'format'; 'format' is the default when the flag is present.",
+    )
+    parser.add_argument(
+        "--api_key",
+        help="Override the OpenAI API key for this session.",
+    )
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="Print the protocol's structured JSON (handle_input results and backend "
+        "events) as indented JSON instead of rendered text — a direct visual check.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse arguments and run the interactive CLI."""
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return run_cli(log_mode=args.log, api_key=args.api_key, raw=args.raw)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

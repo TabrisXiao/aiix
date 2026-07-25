@@ -14,7 +14,7 @@ def main() -> int:
     if str(src_path) not in sys.path:
         sys.path.insert(0, str(src_path))
 
-    from aiix.cli import main as cli_main
+    from aiix_cli.app import main as cli_main
 
     return cli_main()
 

@@ -4,10 +4,12 @@ The workspace is a local folder the orchestrator uses to store everything it own
 It is established once, at startup, by a `request.workspace.init` event carrying the
 folder path — see `Orchestrator._handle_workspace_init`.
 
-Layout the orchestrator creates inside the given path::
+The frontend prepares `config.json` **before** starting the backend, then the
+orchestrator only *reads* it on init. It provides the folder subtree the backend
+owns at runtime inside the given path::
 
     <workspace>/
-      config.json   # NOT created here — the user or the CLI writes it (see below)
+      config.json   # written by the frontend before init; the backend only reads it
       temp/         # temp files / scratch scripts
       sessions/     # one self-contained file per session (config, context, runs)
       profiles/     # cross-session user profile records
@@ -18,9 +20,11 @@ history — so there is no separate message or run store.
 
 Configuration
 -------------
-`config.json` is an **integrated** file shared by the whole application: the
-orchestrator reads its own settings from the `core` section, while a frontend reads
-its own (`cli`, `secrets`) from the same file. The orchestrator only ever *reads* it.
+`config.json` is an **integrated** file shared by the whole application. The frontend
+writes it up front, combining the backend's own default `core` section — obtained
+from `default_core_config()`, the tool this module provides for exactly that — with
+the frontend's own sections (`cli`, `secrets`). The orchestrator never writes it; on
+init it just reads `core`.
 
 Resolution layers the shipped defaults under the workspace file, so a `config.json`
 that sets only one key keeps every other default:
@@ -118,11 +122,23 @@ def bundled_config() -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def initialize_workspace(path: str | Path) -> Workspace:
-    """Create the workspace folder structure at `path` and return it.
+def default_core_config() -> dict[str, Any]:
+    """Return the backend's default `core` config section.
 
-    `config.json` is deliberately **not** created here: it is owned by the user or
-    the frontend. Raises `WorkspaceError` when the folders cannot be created.
+    This is the tool the frontend uses to prepare `config.json` before starting the
+    backend: it writes this `core` section (alongside its own) so the orchestrator
+    has a config to load on init. The orchestrator itself never writes the file.
+    """
+
+    return _as_dict(bundled_config().get("core"))
+
+
+def initialize_workspace(path: str | Path) -> Workspace:
+    """Create the workspace runtime folders at `path` and return it.
+
+    `config.json` is written by the frontend before init (see `default_core_config`),
+    so this only creates the folder subtree the backend owns at runtime. Raises
+    `WorkspaceError` when the folders cannot be created.
     """
 
     if not str(path).strip():
@@ -140,6 +156,7 @@ def initialize_workspace(path: str | Path) -> Workspace:
             folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise WorkspaceError(f"Could not create workspace at '{workspace.root}': {exc}") from exc
+
     return workspace
 
 

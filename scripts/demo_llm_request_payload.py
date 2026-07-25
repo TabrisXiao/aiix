@@ -44,7 +44,7 @@ def main() -> int:
     gateway = OpenAIModelGateway(
         secret_store=secret_store,
         model=str(session_config.get("model", "gpt-4.1-mini")),
-        secret_name=str(session_config.get("secret_name", "openai_api_key")),
+        secret_name=str(session_config.get("credential_name", "openai_api_key")),
     )
 
     initial_messages = [

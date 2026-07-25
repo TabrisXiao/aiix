@@ -276,7 +276,6 @@ class AgentRuntime:
                 content=user_message,
             )
         self._run_service.update_run_status(run.run_id, "running")
-        active_event_sink.on_run_status(session_id, run.run_id, "running")
 
         conversation = self._build_conversation(session_id)
         tool_call_count = 0
@@ -339,7 +338,6 @@ class AgentRuntime:
 
                 self._raise_if_cancelled(cancellation)
                 self._run_service.update_run_status(run.run_id, "waiting")
-                active_event_sink.on_run_status(session_id, run.run_id, "waiting")
                 conversation.append(
                     ModelMessage(
                         role="assistant",
@@ -371,14 +369,12 @@ class AgentRuntime:
                     )
 
                 self._run_service.update_run_status(run.run_id, "running")
-                active_event_sink.on_run_status(session_id, run.run_id, "running")
 
             raise RuntimeError(
                 f"Agent runtime exceeded the maximum iteration count of {max_iterations}."
             )
         except RunCancelled:
             self._run_service.interrupt_run(run.run_id)
-            active_event_sink.on_run_status(session_id, run.run_id, "interrupted")
             updated_session = self._update_conversation_status(
                 session_id=session_id,
                 run_id=run.run_id,
@@ -470,7 +466,6 @@ class AgentRuntime:
 
         if policy_decision.requires_confirmation:
             self._run_service.update_run_status(run_id, "waiting_instruction")
-            event_sink.on_run_status(session_id, run_id, "waiting_instruction")
             decision = event_sink.await_tool_confirmation(request)
             if not decision.approved:
                 rejected_result = ToolResult(
@@ -549,7 +544,9 @@ class AgentRuntime:
         previous_total_tokens = self._coerce_int(existing_status.get("total_tokens"))
         previous_estimated_cost = self._coerce_float(existing_status.get("estimated_cost_usd"))
 
-        provider = str(session_config.get("provider", "openai")).strip() or "openai"
+        # One model provider is supported today; the usage snapshot records it so
+        # the status shape stays stable for future multi-provider routing.
+        provider = "openai"
         model = self._resolve_status_model_name(session_config, usage_snapshots)
 
         existing_metadata["conversation_status"] = {
