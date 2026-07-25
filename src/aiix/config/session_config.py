@@ -9,11 +9,9 @@ from typing import Any
 from aiix.config.prompt_collection import PromptCollection
 from aiix.security.secret_store import SecretStore
 
-SUPPORTED_PROVIDERS = {"openai"}
 PERSISTED_CONFIG_KEYS = {
-    "provider",
     "model",
-    "secret_name",
+    "credential_name",
     "agent_category",
     "instruction_names",
     "user_system_prompt",
@@ -91,13 +89,10 @@ class SessionConfigManager:
             merged.update({key: value for key, value in override.items() if key in PERSISTED_CONFIG_KEYS})
             self._apply_transient_secret_updates(merged, override)
 
-        provider = str(merged.get("provider", default_config["provider"]))
-        if provider not in SUPPORTED_PROVIDERS:
-            raise SessionConfigurationError(f"Unsupported session provider: {provider}")
-        merged["provider"] = provider
-
         merged["model"] = str(merged.get("model", default_config["model"]))
-        merged["secret_name"] = str(merged.get("secret_name", default_config["secret_name"]))
+        merged["credential_name"] = str(
+            merged.get("credential_name", default_config["credential_name"])
+        )
         agent_category = merged.get("agent_category", default_config.get("agent_category", ""))
         if agent_category is None:
             agent_category = ""
@@ -171,18 +166,18 @@ class SessionConfigManager:
         if "api_key" not in override:
             return
 
-        secret_name = str(
-            override.get("secret_name")
-            or merged_config.get("secret_name")
-            or self.load_default_config()["secret_name"]
+        credential_name = str(
+            override.get("credential_name")
+            or merged_config.get("credential_name")
+            or self.load_default_config()["credential_name"]
         )
         api_key = override.get("api_key")
 
         if isinstance(api_key, str) and api_key.strip():
-            self._secret_store.set_secret(secret_name, api_key.strip())
+            self._secret_store.set_secret(credential_name, api_key.strip())
             return
 
-        self._secret_store.clear_secret(secret_name)
+        self._secret_store.clear_secret(credential_name)
 
     def _coerce_boolean_config(self, name: str, value: Any) -> bool:
         """Validate one boolean config field."""

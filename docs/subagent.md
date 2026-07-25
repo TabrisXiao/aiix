@@ -292,7 +292,7 @@ Grouping: the `started` bracket announces `subagent_session_id`. Inner events fo
 ### 8.8 Changed: stdio sink and CLI
 
 - `src/aiix/boundary/stdio_server.py`: `StdioRuntimeEventSink` implements the `on_subagent_*` methods to emit the `signal.subagent.*` brackets. The inner events already flow through the existing tool/run/inference emitters, carrying the subagent session id.
-- `src/aiix/cli.py`: render subagent brackets as their own labeled lines and let inner tool/inference events render through the existing handlers, so the operator sees the subagent searching and reading in real time. Per the UI contract, unknown event types are already tolerated, so this is additive.
+- `src/aiix_cli/renderer.py`: render subagent brackets as their own labeled lines and let inner tool/inference events render through the existing handlers, so the operator sees the subagent searching and reading in real time. Per the UI contract, unknown event types are already tolerated, so this is additive.
 
 ### 8.9 New: prompt files
 

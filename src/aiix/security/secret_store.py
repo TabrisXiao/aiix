@@ -6,7 +6,7 @@ import os
 from typing import Protocol
 
 # Default logical name for the primary model-provider API key. This matches the
-# `secret_name` in the bundled default session config.
+# `credential_name` in the bundled default session config.
 DEFAULT_SECRET_NAME = "openai_api_key"
 
 # Map logical secret names to the environment variables the backend may load them

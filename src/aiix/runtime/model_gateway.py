@@ -178,13 +178,12 @@ class OpenAIModelGateway:
     ) -> ModelResponse:
         """Resolve provider-specific session config here before completion."""
 
-        self._validate_provider(session_config)
         return self.complete(
             messages=messages,
             tools=tools,
             system_prompt=system_prompt,
             model=self._resolve_model_name(session_config),
-            secret_name=self._resolve_secret_name(session_config),
+            secret_name=self._resolve_credential_name(session_config),
         )
 
     def build_request_payload(
@@ -212,26 +211,17 @@ class OpenAIModelGateway:
             "tools": payload_tools or None,
         }
 
-    def _validate_provider(self, session_config: dict[str, Any]) -> None:
-        """Raise a clear error when session config targets another provider."""
-
-        provider = str(session_config.get("provider", "openai")).strip() or "openai"
-        if provider != "openai":
-            raise ModelConfigurationError(
-                f"Unsupported session provider for OpenAI gateway: {provider}"
-            )
-
     def _resolve_model_name(self, session_config: dict[str, Any]) -> str | None:
         """Resolve the model name from session config."""
 
         configured_model = session_config.get("model", "")
         return str(configured_model).strip() or None
 
-    def _resolve_secret_name(self, session_config: dict[str, Any]) -> str | None:
-        """Resolve the secret name from session config."""
+    def _resolve_credential_name(self, session_config: dict[str, Any]) -> str | None:
+        """Resolve the credential (secret) name to look up from session config."""
 
-        configured_secret_name = session_config.get("secret_name", "")
-        return str(configured_secret_name).strip() or None
+        configured_credential_name = session_config.get("credential_name", "")
+        return str(configured_credential_name).strip() or None
 
     def _to_openai_messages(self, messages: list[ModelMessage]) -> list[dict[str, Any]]:
         """Convert model messages into OpenAI chat-completion messages."""

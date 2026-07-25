@@ -40,7 +40,6 @@ from aiix.orchestration.event_contract import (
     Event,
     EventType,
     RunResponse,
-    RunStatus,
     SecretStatus,
     SessionStatus,
     SessionUpdated,
@@ -199,6 +198,9 @@ class Orchestrator:
         self._active_runs: dict[str, _ActiveRun] = {}
         self._run_tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
+        # When `core.stream_activity` is on, every inbound event is echoed onto the
+        # output plane so a frontend can trace the workflow. Set at workspace init.
+        self._stream_activity = False
 
     @property
     def workspace(self) -> Workspace | None:
@@ -227,8 +229,16 @@ class Orchestrator:
             self.shutdown()
 
     def handle(self, event: Event) -> None:
-        """Dispatch one inbound event, converting failures into error signals."""
+        """Dispatch one inbound event, converting failures into error signals.
 
+        With `stream_activity` on, the event is first echoed onto the output plane
+        (before dispatch, so the echo always precedes its own replies) — this is the
+        activity trace a frontend renders. `WORKSPACE_INIT` is never echoed: the flag
+        is only known after it is handled.
+        """
+
+        if self._stream_activity:
+            self._bus.emit(event)
         try:
             self._dispatch(event)
         except Exception as exc:  # noqa: BLE001
@@ -340,6 +350,7 @@ class Orchestrator:
                 raise WorkspaceError("Field 'path' must be a non-empty string.")
             workspace = initialize_workspace(path)
             core_config = load_core_config(workspace)
+            self._stream_activity = bool(core_config.get("stream_activity", False))
             context = self._context_factory(workspace, core_config)
         except Exception as exc:  # noqa: BLE001
             self._reject(request, f"Workspace initialization failed: {exc}", code="INIT_FAILED")
@@ -496,13 +507,6 @@ class Orchestrator:
             self._accept(
                 request, "Run interrupted.", session_id=session_id, run_id=stored_run.run_id
             )
-            self._reply(
-                request,
-                EventType.RUN_STATUS,
-                RunStatus(status="interrupted"),
-                session_id=session_id,
-                run_id=stored_run.run_id,
-            )
             return
 
         self._reject(request, "No active run exists for the requested session.")
@@ -613,12 +617,6 @@ class Orchestrator:
                 )
                 return
 
-            sink.emit(
-                EventType.RUN_STATUS,
-                RunStatus(status="completed"),
-                result.session_id,
-                result.run_id,
-            )
             sink.emit(
                 EventType.SESSION_UPDATED,
                 _session_updated_payload(updated_session, result.session_metadata),

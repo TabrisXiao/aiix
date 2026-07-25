@@ -29,7 +29,7 @@ the CLI now works:
 
 - Build an `EventBus` + `aiix.bootstrap.build_orchestrator(io=io)`, run the
   dispatch loop on a thread, and drive it through `aiix_interface.GatewayClient`
-  (see [src/aiix/cli.py](src/aiix/cli.py) `run_cli` / `_serve` for the pattern).
+  (see [src/aiix_cli/app.py](src/aiix_cli/app.py) `run_cli` / `_serve` for the pattern).
 - Drain the `EventBus` **output plane** from the Textual event loop and render
   each `BusItem` as widgets; feed user input by building contract requests via
   `GatewayClient` (`send_message`, `interrupt_run` on the emergency plane, etc.).
