@@ -6,6 +6,7 @@ import json
 from importlib import resources
 from typing import Any
 
+from aiix.config.models import ModelCatalog
 from aiix.config.prompt_collection import PromptCollection
 from aiix.security.secret_store import SecretStore
 
@@ -39,6 +40,7 @@ class SessionConfigManager:
         secret_store: SecretStore,
         prompt_collection: PromptCollection | None = None,
         agent_defaults: dict[str, Any] | None = None,
+        model_catalog: ModelCatalog | None = None,
     ) -> None:
         """Store the secret manager and the workspace's agent defaults.
 
@@ -51,6 +53,7 @@ class SessionConfigManager:
         self._secret_store = secret_store
         self._prompt_collection = prompt_collection or PromptCollection()
         self._agent_defaults = dict(agent_defaults) if agent_defaults else None
+        self._model_catalog = model_catalog
 
     def load_default_config(self) -> dict[str, Any]:
         """Return the default session config for this workspace."""
@@ -87,12 +90,26 @@ class SessionConfigManager:
             if not isinstance(override, dict):
                 raise SessionConfigurationError("Session config override must be an object.")
             merged.update({key: value for key, value in override.items() if key in PERSISTED_CONFIG_KEYS})
-            self._apply_transient_secret_updates(merged, override)
 
-        merged["model"] = str(merged.get("model", default_config["model"]))
-        merged["credential_name"] = str(
-            merged.get("credential_name", default_config["credential_name"])
-        )
+        merged["model"] = str(merged.get("model", default_config["model"])).strip()
+        if not merged["model"]:
+            raise SessionConfigurationError("Session config 'model' must be a non-empty string.")
+        if self._model_catalog is not None:
+            try:
+                model_backend = self._model_catalog.require(merged["model"])
+            except ValueError as exc:
+                raise SessionConfigurationError(str(exc)) from exc
+            # The model catalog is authoritative for provider credentials. Keeping
+            # the resolved name in the safe session config preserves the existing
+            # gateway/subagent boundary without duplicating it in core.agent.
+            merged["credential_name"] = model_backend.credential_name
+        else:
+            fallback_credential = default_config.get("credential_name", "openai_api_key")
+            merged["credential_name"] = str(
+                merged.get("credential_name", fallback_credential)
+            )
+        if override:
+            self._apply_transient_secret_updates(merged, override)
         agent_category = merged.get("agent_category", default_config.get("agent_category", ""))
         if agent_category is None:
             agent_category = ""
@@ -166,10 +183,18 @@ class SessionConfigManager:
         if "api_key" not in override:
             return
 
+        model_name = str(
+            override.get("model")
+            or merged_config.get("model")
+            or self.load_default_config().get("model", "")
+        ).strip()
+        model_backend = self._model_catalog.get(model_name) if self._model_catalog else None
         credential_name = str(
-            override.get("credential_name")
+            (model_backend.credential_name if model_backend else None)
+            or override.get("credential_name")
             or merged_config.get("credential_name")
-            or self.load_default_config()["credential_name"]
+            or self.load_default_config().get("credential_name")
+            or "openai_api_key"
         )
         api_key = override.get("api_key")
 

@@ -143,12 +143,13 @@ class InterfaceConfig:
     session_config: dict[str, Any] = field(default_factory=dict)
     api_key: str | None = None
 
-    # Persistent secret storage (OS credential vault). `credential_name` is the
-    # active model credential to load/store, matched by name against the `secrets`
-    # list using the agent config's `credential_name`. The vault namespace is the
-    # fixed `CREDENTIAL_SERVICE` constant, not a config field.
+    # Persistent secret storage (OS credential vault). `credential_name` is
+    # resolved from the selected entry in `core.models` and matched by name against
+    # the `secrets` list. The vault namespace is fixed, not a config field.
     credential_name: str = "openai_api_key"
     use_credential_store: bool = True
+    models: dict[str, dict[str, str]] = field(default_factory=dict)
+    current_model: str = "gpt-4.1-mini"
 
     # Timeouts (seconds).
     request_timeout: float = 60.0
@@ -159,12 +160,14 @@ class InterfaceConfig:
         """Return the built-in defaults for a local source checkout."""
 
         repo_root = _detect_repo_root()
-        return cls(
+        config = cls(
             workspace=workspace or default_workspace(),
             backend_command=[sys.executable, "-m", "aiix.main", "--mode", "stdio"],
             backend_cwd=repo_root,
             backend_env={"PYTHONPATH": str(repo_root / "src")},
         )
+        config._apply_file({"core": _backend_core_default()})
+        return config
 
     @classmethod
     def load(
@@ -202,6 +205,12 @@ class InterfaceConfig:
             config.session_config.update(
                 {key: value for key, value in session_overrides.items() if value is not None}
             )
+            selected_model = config.session_config.get("model")
+            if isinstance(selected_model, str) and selected_model.strip():
+                config.current_model = selected_model.strip()
+                backend = config.models.get(config.current_model)
+                if backend is not None:
+                    config.credential_name = backend["credential_name"]
         return config
 
     @property
@@ -315,15 +324,44 @@ class InterfaceConfig:
             if isinstance(develop_mode, bool):
                 self.develop_mode = develop_mode
 
-        # The agent config names the active model credential; the `secrets` list
-        # holds the vault entries. The active entry is the one whose `name` matches
-        # the agent's `credential_name`, so the two sections stay linked by name.
+        # The selected agent model resolves its adapter and credential through the
+        # core.models catalog. A legacy core.agent.credential_name remains a
+        # fallback for older workspace files.
         core = file_data.get("core")
         agent = core.get("agent") if isinstance(core, dict) else None
         if isinstance(agent, dict):
+            model = agent.get("model")
+            if isinstance(model, str) and model.strip():
+                self.current_model = model.strip()
             credential_name = agent.get("credential_name")
             if isinstance(credential_name, str) and credential_name.strip():
                 self.credential_name = credential_name.strip()
+
+        models = core.get("models") if isinstance(core, dict) else None
+        if isinstance(models, dict):
+            parsed_models: dict[str, dict[str, str]] = {}
+            for raw_name, raw_backend in models.items():
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    continue
+                if not isinstance(raw_backend, dict):
+                    continue
+                adapter = raw_backend.get("adapter_type")
+                credential = raw_backend.get("credential_name")
+                if not isinstance(adapter, str) or not adapter.strip():
+                    continue
+                if not isinstance(credential, str) or not credential.strip():
+                    continue
+                parsed_models[raw_name.strip()] = {
+                    "adapter_type": adapter.strip().lower(),
+                    "credential_name": credential.strip(),
+                }
+            merged_models = dict(self.models)
+            merged_models.update(parsed_models)
+            self.models = merged_models
+
+        selected_backend = self.models.get(self.current_model)
+        if selected_backend is not None:
+            self.credential_name = selected_backend["credential_name"]
 
         secrets = file_data.get("secrets")
         if isinstance(secrets, list):
@@ -331,10 +369,14 @@ class InterfaceConfig:
             if entry is not None:
                 name = entry.get("name")
                 use_store = entry.get("use_credential_store")
-                if isinstance(name, str) and name.strip():
+                if selected_backend is None and isinstance(name, str) and name.strip():
                     self.credential_name = name.strip()
                 if isinstance(use_store, bool):
                     self.use_credential_store = use_store
+
+        session_model = self.session_config.get("model")
+        if isinstance(session_model, str) and session_model.strip():
+            self.current_model = session_model.strip()
 
     def _select_secret_entry(self, secrets: list[Any]) -> dict[str, Any] | None:
         """Return the active secret entry, matched by name to `credential_name`.
