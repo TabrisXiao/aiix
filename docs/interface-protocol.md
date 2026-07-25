@@ -300,7 +300,8 @@ adoption (`OPENAI_API_KEY`). A `SecretStore` may be injected into
 
 ## 8. How the CLI uses it
 
-[src/aiix/cli.py](../src/aiix/cli.py) is now presentation-only:
+[src/aiix_cli/](../src/aiix_cli/) is now presentation-only (`renderer.py` +
+`app.py`):
 
 - `CliRenderer.render_item(BusItem)` turns each output-queue item into terminal
   text: `request`/`event` → the `--log` trace and Windows-console colors, `stream`

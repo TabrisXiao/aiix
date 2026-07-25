@@ -112,13 +112,13 @@ class Collector:
             time.sleep(0.01)
         return False
 
-    def statuses(self) -> list[str]:
+    def saw_interrupted(self) -> bool:
         with self._lock:
-            return [
-                getattr(event.payload, "status", None)
+            return any(
+                event.type is EventType.RUN_RESPONSE
+                and getattr(event.payload, "mode", None) == "interrupted"
                 for event in self.control
-                if event.type is EventType.RUN_STATUS
-            ]
+            )
 
     def find_session_id(self) -> str:
         with self._lock:
@@ -157,7 +157,7 @@ def main() -> int:
 
             _send(bus, EventType.RUN_MESSAGE, RunMessage(content="hello"), session_id)
             assert gateway.wait_until_in_model_call(), "run worker never reached the model call"
-            assert collector.wait_for_type(EventType.RUN_STATUS), "no run status emitted"
+            assert collector.wait_for_type(EventType.AGENT_INFERENCE), "run never started inference"
 
             # 1. Busy: a second run message for the same session is refused.
             _send(bus, EventType.RUN_MESSAGE, RunMessage(content="again"), session_id)
@@ -180,7 +180,7 @@ def main() -> int:
             deadline = time.time() + 5.0
             interrupted = False
             while time.time() < deadline:
-                if "interrupted" in collector.statuses():
+                if collector.saw_interrupted():
                     interrupted = True
                     break
                 time.sleep(0.01)

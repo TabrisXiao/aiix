@@ -9,13 +9,12 @@ carries the same `request_id` for correlation. Session and run ids come from the
 runtime's own call arguments, so a sink bound to a parent request still emits
 correctly-scoped events for a nested subagent run.
 
-A run's shell tools stream stdout/stderr from helper threads, so the sink guards its
-sequence counter with a lock to keep chunk ordering consistent.
+A run's shell tools stream stdout/stderr from helper threads; each emit is just a
+thread-safe `queue` put, and the single-consumer output plane preserves the order in
+which the chunks arrive.
 """
 
 from __future__ import annotations
-
-import threading
 
 from aiix.orchestration.event_bus import EventBus
 from aiix.orchestration.event_contract import (
@@ -57,8 +56,6 @@ class GatewayEventSink(RuntimeEventSink):
         self._bus = bus
         self._request_id = request_id
         self._source = source
-        self._sequence = 1
-        self._lock = threading.Lock()
 
     @property
     def request_id(self) -> str | None:
@@ -74,20 +71,18 @@ class GatewayEventSink(RuntimeEventSink):
         run_id: str | None = None,
         source: Source | None = None,
     ) -> None:
-        """Push one event with a stable sequence number and request correlation."""
+        """Push one event with request correlation onto the output plane."""
 
-        with self._lock:
-            event = Event(
+        self._bus.emit(
+            Event(
                 type=event_type,
                 source=source or self._source,
                 payload=payload,
                 request_id=self._request_id,
                 session_id=session_id,
                 run_id=run_id,
-                seq=self._sequence,
             )
-            self._sequence += 1
-            self._bus.emit(event)
+        )
 
     def on_run_status(self, session_id: str, run_id: str, status: str) -> None:
         """Emit a run status indicator while the runtime is active."""

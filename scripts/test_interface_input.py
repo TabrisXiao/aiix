@@ -11,6 +11,7 @@ Covers the three input classes and the structured JSON contract:
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -89,15 +90,26 @@ def main() -> int:
             assert escaped.kind == "conversation"
             print("escape to literal message: ok")
 
-            # 8. The workspace config.json is a verbatim copy of the bundled initial.
+            # 8. The frontend prepares the full config.json before the backend starts:
+            #    the backend's default `core` plus the frontend's `cli`/`secrets`.
             config_path = Path(temp_dir) / "config.json"
-            assert config_path.read_text(encoding="utf-8") == bundled_config_text()
-            # /reinit resets an edited config.json back to the initial one.
-            config_path.write_text('{"session": {"model": "EDITED"}}', encoding="utf-8")
+            config_data = json.loads(config_path.read_text(encoding="utf-8"))
+            assert isinstance(config_data.get("core", {}).get("agent"), dict), (
+                "frontend did not write the backend core section"
+            )
+            frontend_defaults = json.loads(bundled_config_text())
+            assert config_data.get("cli") == frontend_defaults["cli"], "cli not injected"
+            assert config_data.get("secrets") == frontend_defaults["secrets"], "secrets not injected"
+
+            # /reinit resets an edited config.json to the factory default (core + cli + secrets).
+            config_path.write_text('{"core": {"agent": {"model": "EDITED"}}}', encoding="utf-8")
             reinit = client.handle_input("/reinit")
             assert reinit.kind == "internal_command" and reinit.status["ok"] is True
-            assert config_path.read_text(encoding="utf-8") == bundled_config_text()
-            print("bundled config copy + /reinit reset: ok")
+            reset_data = json.loads(config_path.read_text(encoding="utf-8"))
+            assert reset_data["core"]["agent"].get("model") != "EDITED", "core not reset"
+            assert reset_data.get("cli") == frontend_defaults["cli"]
+            assert reset_data.get("secrets") == frontend_defaults["secrets"]
+            print("split config seed + /reinit reset: ok")
 
             client.drain(timeout=10.0)
             print("interface input test passed")

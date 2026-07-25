@@ -17,7 +17,7 @@ Today the system is two cooperating halves with duplicated machinery:
 - **Interface** (`aiix_interface.InterfaceProtocol`) — the *client* half: launches
   the backend subprocess, speaks framed stdio, owns correlation/run-state,
   input classification, commands, secrets, and the queue conduit `EventBus`.
-- **Frontend** (`aiix/cli.py`) — pure presentation over the interface layer.
+- **Frontend** (`aiix_cli/`) — pure presentation over the interface layer.
 
 Two problems this refactor targets:
 
@@ -76,7 +76,7 @@ frames, final responses) leaves on the IO output plane. Every message carries a
 | `aiix_interface/protocol.py` (`InterfaceProtocol`) | **dissolved**: correlation/run-state/dispatch → `Orchestrator`; contract-building + blocking startup → `aiix_interface/gateway_client.py` (`GatewayClient`); input classification/commands/secrets → stay frontend-side (**[D3]**) |
 | `aiix/boundary/stdio_server.py`, `stdio_transport.py` | **retired** from the run path (**[D1]**). Files may remain unused for a possible future external-UI bridge but are not wired in. |
 | `aiix/main.py` (stdio entry) | runs the in-process orchestrator, or is folded into the CLI entry |
-| `aiix/cli.py` | frontend: parse→contract + render; shares the orchestration's `EventBus` via `GatewayClient` |
+| `aiix_cli/` | frontend: parse→contract + render; shares the orchestration's `EventBus` via `GatewayClient` |
 
 `aiix/application/` is retired as a package; its services move under
 `orchestration/` (class names unchanged). Importers updated: `runtime/agent.py`,

@@ -73,17 +73,18 @@ class Event:
     request_id: str | None = None
     session_id: str | None = None
     run_id: str | None = None
-    seq: int | None = None       # ordering; primarily for stream chunks
 ```
 
 **Dropped from the wire envelope:** `schema_version`, `id`, `timestamp`,
-`direction`. They are not part of the in-process contract; a wire bridge re-adds
-them at the boundary (§7). `direction` is implied by `source`
-(`FRONTEND`/`AGENT_RUNTIME` are inbound, `ORCHESTRATOR`/`SUBAGENT` are outbound).
+`direction`, `seq`. They are not part of the in-process contract; a wire bridge
+re-adds them at the boundary (§7). `direction` is implied by `source`
+(`FRONTEND`/`AGENT_RUNTIME` are inbound, `ORCHESTRATOR`/`SUBAGENT` are outbound), and
+`seq` is only needed to reorder stream chunks over a transport — in-process the
+single-consumer output queue already preserves their arrival order.
 
-**Kept:** `type`, `source`, correlation (`request_id`/`session_id`/`run_id`), and
-`seq`. These are exactly the fields consumers read (the dispatch loop routes on
-`type`; correlation drives the renderer and run tracking; `seq` orders streams).
+**Kept:** `type`, `source`, and correlation (`request_id`/`session_id`/`run_id`).
+These are exactly the fields consumers read (the dispatch loop routes on `type`;
+correlation drives the renderer and run tracking).
 
 The bus's old output-wrapper `BusItem(kind, payload)` collapses into `Event`: the
 `kind="event"` / `"stream"` / signal distinction is now just the `type`. Frontend
@@ -169,18 +170,21 @@ reads?* Indicators are `signal.*`; content is `info.*`. This is why `run.status`
 ### 4.2 Workspace init is the first step of startup
 
 `WORKSPACE_INIT` carries a folder path and must be the **first** event the
-orchestrator receives. The orchestrator starts *uninitialized* — it has no storage,
-no services — and every other request is rejected with `signal.error`
-(`code: NOT_INITIALIZED`) until the workspace is established.
+orchestrator receives. Before sending it, the frontend prepares the workspace: it
+creates the `~/.aiix` folder (when absent) and writes a full `config.json`. The
+orchestrator starts *uninitialized* — it has no storage, no services — and every
+other request is rejected with `signal.error` (`code: NOT_INITIALIZED`) until the
+workspace is established.
 
-On success it creates the layout, loads its `core` config, binds its services, and
+On success it creates its runtime subfolders, **loads** `core` from the
+frontend-written `config.json` (it never writes the file), binds its services, and
 replies `signal.accepted` + `signal.workspace.status` (`status: "ready"` with the
 resolved paths). **On failure it reports `signal.error` (`code: INIT_FAILED`) and
 stops** — a backend with no usable workspace has nothing to serve.
 
 ```text
 <workspace>/
-  config.json   # integrated config; written by the user/frontend, only read here
+  config.json   # integrated config; written by the frontend before init, read by the backend
   temp/         # scratch files and scripts
   sessions/     # one self-contained file per session (config, context, runs)
   profiles/     # cross-session user profile records
@@ -191,13 +195,28 @@ Sessions are self-contained: each session file carries its own `messages` (the
 conversation context needed to restore it) and `runs`, so there is no separate
 message or run store.
 
-`config.json` is **integrated** — the orchestrator reads its `core` section while a
-frontend reads `cli` / `secrets` from the same file. Resolution layers the shipped
-`aiix/config/default_config.json` under the workspace file, so a partial config keeps
-every default it does not mention. `core.agent` supplies the default session config;
-a per-session `session_config` on `SESSION_CREATE` still wins:
+`config.json` is **integrated**, prepared by the frontend up front — *before* the
+backend starts — so the configuration is ready when the orchestrator loads it. The
+frontend combines the backend's own default `core` section (from
+`aiix.orchestration.workspace.default_core_config()`, the tool the backend provides
+for this) with its own sections (`cli` / `secrets`, shipped in
+`aiix_interface/default_config.json`) and writes the whole file. The orchestrator
+only ever reads `core`. Resolution still layers the shipped
+`aiix/config/default_config.json` `core` under the workspace file, so a partial
+config keeps every default it does not mention. `core.agent` supplies the default
+session config; a per-session `session_config` on `SESSION_CREATE` still wins:
 
 > shipped defaults → workspace `config["core"]["agent"]` → per-session `session_config`
+
+`core.stream_activity` (default off) is the activity-trace switch. When on, the
+orchestrator **echoes every inbound event onto the output plane** before dispatching
+it — so a frontend receives the actual `request.*` alongside the `signal.*`/`info.*`
+it triggers. The CLI renders these into a one-line `[trace]` per `request_id`: the
+echoed request anchors the line and each later signal (matched by `request_id`)
+extends it (`[trace] run.message --> accepted --> run.status(running) --> …`), with
+no need to reconstruct the request type from a reply. Whether the CLI *renders* the
+trace is its own choice (`--log` / `cli.develop_mode`); `stream_activity` only governs
+whether the data is produced.
 
 Emergency routing is a property of the type, not a field:
 `RUN_STOP` is the only emergency type today — `event.type is EventType.RUN_STOP`
@@ -315,9 +334,10 @@ class StreamChunk(Payload):
     content: str
 ```
 
-Its `Event` carries `request_id` / `session_id` / `run_id` for correlation and
-`seq` for chunk ordering — the same seven `X-*` headers the wire form uses, now as
-typed fields instead of a rebuilt dict per chunk.
+Its `Event` carries `request_id` / `session_id` / `run_id` for correlation — as
+typed fields instead of a rebuilt dict per chunk. In-process, the single-consumer
+output queue keeps the chunks in arrival order, so no per-chunk `seq` is stored; a
+wire bridge re-adds one only when a transport could reorder them (§7).
 
 ## 6. What is *not* on the bus
 
@@ -334,7 +354,9 @@ In-process, `Event` objects ride the bus directly — no JSON, no `to_dict()`. T
 wire fields live **only** in the transport bridge a future separate UI would add:
 
 - **outbound:** the bridge maps `Event` → wire JSON, stamping `schema_version`,
-  a fresh `id`, a `timestamp`, and `direction` from `source`.
+  a fresh `id`, a `timestamp`, and `direction` from `source`, plus a per-stream
+  `seq` on stream chunks so the far side can reorder what the transport may deliver
+  out of order.
 - **inbound:** the bridge parses wire JSON → `Event`, validating `type` against
   `EventType` and building the matching payload.
 
@@ -367,12 +389,12 @@ that needs it — not by every in-process message.
    startup replies by `event.type`/`request_id`. ✔
 5. **`RUN_MESSAGE` tightened** (§5.2): no `session_config` merge, no implicit session
    creation; a missing/unknown `session_id` is rejected with `signal.error`. ✔
-6. **Renderer** — `CliRenderer` dispatches on `Event` vs `RenderNotice` and handles
-   `STREAM_CHUNK` from the typed payload. Its ~900 lines of *formatting* still work
-   off a dict view obtained once per event via `Event.to_dict()`: the renderer is
-   pure presentation and already does heavy string work, so converting at that last
-   boundary keeps the formatting intact while every layer upstream stays typed. A
-   later pass can migrate the formatters to `event.payload.*` field by field.
+6. **Renderer** — `CliRenderer` dispatches on `Event` vs `RenderNotice` and drives
+   every formatter directly off `event.type` and the typed `event.payload.*`
+   fields. The `to_dict()` bridge is gone from the render path; `Event.to_dict()`
+   remains only for `--raw`/`--log raw` serialization and a future wire bridge. The
+   one secret-masking case (`session_config.api_key`, which rides only
+   `SESSION_CREATE`) is sourced from the typed `SessionCreate` payload. ✔
 
 The observable contract (the `.value` strings) is unchanged, so a future wire client
 sees the same protocol. The full smoke suite is green.

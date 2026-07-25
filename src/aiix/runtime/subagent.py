@@ -35,7 +35,7 @@ from aiix.runtime.agent import (
 from aiix.runtime.cancellation import CancellationToken
 
 _DEFAULT_CONFIDENCE = 0.5
-_INHERITED_CONFIG_KEYS = ("provider", "model", "secret_name")
+_INHERITED_CONFIG_KEYS = ("model", "credential_name")
 
 
 @dataclass(slots=True)

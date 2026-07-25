@@ -310,7 +310,7 @@ Expected output:
 
 Completed notes:
 
-- added `src/aiix/cli.py` as an interactive stdio protocol client
+- added `src/aiix_cli/` (originally `src/aiix/cli.py`) as an interactive stdio protocol client
 - added root launcher `aiix.cli` so the CLI can be started with `python aiix.cli`
 - added `--log` with `raw` and scaffolded `format` output modes
 - masked `api_key` in CLI log output while still forwarding the real value to the backend

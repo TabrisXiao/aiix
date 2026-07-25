@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_orchestrator  # noqa: E402
-from aiix.cli import _serve  # noqa: E402
+from aiix_cli.app import _serve  # noqa: E402
 from aiix.orchestration.event_contract import Event, EventType  # noqa: E402
 from aiix_interface import EventBus, GatewayClient, InterfaceConfig  # noqa: E402
 

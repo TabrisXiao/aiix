@@ -11,6 +11,9 @@ requires-python = ">=3.11"
 dependencies = [
   "openai>=1.30.0",
   "prompt_toolkit>=3.0",
+  # CLI input-line paste: Windows reads the clipboard natively (ctypes); other
+  # platforms use pyperclip. The Ctrl+V handler degrades gracefully if it is absent.
+  "pyperclip>=1.8",
 ]
 
 [project.optional-dependencies]
@@ -20,7 +23,7 @@ tui = [
 
 [project.scripts]
 aiix = "aiix.main:main"
-aiix-cli = "aiix.cli:main"
+aiix-cli = "aiix_cli.app:main"
 aiix-tui = "aiix_tui.app:main"
 
 [tool.setuptools]

@@ -35,33 +35,40 @@ CONFIG_FILENAME = "config.json"
 SESSIONS_DIRNAME = "sessions"
 TEMP_DIRNAME = "temp"
 
-# The initial config.json shipped with the package. A fresh workspace copies this
-# file verbatim, and it is also the source of first-run defaults before the copy
-# is written. The inline fallback keeps the layer working if the bundled resource
-# cannot be read (e.g. an unusual install layout).
+# The frontend-owned defaults shipped with the package: the `cli` and `secrets`
+# sections. When preparing the workspace, the frontend combines these with the
+# backend's default `core` (from `default_core_config`) into the full config.json it
+# writes before the backend starts (see `InterfaceConfig.ensure_workspace`). This
+# file is also the source of first-run defaults before a workspace config.json
+# exists. The inline fallback keeps the layer working if the resource cannot be read.
+BUNDLED_CONFIG_PACKAGE = "aiix_interface"
 BUNDLED_CONFIG_RESOURCE = "default_config.json"
 _FALLBACK_CONFIG_TEXT = """{
-  "core": {
-    "debug_log": false
-  },
   "cli": {
     "develop_mode": false
   },
-  "secrets": {
-    "service": "aiix",
-    "name": "openai_api_key",
-    "use_credential_store": true
-  }
+  "secrets": [
+    {
+      "type": "PAT",
+      "name": "openai_api_key",
+      "use_credential_store": true
+    }
+  ]
 }
 """
 
+# Fixed namespace under which the OS credential vault stores aiix secrets. It is a
+# constant, not a config knob: every credential is scoped to one product ("aiix"),
+# so the per-secret identity is its `name`, not a per-install service string.
+CREDENTIAL_SERVICE = "aiix"
+
 
 def bundled_config_text() -> str:
-    """Return the text of the bundled initial config.json."""
+    """Return the text of the bundled frontend defaults (`cli` + `secrets`)."""
 
     try:
         return (
-            resources.files("aiix.config")
+            resources.files(BUNDLED_CONFIG_PACKAGE)
             .joinpath(BUNDLED_CONFIG_RESOURCE)
             .read_text(encoding="utf-8")
         )
@@ -70,13 +77,29 @@ def bundled_config_text() -> str:
 
 
 def _bundled_config_dict() -> dict[str, Any]:
-    """Return the bundled initial config parsed as a mapping."""
+    """Return the bundled frontend defaults parsed as a mapping."""
 
     try:
         parsed = json.loads(bundled_config_text())
     except json.JSONDecodeError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _backend_core_default() -> dict[str, Any]:
+    """Return the backend's default `core` section from its bundled config.
+
+    The backend owns `core` and exposes it through `default_core_config()`; the
+    frontend uses it to prepare the full `config.json` before backend startup (see
+    `_factory_config_text`).
+    """
+
+    try:
+        from aiix.orchestration.workspace import default_core_config
+
+        return dict(default_core_config())
+    except Exception:  # noqa: BLE001 - a missing backend default just means no core
+        return {}
 
 
 def default_workspace() -> Path:
@@ -120,9 +143,11 @@ class InterfaceConfig:
     session_config: dict[str, Any] = field(default_factory=dict)
     api_key: str | None = None
 
-    # Persistent secret storage (OS credential vault).
-    secret_name: str = "openai_api_key"
-    credential_service: str = "aiix"
+    # Persistent secret storage (OS credential vault). `credential_name` is the
+    # active model credential to load/store, matched by name against the `secrets`
+    # list using the agent config's `credential_name`. The vault namespace is the
+    # fixed `CREDENTIAL_SERVICE` constant, not a config field.
+    credential_name: str = "openai_api_key"
     use_credential_store: bool = True
 
     # Timeouts (seconds).
@@ -180,6 +205,12 @@ class InterfaceConfig:
         return config
 
     @property
+    def credential_service(self) -> str:
+        """Return the fixed OS-vault namespace all aiix secrets are scoped under."""
+
+        return CREDENTIAL_SERVICE
+
+    @property
     def config_path(self) -> Path:
         """Return the path to `config.json` inside the workspace."""
 
@@ -198,15 +229,18 @@ class InterfaceConfig:
         return self.workspace / TEMP_DIRNAME
 
     def ensure_workspace(self, force: bool = False) -> dict[str, Any]:
-        """Ensure the workspace folder exists and holds a `config.json`.
+        """Ensure the workspace exists and holds a `config.json` for the backend.
 
-        The frontend owns only `config.json` — it is a verbatim copy of the bundled
-        initial config, written when absent (so a user's edits are never
-        overwritten) or rewritten when `force` is set, which `/reinit` uses.
+        The frontend prepares the workspace **before** the backend starts: it creates
+        the `~/.aiix` folder when absent and writes a full `config.json` — the
+        backend's default `core` section (from its provided `default_core_config`)
+        plus the frontend's own `cli`/`secrets` sections. The backend then only reads
+        that file on `request.workspace.init`, and creates its own runtime subfolders
+        (`temp/`, `sessions/`, `profiles/`, `memories/`) there.
 
-        The **orchestrator** creates the rest of the layout (`temp/`, `sessions/`,
-        `profiles/`, `memories/`) when it handles `request.workspace.init`, since
-        that state belongs to it.
+        `config.json` is written when it does not yet exist, or when `force` is set
+        (which `/reinit` uses to reset an edited file back to the factory default). An
+        existing file is otherwise left untouched, so user edits survive.
         """
 
         created: dict[str, Any] = {"workspace": str(self.workspace)}
@@ -215,10 +249,27 @@ class InterfaceConfig:
 
         write_config = force or not self.config_path.exists()
         if write_config:
-            self.config_path.write_text(bundled_config_text(), encoding="utf-8")
+            self.config_path.write_text(self._factory_config_text(), encoding="utf-8")
         created["config_written"] = write_config
         created["config_path"] = str(self.config_path)
+        created["sessions_dir"] = str(self.sessions_dir)
+        created["temp_dir"] = str(self.temp_dir)
         return created
+
+    def _factory_config_text(self) -> str:
+        """Return the full `config.json`: backend `core` + the frontend's sections.
+
+        The backend's default `core` comes from `default_core_config()` — the tool
+        the backend provides for exactly this — so the frontend can prepare a complete
+        config ahead of backend startup without the backend ever writing the file.
+        """
+
+        combined: dict[str, Any] = {}
+        core = _backend_core_default()
+        if core:
+            combined["core"] = core
+        combined.update(_bundled_config_dict())
+        return json.dumps(combined, indent=2, ensure_ascii=True) + "\n"
 
     def build_session_config(self) -> dict[str, Any] | None:
         """Return the session_config to send on session creation, if any.
@@ -264,17 +315,41 @@ class InterfaceConfig:
             if isinstance(develop_mode, bool):
                 self.develop_mode = develop_mode
 
+        # The agent config names the active model credential; the `secrets` list
+        # holds the vault entries. The active entry is the one whose `name` matches
+        # the agent's `credential_name`, so the two sections stay linked by name.
+        core = file_data.get("core")
+        agent = core.get("agent") if isinstance(core, dict) else None
+        if isinstance(agent, dict):
+            credential_name = agent.get("credential_name")
+            if isinstance(credential_name, str) and credential_name.strip():
+                self.credential_name = credential_name.strip()
+
         secrets = file_data.get("secrets")
-        if isinstance(secrets, dict):
-            service = secrets.get("service")
-            name = secrets.get("name")
-            use_store = secrets.get("use_credential_store")
-            if isinstance(service, str) and service.strip():
-                self.credential_service = service.strip()
-            if isinstance(name, str) and name.strip():
-                self.secret_name = name.strip()
-            if isinstance(use_store, bool):
-                self.use_credential_store = use_store
+        if isinstance(secrets, list):
+            entry = self._select_secret_entry(secrets)
+            if entry is not None:
+                name = entry.get("name")
+                use_store = entry.get("use_credential_store")
+                if isinstance(name, str) and name.strip():
+                    self.credential_name = name.strip()
+                if isinstance(use_store, bool):
+                    self.use_credential_store = use_store
+
+    def _select_secret_entry(self, secrets: list[Any]) -> dict[str, Any] | None:
+        """Return the active secret entry, matched by name to `credential_name`.
+
+        The agent config's `credential_name` selects which entry is active; when no
+        entry matches (or the agent named none), the first entry is used so a
+        single-secret config still resolves.
+        """
+
+        entries = [item for item in secrets if isinstance(item, dict)]
+        for entry in entries:
+            name = entry.get("name")
+            if isinstance(name, str) and name.strip() == self.credential_name:
+                return entry
+        return entries[0] if entries else None
 
 
 def _read_json(path: Path) -> dict[str, Any]:

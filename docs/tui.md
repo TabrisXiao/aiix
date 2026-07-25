@@ -4,7 +4,7 @@
 
 A Terminal User Interface (TUI) frontend for `aiix`.
 
-`aiix` today is backend-first with a thin test CLI ([src/aiix/cli.py](../src/aiix/cli.py)).
+`aiix` today is backend-first with a thin test CLI ([src/aiix_cli/](../src/aiix_cli/)).
 The TUI gives it a real terminal chat experience while keeping a clean split:
 **the TUI is the frontend, `aiix` is the backend, and they only meet at the
 `stdio` protocol.**
