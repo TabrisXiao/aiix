@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from aiix.unit import AiixUnit
 
 @dataclass(slots=True)
 class ToolDefinition:
@@ -68,7 +69,7 @@ class RegisteredTool:
     handler: Callable[[dict[str, object], ToolExecutionContext], ToolResult]
 
 
-class ToolRegistry:
+class ToolRegistry(AiixUnit):
     """Register tools that the agent runtime can call.
 
     The prototype keeps the registry lightweight but still stores metadata so
@@ -78,7 +79,9 @@ class ToolRegistry:
     def __init__(self) -> None:
         """Initialize an empty tool registry."""
 
+        super().__init__()
         self._tools: dict[str, RegisteredTool] = {}
+        self.start()
 
     def register(
         self,

@@ -39,6 +39,7 @@ from aiix.orchestration.event_contract import (
     SecretSet,
     SecretStatusRequest,
     SessionCreate,
+    SessionConfigUpdate,
     Source,
     WorkspaceInit,
 )
@@ -49,6 +50,7 @@ from aiix_interface.commands import (
     InterfaceResponse,
     InternalCommand,
     build_default_registry,
+    command_response,
     conversation_response,
     error_response,
     run_terminal_command,
@@ -94,6 +96,7 @@ class GatewayClient:
             self._secret_store = InMemorySecretStore()
         self._session_id: str | None = None
         self._commands = build_default_registry()
+        self._awaiting_model_selection = False
 
     # -- Configuration ----------------------------------------------------------
 
@@ -114,6 +117,68 @@ class GatewayClient:
         """Return the active session id, once one is created."""
 
         return self._session_id
+
+    @property
+    def current_model(self) -> str:
+        """Return the model selected for this frontend session."""
+
+        return self._config.current_model
+
+    def available_models(self) -> list[str]:
+        """Return configured model names in display order."""
+
+        return list(self._config.models)
+
+    def begin_model_selection(self) -> None:
+        """Treat the next plain input as a numbered model choice."""
+
+        self._awaiting_model_selection = True
+
+    def select_model(self, selector: str) -> dict[str, Any]:
+        """Resolve a model number/name and ask the orchestrator to persist it."""
+
+        if not self._session_id:
+            raise InterfaceError("No active session exists.")
+        if self.has_active_work():
+            raise InterfaceError("Cannot change models while a run is active.")
+        models = self.available_models()
+        normalized = selector.strip()
+        if normalized.isdigit():
+            index = int(normalized)
+            if index < 1 or index > len(models):
+                raise InterfaceError(f"Model number must be between 1 and {len(models)}.")
+            model = models[index - 1]
+        elif normalized in self._config.models:
+            model = normalized
+        else:
+            raise InterfaceError(f"Unknown model selection: {selector}.")
+
+        backend = self._config.models[model]
+        self._config.current_model = model
+        self._config.credential_name = backend["credential_name"]
+        self._config.session_config["model"] = model
+        stored_key = self.load_stored_api_key()
+        self._config.api_key = stored_key
+        self._awaiting_model_selection = False
+        self._bus.put_input(
+            self._build_event(
+                EventType.SESSION_CONFIG_UPDATE,
+                SessionConfigUpdate(session_config={"model": model}),
+                session_id=self._session_id,
+            )
+        )
+        if stored_key:
+            self._bus.put_input(
+                self._build_event(
+                    EventType.SECRET_SET,
+                    SecretSet(value=stored_key, secret_name=backend["credential_name"]),
+                )
+            )
+        return {
+            "model": model,
+            "adapter_type": backend["adapter_type"],
+            "credential_name": backend["credential_name"],
+        }
 
     # -- Actions ----------------------------------------------------------------
 
@@ -240,7 +305,7 @@ class GatewayClient:
 
         self._bus.put_input(
             self._build_event(
-                EventType.SECRET_SET, SecretSet(value=value, secret_name=secret_name)
+                EventType.SECRET_SET, SecretSet(value=value, secret_name=name)
             )
         )
 
@@ -254,9 +319,10 @@ class GatewayClient:
     def refresh_secret_status(self, secret_name: str | None = None) -> dict[str, Any]:
         """Ask the orchestrator for key status (blocking; startup only)."""
 
+        name = secret_name or self._config.credential_name
         events = self._request_blocking(
             self._build_event(
-                EventType.SECRET_STATUS_REQUEST, SecretStatusRequest(secret_name=secret_name)
+                EventType.SECRET_STATUS_REQUEST, SecretStatusRequest(secret_name=name)
             ),
             stop_when=lambda event: event.type in {EventType.SECRET_STATUS, EventType.ERROR},
         )
@@ -365,6 +431,17 @@ class GatewayClient:
         stripped = text.strip()
         if not stripped:
             return error_response(text, "Empty input.", code="EMPTY_INPUT")
+
+        if self._awaiting_model_selection and not stripped.startswith(("/", "!")):
+            try:
+                selected = self.select_model(stripped)
+            except InterfaceError as exc:
+                return error_response(text, str(exc), code="INVALID_MODEL_SELECTION")
+            return command_response(
+                text,
+                f"Model selected: {selected['model']}",
+                data=selected,
+            )
 
         if stripped.startswith("//") or stripped.startswith("!!"):
             return self._dispatch_conversation(text, stripped[1:])

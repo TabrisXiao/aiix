@@ -6,9 +6,11 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from aiix.config.models import ModelCatalog
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.security.secret_store import SecretStore
 from aiix.runtime.usage_cost_plugin import OpenAIUsageCostPlugin, UsageCostPlugin, UsageSnapshot
+from aiix.unit import AiixUnit, UnitStatus, UnitStatusCode
 
 DEFAULT_OPENAI_SECRET_NAME = "openai_api_key"
 
@@ -45,6 +47,18 @@ class ModelResponse:
 class ModelGateway(Protocol):
     """Define the minimal interface for a model provider adapter."""
 
+    def check_status(self) -> UnitStatus:
+        """Return provider health."""
+
+    def start(self) -> UnitStatus:
+        """Initialize the provider."""
+
+    def stop(self) -> UnitStatus:
+        """Release the provider."""
+
+    def reset(self) -> UnitStatus:
+        """Restart the provider."""
+
     def complete(
         self,
         messages: list[ModelMessage],
@@ -69,7 +83,100 @@ class ModelConfigurationError(RuntimeError):
     """Raised when the model gateway cannot be used safely."""
 
 
-class OpenAIModelGateway:
+class RoutingModelGateway(AiixUnit):
+    """Route configured model names to provider-protocol adapters."""
+
+    def __init__(
+        self,
+        catalog: ModelCatalog,
+        adapters: dict[str, ModelGateway],
+        default_model: str,
+    ) -> None:
+        super().__init__()
+        self._catalog = catalog
+        self._adapters = {name.strip().lower(): adapter for name, adapter in adapters.items()}
+        self._default_model = default_model
+        self.start()
+
+    def complete(
+        self,
+        messages: list[ModelMessage],
+        tools: list[ToolDefinition],
+        system_prompt: str | None = None,
+        model: str | None = None,
+        secret_name: str | None = None,
+    ) -> ModelResponse:
+        """Route a direct completion using the selected catalog entry."""
+
+        selected_name = str(model or self._default_model).strip()
+        try:
+            backend = self._catalog.require(selected_name)
+        except ValueError as exc:
+            raise ModelConfigurationError(str(exc)) from exc
+        adapter = self._adapters.get(backend.adapter_type)
+        if adapter is None:
+            raise ModelConfigurationError(
+                f"Model '{selected_name}' uses unsupported adapter_type "
+                f"'{backend.adapter_type}'."
+            )
+        return adapter.complete(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            model=selected_name,
+            secret_name=secret_name or backend.credential_name,
+        )
+
+    def complete_for_session(
+        self,
+        session_config: dict[str, Any],
+        messages: list[ModelMessage],
+        tools: list[ToolDefinition],
+        system_prompt: str | None = None,
+    ) -> ModelResponse:
+        """Resolve the session's model through the configured catalog."""
+
+        return self.complete(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            model=str(session_config.get("model", "") or self._default_model),
+        )
+
+    def check_status(self) -> UnitStatus:
+        """Return router health, including provider-adapter failures."""
+
+        own_status = super().check_status()
+        if own_status.status is not UnitStatusCode.GOOD:
+            return own_status
+        for adapter_name, adapter in self._adapters.items():
+            check = getattr(adapter, "check_status", None)
+            if not callable(check):
+                continue
+            adapter_status = check()
+            if adapter_status.status is not UnitStatusCode.GOOD:
+                message = adapter_status.message or f"Adapter '{adapter_name}' is not started."
+                return UnitStatus(adapter_status.status, message)
+        return own_status
+
+    def _on_start(self) -> None:
+        """Start provider adapters that expose the unit lifecycle."""
+
+        for adapter in self._adapters.values():
+            start = getattr(adapter, "start", None)
+            if callable(start):
+                start()
+
+    def _on_stop(self) -> None:
+        """Stop provider adapters that expose the unit lifecycle."""
+
+        for adapter in self._adapters.values():
+            stop = getattr(adapter, "stop", None)
+            if callable(stop):
+                stop()
+
+
+class OpenAIModelGateway(AiixUnit):
     """OpenAI-backed provider adapter for the prototype.
 
     The implementation keeps the API integration small on purpose. It uses the
@@ -85,10 +192,12 @@ class OpenAIModelGateway:
     ) -> None:
         """Store the configuration needed for OpenAI requests."""
 
+        super().__init__()
         self._secret_store = secret_store
         self._model = model
         self._secret_name = secret_name
         self._usage_cost_plugin = usage_cost_plugin or OpenAIUsageCostPlugin()
+        self.start()
 
     def has_api_key(self) -> bool:
         """Report whether the configured API key is available."""

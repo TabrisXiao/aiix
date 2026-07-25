@@ -102,6 +102,7 @@ class EventType(Enum):
     WORKSPACE_INIT    = "request.workspace.init"   # first startup step (§4.2)
     STATUS_CHECK      = "request.backend.status_check"
     SESSION_CREATE    = "request.session.create"
+    SESSION_CONFIG_UPDATE = "request.session.update_config"
     SESSION_STOP      = "request.session.stop"
     RUN_MESSAGE       = "request.run.message"
     RUN_STOP          = "request.run.stop"        # emergency plane
@@ -169,8 +170,9 @@ reads?* Indicators are `signal.*`; content is `info.*`. This is why `run.status`
 
 ### 4.2 Workspace init is the first step of startup
 
-`WORKSPACE_INIT` carries a folder path and must be the **first** event the
-orchestrator receives. Before sending it, the frontend prepares the workspace: it
+`WORKSPACE_INIT` carries a folder path and is the first state-changing event the
+orchestrator receives; a read-only status check is also safe before it. Before
+sending init, the frontend prepares the workspace: it
 creates the `~/.aiix` folder (when absent) and writes a full `config.json`. The
 orchestrator starts *uninitialized* — it has no storage, no services — and every
 other request is rejected with `signal.error` (`code: NOT_INITIALIZED`) until the
@@ -204,7 +206,9 @@ for this) with its own sections (`cli` / `secrets`, shipped in
 only ever reads `core`. Resolution still layers the shipped
 `aiix/config/default_config.json` `core` under the workspace file, so a partial
 config keeps every default it does not mention. `core.agent` supplies the default
-session config; a per-session `session_config` on `SESSION_CREATE` still wins:
+session config, while `core.models` maps each selectable model name to its
+`adapter_type` and `credential_name`. A per-session `session_config` on
+`SESSION_CREATE` still wins:
 
 > shipped defaults → workspace `config["core"]["agent"]` → per-session `session_config`
 
@@ -264,6 +268,7 @@ The full `type → payload` map (fields listed; each is one slotted dataclass):
 | WORKSPACE_STATUS | `status`, `root`, `paths` |
 | STATUS_CHECK | *(none)* |
 | SESSION_CREATE | `title?`, `session_config?` |
+| SESSION_CONFIG_UPDATE | `session_config` *(uses envelope `session_id`)* |
 | SESSION_STOP | *(uses envelope `session_id`)* |
 | RUN_MESSAGE | `content` *(session resolved from envelope `session_id`)* |
 | RUN_STOP | *(uses envelope `session_id`)* |
@@ -274,10 +279,10 @@ The full `type → payload` map (fields listed; each is one slotted dataclass):
 | ACCEPTED | `request_type`, `summary` |
 | BUSY | `request_type`, `summary`, `active_run_id?` |
 | ERROR | `request_type`, `code`, `message`, `recoverable` |
-| BACKEND_STATUS | `status` |
+| BACKEND_STATUS | `status`, `message`, `units` |
 | SECRET_STATUS_EV | `secret_name`, `is_set`, `masked?` |
 | SESSION_STATUS | `status` |
-| SESSION_UPDATED | `title`, `title_source`, `agent_category?`, `instruction_names?`, `session_metadata?` |
+| SESSION_UPDATED | `title`, `title_source`, `agent_category?`, `instruction_names?`, `session_metadata?`, `model?` |
 | RUN_STATUS | `status` |
 | RUN_RESPONSE | `mode`, `content` |
 | AGENT_INFERENCE | `phase`, `outcome?` |
@@ -291,9 +296,8 @@ The full `type → payload` map (fields listed; each is one slotted dataclass):
 | STREAM_CHUNK | see §5.1 |
 
 Two deliberate exceptions stay `dict` because their shape is genuinely open:
-`session_config` (user-supplied overrides, and it rides **only** `SESSION_CREATE` —
-see §5.2) and tool `arguments` (each tool defines its own schema). Everything else
-is fixed and typed.
+`session_config` (user-supplied overrides on session create/update) and tool
+`arguments` (each tool defines its own schema). Everything else is fixed and typed.
 
 ### 5.2 Sessions are established up front — the run hot path stays tiny
 
@@ -309,16 +313,12 @@ Rules:
   orchestrator resolves that session (with its stored config) and dispatches the
   turn to the agent runtime — a pure lookup-and-dispatch, no config merge, no
   implicit session creation on the hot path.
-- Session configuration is set once at `SESSION_CREATE`. If a config change mid-
-  conversation is ever needed, it is a separate, explicit request
-  (e.g. a future `request.session.update_config`), not a field smuggled onto every
-  message.
+- Session configuration starts at `SESSION_CREATE`. A mid-conversation change uses
+  the explicit `request.session.update_config` request, not a field smuggled onto
+  every message. The `/model` frontend command uses this path.
 
 This keeps the common path minimal (one short string + a session id) and makes the
 orchestrator's `RUN_MESSAGE` handler a small, allocation-free route to the runtime.
-It is also a behavior change from the current prototype, whose `request.run.message`
-still accepts a `session_config` override and will auto-create a session when
-`session_id` is missing (see §9).
 
 ### 5.1 The stream chunk (hot path)
 

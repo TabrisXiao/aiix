@@ -136,6 +136,8 @@ python scripts\test_subagent_context.py
 - `sys>` is a subdued system notice for tool execution in normal chat mode.
 - `--log` shows formatted protocol progress for inspection.
 - `--log raw` shows raw protocol payloads.
+- `/model` lists configured model backends and lets the user select one by number
+  or name for the active session.
 
 ## Project Notes
 
