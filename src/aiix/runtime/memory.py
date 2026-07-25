@@ -8,9 +8,10 @@ from uuid import uuid4
 from aiix.domain.models import MemoryRecord
 from aiix.domain.protocol import utc_now_iso
 from aiix.storage.base import StorageProvider
+from aiix.unit import AiixUnit
 
 
-class SimpleMemoryService:
+class SimpleMemoryService(AiixUnit):
     """Provide the first memory implementation for the runtime.
 
     This service intentionally keeps the algorithm simple:
@@ -23,7 +24,9 @@ class SimpleMemoryService:
     def __init__(self, storage: StorageProvider) -> None:
         """Store the backend storage provider used for memory persistence."""
 
+        super().__init__()
         self._storage = storage
+        self.start()
 
     def list_session_memory(self, session_id: str, limit: int = 5) -> list[MemoryRecord]:
         """Return the most recent session memory records for one session."""

@@ -277,6 +277,7 @@ def build_default_registry() -> CommandRegistry:
     registry.register("stop", _cmd_stop, "Interrupt the active run.")
     registry.register("status", _cmd_status, "Show session, run, and key status.")
     registry.register("api", _cmd_api, "Set or clear the model API key: /api <key>.")
+    registry.register("model", _cmd_model, "List or select a configured model.")
     registry.register("reinit", _cmd_reinit, "Recreate the .aiix workspace (reset config).")
     registry.register("exit", _cmd_exit, "Quit the frontend.")
     registry.register("quit", _cmd_exit, "Quit the frontend.")
@@ -323,6 +324,7 @@ def _cmd_status(ctx: CommandContext) -> InterfaceResponse:
     lines = [
         f"session: {client.session_id or '(none)'}",
         f"run:     {'active' if running else 'idle'}",
+        f"model:   {client.current_model}",
         f"api key: {key_state}",
         f"store:   {client.secret_store_label}",
     ]
@@ -332,6 +334,7 @@ def _cmd_status(ctx: CommandContext) -> InterfaceResponse:
         data={
             "session_id": client.session_id,
             "running": running,
+            "model": client.current_model,
             "api_key_set": has_key,
         },
     )
@@ -348,6 +351,40 @@ def _cmd_api(ctx: CommandContext) -> InterfaceResponse:
     else:
         text = "API key set for this session (not persisted)."
     return command_response(ctx.raw_input, text, data={"secret": status})
+
+
+def _cmd_model(ctx: CommandContext) -> InterfaceResponse:
+    """List configured models or select one by number/name."""
+
+    argument = ctx.argument.strip()
+    if argument:
+        selection = ctx.protocol.select_model(argument)
+        return command_response(
+            ctx.raw_input,
+            f"Model selected: {selection['model']}",
+            data=selection,
+        )
+
+    models = ctx.protocol.available_models()
+    current = ctx.protocol.current_model
+    if not models:
+        return error_response(
+            ctx.raw_input,
+            "No models are configured.",
+            code="NO_MODELS",
+            kind="internal_command",
+        )
+    ctx.protocol.begin_model_selection()
+    lines = ["Available models:"]
+    for index, name in enumerate(models, start=1):
+        marker = " (current)" if name == current else ""
+        lines.append(f"  {index}. {name}{marker}")
+    lines.append("Enter a model number to select it.")
+    return command_response(
+        ctx.raw_input,
+        "\n".join(lines),
+        data={"models": models, "current": current, "awaiting_selection": True},
+    )
 
 
 def _cmd_reinit(ctx: CommandContext) -> InterfaceResponse:

@@ -229,6 +229,12 @@ flowchart TB
 The shape is a layered backend with a thin frontend, one gateway conduit, and the
 orchestration layer that owns the services and hosts the runtime.
 
+The seven major units—`EventBus`, orchestrator, agent runtime, storage service,
+memory system, model gateway, and tool runtime—share the `AiixUnit` lifecycle:
+`check_status()` returns `Good`, `None`, or `Error` plus an error message;
+`start()`/`stop()` manage the unit; and `reset()` performs a stop/start restart.
+Backend status replies include a per-unit health map.
+
 ### 6.1 Frontend and the Gateway Conduit
 
 A frontend is presentation only. It parses user input into gateway **contract
@@ -730,9 +736,6 @@ Recommended fields:
 
 - `model`
   - model identifier for the backend model provider
-- `credential_name`
-  - logical name of the credential (API key) the secret store looks up for this
-    model; it matches an entry `name` in the integrated config's `secrets` list
 - `agent_category`
   - selected triage category for the session, or `custom` when explicit instruction names are supplied directly
 - `instruction_names`
@@ -751,6 +754,10 @@ Recommended fields:
 Prototype rules:
 
 - the backend ships one default session config JSON file
+- `core.models` is an ordered object mapping model names to `adapter_type` and
+  `credential_name`; the selected session `model` must exist in this catalog
+- provider credentials are resolved from the selected catalog entry rather than
+  duplicated in `core.agent`
 - if the UI sends no `session_config`, the backend uses the default config
 - if the UI sends `session_config`, the backend merges it over the default config
 - if the UI sends a raw `api_key`, the backend moves it into the secret store and does not persist it in the session record

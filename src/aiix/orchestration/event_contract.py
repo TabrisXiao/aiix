@@ -41,6 +41,7 @@ class EventType(Enum):
     WORKSPACE_INIT = "request.workspace.init"
     STATUS_CHECK = "request.backend.status_check"
     SESSION_CREATE = "request.session.create"
+    SESSION_CONFIG_UPDATE = "request.session.update_config"
     SESSION_STOP = "request.session.stop"
     RUN_MESSAGE = "request.run.message"
     RUN_STOP = "request.run.stop"
@@ -123,6 +124,13 @@ class SessionCreate(Payload):
 
     title: str | None = None
     session_config: dict[str, Any] | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class SessionConfigUpdate(Payload):
+    """Merge safe settings into an existing session configuration."""
+
+    session_config: dict[str, Any]
 
 
 @dataclass(slots=True, frozen=True)
@@ -212,6 +220,8 @@ class BackendStatus(Payload):
     """Orchestration-layer readiness."""
 
     status: str
+    message: str = ""
+    units: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass(slots=True, frozen=True)
@@ -239,6 +249,7 @@ class SessionUpdated(Payload):
     agent_category: str | None = None
     instruction_names: tuple[str, ...] = ()
     session_metadata: dict[str, Any] | None = None
+    model: str | None = None
 
 
 @dataclass(slots=True, frozen=True)

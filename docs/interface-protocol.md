@@ -164,7 +164,9 @@ Every result serializes (`.to_dict()` / `.to_json()`) to the same section layout
 ### Internal commands
 
 A `CommandRegistry` maps names to handlers. Built-ins: `/help`, `/stop`,
-`/status`, `/api`, `/reinit`, `/exit` (+ `/quit`, `/q`), `/clear`. `/exit` and
+`/status`, `/api`, `/model`, `/reinit`, `/exit` (+ `/quit`, `/q`), `/clear`.
+`/model` lists `core.models` and accepts either `/model <number-or-name>` or a
+number on the next input line. `/exit` and
 `/clear` carry a `directive`; the rest map to layer actions (`/reinit` recreates
 the `.aiix` workspace — see §6). Frontends add their own with `register_command`,
 so the command set is the single seam where UI- or plugin-defined commands plug in.

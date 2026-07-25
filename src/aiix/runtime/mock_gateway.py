@@ -7,14 +7,19 @@ import os
 
 from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
+from aiix.unit import AiixUnit
 
 
-class MockModelGateway:
+class MockModelGateway(AiixUnit):
     """Return deterministic responses without external model calls.
 
     The mock gateway exists so the stdio server and smoke-test path can be
     exercised end to end without a live API key or network access.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.start()
 
     def complete(
         self,

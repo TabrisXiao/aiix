@@ -3,7 +3,6 @@
     "stream_activity": false,
     "agent": {
       "model": "gpt-4.1-mini",
-      "credential_name": "openai_api_key",
       "agent_category": "",
       "instruction_names": ["core_identity", "reasoning_loop", "delegation_policy"],
       "user_system_prompt": "",
@@ -11,6 +10,12 @@
       "enable_user_profile_memory": false,
       "enable_long_term_memory": false,
       "max_iterations": 8
+    },
+    "models": {
+      "gpt-4.1-mini": {
+        "adapter_type": "openai",
+        "credential_name": "openai_api_key"
+      }
     }
   }
 }
