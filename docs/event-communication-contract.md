@@ -1,32 +1,35 @@
-# aiix UI / Backend Communication Contract
+# aiix Event Communication Contract
 
 ## 1. Purpose
 
-This document gives the UI team a practical contract for wiring the `aiix` backend to a UI client.
+This document defines the typed events exchanged through the aiix `EventBus`.
+The bus is the communication seam both:
 
-It is intentionally narrower than [spec.md](C:/Users/Tabris/project/aiix/docs/spec.md). The goal here is to describe:
+- internally, between the agent runtime, orchestrator, services, tool execution,
+  and delegated subagents
+- externally, between the orchestration layer and an in-process frontend or a
+  future frontend transport bridge
 
-- what transport the UI should use
-- what request and event messages exist
-- how one request lifecycle works
-- how tool execution streaming works
+It is intentionally narrower than [spec.md](spec.md). The goal here is to
+describe:
+
+- which producers and consumers may use each `EventBus` plane
+- the typed `Event` envelope and source signatures
+- what request, signal, information, and stream events exist
+- how request correlation and lifecycle work
+- how internal tool inversion and frontend exchange share the same contract
 - what is implemented now versus what is planned later
 
-This document describes the current prototype contract in this repository as of schema version `0.1`.
+The authoritative implementation is
+[`aiix.orchestration.event_contract`](../src/aiix/orchestration/event_contract.py);
+[`aiix.orchestration.event_bus`](../src/aiix/orchestration/event_bus.py) owns its
+three queue planes. Events are frozen, slotted Python objects in-process. A future
+wire bridge may serialize the same logical contract and add transport-only
+metadata; those wire fields are not part of the in-process event.
 
-> **Orchestration refactor (current).** The backend is now the **orchestration
-> layer** (formerly the "application core"), and it runs **in-process** with the
-> frontend, sharing one bidirectional `EventBus` gateway conduit. There is no
-> subprocess and no framed stdio on the run path anymore (see §3). The message
-> *shapes* below are unchanged; what changed is the transport (§3), an inbound
-> `source` signature (§4), an emergency control plane for interrupts (§7.2.2), and
-> an internal `request.tool.exec` contract between the runtime and the orchestrator
-> (§6.9). A separate external UI would need a new transport bridge built on top of
-> the same `EventBus` contract.
+## 2. Contract Scope and Participants
 
-## 2. Boundary Summary
-
-The backend is responsible for:
+The orchestration layer is responsible for:
 
 - session creation and lifecycle
 - run lifecycle
@@ -35,24 +38,37 @@ The backend is responsible for:
 - tool stdout/stderr streaming
 - persistence of backend-owned state
 
-The UI is responsible for:
+The frontend is responsible for:
 
 - collecting user input
-- sending protocol requests
+- translating user intent into typed requests, either with `aiix_interface` or a
+  frontend-specific contract adapter
 - rendering backend signals, events, and stream output
-- keeping request correlation in the UI
 - later, sending tool confirmation responses when confirmation is implemented
 
-The UI should treat the backend as an event-driven engine. A user action becomes a `request.*` message, and the backend answers with `signal.*` messages (workflow-activity indicators — handshakes, status, progress), `info.*` messages (content results, e.g. the assistant's `info.run.response`), and stream chunks.
+Internal producers and consumers also use the contract:
+
+- the agent runtime emits `request.tool.exec` so the orchestrator, rather than the
+  runtime, executes tools
+- the orchestrator emits lifecycle `signal.*`, content `info.*`, and
+  `stream.chunk` events
+- delegated subagents emit bracket events identified by `source: subagent`
+
+Every participant treats the orchestration layer as an event-driven engine. An
+action becomes a `request.*` event; the resulting workflow produces `signal.*`
+events (handshakes, status, and progress), `info.*` events (content such as
+`info.run.response`), and stream chunks.
 
 ### 2.1 Concurrent Request Handling
 
-The backend keeps listening at all times. It does **not** stop reading input while
-a run is in progress. This has three consequences the UI can rely on:
+The orchestrator keeps consuming events at all times. It does **not** stop reading
+the bus while a run is in progress. This has three consequences producers and
+frontends can rely on:
 
-- **Busy sessions.** A session runs at most one turn at a time. If the UI sends a
-  second `request.run.message` for a session whose run is still active, the
-  backend replies with `signal.busy` (see §7.2.1) instead of `signal.accepted`.
+- **Busy sessions.** A session runs at most one turn at a time. If a frontend
+  sends a second `request.run.message` for a session whose run is still active,
+  the orchestrator replies with `signal.busy` (see §7.2.1) instead of
+  `signal.accepted`.
   The first run keeps going, untouched.
 - **Interrupts land mid-run.** `request.run.stop` is sent on the **emergency
   plane** (§7.2.2) and is serviced ahead of any queued input while the run is still
@@ -63,137 +79,175 @@ a run is in progress. This has three consequences the UI can rely on:
   `request.session.create`, and stopping a *different* session — are answered
   immediately even while a run is active.
 
-The UI should therefore keep its composer live during a run: sending more input is
-safe, and the backend will answer each request on its own merits.
+A frontend can therefore keep its composer live during a run: sending more input
+is safe, and the orchestrator will answer each request on its own merits. The
+runtime can also submit internal tool-execution requests while its run worker is
+active.
 
-## 3. Transport
+### 2.2 Optional frontend language actions are not backend events
 
-### 3.1 Current Transport — the `EventBus` gateway conduit
+`aiix_interface` is an optional reusable frontend module, not part of the
+`EventBus` contract. This repository's CLI wrapper and TUI design
+compose [`InterfaceProtocol`](interface-protocol.md) for input classification,
+dotted `/commands`, and local `!terminal` execution. `GatewayClient` performs
+request construction and correlation for those wrappers.
 
-The current prototype runs the orchestration layer **in-process** with the
-frontend. They share one `EventBus`, a queue-based conduit that carries the
-gateway contract in both directions. There is **no subprocess and no framed
-stdio** on the run path.
+A different frontend may use the same module or implement its own parser and
+client against the typed event contract. In either case, only typed events cross
+the orchestration boundary.
+
+When a frontend adopts the module, `InterfaceProtocol.handle_input()` returns a
+frontend-local `InterfaceResponse`. Its optional `directive` tells the wrapper to
+act:
+
+- `quit` — leave the frontend loop
+- `clear` — clear frontend presentation
+- `confirm` — present `data.confirmation`, then call
+  `resolve_confirmation(id, accepted)`
+
+The confirmation ID is an opaque, one-time handle for the exact deferred local
+command. It is needed so asynchronous frontends cannot approve the wrong pending
+operation. It never contains secret values. This ID is not a backend `request_id`
+or `tool_call_id`, and must not be sent through `request.tool.confirm`.
+
+## 3. EventBus Conduit
+
+### 3.1 Current in-process conduit
+
+The current prototype shares one in-process `EventBus` among the orchestration
+layer, runtime, tool-execution flow, and frontend adapter. It carries contract
+events as typed Python objects; there is no serialization hop on the active run
+path.
 
 `EventBus` has three planes:
 
-- **input plane** — normal inbound gateway requests. The frontend puts user turns
-  here (`put_input`); the runtime also puts its internal `request.tool.exec` here
+- **input plane** — normal inbound requests. Frontends put user and lifecycle
+  requests here; the runtime also puts its internal `request.tool.exec` here
   (§6.9).
 - **emergency plane** — highest-priority inbound control (`put_emergency`),
   drained ahead of the input plane on every dispatch tick. Used for
   `request.run.stop` (§7.2.2).
-- **output plane** — outbound control messages and stream chunks, drained by the
-  frontend's single renderer (`poll_output`).
+- **output plane** — outbound `signal.*`, `info.*`, and `stream.chunk` events,
+  drained by the frontend's single consumer (`poll_output`).
 
-A frontend's job is exactly: **parse** user input into a contract request and put
-it on the right inbound plane, and **render** the messages it drains from the
-output plane. Correlation, run state, session/run lifecycle, and concurrency all
-live in the orchestration layer.
+A frontend must translate user intent into typed contract requests and render the
+messages it drains from the output plane. It may do that through its own adapter.
+The reference CLI/TUI composition instead gives text to `InterfaceProtocol`,
+honors its explicit frontend directives, and lets `GatewayClient` map protocol
+actions onto the right inbound plane while tracking frontend-side correlation and
+run state. Backend lifecycle and concurrency remain in the orchestration layer.
 
-The message payloads are the same JSON envelopes described below; they are passed
-as in-memory dicts rather than serialized frames. Stream chunks travel as
-`{"headers": {...}, "content": "..."}` on the output plane, with the same headers
-the framed transport used:
-
-```text
-X-Stream-Id: stream_tool_1
-X-Tool-Call-Id: tool_1
-X-Channel: stdout
-X-Sequence: 8
-X-Request-Id: req_3
-X-Session-Id: sess_1
-X-Run-Id: run_1
-```
+The output queue may additionally contain frontend-local `RenderNotice` objects
+used to order chrome, protocol responses, and request traces with contract
+events. A `RenderNotice` is not an `Event` and is outside this contract.
 
 ### 3.2 A future external transport
 
-A separate-process UI (e.g. `cliui`) is not wired today. Adding one means bridging
+A separate-process frontend is not wired today. Adding one means bridging
 the same `EventBus` contract over a wire — for example a framed stdio or
 WebSocket adapter that reads inbound envelopes onto the input/emergency planes and
-writes the output plane back out. The message contract in this document is exactly
-what such a bridge would carry, so it does not change.
+writes the output plane back out. The bridge serializes the logical event and may
+add transport metadata such as schema version, wire-message ID, timestamp,
+direction, or stream sequence. Those fields do not change the in-process
+contract.
 
-## 4. Message Envelope
+## 4. Typed Event Envelope
 
-All control-plane JSON messages use the same envelope.
+Every item participating in orchestration communication is an immutable typed
+`Event`:
+
+```python
+@dataclass(slots=True, frozen=True)
+class Event:
+    type: EventType
+    source: Source
+    payload: Payload = Empty()
+    request_id: str | None = None
+    session_id: str | None = None
+    run_id: str | None = None
+```
 
 Required fields:
 
-- `schema_version`
-- `type`
-- `id`
-- `timestamp`
-- `direction`
-- `data`
+- `type` — a member of the closed `EventType` enum
+- `source` — the producing subsystem
+- `payload` — the typed payload dataclass matched to `type`
 
 Optional correlation fields:
 
 - `request_id`
 - `session_id`
 - `run_id`
-- `sequence`
-- `source`
+
+`schema_version`, wire-message `id`, `timestamp`, `direction`, and stream
+`sequence` are deliberately absent. They are transport concerns that a future
+wire bridge can add. In-process direction is derived from `source`, and the queue
+preserves stream-chunk order.
 
 ### 4.1 The `source` signature
 
-Every message carries a `source` naming the module that produced it. On **inbound**
-messages the gateway contract expects it set by the producer:
+Every event carries a `source` naming the subsystem that produced it:
 
 - `frontend` — a user-driven request from the frontend (chat turns, commands,
   secrets, session lifecycle, `request.run.stop`)
 - `agent_runtime` — an internal `request.tool.exec` the runtime raised so the
   orchestrator executes a tool on its behalf (§6.9)
+- `orchestrator` — outbound orchestration/service signals, information, and stream
+  events
+- `subagent` — delegated-subagent bracket events (§7.12)
 
-On **outbound** messages the orchestration layer sets `source` too — `backend` for
-orchestrator/service replies and run events, `subagent` for the delegated-subagent
-bracket events (§7.12). A frontend routes by `request_id` first and may use
-`source` for grouping or display.
+The source also establishes the permitted direction: `frontend` and
+`agent_runtime` produce inbound requests; `orchestrator` and `subagent` produce
+outbound events. Consumers route by `type` and correlation first and may use
+`source` for validation, grouping, or display.
 
 Example:
 
-```json
-{
-  "schema_version": "0.1",
-  "type": "request.run.message",
-  "id": "cli_123",
-  "timestamp": "2026-04-20T10:00:00Z",
-  "direction": "ui_to_backend",
-  "request_id": "req_123",
-  "session_id": "sess_123",
-  "data": {
-    "content": "what's my python version?"
-  }
-}
+```python
+Event(
+    type=EventType.RUN_MESSAGE,
+    source=Source.FRONTEND,
+    payload=RunMessage(content="what's my python version?"),
+    request_id="req_123",
+    session_id="sess_123",
+)
 ```
 
 ## 5. Correlation Rules
 
-The UI should always track messages by `request_id`.
+All producers and consumers should preserve `request_id` across one request
+lifecycle.
 
 Rules:
 
-- one UI action should create one new `request_id`
-- all backend messages related to that request will reuse that `request_id`
-- session-scoped UI state should also track `session_id`
-- run-scoped UI state should also track `run_id`
-- do not assume messages arrive in only one simple pair; one request may produce many backend events
+- one frontend action or internal runtime request creates one new `request_id`
+- all resulting events reuse that `request_id`
+- session-scoped work also carries `session_id`
+- run-scoped work also carries `run_id`
+- `ToolExec.exec_id` additionally correlates the runtime's blocking internal tool
+  request with its execution result
+- do not assume a simple request/reply pair; one request may produce many events
 
-For rendering, the safest key order is:
+For routing and rendering, the safest key order is:
 
 1. `request_id`
 2. `run_id`
 3. `session_id`
 
-## 6. Implemented Requests
+## 6. Inbound Request Catalog
 
 These request types are implemented in the current prototype.
+Payload snippets below use the `data` shape produced by `Event.to_dict()` for
+readability. In-process producers construct the corresponding typed payload class;
+they do not put dictionaries on the bus.
 
 ### 6.0 `request.workspace.init`
 
 Purpose:
 
-- establish the orchestrator's workspace folder. **This must be the first request**
+- establish the orchestrator's workspace folder. This must be the first
+  state-changing request; a read-only `request.backend.status_check` is safe
+  beforehand
 
 Input:
 
@@ -208,12 +262,12 @@ Notes:
 - the orchestrator starts uninitialized; every other request is rejected with
   `signal.error` (`code: NOT_INITIALIZED`) until this succeeds
 - it creates `<path>/{temp,sessions,profiles,memories}` and loads its `core` config
-  from `<path>/config.json` (which the user or the UI owns — the orchestrator only
+  from `<path>/config.json` (which the user or frontend owns — the orchestrator only
   reads it), layered over the shipped defaults
 - **on failure the orchestrator emits `signal.error` (`code: INIT_FAILED`) and
-  stops**, so a UI should treat that as a fatal startup error
+  stops**, so a frontend should treat that as a fatal startup error
 
-Expected backend flow:
+Expected orchestrator flow:
 
 - `signal.accepted`
 - `signal.workspace.status` with `status: "ready"`, `root`, and the resolved `paths`
@@ -232,7 +286,7 @@ Input:
 }
 ```
 
-Expected backend flow:
+Expected orchestrator flow:
 
 - `signal.accepted`
 - `signal.backend.status`
@@ -268,10 +322,30 @@ Notes:
 - the initial title sent here may be provisional
 - the backend may rename the session later after first-turn triage by sending `signal.session.updated`
 
-Expected backend flow:
+Expected orchestrator flow:
 
 - `signal.accepted`
 - `signal.session.status` with `created`
+
+### 6.2.1 `request.session.update_config`
+
+Purpose:
+
+- merge safe configuration values into an existing, idle session
+
+Payload:
+
+```json
+{
+  "session_config": {
+    "model": "claude-sonnet-4-6"
+  }
+}
+```
+
+The event must carry the target `session_id`. If that session has an active run,
+the orchestrator returns `signal.busy`; otherwise it emits `signal.accepted`
+followed by `signal.session.updated`.
 
 ### 6.3 `request.run.message`
 
@@ -293,17 +367,18 @@ Input:
 Notes:
 
 - `content` must be a non-empty string
-- if `session_id` is omitted, backend may create a new session automatically
-- optional `session_config` may be provided to override safe session settings
+- `session_id` is required and must identify a session created beforehand
+- the `RunMessage` payload contains only `content`; use
+  `request.session.update_config` before the run to change session settings
 - on the first message of a new or unclassified session, the backend may rename the session before the normal assistant response is produced
 - the rename is delivered through `signal.session.updated`
 
-Expected backend flow:
+Expected orchestrator flow:
 
 - `signal.accepted`
 - zero or more `signal.run.status`
 - zero or more `signal.agent.inference`
-- zero or more tool events and stream frames
+- zero or more tool and `stream.chunk` events
 - `info.run.response`
 
 ### 6.4 `request.session.stop`
@@ -317,13 +392,11 @@ Input:
 ```json
 {
   "session_id": "sess_123",
-  "data": {
-    "session_id": "sess_123"
-  }
+  "data": {}
 }
 ```
 
-Expected backend flow:
+Expected orchestrator flow:
 
 - `signal.accepted`
 - `signal.session.status` with `stopped`
@@ -339,16 +412,15 @@ Input:
 ```json
 {
   "session_id": "sess_123",
-  "data": {
-    "session_id": "sess_123"
-  }
+  "data": {}
 }
 ```
 
-Expected backend flow:
+Expected orchestrator flow:
 
-- `signal.accepted`
-- `signal.run.status` with `interrupted`
+- the stop request receives `signal.accepted`
+- the original run request receives `signal.run.status` with `interrupted`,
+  followed by terminal `info.run.response` with `mode: "interrupted"`
 
 ### 6.6 `request.tool.confirm`
 
@@ -360,7 +432,7 @@ Current backend behavior:
 
 - returns `signal.error` with code `NOT_IMPLEMENTED`
 
-The UI should not depend on this flow yet.
+Frontends should not depend on this flow yet.
 
 ### 6.7 `request.secret.set`
 
@@ -385,7 +457,7 @@ Notes:
 - `secret_name` is optional; it defaults to `openai_api_key`.
 - the key is held in process memory only and is never persisted or written to logs.
 
-Expected backend flow:
+Expected orchestrator flow:
 
 - `signal.accepted`
 - `signal.secret.status`
@@ -395,7 +467,8 @@ Expected backend flow:
 Purpose:
 
 - report whether a key is available, adopting one from the backend environment if
-  the store is empty (e.g. an exported `OPENAI_API_KEY`)
+  the store is empty (for example `OPENAI_API_KEY` for `openai_api_key` or
+  `ANTHROPIC_API_KEY` for `claude_api_key`)
 
 Input:
 
@@ -413,7 +486,7 @@ Notes:
 - if no key is set, the backend tries to load one from a known environment variable
   before reporting; it never returns the raw value either way.
 
-Expected backend flow:
+Expected orchestrator flow:
 
 - `signal.accepted`
 - `signal.secret.status`
@@ -422,7 +495,8 @@ Expected backend flow:
 
 Status:
 
-- internal orchestration↔runtime contract, **not** part of the external UI surface
+- internal orchestration↔runtime contract, **not** part of the external
+  frontend-facing surface
 
 The runtime does not execute side-effecting tools itself. When the model calls a
 tool, the runtime raises a `request.tool.exec` onto the IO **input plane** with
@@ -431,8 +505,10 @@ on an executor thread, streams its stdout/stderr on the output plane, and return
 the result to the waiting run. This inversion is what lets the orchestrator hold the
 kill handle for a running shell command (§7.2.2).
 
-A UI never sends or receives this message. It is documented here so the full set of
-messages crossing the `EventBus` conduit is accounted for.
+A frontend never produces this message. It normally does not consume it either,
+although a development trace may echo the request onto the output plane when
+`core.stream_activity` is enabled. It is documented here because it is part of
+the same event contract.
 
 Data:
 
@@ -440,7 +516,7 @@ Data:
 - `tool_call_id`, `tool_name`, `arguments`
 - `stream_id` — the stdout/stderr stream this exec will produce
 
-## 7. Control Messages From Backend
+## 7. Outbound Event Catalog
 
 ### 7.1 `signal.accepted`
 
@@ -481,11 +557,11 @@ Data:
 - `message`
 - `recoverable`
 
-UI behavior:
+Frontend behavior:
 
 - show the error to the user
 - do not assume the backend process is dead
-- if `recoverable` is true, the UI may allow retry or continue interaction
+- if `recoverable` is true, the frontend may allow retry or continue interaction
 
 ### 7.2.1 `signal.busy`
 
@@ -504,7 +580,7 @@ Data:
 - `summary`
 - optional `active_run_id` — the run that is currently holding the session
 
-UI behavior:
+Frontend behavior:
 
 - do not treat this as an error; the previous run is still healthy and streaming
 - surface a brief "still working…" hint and keep the user's text so they can
@@ -546,6 +622,7 @@ Meaning:
 
 Current values:
 
+- `uninitialized`
 - `ready`
 
 ### 7.3.1 `signal.secret.status`
@@ -562,7 +639,8 @@ Data:
 - `masked` — a masked view of the key (trailing characters only), or `null` when
   no key is set
 
-The raw secret value is never included. The UI should render only the masked form.
+The raw secret value is never included. A frontend should render only the masked
+form.
 
 Example:
 
@@ -605,7 +683,7 @@ Planned later:
 
 - `waiting_instruction`
 
-UI guidance:
+Frontend guidance:
 
 - treat unknown status values as displayable but non-breaking
 
@@ -654,13 +732,13 @@ Current `conversation_status` fields:
 - `last_run_estimated_cost_usd`
 - `updated_at`
 
-UI guidance:
+Frontend guidance:
 
 - update the visible session title when this event arrives
 - treat this as the backend authority for the session name
 - replace any provisional title already shown for that `session_id`
 - do not create a new session entry when this event arrives; it is an update to the existing session
-- optionally show the selected agent category in UI chrome or session details
+- optionally show the selected agent category in frontend chrome or session details
 - if `session_metadata.conversation_status` is present, treat it as the latest backend-owned conversation status snapshot for that session
 - the frontend may show token totals and estimated spend from this block
 - `estimated_cost_usd` is an in-app estimate based on API usage and bundled model pricing, not the billing dashboard source of truth
@@ -719,10 +797,10 @@ Current values:
 - `mode: "interrupted"` — the turn was stopped by `request.run.stop`; `content`
   holds whatever partial text exists (often empty)
 
-The UI should treat `final` as the user-facing assistant message for the turn. It
-should treat `interrupted` as the terminal event for a stopped `request.run.message`
-so the turn does not appear to hang; the preceding `signal.run.status` = `interrupted`
-carries the same news.
+A frontend should treat `final` as the user-facing assistant message for the turn.
+It should treat `interrupted` as the terminal event for a stopped
+`request.run.message` so the turn does not appear to hang; the preceding
+`signal.run.status` = `interrupted` carries the same news.
 
 ### 7.7 `signal.agent.inference`
 
@@ -757,11 +835,12 @@ Data:
 - optional `agent_message`
 - optional `confirmation_options`
 
-UI guidance:
+Frontend guidance:
 
 - show tool name and arguments in an inspectable way
-- if `requires_confirmation` is `false`, UI does not need to reply
-- if `requires_confirmation` becomes `true` in a future version, UI should pause user-facing progress and gather a decision
+- if `requires_confirmation` is `false`, the frontend does not need to reply
+- if `requires_confirmation` becomes `true` in a future version, the frontend
+  should pause user-facing progress and gather a decision
 
 ### 7.9 `signal.tool.started`
 
@@ -807,7 +886,10 @@ Meaning:
 
 - the major agent delegated an investigation to a subagent that runs in an isolated context
 
-The subagent runs on its own isolated `session_id`. Its activity is emitted through the normal `signal.run.status`, `signal.agent.inference`, and `signal.tool.*` events (plus stream frames) carrying that `subagent_session_id`. The bracket events themselves have `source: "subagent"`.
+The subagent runs on its own isolated `session_id`. Its activity is emitted
+through the normal `signal.run.status`, `signal.agent.inference`,
+`signal.tool.*`, and `stream.chunk` events carrying that `subagent_session_id`.
+The bracket events themselves have `source: "subagent"`.
 
 Data (started):
 
@@ -829,92 +911,99 @@ Data (failed):
 - `subagent_type`, `subagent_session_id`, `parent_run_id`, `parent_tool_call_id`
 - `error`
 
-UI guidance:
+Frontend guidance:
 
 - group and indent inner events whose `session_id` matches the `subagent_session_id` from `started`, under the delegating `parent_tool_call_id`
 - treat subagent activity as nested tool/progress display, never as assistant chat text
 - the subagent summary reaches the user only inside the major agent's final `info.run.response`; the intermediate subagent search/read output is informational
 
-## 8. Stream Frames
+## 8. Stream Events
 
-Tool stdout/stderr do not come back as JSON events. They arrive as `text/plain` frames.
+Tool stdout/stderr are `EventType.STREAM_CHUNK` events on the output plane. Their
+typed `StreamChunk` payload contains:
 
-Current stream headers:
+- `stream_id`
+- `tool_call_id`
+- `channel`
+- `content`
 
-- `X-Stream-Id`
-- `X-Tool-Call-Id`
-- `X-Channel`
-- `X-Sequence`
-- `X-Request-Id`
-- `X-Session-Id`
-- `X-Run-Id`
-
-Current `X-Channel` values:
+Envelope correlation supplies `request_id`, `session_id`, and `run_id`. Current
+`channel` values are:
 
 - `stdout`
 - `stderr`
 
-UI guidance:
+The in-process output queue preserves arrival order, so the event has no sequence
+field. A wire bridge may add a transport-local sequence number when its delivery
+semantics require reordering.
 
-- correlate stream chunks by `X-Request-Id` and `X-Tool-Call-Id`
+Frontend guidance:
+
+- correlate stream chunks by envelope `request_id` and payload `tool_call_id`
 - render stream output separately from assistant chat bubbles
 - do not treat stream chunks as assistant text
-- preserve chunk order using `X-Sequence` when needed
 
 Recommended rendering:
 
 - debug / inspector views may show full stdout and stderr
 - normal chat mode may summarize completed tool execution instead of printing every chunk
 
-## 9. Recommended UI Request Lifecycle
+## 9. Request Lifecycle
 
-For each user action:
+For each frontend action or internal runtime request:
 
 1. create a new `request_id`
-2. send one `request.*` control message
+2. submit one typed `request.*` event to the appropriate inbound plane
 3. wait for `signal.accepted` or `signal.error`
-4. if accepted, keep listening for follow-up `signal.*` / `info.*` messages and stream frames
-5. complete the UI turn when the terminal event for that request arrives
+4. if accepted, keep listening for correlated `signal.*`, `info.*`, and stream
+   events
+5. complete the operation when its terminal event or internal completion arrives
 
-For `request.run.message`, the terminal UI condition today is:
+`request.tool.exec` is the internal exception: its `exec_id` resolves the
+runtime's pending waiter, while observable tool lifecycle and stream events remain
+correlated by the parent `request_id`.
+
+For a frontend `request.run.message`, the terminal condition today is:
 
 - receipt of `info.run.response` (with `mode` `final` or `interrupted`)
 - or receipt of `signal.error`
 - or receipt of `signal.busy` (the run never started; nothing else will follow
   for this `request_id`)
 
-## 10. Typical Chat Flow
+## 10. Typical Frontend Chat Flow
 
 Example for one tool-using run:
 
-1. UI sends `request.run.message`
-2. backend sends `signal.accepted`
-3. if this is the first message for a new or unclassified session, backend may send `signal.session.updated`
-4. UI replaces the provisional session title with the new title from that event
-5. backend sends `signal.run.status` with `running`
-6. backend sends `signal.agent.inference` with `start`
-7. backend sends `signal.agent.inference` with `done`
-8. backend sends `signal.tool.call_requested`
-9. backend sends `signal.tool.started`
-10. backend sends zero or more `text/plain` stream frames
-11. backend sends `signal.tool.completed`
-12. backend sends `signal.agent.inference` with `start`
-13. backend sends `signal.agent.inference` with `done`
-14. backend sends `signal.run.status` with `completed`
-15. backend sends `info.run.response`
+1. frontend sends `request.run.message`
+2. orchestrator sends `signal.accepted`
+3. if this is the first message for a new or unclassified session, the
+   orchestrator may send `signal.session.updated`
+4. frontend replaces the provisional session title with the new title
+5. orchestrator sends `signal.run.status` with `running`
+6. orchestrator sends `signal.agent.inference` with `start`
+7. orchestrator sends `signal.agent.inference` with `done`
+8. orchestrator sends `signal.tool.call_requested`
+9. runtime emits internal `request.tool.exec`; orchestrator dispatches it
+10. orchestrator sends `signal.tool.started`
+11. orchestrator sends zero or more `stream.chunk` events
+12. orchestrator sends `signal.tool.completed`
+13. orchestrator sends `signal.agent.inference` with `start`
+14. orchestrator sends `signal.agent.inference` with `done`
+15. orchestrator sends `signal.run.status` with `completed`
+16. orchestrator sends `info.run.response`
 
 ## 11. Session Config Contract
 
-The UI may pass `session_config` in:
+The frontend may pass `session_config` in:
 
 - `request.session.create`
-- `request.run.message`
+- `request.session.update_config`
 
 Current safe fields the backend understands:
 
-- `provider`
 - `model`
-- `secret_name`
+- `credential_name` (resolved authoritatively from the selected model catalog
+  entry)
 - `agent_category`
 - `instruction_names`
 - `user_system_prompt`
@@ -937,11 +1026,13 @@ Notes:
 - `enable_user_profile_memory` is scaffolded for now and defaults to off
 - `enable_long_term_memory` is scaffolded for now and defaults to off
 
-If `session_config` is omitted, backend uses its default JSON config.
+If `session_config` is omitted at session creation, the backend uses the
+workspace's resolved `core.agent` defaults. `request.run.message` never carries
+session configuration.
 
-## 12. UI Rendering Guidance
+## 12. Frontend Rendering Guidance
 
-The UI should separate these display classes:
+A frontend should separate these display classes:
 
 - user chat message
 - assistant chat message
@@ -962,19 +1053,21 @@ Recommended behaviors:
 
 ## 13. Compatibility Notes
 
-This contract is still prototype-level. The UI should assume the following may evolve:
+This contract is still prototype-level. Consumers should assume the following may
+evolve:
 
 - additional event types
 - richer run statuses
 - approval-required tool flow
 - partial assistant streaming
-- transports beyond `stdio`
+- external transports and their bridge metadata
 
 The safest integration approach is:
 
-- strictly validate required envelope fields
-- tolerate unknown `type` values
-- tolerate unknown fields inside `data`
+- construct and validate the payload class associated with each `EventType`
+- keep enum/payload dispatch exhaustive in trusted in-process code
+- make wire bridges forward-compatible with unknown serialized event types or
+  payload fields
 - route by `request_id`, `session_id`, and `run_id`
 - keep transport parsing separate from rendering logic
 
@@ -993,15 +1086,22 @@ Now available (previously listed as gaps):
   interrupted while it is still executing (see §2.1)
 - `signal.busy` for a second concurrent run on the same session (see §7.2.1)
 
-The UI can still wire the prototype now by treating tool confirmation as unsupported and using the implemented request flows only.
+Frontends can still wire the prototype now by treating tool confirmation as
+unsupported and using the implemented request flows only.
 
-## 15. Minimal Wiring Checklist For UI Team
+## 15. Minimal Direct-Adapter Wiring Checklist
+
+This checklist is for a frontend that chooses not to compose `aiix_interface`. A
+wrapper that adopts the module delegates request construction, correlation, and
+frontend-side run state to `GatewayClient`, then handles the directives described
+in §2.2.
 
 - drive the shared `EventBus` conduit: put requests on the input plane, put
   `request.run.stop` on the emergency plane, drain the output plane (§3). A
-  separate-process UI first bridges this conduit over a wire.
+  separate-process frontend first bridges this conduit over a wire.
 - set `source: "frontend"` on every request you send (§4.1)
-- send JSON control messages with the shared envelope
+- construct typed `Event` objects with the payload class required by `EventType`;
+  serialize only inside a separate-process transport bridge
 - correlate everything by `request_id`
 - track `session_id` after `request.session.create`
 - update the existing session title when `signal.session.updated` arrives

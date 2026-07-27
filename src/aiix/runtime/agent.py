@@ -549,10 +549,12 @@ class AgentRuntime(AiixUnit):
         previous_total_tokens = self._coerce_int(existing_status.get("total_tokens"))
         previous_estimated_cost = self._coerce_float(existing_status.get("estimated_cost_usd"))
 
-        # One model provider is supported today; the usage snapshot records it so
-        # the status shape stays stable for future multi-provider routing.
-        provider = "openai"
         model = self._resolve_status_model_name(session_config, usage_snapshots)
+        provider = (
+            usage_snapshots[-1].provider
+            if usage_snapshots
+            else ("anthropic" if model.startswith("claude-") else "openai")
+        )
 
         existing_metadata["conversation_status"] = {
             "provider": provider,

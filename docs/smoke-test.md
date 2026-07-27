@@ -1,75 +1,72 @@
-# aiix Smoke Test
+# aiix Smoke Tests
 
 ## Purpose
 
-This document explains the simplest way to exercise the current `stdio` backend without needing a live OpenAI API call.
+These scripts exercise the current in-process orchestration and shared Interface
+Protocol without making a live provider request.
 
-## Recommended Path
+## Interface Protocol
 
-Run the smoke script from the repository root:
+Run:
 
 ```powershell
-py -3.12 scripts/smoke_stdio.py
+python scripts/test_interface_input.py
 ```
 
-What it does:
+This verifies:
 
-- starts the backend in `stdio` mode
-- enables the mock model backend through environment variables
-- sends `request.backend.status_check`
-- sends `request.session.create`
-- sends `request.run.message`
-- verifies that a final response is returned
+- plain text becomes a typed `RUN_MESSAGE` event
+- `/`, dotted `/parent.subcommand`, `!`, and escape parsing
+- shared command registration
+- `/secret`, `/secret.list`, `/secret.set`, and `/secret.clear`
+- confirmation continuation approval and rejection
+- secret values do not enter `InterfaceResponse`
+- canonical and legacy secret configuration loading
+
+The frontend confirmation UI is exercised separately:
+
+```powershell
+python scripts/test_cli_prompt.py
+```
+
+It drives a real `PromptSession`, approves a secret overwrite through the CLI
+`[y/N]` prompt, and verifies that the value never reaches the renderer contract.
 
 ## Interactive CLI
 
-You can also test the backend end to end through the interactive CLI.
-
-Start it like this from the repository root:
+Start the repository-local CLI:
 
 ```powershell
-py -3.12 aiix.cli
+$env:AIIX_MODEL_BACKEND="mock"
+python aiix.cli
 ```
 
-Formatted logging prints protocol envelopes in orange:
+Useful commands:
+
+```text
+/help
+/secret
+/secret.list
+/secret.set claude_api_key example-value
+/secret.clear claude_api_key
+/model
+/q
+```
+
+Use `--log` for formatted traces or `--log raw` for structured responses and
+typed-event serialization.
+
+## Full Regression Pass
+
+From PowerShell:
 
 ```powershell
-py -3.12 aiix.cli --log
+$tests = Get-ChildItem scripts -Filter "test_*.py"
+foreach ($test in $tests) {
+  python $test.FullName
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+python scripts/smoke_concurrency.py
 ```
 
-You can override the session API key on startup:
-
-```powershell
-py -3.12 aiix.cli --api_key=YOUR_API_KEY
-```
-
-Useful note for local testing without a real API call:
-
-```powershell
-$env:AIIX_MODEL_BACKEND='mock'
-py -3.12 aiix.cli --log raw
-```
-
-Raw logging keeps the full JSON payload view:
-
-```powershell
-py -3.12 aiix.cli --log raw
-```
-
-The formatted mode is only a scaffold right now. It keeps one progress line per
-request and updates that line as matching backend messages arrive.
-
-## Mock Tool Stream Test
-
-You can also verify that the CLI prints streamed tool stdout/stderr from the
-mock backend:
-
-```powershell
-py -3.12 scripts/test_cli_mock_stream.py
-```
-
-## Notes
-
-- the smoke script uses a temporary data directory
-- the smoke script does not require a real API key
-- OpenAI remains the default real runtime provider when the mock mode env var is not set
+Individual provider translation tests use fakes and require no API keys.

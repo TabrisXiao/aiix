@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from aiix.config.models import ModelCatalog
 from aiix.runtime.tool_registry import ToolDefinition
-from aiix.security.secret_store import SecretStore
+from aiix.security.secret_store import SecretStore, load_secret_from_environment
 from aiix.runtime.usage_cost_plugin import OpenAIUsageCostPlugin, UsageCostPlugin, UsageSnapshot
 from aiix.unit import AiixUnit, UnitStatus, UnitStatusCode
 
@@ -224,6 +224,7 @@ class OpenAIModelGateway(AiixUnit):
         """
 
         resolved_secret_name = secret_name or self._secret_name
+        load_secret_from_environment(self._secret_store, resolved_secret_name)
         api_key = self._secret_store.get_secret(resolved_secret_name)
         if not api_key:
             raise ModelConfigurationError(

@@ -1,9 +1,12 @@
-# EventBus Contract — Minimal Event Structure
+# Typed Event Implementation Notes
 
-Status: **implemented**. This document defines the minimal, typed contract for the
-items that cross the `EventBus` (see [docs/spec.md](docs/spec.md) §13). It replaced
-the free-form dicts that used to ride the bus with a small, slotted structure that is
-cheaper to allocate, faster to dispatch on, and safe to construct.
+Status: **implemented**. This document records the rationale and efficiency details
+behind the minimal typed structure carried by `EventBus`. The canonical event
+catalog, participant rules, lifecycle, and frontend exchange guidance live in
+[docs/event-communication-contract.md](docs/event-communication-contract.md).
+The typed structure replaced the free-form dictionaries that used to ride the bus
+with a small, slotted representation that is cheaper to allocate, faster to
+dispatch on, and safe to construct.
 
 It lives in [src/aiix/orchestration/event_contract.py](src/aiix/orchestration/event_contract.py).
 Sections below describe the shipped design; §1 keeps the "before" state for context.
