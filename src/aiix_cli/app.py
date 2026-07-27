@@ -3,7 +3,8 @@
 This module wires and hosts the in-process orchestration layer, runs the startup
 handshake, and drives the read/render loop. Presentation is delegated to
 `aiix_cli.renderer.CliRenderer`; transport, correlation, and run state live in
-`aiix_interface.GatewayClient`. This module holds only the frontend's own loop.
+`aiix_interface.InterfaceProtocol`; typed backend actions, correlation, and run
+state live in `GatewayClient`. This module holds only the frontend's own loop.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from aiix_interface import (
     EventBus,
     GatewayClient,
     InterfaceConfig,
+    InterfaceProtocol,
+    InterfaceResponse,
 )
 
 from aiix_cli.renderer import CliRenderer
@@ -79,15 +82,17 @@ def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int
     bus = EventBus()
     orchestrator, _ = build_orchestrator(bus=bus)
     client = GatewayClient(config, bus)
+    protocol = InterfaceProtocol(client)
 
     interactive = (not raw) and sys.stdin.isatty() and sys.stdout.isatty()
     if interactive:
-        return _run_interactive(client, bus, orchestrator, effective_log_mode)
-    return _run_batch(client, bus, orchestrator, effective_log_mode, raw)
+        return _run_interactive(client, protocol, bus, orchestrator, effective_log_mode)
+    return _run_batch(client, protocol, bus, orchestrator, effective_log_mode, raw)
 
 
 def _run_interactive(
     client: GatewayClient,
+    protocol: InterfaceProtocol,
     bus: EventBus,
     orchestrator,
     log_mode: str | None,
@@ -125,14 +130,23 @@ def _run_interactive(
         # Created inside patch_stdout so it writes through the patched stdout.
         renderer = CliRenderer(log_mode=log_mode, simple=True)
 
-        def read_line() -> str:
-            return session.prompt(">> ")
+        def read_line(prompt: str = ">> ") -> str:
+            return session.prompt(prompt)
 
-        return _serve(client, bus, orchestrator, renderer, read_line, clear_screen=_pt_clear)
+        return _serve(
+            client,
+            protocol,
+            bus,
+            orchestrator,
+            renderer,
+            read_line,
+            clear_screen=_pt_clear,
+        )
 
 
 def _run_batch(
     client: GatewayClient,
+    protocol: InterfaceProtocol,
     bus: EventBus,
     orchestrator,
     log_mode: str | None,
@@ -142,17 +156,27 @@ def _run_batch(
 
     renderer = CliRenderer(log_mode=log_mode, raw=raw)
 
-    def read_line() -> str:
+    def read_line(prompt: str = ">> ") -> str:
+        _ = prompt
         line = sys.stdin.readline()
         if line == "":
             raise EOFError
         return line.rstrip("\n")
 
-    return _serve(client, bus, orchestrator, renderer, read_line, clear_screen=None)
+    return _serve(
+        client,
+        protocol,
+        bus,
+        orchestrator,
+        renderer,
+        read_line,
+        clear_screen=None,
+    )
 
 
 def _serve(
     client: GatewayClient,
+    protocol: InterfaceProtocol,
     bus: EventBus,
     orchestrator,
     renderer: CliRenderer,
@@ -203,7 +227,7 @@ def _serve(
 
         while True:
             try:
-                line = read_line()
+                line = read_line(">> ")
             except EOFError:
                 break
             except KeyboardInterrupt:
@@ -219,7 +243,15 @@ def _serve(
 
             # Classify + act; the result is pushed to the output plane (rendered by
             # the printer). Only the directive is handled here.
-            response = client.handle_input(line)
+            response = protocol.handle_input(line)
+            if response.directive == "confirm":
+                response, end_of_input = _resolve_cli_confirmation(
+                    protocol,
+                    response,
+                    read_line,
+                )
+                if end_of_input:
+                    break
             if response.directive == "quit":
                 break
             if response.directive == "clear" and clear_screen is not None:
@@ -240,6 +272,35 @@ def _serve(
             _render_output_item(client, renderer, item)
 
 
+def _resolve_cli_confirmation(
+    protocol: InterfaceProtocol,
+    response: InterfaceResponse,
+    read_line,
+) -> tuple[InterfaceResponse, bool]:
+    """Prompt for a protocol continuation and return its resolved response.
+
+    The protocol contract carries only safe display metadata. Any sensitive value
+    remains inside the protocol's pending callback and is never returned to the
+    CLI.
+    """
+
+    confirmation = response.data.get("confirmation")
+    if not isinstance(confirmation, dict):
+        return protocol.resolve_confirmation("", False), False
+    confirmation_id = confirmation.get("id")
+    if not isinstance(confirmation_id, str) or not confirmation_id:
+        return protocol.resolve_confirmation("", False), False
+    prompt = str(confirmation.get("prompt") or "Confirm this action?")
+    try:
+        answer = read_line(f"{prompt} [y/N] ")
+    except EOFError:
+        return protocol.resolve_confirmation(confirmation_id, False), True
+    except KeyboardInterrupt:
+        return protocol.resolve_confirmation(confirmation_id, False), False
+    accepted = answer.strip().lower() in {"y", "yes"}
+    return protocol.resolve_confirmation(confirmation_id, accepted), False
+
+
 def _report_api_key_status(client: GatewayClient, bus: EventBus) -> None:
     """Tell the user whether a key was auto-loaded or still needs to be set."""
 
@@ -248,9 +309,16 @@ def _report_api_key_status(client: GatewayClient, bus: EventBus) -> None:
     if status.get("is_set"):
         bus.emit_system("sys> api key loaded successfully.")
     elif client.secret_store_is_persistent:
-        bus.emit_system(f"sys> no api key set. Use /api <key> to save one to {store}.")
+        bus.emit_system(
+            "sys> no api key set. Use "
+            f"/secret.set {client.config.credential_name} <value> to save one to {store}."
+        )
     else:
-        bus.emit_system("sys> no api key set. Use /api <key> for this session (not persisted here).")
+        bus.emit_system(
+            "sys> no api key set. Use "
+            f"/secret.set {client.config.credential_name} <value> "
+            "for this session (not persisted here)."
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:

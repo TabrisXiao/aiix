@@ -13,8 +13,8 @@ instead. Settings resolve with a clear precedence (later wins):
 The **workspace** is a per-user `.aiix` folder that holds `config.json`, a
 `sessions/` folder (backend session data, for restore), and a `temp/` folder. It
 lives at `~/.aiix` by default, or at `$AIIX_HOME` when set (tests point that at a
-temporary directory). The interface layer creates it and tells the backend to use
-it (see `InterfaceProtocol`).
+temporary directory). The frontend prepares it before `GatewayClient` initializes
+the orchestration workspace.
 
 Unknown keys in the config file are ignored so the file stays forward-compatible.
 """
@@ -47,13 +47,16 @@ _FALLBACK_CONFIG_TEXT = """{
   "cli": {
     "develop_mode": false
   },
-  "secrets": [
-    {
+  "secrets": {
+    "openai_api_key": {
       "type": "PAT",
-      "name": "openai_api_key",
+      "use_credential_store": true
+    },
+    "claude_api_key": {
+      "type": "PAT",
       "use_credential_store": true
     }
-  ]
+  }
 }
 """
 
@@ -61,6 +64,10 @@ _FALLBACK_CONFIG_TEXT = """{
 # constant, not a config knob: every credential is scoped to one product ("aiix"),
 # so the per-secret identity is its `name`, not a per-install service string.
 CREDENTIAL_SERVICE = "aiix"
+CREDENTIAL_ENVIRONMENT_VARIABLES = {
+    "openai_api_key": "OPENAI_API_KEY",
+    "claude_api_key": "ANTHROPIC_API_KEY",
+}
 
 
 def bundled_config_text() -> str:
@@ -144,10 +151,11 @@ class InterfaceConfig:
     api_key: str | None = None
 
     # Persistent secret storage (OS credential vault). `credential_name` is
-    # resolved from the selected entry in `core.models` and matched by name against
-    # the `secrets` list. The vault namespace is fixed, not a config field.
+    # resolved from the selected entry in `core.models` and matched against a key
+    # in the `secrets` mapping. The vault namespace is fixed, not a config field.
     credential_name: str = "openai_api_key"
     use_credential_store: bool = True
+    secrets: dict[str, dict[str, Any]] = field(default_factory=dict)
     models: dict[str, dict[str, str]] = field(default_factory=dict)
     current_model: str = "gpt-4.1-mini"
 
@@ -195,7 +203,7 @@ class InterfaceConfig:
             file_data = _bundled_config_dict()
         config._apply_file(file_data)
 
-        env_key = os.getenv("OPENAI_API_KEY")
+        env_key = config.load_environment_api_key()
         if env_key and not config.api_key:
             config.api_key = env_key
 
@@ -292,6 +300,16 @@ class InterfaceConfig:
             merged["api_key"] = self.api_key
         return merged or None
 
+    def load_environment_api_key(self, credential_name: str | None = None) -> str | None:
+        """Return the provider key exported for one logical credential."""
+
+        name = credential_name or self.credential_name
+        environment_name = CREDENTIAL_ENVIRONMENT_VARIABLES.get(name)
+        if not environment_name:
+            return None
+        value = os.getenv(environment_name)
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
     def build_backend_env(self) -> dict[str, str]:
         """Return the environment for the backend subprocess.
 
@@ -363,35 +381,62 @@ class InterfaceConfig:
         if selected_backend is not None:
             self.credential_name = selected_backend["credential_name"]
 
-        secrets = file_data.get("secrets")
-        if isinstance(secrets, list):
-            entry = self._select_secret_entry(secrets)
-            if entry is not None:
-                name = entry.get("name")
-                use_store = entry.get("use_credential_store")
-                if selected_backend is None and isinstance(name, str) and name.strip():
-                    self.credential_name = name.strip()
-                if isinstance(use_store, bool):
-                    self.use_credential_store = use_store
+        parsed_secrets = self._parse_secret_entries(file_data.get("secrets"))
+        if parsed_secrets:
+            merged_secrets = dict(self.secrets)
+            merged_secrets.update(parsed_secrets)
+            self.secrets = merged_secrets
+
+        secret_entry = self._select_secret_entry(parsed_secrets)
+        if secret_entry is not None:
+            name, settings = secret_entry
+            if selected_backend is None:
+                self.credential_name = name
+            use_store = settings.get("use_credential_store")
+            if isinstance(use_store, bool):
+                self.use_credential_store = use_store
 
         session_model = self.session_config.get("model")
         if isinstance(session_model, str) and session_model.strip():
             self.current_model = session_model.strip()
 
-    def _select_secret_entry(self, secrets: list[Any]) -> dict[str, Any] | None:
-        """Return the active secret entry, matched by name to `credential_name`.
+    def _select_secret_entry(
+        self,
+        secrets: object,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Return the active secret entry, matched by key to `credential_name`.
 
-        The agent config's `credential_name` selects which entry is active; when no
-        entry matches (or the agent named none), the first entry is used so a
+        The canonical format is a mapping whose keys are credential names. The
+        previous list format remains readable so existing workspace files continue
+        to work. When no entry matches, the first valid entry is used so a
         single-secret config still resolves.
         """
 
-        entries = [item for item in secrets if isinstance(item, dict)]
-        for entry in entries:
-            name = entry.get("name")
-            if isinstance(name, str) and name.strip() == self.credential_name:
-                return entry
+        entries = list(self._parse_secret_entries(secrets).items())
+        for name, settings in entries:
+            if name == self.credential_name:
+                return name, settings
         return entries[0] if entries else None
+
+    @staticmethod
+    def _parse_secret_entries(secrets: object) -> dict[str, dict[str, Any]]:
+        """Normalize canonical mappings and legacy lists by credential name."""
+
+        entries: dict[str, dict[str, Any]] = {}
+        if isinstance(secrets, dict):
+            for name, settings in secrets.items():
+                if isinstance(name, str) and name.strip() and isinstance(settings, dict):
+                    entries[name.strip()] = dict(settings)
+        elif isinstance(secrets, list):
+            for settings in secrets:
+                if not isinstance(settings, dict):
+                    continue
+                name = settings.get("name")
+                if isinstance(name, str) and name.strip():
+                    entries[name.strip()] = {
+                        key: value for key, value in settings.items() if key != "name"
+                    }
+        return entries
 
 
 def _read_json(path: Path) -> dict[str, Any]:

@@ -80,7 +80,8 @@ Local persistence should be the default for backend state in the prototype. Clou
 
 ```mermaid
 flowchart LR
-    CLI["CLI Frontend<br/>(in-process)"] --> IO["EventBus<br/>gateway conduit"]
+    CLI["CLI wrapper<br/>input + renderer"] --> IP["Optional aiix_interface<br/>InterfaceProtocol + GatewayClient"]
+    IP --> IO["EventBus<br/>gateway conduit"]
     UI["Separate UI Client<br/>cliui or future app"] -.->|transport bridge| IO
     IO --> APP["Orchestration Layer"]
     APP --> AGENT["Agent Runtime"]
@@ -103,9 +104,15 @@ the pluggable storage module.
 
 ```mermaid
 flowchart TB
-    subgraph FRONTENDS["Frontends (presentation only)"]
-        CLI["CLI (in-process)"]
-        UI["Separate UI (via transport bridge)"]
+    subgraph FRONTENDS["Frontend wrappers and clients"]
+        CLI["CLI wrapper (in-process)"]
+        TUI["TUI wrapper (target)"]
+        UI["Custom UI adapter"]
+    end
+
+    subgraph TOOLKIT["Optional aiix_interface toolkit"]
+        IP["InterfaceProtocol"]
+        GC["GatewayClient"]
     end
 
     subgraph IO["EventBus — gateway conduit"]
@@ -156,10 +163,14 @@ flowchart TB
         TOOLS["Local / External Tools"]
     end
 
-    CLI --> IN
-    CLI --> EM
-    UI -.->|transport bridge| IN
+    CLI --> IP
+    TUI --> IP
+    IP --> GC
+    GC --> IN
+    GC --> EM
     OUT --> CLI
+    OUT --> TUI
+    UI -.->|transport bridge| IN
     OUT -.-> UI
 
     IN --> DL
@@ -209,7 +220,8 @@ flowchart TB
 
 ### 5.2 Reading The Diagram
 
-- clients enter through either the UI protocol or the CLI layer
+- the repository's CLI/TUI wrappers compose the optional `aiix_interface`
+  toolkit; a custom frontend may instead provide its own contract adapter
 - every frontend reaches the orchestration layer through the same `EventBus`
   conduit: user turns and interrupts go in on the input/emergency planes, and all
   results come back on the output plane
@@ -237,18 +249,29 @@ Backend status replies include a per-unit health map.
 
 ### 6.1 Frontend and the Gateway Conduit
 
-A frontend is presentation only. It parses user input into gateway **contract
-requests** and puts them on the `EventBus` conduit, then renders the messages it
-drains back from the conduit's output plane.
+A frontend owns presentation and translates user intent into the typed
+`EventContract`. It may implement that adapter itself or compose the optional
+`aiix_interface` toolkit.
 
-- `Frontend` (e.g. the CLI)
-  - classifies input (plain text → a chat turn; `/command`; `!terminal`) frontend-side
-  - builds request envelopes with a `source: "frontend"` signature and a stable
-    `request_id`
+- Reference frontend wrapper (the CLI and the TUI design in this repository)
+  - composes `InterfaceProtocol` instead of implementing another text parser or
+    built-in command system
+  - calls `InterfaceProtocol.handle_input()` for plain text, dotted `/commands`,
+    local `!terminal` commands, and escapes
+  - handles explicit toolkit response directives such as `quit`, `clear`, and
+    `confirm`
+  - resolves toolkit confirmation continuations by opaque ID
+  - renders `InterfaceResponse`, backend `Event`, and stream output
+  - holds no agent, session, or backend orchestration logic
+- Custom frontend
+  - may use `aiix_interface`, replace part of it, or implement its own adapter
+  - must still send and consume the typed `EventContract`
+  - must not depend on backend implementation internals
+- `GatewayClient`
+  - builds typed events with `source: FRONTEND` and stable `request_id`
   - puts chat/lifecycle requests on the **input plane** and interrupts on the
-    **emergency plane**; renders `signal.*` / stream chunks from the
-    **output plane**
-  - holds no agent, session, or transport logic
+    **emergency plane**
+  - owns correlation plus frontend-side session, run, model, and credential state
 - `EventBus` (the gateway conduit)
   - the single seam every message crosses, in both directions (see §13)
   - three planes: input, emergency (preemptive), output
@@ -534,9 +557,9 @@ The contract supports at least:
 
 ### 7.2 CLI Frontend
 
-The CLI is a thin frontend over the `EventBus` conduit. It hosts the
-orchestration layer in-process and drives it through the conduit like any other
-frontend.
+The CLI is a thin wrapper around `InterfaceProtocol` and `GatewayClient`. It hosts
+the orchestration layer in-process; the composed toolkit drives that layer through
+the `EventBus` conduit.
 
 Suggested CLI responsibilities:
 
@@ -549,8 +572,9 @@ Suggested CLI responsibilities:
 - inspect basic status
 
 The CLI should not bypass session, memory, or recovery logic, and holds no agent,
-transport, or correlation logic of its own — it parses input into gateway requests
-and renders the conduit's output plane through a single printer.
+transport, parser, command, or correlation logic of its own. Its wrapper collects
+input, honors toolkit directives, and renders the conduit's output plane through a
+single printer.
 
 ### 7.3 Session Service
 
@@ -699,7 +723,10 @@ Responsibilities:
 - normalize provider output into internal runtime events
 - keep provider-specific code outside the agent core
 
-This keeps the system open to different LLM vendors without changing session or tool orchestration.
+The routing gateway currently supports OpenAI chat completions and Anthropic's
+Messages API. Both adapters normalize text, tool calls, tool results, and usage
+into the same runtime models, keeping session and tool orchestration independent
+of the selected vendor.
 
 ### 7.8 Secret Store
 
@@ -715,7 +742,7 @@ Responsibilities:
 Recommended rules:
 
 - keep secrets in memory only for the prototype
-- identify secrets by stable keys such as `openai_api_key`
+- identify secrets by stable keys such as `openai_api_key` and `claude_api_key`
 - return masked values only when a client needs confirmation that a secret exists
 - clear secrets when the backend process exits or when a client explicitly removes them
 - do not include secrets inside session recovery payloads
@@ -1091,7 +1118,8 @@ Filesystem should be the default prototype adapter, not the only supported desig
 ### Storage Domains
 
 The storage root is the orchestrator's **workspace** folder, established once at
-startup by `request.workspace.init` (see [EventContract.md](../EventContract.md) §4.2):
+startup by `request.workspace.init` (see
+[event-communication-contract.md](event-communication-contract.md) §6.0):
 
 ```text
 <workspace>/
@@ -1147,7 +1175,8 @@ Possible adapters later:
 
 ### 11.1 Secret Handling Design
 
-The backend should use a separate secret module for credentials such as the OpenAI API key.
+The backend should use a separate secret module for provider credentials such as
+OpenAI and Anthropic API keys.
 
 Recommended module shape:
 
@@ -1168,7 +1197,7 @@ Prototype flow:
 
 1. UI or CLI provides an API key to the backend
 2. backend stores it in `InMemorySecretStore`
-3. model gateway reads it when calling OpenAI
+3. model gateway reads it when calling the selected provider
 4. backend returns only masked status if the client asks whether a key is set
 5. backend forgets the key when cleared or when the process exits
 
@@ -1217,15 +1246,39 @@ The conduit:
     it does not know the frontend's presentation or wire format (see §6.2.1)
 
 Today the CLI frontend and the orchestration layer run in one process and share the
-conduit directly (messages are in-memory dicts). A separate-process client connects
-by bridging the same conduit over a wire — the message contract does not change. This
-keeps the design compatible with:
+conduit directly (contract messages are typed `Event` objects). A separate-process
+client connects by serializing those events through a transport bridge. This keeps
+the design compatible with:
 
 - an in-process CLI (today)
 - a separate UI process, over a transport bridge
 - mock frontend testing
 
-### 13.1 Three-Plane Conduit Model
+### 13.1 Frontend Language Protocol
+
+The language protocol is an optional frontend-local unit above the backend
+EventContract. It centralizes input parsing, dotted command dispatch, terminal
+execution, and command confirmation for frontends that adopt it. The repository's
+CLI wrapper and TUI design do so; other clients may implement the EventContract
+directly.
+
+`InterfaceProtocol.handle_input()` returns an `InterfaceResponse`. When a local
+command needs approval, the response carries `directive: "confirm"` plus an opaque,
+one-time continuation ID and safe display metadata. The protocol keeps the
+deferred operation in memory; the frontend calls
+`resolve_confirmation(id, accepted)`. Sensitive values must never enter the
+response or renderer queue.
+
+The ID is retained even though a simple CLI could assume one pending prompt. It
+prevents asynchronous or multi-modal frontends from applying a decision to the
+wrong operation and lets stale/double resolutions fail explicitly. This local
+continuation is separate from backend `request.tool.confirm`, which resumes a
+paused agent tool call through the EventContract.
+
+The canonical design, API, extension rules, and frontend examples are in
+[interface-protocol.md](interface-protocol.md).
+
+### 13.2 Three-Plane Conduit Model
 
 `EventBus` is split into three logical planes:
 
@@ -1243,7 +1296,7 @@ Control envelopes (`request.*`, `signal.*`) and stream chunks (tool
 stdout/stderr) travel on these planes without being forced into one shape: streams
 carry their own headers so they are not wrapped in heavy JSON.
 
-### 13.2 A Wire Bridge For a Separate UI
+### 13.3 A Wire Bridge For a Separate UI
 
 A separate-process UI is not wired today. When one is added, its transport bridge
 maps the conduit onto a wire — reading inbound envelopes onto the input/emergency
@@ -1267,7 +1320,7 @@ Recommended content types:
 - `application/octet-stream`
   - future binary stream payloads if needed
 
-### 13.3 Stream Metadata
+### 13.4 Stream Metadata
 
 Recommended metadata for one stream chunk:
 
@@ -1286,7 +1339,7 @@ Recommended stream lifecycle:
 2. backend sends stream chunks on the stream plane
 3. backend emits `signal.tool.completed` or `signal.tool.failed`
 
-### 13.4 Example Framed Transport
+### 13.5 Example Framed Transport
 
 Control message frame:
 
@@ -1319,7 +1372,7 @@ Content-Length: 173
 {"type":"signal.tool.completed","request_id":"req_1","run_id":"run_1","data":{"tool_call_id":"tool_1","stream_id":"stream_1","exit_code":0}}
 ```
 
-### 13.5 Why This Is Preferred
+### 13.6 Why This Is Preferred
 
 This design is recommended because it:
 
@@ -1332,10 +1385,11 @@ This design is recommended because it:
 ## 14. Repository Shape
 
 The current layout. The backend package (`aiix`) hosts the orchestration layer and
-the runtime; `aiix_interface` is the shared frontend-side toolkit; `aiix_cli` and
-`aiix_tui` are two frontends built on it (the TUI's migration onto the in-process
-conduit is pending). Each frontend is its own top-level package, so the backend
-package holds no frontend code.
+the runtime; `aiix_interface` is an optional frontend-side toolkit; `aiix_cli` is
+a wrapper built on it. The `aiix_tui` target architecture uses the same
+composition, although its current client migration onto the toolkit and
+in-process conduit is pending. Each frontend is its own top-level package, so the
+backend package holds no frontend code.
 
 ```text
 aiix/
@@ -1356,7 +1410,7 @@ aiix/
       storage/        # base.py, filesystem.py (storage provider + repositories)
       bootstrap.py    # build_application / build_orchestrator wiring
       main.py         # compatibility entry point -> delegates to aiix_cli
-    aiix_interface/   # gateway_client.py, commands.py, config.py, secrets.py
+    aiix_interface/   # protocol.py, gateway_client.py, commands.py, config.py, secrets.py
     aiix_cli/         # CLI frontend: app.py (session loop + main), renderer.py
     aiix_tui/         # separate TUI frontend (migration pending)
 ```
@@ -1370,7 +1424,7 @@ The first backend milestone should focus on a narrow but complete vertical slice
 - gateway contract implementing the `cliui` request/signal/info lifecycle over `EventBus`
 - session creation and switching
 - single-run message execution per session
-- model gateway for one LLM provider
+- model gateway routing for OpenAI and Anthropic
 - tool registry for a small starter function set, executed through tool inversion
 - local session/message storage
 - local user profile and memory storage
@@ -1378,7 +1432,6 @@ The first backend milestone should focus on a narrow but complete vertical slice
 
 ### V1 Can Wait
 
-- multi-provider model routing
 - advanced memory ranking
 - distributed execution
 - rich permission policies
@@ -1401,7 +1454,8 @@ The architecture for `aiix` is:
 - one orchestration layer that hosts the runtime and owns the services
 - one `EventBus` gateway conduit (input, emergency, output) between every frontend
   and the orchestration layer
-- one thin CLI frontend for local use, in-process with the orchestration layer
+- one thin CLI wrapper composed with the optional interface-protocol toolkit,
+  in-process with the orchestration layer
 - one session-centered agent runtime, with tools executed through inversion
 - one model gateway for external LLM APIs
 - one tool/function layer for agent actions

@@ -154,7 +154,7 @@ Every inbound message is a gateway envelope with `source` set by its producer:
 The tool *registry* (execution) moves to the orchestrator; the runtime keeps only
 tool **definitions** (schemas) to advertise to the model.
 
-## 5. Contract / doc changes (`ui-backend-contract.md`)
+## 5. Contract / doc changes (`docs/event-communication-contract.md`)
 
 - Describe the boundary as the **`EventBus` gateway conduit** with three planes
   (input, emergency, output); note framed stdio is retired from the run path.
@@ -189,7 +189,8 @@ Also update `spec.md` §6.2 / §13 and `interface-protocol.md` for the naming
    `!terminal` / secrets stay frontend-local.
 7. **Bootstrap / main**: `build_application` unchanged for services; add tool
    registry ownership on the orchestrator; `main.py` runs the in-process app.
-8. **Docs**: `ui-backend-contract.md` (§5), `spec.md`, `interface-protocol.md`.
+8. **Docs**: `event-communication-contract.md` (§5), `spec.md`,
+   `interface-protocol.md`.
 9. **Scripts + smoke tests**: rewrite `scripts/*` that used stdio/subprocess to
    drive the in-process orchestrator through `EventBus`.
 
@@ -203,6 +204,7 @@ Keep the smoke scripts green between phases.
   tools via `request.tool.exec` over `EventBus` and blocks for the result;
   execution + live-subprocess kill live in the orchestrator.
 - **[D3] Local commands.** Frontend-local: the frontend classifies raw input and
-  only sends contract requests; `/help`, `/api`, `!shell` never touch the runtime.
+  only sends contract requests; `/help`, `/secret.*`, and `!shell` never touch the
+  runtime.
 - **[D4] Emergency plane.** Separate high-priority queue drained fully before the
   normal input queue on every dispatch tick.

@@ -1,4 +1,4 @@
-"""Test GatewayClient.handle_input classification and structured results.
+"""Test InterfaceProtocol parsing, command execution, and structured results.
 
 Covers the three input classes and the structured JSON contract:
 
@@ -21,8 +21,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from aiix_interface import InMemorySecretStore, InterfaceConfig  # noqa: E402
+from aiix_interface import (  # noqa: E402
+    Event,
+    EventBus,
+    EventType,
+    GatewayClient,
+    InMemorySecretStore,
+    InputKind,
+    InterfaceConfig,
+    InterfaceProtocol,
+)
+from aiix.orchestration.event_contract import RunMessage, Source  # noqa: E402
 from aiix_interface.config import bundled_config_text  # noqa: E402
+from aiix_interface.commands import command_response  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
 
@@ -37,28 +48,155 @@ def _assert_sections(response) -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         os.environ["AIIX_HOME"] = temp_dir
+        os.environ.pop("OPENAI_API_KEY", None)
+        os.environ.pop("ANTHROPIC_API_KEY", None)
         config = InterfaceConfig.load()
-        app = InProcApp(config, secret_store=InMemorySecretStore())
+        secret_store = InMemorySecretStore()
+        app = InProcApp(config, secret_store=secret_store)
         client = app.client
+        protocol = app.protocol
         app.start()
         try:
+            # Conversation input crosses the backend boundary as the typed event
+            # contract, not as a raw string or free-form dict.
+            contract_bus = EventBus()
+            contract_client = GatewayClient(
+                config,
+                contract_bus,
+                secret_store=InMemorySecretStore(),
+            )
+            contract_client._session_id = "sess_protocol_contract"  # noqa: SLF001
+            contract_protocol = InterfaceProtocol(contract_client)
+            contract_response = contract_protocol.handle_input("typed contract")
+            inbound = contract_bus.read_next(timeout=0.1)
+            assert isinstance(inbound, Event)
+            assert inbound.type is EventType.RUN_MESSAGE
+            assert inbound.source is Source.FRONTEND
+            assert inbound.session_id == "sess_protocol_contract"
+            assert isinstance(inbound.payload, RunMessage)
+            assert inbound.payload.content == "typed contract"
+            assert contract_response.data["request_id"] == inbound.request_id
+            print("language input to typed EventContract: ok")
+
+            # The standalone parser exposes the same language contract to any
+            # frontend before execution.
+            parsed_command = protocol.parse_input("/model 2")
+            assert parsed_command.kind is InputKind.INTERNAL_COMMAND
+            assert parsed_command.command_name == "model"
+            assert parsed_command.command_path == ("model",)
+            assert parsed_command.argument == "2"
+            parsed_subcommand = protocol.parse_input(
+                "/secret.set claude_api_key value"
+            )
+            assert parsed_subcommand.command_name == "secret.set"
+            assert parsed_subcommand.command_path == ("secret", "set")
+            parsed_terminal = protocol.parse_input("!echo parser")
+            assert parsed_terminal.kind is InputKind.TERMINAL_COMMAND
+            assert parsed_terminal.content == "echo parser"
+            parsed_escape = protocol.parse_input("//literal")
+            assert parsed_escape.kind is InputKind.CONVERSATION
+            assert parsed_escape.content == "/literal"
+            assert parsed_escape.escaped is True
+            print("standalone language parser: ok")
+
+            # Frontends extend one shared registry instead of implementing their
+            # own command parser or dispatch path.
+            protocol.register_command(
+                "echo",
+                lambda ctx: command_response(ctx.raw_input, ctx.argument),
+                "Echo a value.",
+            )
+            custom = protocol.handle_input("/echo shared-command")
+            assert custom.kind == "internal_command"
+            assert custom.message["text"] == "shared-command"
+            assert any(command.name == "echo" for command in protocol.list_commands())
+            print("shared command registry: ok")
+
+            # Dotted commands share a hierarchical registry. Secret mutations
+            # return confirmation continuations without exposing values.
+            secret_help = protocol.handle_input("/secret")
+            assert secret_help.status["ok"] is True
+            assert {
+                item["name"] for item in secret_help.data["subcommands"]
+            } == {"secret.clear", "secret.list", "secret.set"}
+
+            secret_list = protocol.handle_input("/secret.list")
+            assert [item["name"] for item in secret_list.data["secrets"]] == [
+                "openai_api_key",
+                "claude_api_key",
+            ]
+            assert protocol.handle_input("/secret.clear").status["code"] == "INVALID_ARGUMENT"
+            assert (
+                protocol.handle_input("/secret.clear missing_key").status["code"]
+                == "UNKNOWN_SECRET"
+            )
+            bad_set = protocol.handle_input("/secret.set missing_key must-not-leak")
+            assert bad_set.status["code"] == "UNKNOWN_SECRET"
+            assert "must-not-leak" not in bad_set.to_json()
+
+            first_value = "claude-first-sensitive"
+            first_set = protocol.handle_input(
+                f"/secret.set claude_api_key {first_value}"
+            )
+            assert first_set.directive is None
+            assert first_set.data["confirmed"] is False
+            assert secret_store.get_secret("aiix", "claude_api_key") == first_value
+            assert first_value not in first_set.to_json()
+
+            second_value = "claude-second-sensitive"
+            overwrite = protocol.handle_input(
+                f"/secret.set claude_api_key {second_value}"
+            )
+            assert overwrite.directive == "confirm"
+            assert overwrite.status["code"] == "CONFIRMATION_REQUIRED"
+            assert second_value not in overwrite.to_json()
+            confirmation = overwrite.data["confirmation"]
+            assert confirmation["action"] == "secret.set"
+            cancelled = protocol.resolve_confirmation(confirmation["id"], False)
+            assert cancelled.status["code"] == "CANCELLED"
+            assert secret_store.get_secret("aiix", "claude_api_key") == first_value
+
+            overwrite = protocol.handle_input(
+                f"/secret.set claude_api_key {second_value}"
+            )
+            confirmation_id = overwrite.data["confirmation"]["id"]
+            accepted = protocol.resolve_confirmation(confirmation_id, True)
+            assert accepted.status["ok"] is True
+            assert accepted.data["confirmed"] is True
+            assert secret_store.get_secret("aiix", "claude_api_key") == second_value
+            assert second_value not in accepted.to_json()
+
+            clear = protocol.handle_input("/secret.clear claude_api_key")
+            assert clear.directive == "confirm"
+            cleared = protocol.resolve_confirmation(
+                clear.data["confirmation"]["id"],
+                True,
+            )
+            assert cleared.status["ok"] is True
+            assert secret_store.get_secret("aiix", "claude_api_key") is None
+            print("dotted secret commands + confirmation contract: ok")
+
             # 1. Internal command: /help lists commands.
-            help_response = client.handle_input("/help")
+            help_response = protocol.handle_input("/help")
             _assert_sections(help_response)
             assert help_response.kind == "internal_command"
             assert help_response.status["ok"] is True
             assert "/help" in help_response.message["text"]
+            assert "/api" not in help_response.message["text"]
+            assert all(command.name != "api" for command in protocol.list_commands())
+            removed_api = protocol.handle_input("/api should-not-be-accepted")
+            assert removed_api.status["code"] == "UNKNOWN_COMMAND"
             print("internal /help: ok")
 
             # 2. Unknown internal command -> error.
-            unknown = client.handle_input("/does-not-exist")
+            unknown = protocol.handle_input("/does-not-exist")
             _assert_sections(unknown)
             assert unknown.kind == "error"
             assert unknown.status["code"] == "UNKNOWN_COMMAND"
             print("unknown command: ok")
 
             # 3. Terminal command runs in the local shell.
-            terminal = client.handle_input("!echo hello-from-shell")
+            terminal = protocol.handle_input("!echo hello-from-shell")
             _assert_sections(terminal)
             assert terminal.kind == "terminal_command"
             assert terminal.status["ok"] is True
@@ -67,26 +205,26 @@ def main() -> int:
             print("terminal command: ok")
 
             # 4. Terminal command failure reports a non-zero exit.
-            failing = client.handle_input('!python -c "import sys; sys.exit(3)"')
+            failing = protocol.handle_input('!python -c "import sys; sys.exit(3)"')
             assert failing.kind == "terminal_command"
             assert failing.status["ok"] is False
             assert failing.data["return_code"] == 3
             print("terminal failure exit code: ok")
 
             # 5. Internal command directive: /exit asks the frontend to quit.
-            exit_response = client.handle_input("/exit")
+            exit_response = protocol.handle_input("/exit")
             assert exit_response.directive == "quit"
             print("exit directive: ok")
 
             # 6. Plain text is dispatched as a conversation (ack, reply streams later).
-            conversation = client.handle_input("what's up?")
+            conversation = protocol.handle_input("what's up?")
             _assert_sections(conversation)
             assert conversation.kind == "conversation"
             assert conversation.data.get("request_id")
             print("conversation dispatch: ok")
 
             # 7. `//` escape sends a literal message beginning with `/`.
-            escaped = client.handle_input("//not-a-command")
+            escaped = protocol.handle_input("//not-a-command")
             assert escaped.kind == "conversation"
             print("escape to literal message: ok")
 
@@ -100,16 +238,69 @@ def main() -> int:
             frontend_defaults = json.loads(bundled_config_text())
             assert config_data.get("cli") == frontend_defaults["cli"], "cli not injected"
             assert config_data.get("secrets") == frontend_defaults["secrets"], "secrets not injected"
+            secrets = config_data["secrets"]
+            assert isinstance(secrets, dict), "secrets must be keyed by credential name"
+            assert set(secrets) == {"openai_api_key", "claude_api_key"}
+            assert set(config.secrets) == {"openai_api_key", "claude_api_key"}
+            assert all("name" not in settings for settings in secrets.values())
 
             # /reinit resets an edited config.json to the factory default (core + cli + secrets).
             config_path.write_text('{"core": {"agent": {"model": "EDITED"}}}', encoding="utf-8")
-            reinit = client.handle_input("/reinit")
+            reinit = protocol.handle_input("/reinit")
             assert reinit.kind == "internal_command" and reinit.status["ok"] is True
             reset_data = json.loads(config_path.read_text(encoding="utf-8"))
             assert reset_data["core"]["agent"].get("model") != "EDITED", "core not reset"
             assert reset_data.get("cli") == frontend_defaults["cli"]
             assert reset_data.get("secrets") == frontend_defaults["secrets"]
             print("split config seed + /reinit reset: ok")
+
+            # The selected model's credential name indexes the canonical mapping.
+            keyed_path = Path(temp_dir) / "keyed-config.json"
+            keyed_path.write_text(
+                json.dumps(
+                    {
+                        "core": {"agent": {"model": "claude-sonnet-4-6"}},
+                        "secrets": {
+                            "openai_api_key": {"use_credential_store": True},
+                            "claude_api_key": {"use_credential_store": False},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            keyed_config = InterfaceConfig.load(
+                workspace=Path(temp_dir),
+                config_path=keyed_path,
+            )
+            assert keyed_config.credential_name == "claude_api_key"
+            assert keyed_config.use_credential_store is False
+            print("keyed secrets model lookup: ok")
+
+            # Existing workspaces that still use the former list shape remain
+            # readable during the config migration.
+            legacy_path = Path(temp_dir) / "legacy-config.json"
+            legacy_path.write_text(
+                json.dumps(
+                    {
+                        "secrets": [
+                            {
+                                "type": "PAT",
+                                "name": "openai_api_key",
+                                "use_credential_store": False,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            legacy_config = InterfaceConfig.load(
+                workspace=Path(temp_dir),
+                config_path=legacy_path,
+            )
+            assert legacy_config.credential_name == "openai_api_key"
+            assert legacy_config.use_credential_store is False
+            assert set(legacy_config.secrets) == {"openai_api_key"}
+            print("legacy secrets list compatibility: ok")
 
             client.drain(timeout=10.0)
             print("interface input test passed")

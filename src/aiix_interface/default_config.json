@@ -2,11 +2,14 @@
   "cli": {
     "develop_mode": false
   },
-  "secrets": [
-    {
+  "secrets": {
+    "openai_api_key": {
       "type": "PAT",
-      "name": "openai_api_key",
+      "use_credential_store": true
+    },
+    "claude_api_key": {
+      "type": "PAT",
       "use_credential_store": true
     }
-  ]
+  }
 }

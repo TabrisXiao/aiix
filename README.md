@@ -5,7 +5,7 @@
 ## Requirements
 
 - Python `3.11+`
-- optional: an OpenAI API key for real model calls
+- optional: an OpenAI or Anthropic API key for real model calls
 
 ## Install
 
@@ -61,6 +61,18 @@ Override the API key for the current session:
 aiix-cli --api_key=YOUR_API_KEY
 ```
 
+Provider keys can also be supplied through the standard environment variables:
+
+```powershell
+$env:OPENAI_API_KEY="..."
+$env:ANTHROPIC_API_KEY="..."
+```
+
+Use `/model` to select `gpt-4.1-mini` or `claude-sonnet-4-6`. Manage credentials
+with `/secret`, `/secret.list`, `/secret.set <item_name> <value>`, and
+`/secret.clear <item_name>`. Overwrites and clears use a frontend confirmation
+continuation. The former `/api` command is not supported.
+
 If you prefer the repo-local launcher, use:
 
 ```powershell
@@ -77,7 +89,7 @@ python -m aiix.main --mode stdio
 
 ## Mock Backend Mode
 
-For local testing without a live OpenAI call, enable the mock backend.
+For local testing without a live provider call, enable the mock backend.
 
 Set `AIIX_MODEL_BACKEND=mock` in your shell, then run:
 
@@ -120,6 +132,15 @@ tool-calling Python-version example:
 python scripts\demo_llm_request_payload.py
 ```
 
+### Anthropic Gateway Test
+
+Verifies Claude message, tool-call, tool-result, environment-key, and usage
+translation without making a live API request:
+
+```powershell
+python scripts\test_anthropic_gateway.py
+```
+
 ### Subagent Context Test
 
 Drives one delegated investigation against the mock backend and prints what the
@@ -141,9 +162,10 @@ python scripts\test_subagent_context.py
 
 ## Project Notes
 
-- transport is currently framed `stdio`
+- CLI transport is currently an in-process typed `EventBus`
 - filesystem storage is the current default
-- secrets are kept in memory only
+- provider keys use the OS credential vault on the frontend side and remain
+  in-memory only inside the backend
 - new sessions include a backend-generated runtime environment heads-up message for the model
 - the major agent can call `shell_command` and `delegate_to_subagent`
 - multi-step investigation is delegated to a `codebase_explorer` subagent that works in an isolated context and returns only a compact summary, keeping the major context tight
@@ -152,6 +174,9 @@ python scripts\test_subagent_context.py
 ## More Design Detail
 
 - architecture: [docs/spec.md](C:/Users/Tabris/project/aiix/docs/spec.md)
+- event communication contract:
+  [docs/event-communication-contract.md](C:/Users/Tabris/project/aiix/docs/event-communication-contract.md)
+- Interface Protocol: [docs/interface-protocol.md](C:/Users/Tabris/project/aiix/docs/interface-protocol.md)
 - dev plan: [docs/dev.md](C:/Users/Tabris/project/aiix/docs/dev.md)
 - subagent system: [docs/subagent.md](C:/Users/Tabris/project/aiix/docs/subagent.md)
 - smoke-test notes: [docs/smoke-test.md](C:/Users/Tabris/project/aiix/docs/smoke-test.md)
