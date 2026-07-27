@@ -4,10 +4,11 @@
 
 A Terminal User Interface (TUI) frontend for `aiix`.
 
-`aiix` today is backend-first with a thin test CLI ([src/aiix_cli/](../src/aiix_cli/)).
-The TUI gives it a real terminal chat experience while keeping a clean split:
-**the TUI is the frontend, `aiix` is the backend, and they only meet at the
-`stdio` protocol.**
+`aiix` today is backend-first with a thin CLI wrapper
+([src/aiix_cli/](../src/aiix_cli/)). The TUI gives it a real terminal chat
+experience while keeping a clean split: **the TUI wrapper owns presentation,
+composes the optional `aiix_interface` module, and reaches the backend only
+through the typed `EventContract`.**
 
 This design starts from the smallest thing that works and adds one layer at a
 time. Each stage is usable on its own.
@@ -19,6 +20,11 @@ session and lives in it.
 Status: `draft`. **Stages 1–4 are implemented** in `src/aiix_tui/`; Stage 5 is
 blocked on the backend (see below).
 
+The implemented TUI still uses its earlier framed-stdio `BackendClient`. Migrating
+that client to the wrapper + `InterfaceProtocol` + `GatewayClient` composition
+defined here remains implementation work; the architecture below is the target
+for this repository's TUI.
+
 Run it:
 
 ```powershell
@@ -27,33 +33,33 @@ aiix-tui                       # needs an OpenAI key: --api_key=... or OPENAI_AP
 $env:AIIX_MODEL_BACKEND="mock"; aiix-tui   # no key needed, echoes a mock reply
 ```
 
-## 2. The One Rule
+## 2. The Reference Composition
 
-The TUI is a **pure protocol client**.
+The TUI architecture in this repository is **wrapper + interface protocol**.
 
-- It launches the backend as a subprocess: `python -m aiix.main --mode stdio`.
-- It talks only through framed `stdin`/`stdout`
-  (see [docs/ui-backend-contract.md](ui-backend-contract.md)).
+- The wrapper owns widgets, input collection, directive handling, and rendering.
+- It composes `InterfaceProtocol` for text parsing, commands, local execution,
+  and command confirmation.
+- It composes `GatewayClient` for typed requests, correlation, and frontend-side
+  session/run state.
 - It **never** imports `aiix.runtime`, `aiix.application`, `aiix.storage`, etc.
 - The backend stays the authority for sessions, runs, models, tools, and secrets.
 
-> **Shared core.** The transport/correlation/lifecycle/config half of "being a
-> protocol client" now lives in the reusable **interface-protocol layer**
-> (`aiix_interface`, see [interface-protocol.md](interface-protocol.md)), which the
-> native CLI already sits on. The TUI stays a rendered frontend; its remaining work
-> is to swap its private `client.py` for `InterfaceProtocol` + a widget-driving
-> observer, inheriting the always-on behavior (busy, mid-run stop) for free. Until
-> that migration lands (tracked in [../task.md](../task.md)), the stages below
-> describe the TUI's own synchronous client.
+`aiix_interface` is reusable, not mandatory. Another frontend may choose a
+different parser/client and integrate directly with the same typed backend
+contract. This document specifically describes the reference TUI composition
+used by this project.
 
 ```mermaid
 flowchart LR
-    TUI["TUI (frontend)"] <-->|framed stdio| BE["aiix (backend)<br/>python -m aiix.main --mode stdio"]
+    TUI["TUI wrapper<br/>widgets + rendering"] --> IP["InterfaceProtocol"]
+    IP --> GC["GatewayClient"]
+    GC --> BUS["EventBus<br/>typed EventContract"]
+    BUS --> BE["aiix orchestrator"]
 ```
 
-The only thing the two sides share is the wire format. The CLI already implements
-it in [stdio_transport.py](../src/aiix/boundary/stdio_transport.py); the TUI reuses
-those same framing helpers and adds nothing to the backend.
+The stable frontend/backend seam is the typed contract. The interface protocol is
+one reusable frontend-side implementation above that seam.
 
 ## 3. Technology
 
@@ -84,15 +90,16 @@ flowchart LR
 Two concerns cut across the stages: configuration (§6) and slash commands (§7).
 A minimal config load exists from Stage 1; the full `~/.aiix/` folder,
 `/configure`, and the rest of the slash-command set fill in through Stages 1–3.
-Secret handling (the API key) is deferred — see §8.
+Shared secret handling and frontend-local confirmation are described in §8.
 
 ### Stage 1 — Chat (the whole thing in one file) — ✅ implemented
 
 The minimum viable TUI: one session, send a message, see the reply.
 
-- Launch the backend subprocess, `status_check`, `session.create`.
-- For now, pass the API key through the existing `--api_key` flag / env var like
-  the CLI does; proper secret handling is deferred (§8).
+- Compose `EventBus`, `GatewayClient`, and `InterfaceProtocol`, then run
+  `status_check` and `session.create`.
+- Reuse `GatewayClient` credential loading and the shared `/secret.*` commands
+  rather than implementing TUI-specific secret storage (§8).
 - Screen = transcript (scrollable) + input box.
 - Send `request.run.message`; show the assistant text from `info.run.response`.
 - Ignore every other event for now (tolerated and dropped).
@@ -189,6 +196,11 @@ Wire the flows the backend is still growing into (dev-plan Tasks 11–12).
 Until the backend implements these, the UI treats all tool events as
 informational (contract §6.6, §14).
 
+This stage concerns paused **backend tool calls**. Frontend-local command
+confirmation is already implemented by `InterfaceProtocol`: the TUI can render
+`directive: "confirm"` as a modal and resolve its opaque continuation ID. That ID
+must not be used as `request.tool.confirm` or a `tool_call_id`.
+
 ## 5. Structure
 
 Keep it small. Grow the folders only when a stage needs them.
@@ -267,22 +279,25 @@ single source of truth for customization.
 
 ## 7. Slash Commands
 
-The TUI provides built-in commands invoked with a leading `/`. They are a
-**frontend feature** — parsed and handled by the TUI, never sent to the backend as
-chat. A command may *cause* protocol requests (e.g. `/new` creates a session), but
-the command layer itself is pure UI.
+The TUI sends composer text through the shared
+`aiix_interface.InterfaceProtocol`. The protocol parses `/` commands, including
+dotted paths, so the CLI and TUI use the same registry and handlers. TUI-only
+commands may still be registered on that shared protocol instance.
 
 Parsing rule:
 
-- A composer line beginning with `/` is a command; anything else is a chat message
-  sent via `request.run.message`.
+- A composer line beginning with `/parent[.subcommand]` is a command; anything
+  else is a chat message sent via `request.run.message`.
 - To send a literal message that starts with `/`, type `//` (escapes to one `/`).
 
 Built-in commands (starter set):
 
 | Command | Effect |
 | --- | --- |
-| `/api <key>` | store the model API key in the backend secret store (§8) — ✅ implemented |
+| `/secret` | show the shared secret-management subcommands |
+| `/secret.list` | list configured secret item names and status |
+| `/secret.set <item> <value>` | set a secret; confirm before overwrite |
+| `/secret.clear <item>` | confirm, then clear a secret |
 | `/help` | list commands and current keybindings |
 | `/configure` | edit `~/.aiix/config.json` (provider, model, theme, …) |
 | `/model <name>` | change the model for later runs (updates `session_config`) |
@@ -307,26 +322,31 @@ Design notes:
 
 ## 8. Secrets (API keys)
 
-Secret handling respects the boundary: the backend owns an in-memory `SecretStore`
-(spec §7.8, §11.1); the TUI only **collects and forwards** a key over the protocol,
-never imports the secret module, and never reads a key back in the clear.
+Secret handling respects the boundary: the TUI only collects a key and invokes
+the shared language protocol. `GatewayClient` owns OS-vault access and forwards
+the selected value into the backend's in-memory `SecretStore`; the TUI never reads
+a key back in the clear.
 
-Implemented now (via a small secret protocol, contract §6.7–6.8, §7.3.1):
+Implemented in the current legacy TUI client:
 
-- **`/api <key>`** sends `request.secret.set { value }`; the backend stores it under
-  `secret_name` (default `openai_api_key`) and replies with `signal.secret.status`
-  (`is_set` + masked tail only). The raw key is never echoed into the transcript.
 - **Startup key load** — on launch the TUI sends `request.secret.status`; the backend
   adopts any key already available in its environment (e.g. `OPENAI_API_KEY`) and
-  reports whether one is set. So a user who already exported a key starts ready; one
-  who hasn't sees a prompt to run `/api`.
+  reports whether one is set. A key may also be supplied with the TUI's
+  `--api_key` startup option.
 
-Still deferred (a later pass):
+Provided by the target `InterfaceProtocol` composition:
 
-- On-disk persistence — no key is written to disk today; it lives only in the backend
-  process memory for the session. An opt-in `~/.aiix/secrets.json` or an OS
-  keyring is the likely future shape, behind the same `/api` command.
-- Clearing/rotating UX beyond `/api` with an empty value (which clears the key).
+- **Named secret commands** — `/secret.list`, `/secret.set`, and `/secret.clear`
+  operate only on names declared in config. Raw values are excluded from response
+  and renderer contracts.
+- **Confirmation UI** — overwrite/clear returns `directive: "confirm"` with a
+  confirmation ID and safe prompt metadata. The TUI presents a modal and calls
+  `resolve_confirmation(id, accepted)`. See the frontend obligations and reference
+  flow in [interface-protocol.md](interface-protocol.md).
+- **Persistence** — `GatewayClient` uses the OS credential vault when available,
+  with a process-local in-memory fallback.
+
+The former `/api` command is not supported.
 
 ## 9. Event → UI Mapping
 
@@ -362,15 +382,15 @@ safely (contract §13).
 - Multi-session (a sidebar to list/switch conversations) is deliberately deferred.
   If it comes back later, it slots in as a new stage on top of this single-session
   base — the protocol already supports it.
-- Secret handling is deferred (§8) — the shape of the `/secret` flow and whether to
-  persist keys on disk are left for that later pass.
+- ~~Secret confirmation and persistence shape.~~ Resolved through the shared
+  `/secret.*` commands, confirmation continuation contract, and OS credential
+  vault (§8).
 
 ## 12. Summary
 
-Start with a one-file chat client over `stdio` (Stage 1). Add live activity, then
-session info, then an inspector, then confirmation — one layer per stage, each
-runnable. The TUI stays single-session throughout. Customization lives in a
-`~/.aiix/` folder and is driven by `/`-commands like `/configure`; secret
-handling is deferred to a later pass (§8). The TUI never imports backend internals;
-the only shared surface is the wire format. That gives `aiix` a clean
-frontend/backend split without a heavy frontend.
+Start with a wrapper around `InterfaceProtocol` and `GatewayClient` (Stage 1).
+Add live activity, then session info, then an inspector, then confirmation — one
+layer per stage, each runnable. The TUI stays single-session throughout.
+Customization lives in a `~/.aiix/` folder and is driven by shared `/` commands.
+For this reference TUI, user input enters `InterfaceProtocol`; the actual
+frontend/backend boundary remains the typed EventContract.

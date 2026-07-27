@@ -15,6 +15,10 @@
       "gpt-4.1-mini": {
         "adapter_type": "openai",
         "credential_name": "openai_api_key"
+      },
+      "claude-sonnet-4-6": {
+        "adapter_type": "anthropic",
+        "credential_name": "claude_api_key"
       }
     }
   }

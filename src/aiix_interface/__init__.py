@@ -1,15 +1,14 @@
 """Frontend-side helpers for aiix interfaces.
 
-With the orchestration layer now in-process (see docs/interface-protocol.md), the
-former transport/correlation client (`InterfaceProtocol`) is gone. What remains is
-the presentation-adjacent toolkit a frontend needs:
+With the orchestration layer now in-process (see docs/interface-protocol.md), this
+package provides the presentation-neutral toolkit every frontend needs:
 
-- `GatewayClient` — turns frontend intent into gateway contract requests on the
-  shared `EventBus`, and exposes the small surface the CLI and command handlers
-  use. It is the thin seam that replaced `InterfaceProtocol`.
+- `InterfaceProtocol` — parses plain language, shared `/commands`, and local
+  `!terminal` commands.
+- `GatewayClient` — turns protocol actions into typed backend contract requests
+  on the shared `EventBus`.
 - `InterfaceConfig` — resolved settings and the `.aiix` workspace.
-- input classification, the `/command` registry, and `!terminal` execution
-  (`commands`), plus the `InterfaceResponse` render contract.
+- the command registry and `InterfaceResponse` render contract (`commands`).
 - the persistent OS credential vault (`secrets`).
 
 `EventBus`, the typed `Event` contract, and the frontend-local `RenderNotice` are
@@ -28,6 +27,12 @@ from aiix_interface.commands import (
 )
 from aiix_interface.config import InterfaceConfig
 from aiix_interface.gateway_client import GatewayClient, InterfaceError
+from aiix_interface.protocol import (
+    InputKind,
+    InterfaceInputParser,
+    InterfaceProtocol,
+    ParsedInput,
+)
 from aiix_interface.secrets import (
     InMemorySecretStore,
     MacOSKeychainStore,
@@ -45,6 +50,10 @@ __all__ = [
     "Event",
     "EventType",
     "GatewayClient",
+    "InterfaceProtocol",
+    "InterfaceInputParser",
+    "ParsedInput",
+    "InputKind",
     "InterfaceResponse",
     "CommandContext",
     "InternalCommand",

@@ -2,8 +2,9 @@
 
 Since the orchestration layer now runs in-process with the frontend (no subprocess,
 no stdio), these tests spin up an `Orchestrator` on a thread, share an `EventBus`
-with a `GatewayClient`, and drain the output plane on a background thread that also
-feeds `client.note_output` — exactly what the CLI's printer does. That keeps
+with a `GatewayClient` and `InterfaceProtocol`, and drain the output plane on a
+background thread that also feeds `client.note_output` — exactly what the CLI's
+printer does. That keeps
 `has_active_work()`/`drain()` behaving as they do in the real CLI.
 
 Blocking startup (status + create session) drains the output plane directly, so the
@@ -20,7 +21,7 @@ from typing import Any, Callable
 from aiix.bootstrap import build_orchestrator
 from aiix.orchestration.event_bus import EventBus
 from aiix.orchestration.event_contract import Event, EventType
-from aiix_interface import GatewayClient, InterfaceConfig
+from aiix_interface import GatewayClient, InterfaceConfig, InterfaceProtocol
 
 
 class InProcApp:
@@ -40,6 +41,7 @@ class InProcApp:
         self.bus = EventBus()
         self.orchestrator, _ = build_orchestrator(bus=self.bus)
         self.client = GatewayClient(config, self.bus, secret_store=secret_store)
+        self.protocol = InterfaceProtocol(self.client)
 
         self.events: list[Event] = []
         self.streams: list[Event] = []

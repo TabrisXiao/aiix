@@ -9,6 +9,7 @@ description = "Prototype backend for the aiix agent assistant."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+  "anthropic>=0.40.0",
   "openai>=1.30.0",
   "prompt_toolkit>=3.0",
   # CLI input-line paste: Windows reads the clipboard natively (ctypes); other

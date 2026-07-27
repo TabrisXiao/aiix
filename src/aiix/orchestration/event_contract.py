@@ -2,7 +2,8 @@
 
 Every item crossing the bus is an `Event`: a small frozen, slotted envelope with a
 closed `EventType`, a `Source` signature, and a typed `Payload`. This replaces the
-free-form protocol dicts — see EventContract.md for the rationale.
+free-form protocol dicts; see `docs/event-communication-contract.md` for the
+canonical contract and `EventContract.md` for implementation rationale.
 
 Message families (by role):
 

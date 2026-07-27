@@ -283,22 +283,10 @@ class AiixApp(App[None]):
         self._send(content)
 
     def _handle_command(self, line: str) -> None:
-        """Dispatch one slash command.
-
-        Kept intentionally small for now — only ``/api`` exists. Later stages
-        promote this into a proper command registry (docs/tui.md §7).
-        """
+        """Reject commands until this legacy client adopts `InterfaceProtocol`."""
 
         parts = line[1:].split(maxsplit=1)
         name = parts[0].lower() if parts else ""
-        argument = parts[1].strip() if len(parts) > 1 else ""
-
-        if name == "api":
-            if not argument:
-                self._system("usage: /api <api_key>")
-                return
-            self._set_api_key(argument)
-            return
 
         self._system(f"unknown command: /{name}")
 
@@ -326,19 +314,6 @@ class AiixApp(App[None]):
             self.call_from_thread(self._system, self._format_secret_status(status, context="startup"))
         except Exception as exc:  # noqa: BLE001 - a key check failure must not block chat
             self.call_from_thread(self._system, f"could not check API key: {exc}")
-
-    @work(thread=True, group="backend")
-    def _set_api_key(self, value: str) -> None:
-        """Send a new API key to the backend secret store in a worker thread."""
-
-        self.call_from_thread(self._set_input_enabled, False)
-        try:
-            status = self._client.set_api_key(value)
-            self.call_from_thread(self._system, self._format_secret_status(status, context="set"))
-        except Exception as exc:  # noqa: BLE001 - surface secret failures to the UI
-            self.call_from_thread(self._error, str(exc))
-        finally:
-            self.call_from_thread(self._set_input_enabled, True)
 
     @work(thread=True, group="backend")
     def _send(self, content: str) -> None:
@@ -572,7 +547,7 @@ class AiixApp(App[None]):
         if context == "startup":
             if is_set:
                 return f"API key loaded: {masked}"
-            return "no API key found — use /api <key> to add one"
+            return "no API key found — set the provider environment variable or restart with --api_key"
         # context == "set"
         if is_set:
             return f"API key stored: {masked}"
