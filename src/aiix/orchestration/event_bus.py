@@ -16,9 +16,10 @@ Events ride the bus as objects, never as dicts: there is no serialization hop
 in-process. A wire bridge (for a separate-process UI) is the only thing that would
 convert to/from JSON, at the boundary.
 
-The output plane also carries `RenderNotice` items — frontend-local chrome that never
-crossed the orchestration boundary (see EventContract.md §6). They share the queue so
-the single consumer keeps everything in order, but they are not part of the contract.
+The output plane also carries `RenderNotice` items — frontend-local chrome that
+never crossed the orchestration boundary (see
+`docs/event-communication-contract.md` §3.1). They share the queue so the single
+consumer keeps everything in order, but they are not part of the contract.
 
 `queue.Queue` is thread-safe, so no extra locking is needed here.
 """

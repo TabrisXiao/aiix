@@ -18,6 +18,7 @@ from aiix.orchestration.session_service import SessionService
 from aiix.orchestration.workspace import default_core_config
 from aiix.runtime.agent import AgentRuntime
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
+from aiix.runtime.anthropic_gateway import AnthropicModelGateway
 from aiix.runtime.delegate_tool import build_delegate_tool
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.mock_gateway import MockModelGateway
@@ -152,12 +153,16 @@ def build_application(
         resolved_model_gateway = MockModelGateway()
     else:
         openai_gateway = OpenAIModelGateway(secret_store=secret_store)
+        anthropic_gateway = AnthropicModelGateway(secret_store=secret_store)
         default_model = str(
             (agent_defaults or bundled_core.get("agent", {})).get("model", "gpt-4.1-mini")
         )
         resolved_model_gateway = RoutingModelGateway(
             catalog=model_catalog,
-            adapters={"openai": openai_gateway},
+            adapters={
+                "openai": openai_gateway,
+                "anthropic": anthropic_gateway,
+            },
             default_model=default_model,
         )
     triage_service = AgentTriageService(

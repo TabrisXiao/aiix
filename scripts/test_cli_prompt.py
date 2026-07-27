@@ -19,7 +19,13 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix_cli.app import _serve  # noqa: E402
 from aiix.orchestration.event_contract import Event, EventType  # noqa: E402
-from aiix_interface import EventBus, GatewayClient, InterfaceConfig  # noqa: E402
+from aiix_interface import (  # noqa: E402
+    EventBus,
+    GatewayClient,
+    InMemorySecretStore,
+    InterfaceConfig,
+    InterfaceProtocol,
+)
 
 
 class _RecordingRenderer:
@@ -58,19 +64,28 @@ def main() -> int:
         config.ensure_workspace()
         bus = EventBus()
         orchestrator, _ = build_orchestrator(bus=bus)
-        client = GatewayClient(config, bus)
+        secret_store = InMemorySecretStore()
+        secret_store.set_secret("aiix", "openai_api_key", "old-cli-secret")
+        client = GatewayClient(config, bus, secret_store=secret_store)
+        protocol = InterfaceProtocol(client)
         renderer = _RecordingRenderer()
 
         with create_pipe_input() as pipe_input:
-            pipe_input.send_text("hi there\n/q\n")
+            pipe_input.send_text(
+                "hi there\n"
+                "/secret.set openai_api_key new-cli-sensitive\n"
+                "yes\n"
+                "/q\n"
+            )
             with create_app_session(input=pipe_input, output=DummyOutput()):
                 session: PromptSession = PromptSession()
                 return_code = _serve(
                     client,
+                    protocol,
                     bus,
                     orchestrator,
                     renderer,
-                    read_line=lambda: session.prompt(">> "),
+                    read_line=lambda prompt: session.prompt(prompt),
                     clear_screen=None,
                 )
 
@@ -79,6 +94,14 @@ def main() -> int:
         assert any("Mock reply: hi there" in text for text in replies), (
             f"expected the mock reply to be rendered; got {replies}"
         )
+        assert (
+            secret_store.get_secret("aiix", "openai_api_key")
+            == "new-cli-sensitive"
+        ), "CLI did not resolve the confirmation continuation"
+        assert "new-cli-sensitive" not in repr(renderer.items), (
+            "secret value leaked into the renderer contract"
+        )
+        print("CLI confirmation continuation: ok")
         print("prompt_toolkit read a message and /q quit: ok")
         print("cli prompt test passed")
         return 0

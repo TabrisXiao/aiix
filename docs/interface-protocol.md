@@ -1,121 +1,139 @@
-# aiix Interface-Protocol Layer
+# aiix Language Interface Protocol
 
 ## 1. Purpose
 
-> **Orchestration refactor (current).** This document predates the orchestration
-> refactor and describes the earlier two-process design. What changed: the backend
-> is now the in-process **orchestration layer** (`aiix.orchestration.Orchestrator`);
-> `InterfaceProtocol` is **dissolved** — its correlation/run-state/dispatch moved
-> into the orchestrator, and its frontend-facing surface is now
-> `aiix_interface.GatewayClient` (build contract requests, blocking startup,
-> send/interrupt, secrets). `EventBus` moved to `aiix.orchestration.event_bus` and is
-> the shared **gateway conduit** with three planes (input, emergency, output);
-> input now carries **contract dicts**, not raw lines. Sections about launching a
-> subprocess and framed stdio no longer apply (single process). Input
-> classification, the `/command` registry, `!terminal`, config, and the OS secret
-> vault remain frontend-side, as described below. See [../draft.md](../draft.md).
+`aiix_interface` is an optional, presentation-neutral frontend toolkit. It is not
+the backend boundary and frontend developers are not required to use it. A
+frontend may either compose this module or implement its own adapter directly
+against the typed `EventContract` and its transport.
 
-`aiix_interface` is the **shared frontend core** that sits between an aiix frontend
-and the orchestration layer's always-on `Orchestrator` (formerly `ApplicationCore`;
-see [spec.md](spec.md) §6.2.1).
+The module has two deliberately separate parts:
 
-Every frontend needs the same things: launch the backend, speak framed stdio, stay
-responsive while a run streams, correlate requests, track session/run state, and
-load customizable settings. That logic used to be copy-pasted into the CLI and the
-TUI. It now lives here **once**, and a frontend adds only presentation on top.
+- `InterfaceProtocol` parses and executes the language accepted from a user:
+  conversation text, shared `/commands`, local `!terminal` commands, and escapes.
+- `GatewayClient` converts the resulting backend actions into typed `Event`
+  requests on the shared `EventBus`, while owning correlation, session/run state,
+  model selection, and credential handling.
 
-- The **CLI** is the native interface: a *plain-text* renderer over this layer.
-- The **TUI** is a *rendered* frontend over the same layer (future; still on its
-  own client for now — see [tui.md](tui.md)).
+This repository's CLI is a thin wrapper around this module: it supplies the input
+loop and renderer while `InterfaceProtocol` and `GatewayClient` supply the shared
+language and backend-client behavior. The TUI design uses the same composition
+with widgets in place of the CLI renderer. Other frontends remain free to use the
+module, replace either part, or implement the typed backend contract themselves.
+
+### Current implementation map
+
+This document describes the current in-process implementation:
+
+| Source | Responsibility |
+| --- | --- |
+| [`aiix_interface/protocol.py`](../src/aiix_interface/protocol.py) | parser, dispatch, model-selection input state, pending confirmations |
+| [`aiix_interface/commands.py`](../src/aiix_interface/commands.py) | response contract, hierarchical registry, built-in handlers, terminal execution |
+| [`aiix_interface/gateway_client.py`](../src/aiix_interface/gateway_client.py) | typed backend events, session/run correlation, models, secrets |
+| [`aiix_interface/config.py`](../src/aiix_interface/config.py) | workspace configuration and declared model/secret catalogs |
+| [`aiix_interface/secrets.py`](../src/aiix_interface/secrets.py) | OS credential-vault adapters |
+| [`aiix_cli/app.py`](../src/aiix_cli/app.py) | CLI wrapper: lifecycle, input, and directive handling |
+| [`aiix_cli/renderer.py`](../src/aiix_cli/renderer.py) | CLI presentation only |
 
 ```mermaid
 flowchart LR
-    subgraph FRONTENDS["Frontends (presentation only)"]
-        CLI["CLI — plain text<br/>CliRenderer"]
-        TUI["TUI — rendered<br/>(future)"]
+    subgraph REFERENCES["Reference frontends in this repository"]
+        CLI["CLI wrapper<br/>input + renderer"]
+        TUI["TUI wrapper<br/>widgets"]
     end
-    subgraph LAYER["aiix_interface (shared core)"]
-        IP["InterfaceProtocol<br/>lifecycle · actions · correlation · state"]
+    subgraph LAYER["Optional aiix_interface toolkit"]
+        IP["InterfaceProtocol<br/>parser · commands · local execution"]
+        GC["GatewayClient<br/>typed events · correlation · state"]
         CFG["InterfaceConfig<br/>customization"]
     end
-    BE["aiix backend<br/>ApplicationCore (framed stdio)"]
+    CUSTOM["Custom frontend adapter"]
+    BUS["EventBus<br/>input · emergency · output"]
+    BE["Orchestrator<br/>typed EventContract"]
 
-    CLI -->|observer + actions| IP
-    TUI -->|observer + actions| IP
-    IP <-->|framed stdio| BE
-    CFG --> IP
+    CLI -->|text| IP
+    TUI -->|text| IP
+    IP --> GC
+    GC --> BUS
+    CUSTOM -->|typed EventContract| BUS
+    BUS --> BE
+    CFG --> GC
 ```
 
 ## 2. The Split
 
+The table below describes ownership when a frontend adopts `aiix_interface`.
+Only the typed backend contract is the required integration boundary.
+
 | Concern | Owner |
 | --- | --- |
-| Launch / terminate the backend process | layer (`InterfaceProtocol`) |
-| Framed stdio wire format | layer (reuses `aiix.boundary.stdio_transport`) |
-| Reader thread (stay responsive during a run) | layer |
-| Request correlation, busy/active-run/inflight state | layer |
-| Customizable settings (backend command, session defaults, key) | layer (`InterfaceConfig`) |
-| Buffering all output and input on queues (`EventBus`) | layer |
-| Turning queued output into text/widgets/colors; feeding terminal input | frontend |
+| Parse plain text, `/`, `!`, and escapes | `InterfaceProtocol` |
+| Register and execute shared internal commands | `InterfaceProtocol` + `commands` |
+| Execute local terminal commands | `InterfaceProtocol` + `commands` |
+| Build typed backend `Event` requests | `GatewayClient` |
+| Request correlation and active-run/session state | `GatewayClient` |
+| Customizable settings and credential vault | `InterfaceConfig` / `GatewayClient` |
+| Queue typed backend requests and output | `EventBus` |
+| Turn responses/events into text, widgets, or colors | frontend |
 
-All I/O crosses the boundary through one `EventBus` (§5): the protocol pushes
-every structured output onto its output queue and reads input from its input queue.
-A frontend never receives push-callbacks — it drains the output queue and feeds the
-input queue on its own terms.
-
-The layer is a **pure protocol client**: the only backend imports allowed are the
-shared wire-format helpers (`stdio_transport`, `domain.protocol` id/timestamp
-helpers). It never imports `aiix.runtime` / `aiix.application` / `aiix.storage`.
+The language protocol is frontend-neutral and imports no CLI or TUI presentation
+code. Whether a frontend uses this toolkit or its own adapter, backend requests
+cross the boundary only as typed objects from
+`aiix.orchestration.event_contract`.
 
 ## 3. `InterfaceProtocol` API
 
-Construct with an `InterfaceConfig` and (optionally) an `EventBus`, then drive it:
+Construct `InterfaceProtocol(GatewayClient(config, bus))`, then drive it through:
 
-**Lifecycle**
+- `parse_input(text) -> ParsedInput` — classify text without executing it
+- `handle_input(text) -> InterfaceResponse` — parse, execute, emit the structured
+  response on the output plane, and return it
+- `register_command(name, handler, summary="")` / `list_commands()` — extend or
+  inspect the shared internal-command system
+- `list_subcommands(parent)` — inspect direct children of a dotted command path
+- `request_confirmation(...)` — create a safe deferred frontend action
+- `resolve_confirmation(id, accepted)` — consume and resolve that action
+- `client` — the composed `GatewayClient` for explicit lifecycle actions such as
+  startup, shutdown, interrupt, and draining
 
-- `start()` — launch the backend subprocess and the reader thread
-- `stop()` — stop the session, terminate the backend, join the reader
-- `is_running()` — whether the backend process is alive
+`ParsedInput.kind` is one of `empty`, `conversation`, `internal_command`, or
+`terminal_command`. A conversation dispatch calls `GatewayClient.send_message`,
+which emits a typed `EventType.RUN_MESSAGE` with `RunMessage` payload. Built-in
+and terminal commands remain local and therefore never enter the agent runtime.
 
-**Actions**
+### Composition and lifecycle
 
-- `check_status()` — backend readiness handshake (blocking)
-- `create_session() -> str` — create a session, return its id (blocking)
-- `send_message(content) -> str` — send a chat turn; **non-blocking**, returns the
-  request id. Streamed activity and the final reply arrive as events on the IO queue.
-- `interrupt_run()` — interrupt the active run (fire-and-forget → `request.run.stop`)
-- `stop_session()` — stop the current session (blocking)
-- `set_secret(value, secret_name=None, persist=True) -> dict` — store/clear the API
-  key; also saves it to the OS credential vault by default (see §6). The status
-  dict adds `persisted` and `store`.
-- `refresh_secret_status(secret_name=None) -> dict` — report key status (blocking)
-- `load_stored_api_key() -> str | None` / `has_stored_api_key() -> bool` — read the
-  key from the OS credential vault
-- `secret_store_label` / `secret_store_is_persistent` — describe the active vault
+An in-process frontend composes the unit once per frontend session:
 
-**Run state**
+```python
+import threading
 
-- `has_active_work() -> bool` — a chat request is still awaiting a terminal reply
-- `drain(timeout=None) -> bool` — wait for in-flight turns to finish (so a piped
-  "message then exit" still captures the whole turn)
-- `session_id`, `active_run_request_id` — read-only properties
+from aiix.bootstrap import build_orchestrator
+from aiix_interface import EventBus, GatewayClient, InterfaceConfig, InterfaceProtocol
 
-**Input / IO**
+config = InterfaceConfig.load()
+config.ensure_workspace()
 
-- `io` — the `EventBus` conduit (§5); a frontend drains `io.poll_output()` and
-  feeds `io.put_input()` (or uses the helpers below)
-- `handle_input(text) -> InterfaceResponse` — classify one line, act on it (see §4),
-  push the result onto the IO output queue, and return it
-- `feed_input(text)` — push a line onto the IO input queue
-- `process_next_input(timeout=None) -> InterfaceResponse | None` — read the next line
-  from the IO input queue and handle it (this is the protocol reading input from IO)
-- `register_command(name, handler, summary="")` / `list_commands()` — extend the
-  internal-command set (e.g. a TUI adds `/theme`)
+bus = EventBus()
+orchestrator, _ = build_orchestrator(bus=bus)
+client = GatewayClient(config, bus)
+protocol = InterfaceProtocol(client)
 
-Blocking calls (handshakes) register a correlation record that the reader thread
-fills; they never own the read loop. Chat is non-blocking so the frontend's input
-path stays free to send another message or an interrupt mid-run — this is what
-makes the frontend match the always-on backend.
+backend_thread = threading.Thread(target=orchestrator.run_forever, daemon=True)
+backend_thread.start()
+
+# Blocking startup occurs before a renderer starts draining the output plane.
+client.init_workspace()
+client.check_status()
+client.create_session()
+
+response = protocol.handle_input("hello")
+```
+
+After startup, exactly one frontend consumer should drain `bus.poll_output()`.
+For every backend `Event` it renders, it calls `client.note_output(event)` so
+`has_active_work()` and `drain()` remain accurate. On shutdown the frontend stops
+its renderer, calls `bus.close_input()`, joins the orchestration thread, and drains
+remaining output. The CLI implementation is the executable reference.
 
 ## 4. Input handling & structured responses
 
@@ -128,7 +146,7 @@ Classification:
 | Input | Meaning |
 | --- | --- |
 | plain text | a **conversation** message sent to the application core |
-| `/command [args]` | an **internal command** (executed, or `UNKNOWN_COMMAND`) |
+| `/parent[.subcommand] [args]` | an **internal command** (executed, or `UNKNOWN_COMMAND`) |
 | `!command` | a **terminal command** run in the local shell |
 | `//text` / `!!text` | escape → a literal message starting with `/` or `!` |
 
@@ -150,7 +168,7 @@ Every result serializes (`.to_dict()` / `.to_json()`) to the same section layout
   "status":  { "ok": true, "code": "OK", "detail": "optional" },
   "message": { "role": "system|assistant|error|output|user", "text": "to display" },
   "data":    { "…": "kind-specific (request_id, command, stdout, stderr, …)" },
-  "directive": "quit | clear | null"
+  "directive": "quit | clear | confirm | null"
 }
 ```
 
@@ -158,48 +176,163 @@ Every result serializes (`.to_dict()` / `.to_json()`) to the same section layout
   `UNKNOWN_COMMAND`, `COMMAND_FAILED`, `TERMINAL_ERROR`, `TERMINAL_TIMEOUT`, …)
 - `message` — the human-facing content; a dumb renderer can just print `text`
 - `data` — structured extras (e.g. a terminal command's `return_code`)
-- `directive` — an optional frontend lifecycle action (`quit`, `clear`) the layer
-  cannot perform itself; the frontend honors it
+- `directive` — an optional frontend action (`quit`, `clear`, `confirm`) that the
+  protocol cannot perform itself; the frontend honors it
 
 ### Internal commands
 
-A `CommandRegistry` maps names to handlers. Built-ins: `/help`, `/stop`,
-`/status`, `/api`, `/model`, `/reinit`, `/exit` (+ `/quit`, `/q`), `/clear`.
+A `CommandRegistry` maps normalized dotted paths to handlers and can enumerate a
+parent's direct children. Built-ins: `/help`, `/stop`, `/status`, `/secret`,
+`/secret.list`, `/secret.set`, `/secret.clear`, `/model`, `/reinit`, `/exit`
+(+ `/quit`, `/q`), and `/clear`. Credential changes use the named `/secret.*`
+family; there is no `/api` alias.
 `/model` lists `core.models` and accepts either `/model <number-or-name>` or a
 number on the next input line. `/exit` and
 `/clear` carry a `directive`; the rest map to layer actions (`/reinit` recreates
 the `.aiix` workspace — see §6). Frontends add their own with `register_command`,
 so the command set is the single seam where UI- or plugin-defined commands plug in.
 
+`/secret` prints help for its command family. `/secret.list` lists configured
+credential names and set/not-set status. `/secret.set <item_name> <value>` sets a
+new value immediately but requests confirmation before overwriting an existing
+one. `/secret.clear <item_name>` always requests confirmation.
+
+### Confirmation continuation contract
+
+A command that needs user approval returns an ordinary `InterfaceResponse` with
+`status.code: "CONFIRMATION_REQUIRED"`, `directive: "confirm"`, and:
+
+```json
+{
+  "confirmation": {
+    "id": "confirm_...",
+    "action": "secret.set",
+    "item_name": "claude_api_key",
+    "prompt": "Secret 'claude_api_key' already has a value. Overwrite it?",
+    "default": "no"
+  }
+}
+```
+
+The protocol retains the deferred callback in memory. Raw secret values never
+appear in this response, its `input`, logs, or renderer queue. A frontend displays
+the prompt and calls `resolve_confirmation(id, accepted)`. The method consumes the
+continuation, executes it only when accepted, and emits the final
+`InterfaceResponse`. The CLI uses a `[y/N]` prompt; a TUI can use a modal over the
+same contract.
+
+#### Why the confirmation has an ID
+
+An ID is not required for a permanently synchronous CLI that can guarantee
+exactly one pending question. The shared protocol does not impose that
+restriction: a TUI may leave a modal open while other output arrives, plugins may
+request independent confirmations, and a future transport bridge may deliver a
+decision later.
+
+The opaque ID correlates the decision with the exact deferred operation. In the
+current implementation it is:
+
+- generated by the protocol, never by the frontend
+- local to one `InterfaceProtocol` instance
+- consumed once; a repeated or unknown ID returns `UNKNOWN_CONFIRMATION`
+- safe to expose because it contains neither the secret nor command arguments
+
+It is a continuation handle, not proof that a user is authorized. A future remote
+transport must still authenticate its client and scope requests appropriately.
+Removing the ID would require a strict one-pending-confirmation invariant and a
+`resolve_latest_confirmation(bool)` API; that would unnecessarily constrain the
+reference TUI and any third-party frontend that adopts this module.
+
+#### Wrapper obligations when adopting `InterfaceProtocol`
+
+When `directive == "confirm"`, a wrapper using this module must:
+
+1. Read `data.confirmation`; do not infer approval requirements from message text.
+2. Present `prompt` with the provided safe default (`"no"` today).
+3. Call `resolve_confirmation(id, accepted)` exactly once.
+4. Process the final response/directive. Render it either from the output queue or
+   directly, never through both paths.
+5. Reject safely if the directive or confirmation data is unsupported or malformed.
+
+The frontend must not resend the original command after approval—that would parse
+and schedule a second operation. It resolves the retained continuation instead.
+The confirmation ID must also not be sent as backend
+`request.tool.confirm`; frontend-local command confirmation and paused backend
+tool confirmation are separate flows.
+
+Minimal frontend handling:
+
+```python
+response = protocol.handle_input(user_text)
+
+if response.directive == "confirm":
+    confirmation = response.data["confirmation"]
+    accepted = ui.confirm(
+        confirmation["prompt"],
+        default=confirmation["default"] == "yes",
+    )
+    response = protocol.resolve_confirmation(
+        confirmation["id"],
+        accepted,
+    )
+
+ui.apply_directive(response.directive)
+```
+
+#### Adding a command family
+
+Dotted names are registered directly. The registry exposes direct children so a
+parent handler can generate help:
+
+```python
+from aiix_interface.commands import command_response
+
+
+def show_cache_help(ctx):
+    children = ctx.protocol.list_subcommands("cache")
+    text = "\n".join(f"/{item.name} - {item.summary}" for item in children)
+    return command_response(ctx.raw_input, text)
+
+
+protocol.register_command("cache", show_cache_help, "Show cache commands.")
+protocol.register_command("cache.list", list_cache, "List cache entries.")
+protocol.register_command("cache.clear", clear_cache, "Clear the cache.")
+```
+
+Handlers that defer sensitive work should call `request_confirmation` and keep
+the sensitive value only inside `on_confirm`. They must pass a redacted
+`raw_input`, prompt, and metadata because all three enter the frontend response
+contract.
+
 ## 5. `EventBus`
 
-`EventBus` is the queue-based conduit for all I/O between the protocol and a
-frontend. The protocol never prints or reads the terminal itself; it goes through
-this object.
+`EventBus` is the queue-based conduit between `GatewayClient`, the orchestrator,
+and frontend renderers. `InterfaceProtocol` emits its structured local response to
+the output plane after handling each line.
 
-**Output queue** — the protocol pushes an `BusItem(kind, payload)` for everything
-it produces; a frontend drains it (`poll_output(block, timeout)` /
-`drain_output()`). Kinds:
+**Output queue** — a frontend drains it with `poll_output(block, timeout)` or
+`drain_output()`. Items are:
 
-- `request` — an outgoing protocol request envelope (for a trace/inspector)
-- `event` — an incoming backend control message (`signal.run.*`, `signal.*`,
-  `signal.tool.*`, `signal.subagent.*`, …)
-- `stream` — a tool stdout/stderr chunk: `{"headers": {...}, "content": "..."}`
-- `response` — an `InterfaceResponse.to_dict()` from `handle_input`
-- `system` — frontend chrome text a frontend chose to route through the queue
-- `closed` — the backend stream closed unexpectedly (not on an intentional `stop()`)
+- typed backend `Event` objects (`signal.*`, `info.*`, and `stream.chunk`)
+- frontend-local `RenderNotice` objects:
+  - `request` — an outgoing typed event included for trace/inspection
+  - `response` — an `InterfaceResponse.to_dict()` from `handle_input` or
+    `resolve_confirmation`
+  - `system` — frontend chrome text
+  - `closed` — the orchestration loop closed unexpectedly
 
-**Input queue** — a frontend pushes lines (`put_input(text)` / `close_input()`); the
-protocol reads them (`read_input()`, via `process_next_input()`).
+**Input queue** — `GatewayClient` submits typed backend `Event` objects. User text
+does not enter this queue; it is parsed first by `InterfaceProtocol.handle_input`.
+Interrupt events use the emergency queue.
 
 Why a queue and not push-callbacks: with a single output queue drained by one
-consumer, output no longer races between the reader thread and the input path — the
-issue that motivated this object. The protocol enqueues each event **before**
-releasing a blocking waiter, so a handshake's trace is queued ahead of any chrome a
-synchronous caller emits next, and the single consumer renders them in order.
+consumer, output does not race between orchestrator workers and frontend-local
+responses. Blocking startup calls complete before the frontend renderer begins
+draining the output plane.
 
 Message types a frontend typically renders (contract in
-[ui-backend-contract.md](ui-backend-contract.md)): `info.run.response`
+[event-communication-contract.md](event-communication-contract.md)):
+`info.run.response`
 (`final` / `interrupted`), `signal.busy`, `signal.error`, `signal.run.status`,
 `signal.agent.inference`, `signal.tool.*`, `signal.subagent.*`.
 
@@ -207,8 +340,8 @@ Message types a frontend typically renders (contract in
 
 ### The workspace
 
-The layer keeps everything for a user in one **`.aiix` workspace** folder. On
-`InterfaceProtocol.start()` it is created if missing, with this structure:
+The layer keeps everything for a user in one **`.aiix` workspace** folder.
+`InterfaceConfig.ensure_workspace()` creates it before orchestration starts:
 
 ```text
 .aiix/
@@ -218,23 +351,23 @@ The layer keeps everything for a user in one **`.aiix` workspace** folder. On
 ```
 
 The workspace is `~/.aiix` by default, or `$AIIX_HOME` when set (tests point that
-at a temp dir so they never touch the real home). The layer then **tells the
-backend to use it** by setting these in the backend subprocess environment:
+at a temp dir so they never touch the real home). Its paths are passed into the
+in-process orchestration services:
 
 - `AIIX_WORKSPACE` = the workspace root
 - `AIIX_DATA_ROOT` = `<workspace>/sessions` — where the backend persists sessions,
   runs, and messages (so a session can be restored later)
 - `AIIX_TEMP_DIR` = `<workspace>/temp`
 
-`config.json` is a **verbatim copy of the bundled initial config**
-([src/aiix_interface/default_config.json](../src/aiix_interface/default_config.json)),
-written only when absent so a user's edits are never overwritten. That same
-bundled file is also the source of first-run defaults before the copy is written.
+`config.json` combines the backend-owned default `core` section with the
+frontend-owned defaults in
+[src/aiix_interface/default_config.json](../src/aiix_interface/default_config.json).
+It is written only when absent, so user edits are not overwritten.
 
-The `/reinit` command (`InterfaceProtocol.reinitialize_workspace()`) recreates the
-workspace as if fresh: it re-creates any missing folders and **resets config.json
-to the bundled initial** (`force`). Existing session data under `sessions/` is left
-untouched.
+The `/reinit` command routes through `InterfaceProtocol` to
+`GatewayClient.reinitialize_workspace()`. It re-creates missing folders and resets
+`config.json` to the combined factory configuration. Existing session data under
+`sessions/` is left untouched.
 
 ### Settings resolution
 
@@ -242,14 +375,15 @@ untouched.
 
 1. built-in defaults
 2. `<workspace>/config.json`
-3. environment (e.g. `OPENAI_API_KEY`)
+3. environment (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, selected by model)
 4. explicit overrides from the frontend (CLI flags, TUI options)
 
 Fields: `workspace` (the `.aiix` folder; derived `config_path` / `sessions_dir` /
 `temp_dir`), `develop_mode` (interface behavior — see below), `backend_command` /
 `backend_cwd` / `backend_env` (how to launch the backend), `api_key` (seeded into
 the backend secret store, never persisted by the backend), `secret_name` /
-`credential_service` / `use_credential_store` (persistent secret storage, see §7),
+`credential_name` / `credential_service` / `use_credential_store` (persistent
+secret storage, see §7),
 and `request_timeout` / `drain_timeout`.
 
 `config.json` **holds no session information** — session settings
@@ -264,7 +398,10 @@ it as if `--log` were passed; an explicit `--log` still wins).
 {
   "cli": { "develop_mode": false },
   "backend": { "python": "python", "args": ["-m", "aiix.main", "--mode", "stdio"] },
-  "secrets": { "service": "aiix", "name": "openai_api_key", "use_credential_store": true }
+  "secrets": {
+    "openai_api_key": { "type": "PAT", "use_credential_store": true },
+    "claude_api_key": { "type": "PAT", "use_credential_store": true }
+  }
 }
 ```
 
@@ -277,8 +414,10 @@ every launch. The interface layer closes that gap on the **client** side with
 
 Flow:
 
-1. The user enters a key once (CLI `/api <key>`, or a TUI field). `set_secret`
-   forwards it to the backend **and** saves it to the OS credential vault.
+1. The user enters a key once with
+   `/secret.set <credential_name> <value>` (or an equivalent frontend field).
+   `set_secret` forwards it to the backend **and** saves it to the OS credential
+   vault.
 2. On the next `create_session()`, if no key was passed explicitly, the layer
    loads the saved key from the vault and seeds it via `session_config.api_key`
    (the backend moves it into its in-memory store, still never persisting it).
@@ -294,11 +433,12 @@ Vaults, by platform (`resolve_secret_store()` picks one):
 | other | non-persistent in-memory fallback (the user re-enters each run) |
 
 The vault is keyed by `credential_service` / `secret_name` from `InterfaceConfig`
-(default `aiix` / `openai_api_key`). No third-party dependency is used; the key is
-encrypted per-user by the OS. Resolution precedence for the effective key is:
-explicit config (CLI flag) → stored vault key → the backend's own environment
-adoption (`OPENAI_API_KEY`). A `SecretStore` may be injected into
-`InterfaceProtocol` for tests.
+(`aiix` plus the selected model's `openai_api_key` or `claude_api_key`). No
+third-party dependency is used; the key is encrypted per-user by the OS.
+Resolution precedence for the effective key is: explicit config (CLI flag) →
+stored vault key → the backend's own environment adoption (`OPENAI_API_KEY` or
+`ANTHROPIC_API_KEY`). A `SecretStore` may be injected into `GatewayClient` for
+tests.
 
 ## 8. How the CLI uses it
 
@@ -309,9 +449,9 @@ adoption (`OPENAI_API_KEY`). A `SecretStore` may be injected into
   text: `request`/`event` → the `--log` trace and Windows-console colors, `stream`
   → tool output, `response` → command/terminal/error text, `system` → chrome. The
   assistant reply, busy hint, and interrupted notice come from `event` items.
-- `run_cli` builds an `EventBus` + `InterfaceProtocol(config, io=io)` and starts
-  a **printer thread** that drains `io`'s output queue — the single consumer that
-  removes the multi-thread print races. Input has two paths:
+- `run_cli` builds an `EventBus`, `GatewayClient(config, bus)`, and
+  `InterfaceProtocol(client)`, then starts a **printer thread** that drains the
+  bus output queue. Input has two paths:
   - **Interactive terminal** (`_run_interactive`): a **prompt_toolkit**
     `PromptSession` under `patch_stdout()`. The printer's async output prints
     *above* a persistent `>> ` prompt, which is redrawn (with the user's in-progress
@@ -321,16 +461,17 @@ adoption (`OPENAI_API_KEY`). A `SecretStore` may be injected into
     never fights prompt_toolkit for the terminal.
   - **Piped / non-tty / `--raw`** (`_run_batch`): a plain sequential `readline`
     loop; no line editor.
-  - Both share `_serve`: read a line → `feed_input` → `process_next_input` → honor
-    the `directive` (`quit` ends, `clear` clears). Processing is **serial** (one line
-    at a time); a message's `send_message` is non-blocking so the prompt returns at
-    once and the run streams above it. `Ctrl+C` calls `interrupt_run()`; `drain()`
-    runs before exit and the printer's final drain flushes the last items.
+  - Both share `_serve`: read a line → `protocol.handle_input(line)` → honor the
+    response `directive` (`quit` ends, `clear` clears, `confirm` opens a `[y/N]`
+    continuation prompt). Processing is **serial**
+    (one line at a time); backend message dispatch is non-blocking so the prompt
+    returns at once and the run streams above it. `Ctrl+C` calls
+    `client.interrupt_run()`; `client.drain()` runs before exit.
 
-So the CLI no longer parses commands itself — classification, `/commands`,
-`!terminal`, and secrets all live in the layer. The CLI holds **no** transport,
-subprocess, correlation, command-parsing, or secret code anymore; it only reads a
-line and draws a result.
+So the CLI wrapper no longer parses commands itself — classification,
+`/commands`, `!terminal`, and secrets all live in the composed toolkit. The CLI
+wrapper holds no correlation, command-parsing, terminal-execution, or secret
+code; it only reads a line, honors frontend directives, and draws output.
 
 Flags: `--api_key <key>` seeds the key for this run; `--log[=raw|format]` prints
 the backend wire traffic as an orange progress log; `--raw` prints the protocol's
@@ -339,17 +480,32 @@ the backend wire traffic as an orange progress log; `--raw` prints the protocol'
 the rendered text. `--raw` is a direct visual check of the interface contract and
 the wire; startup chrome is suppressed so the output stays pure JSON.
 
-## 9. How the TUI will use it (future)
+## 9. How the reference TUI composes it
 
-The TUI keeps its own presentation (Textual widgets) but replaces its private
-`aiix_tui/client.py` with an `InterfaceProtocol` whose `EventBus` output queue a
-widget loop drains (and whose input queue it feeds). That gets it the always-on
-behavior (busy, mid-run stop) for free and removes the duplicated transport client. Until then the TUI runs on its own synchronous client
-and this migration is tracked in [../task.md](../task.md). It also inherits the
-persistent secret storage (§6) unchanged.
+The repository's TUI design keeps its own presentation widgets but constructs the same
+`GatewayClient(config, bus)` + `InterfaceProtocol(client)` pair. Its input widget
+calls `handle_input`; its render loop drains the bus output plane. That gives it
+the shared command language, model-selection prompt state, terminal execution,
+busy/interrupt behavior, and credential handling without a private parser.
 
 ## 10. Boundary Rules
 
-- frontends depend on `aiix_interface`, never on backend internals
-- `aiix_interface` depends only on the shared wire-format helpers from the backend
-- presentation never leaks into the layer; transport never leaks into a frontend
+- every frontend integration depends on the typed `EventContract`, never on
+  backend internals
+- this repository's CLI/TUI wrappers compose `aiix_interface`; third-party
+  frontends may compose it or provide their own contract adapter
+- when used, the language protocol produces backend work only through
+  `GatewayClient`
+- presentation never leaks into the protocol; reference-wrapper parsing stays in
+  the composed protocol
+
+## 11. Verification
+
+- [`scripts/test_interface_input.py`](../scripts/test_interface_input.py) covers
+  parsing, dotted registration, typed-event dispatch, secret commands,
+  confirmation acceptance/rejection, and response redaction.
+- [`scripts/test_cli_prompt.py`](../scripts/test_cli_prompt.py) drives the real CLI
+  prompt path and verifies the `[y/N]` continuation without renderer leakage.
+- [`scripts/test_model_selection.py`](../scripts/test_model_selection.py) covers
+  the protocol-owned two-step `/model` input state.
+- [smoke-test.md](smoke-test.md) lists the commands for focused and full runs.

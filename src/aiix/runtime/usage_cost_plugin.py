@@ -152,3 +152,100 @@ class OpenAIUsageCostPlugin:
         if isinstance(payload, dict):
             return payload.get(field_name)
         return getattr(payload, field_name, None)
+
+
+@dataclass(frozen=True, slots=True)
+class AnthropicModelPricing:
+    """Hold standard token prices for one Anthropic model."""
+
+    input_per_million: float
+    cache_write_per_million: float
+    cached_input_per_million: float
+    output_per_million: float
+
+
+class AnthropicUsageCostPlugin:
+    """Normalize Anthropic usage and estimate standard Messages API cost."""
+
+    def __init__(
+        self,
+        pricing_table: dict[str, AnthropicModelPricing] | None = None,
+    ) -> None:
+        self._pricing_table = pricing_table or self._load_default_pricing_table()
+
+    def build_usage_snapshot(self, model: str, usage: object) -> UsageSnapshot | None:
+        """Convert Anthropic usage fields into the shared usage snapshot."""
+
+        pricing = self._pricing_table.get(model.strip())
+        if pricing is None or usage is None:
+            return None
+
+        input_tokens = _coerce_non_negative_int(_read_field(usage, "input_tokens"))
+        cache_write_tokens = _coerce_non_negative_int(
+            _read_field(usage, "cache_creation_input_tokens")
+        )
+        cached_input_tokens = _coerce_non_negative_int(
+            _read_field(usage, "cache_read_input_tokens")
+        )
+        output_tokens = _coerce_non_negative_int(_read_field(usage, "output_tokens"))
+        total_input_tokens = input_tokens + cache_write_tokens + cached_input_tokens
+        estimated_cost_usd = (
+            (input_tokens / 1_000_000) * pricing.input_per_million
+            + (cache_write_tokens / 1_000_000) * pricing.cache_write_per_million
+            + (cached_input_tokens / 1_000_000) * pricing.cached_input_per_million
+            + (output_tokens / 1_000_000) * pricing.output_per_million
+        )
+
+        return UsageSnapshot(
+            provider="anthropic",
+            model=model,
+            input_tokens=total_input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_input_tokens + output_tokens,
+            estimated_cost_usd=estimated_cost_usd,
+            pricing_source="bundled_anthropic_pricing",
+        )
+
+    def _load_default_pricing_table(self) -> dict[str, AnthropicModelPricing]:
+        """Load the bundled Anthropic pricing table."""
+
+        resource = resources.files("aiix.config").joinpath("anthropic_pricing.json")
+        with resource.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+
+        pricing_table: dict[str, AnthropicModelPricing] = {}
+        for model_name, pricing_payload in payload.get("models", {}).items():
+            if not isinstance(model_name, str) or not isinstance(pricing_payload, dict):
+                continue
+            pricing_table[model_name] = AnthropicModelPricing(
+                input_per_million=float(pricing_payload["input_per_million"]),
+                cache_write_per_million=float(
+                    pricing_payload["cache_write_per_million"]
+                ),
+                cached_input_per_million=float(
+                    pricing_payload["cached_input_per_million"]
+                ),
+                output_per_million=float(pricing_payload["output_per_million"]),
+            )
+        return pricing_table
+
+
+def _coerce_non_negative_int(value: object) -> int:
+    """Convert a provider usage value into a safe integer."""
+
+    try:
+        resolved = int(value) if value is not None else 0
+    except (TypeError, ValueError):
+        return 0
+    return max(resolved, 0)
+
+
+def _read_field(payload: object, field_name: str) -> object:
+    """Read a field from either an SDK object or a dictionary."""
+
+    if payload is None:
+        return None
+    if isinstance(payload, dict):
+        return payload.get(field_name)
+    return getattr(payload, field_name, None)

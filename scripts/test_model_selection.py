@@ -16,7 +16,7 @@ from aiix.orchestration.event_contract import (
     SessionConfigUpdate,
     Source,
 )
-from aiix_interface import EventBus, GatewayClient, InterfaceConfig
+from aiix_interface import EventBus, GatewayClient, InterfaceConfig, InterfaceProtocol
 from aiix_interface.secrets import InMemorySecretStore
 
 
@@ -55,7 +55,7 @@ def main() -> int:
                             },
                         },
                         "cli": {"develop_mode": False},
-                        "secrets": [],
+                        "secrets": {},
                     },
                     indent=2,
                 ),
@@ -68,19 +68,26 @@ def main() -> int:
             thread = threading.Thread(target=orchestrator.run_forever, daemon=True)
             thread.start()
             client = GatewayClient(config, bus, secret_store=InMemorySecretStore())
+            protocol = InterfaceProtocol(client)
 
             client.init_workspace()
             client.check_status()
             client.create_session()
 
-            listed = client.handle_input("/model")
+            listed = protocol.handle_input("/model")
             assert listed.status["ok"] is True
-            assert listed.data["models"] == ["gpt-4.1-mini", "gpt-4.4"]
+            assert listed.data["models"] == [
+                "gpt-4.1-mini",
+                "claude-sonnet-4-6",
+                "gpt-4.4",
+            ]
             assert listed.data["current"] == "gpt-4.1-mini"
 
-            selected = client.handle_input("2")
+            selected = protocol.handle_input("2")
             assert selected.status["ok"] is True
-            assert selected.data["model"] == "gpt-4.4"
+            assert selected.data["model"] == "claude-sonnet-4-6"
+            assert selected.data["adapter_type"] == "anthropic"
+            assert selected.data["credential_name"] == "claude_api_key"
 
             deadline = time.monotonic() + 2
             update_seen = False
@@ -92,7 +99,7 @@ def main() -> int:
             assert update_seen, "orchestrator did not confirm the model update"
             assert (
                 orchestrator.context.session_service.get_session_config(client.session_id)["model"]
-                == "gpt-4.4"
+                == "claude-sonnet-4-6"
             )
 
             bus.put_input(

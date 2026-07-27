@@ -13,6 +13,7 @@ DEFAULT_SECRET_NAME = "openai_api_key"
 # from when a client asks it to load whatever key is already available.
 SECRET_ENVIRONMENT_VARIABLES = {
     "openai_api_key": "OPENAI_API_KEY",
+    "claude_api_key": "ANTHROPIC_API_KEY",
 }
 
 

@@ -12,7 +12,8 @@ pieces that dispatch relies on:
 Input is classified by its leading symbol:
 
 - no prefix -> a conversation message sent to the application core
-- `/` prefix -> an internal command (executed, or an `UNKNOWN_COMMAND` error)
+- `/` prefix -> an internal command, including dotted subcommands
+  (`/parent.subcommand`)
 - `!` prefix -> a terminal command run in the local shell
 - `//` / `!!` -> an escape: a literal message starting with `/` or `!`
 
@@ -38,7 +39,7 @@ class InterfaceResponse:
     - `status`: `{ok, code, detail}` — machine-readable outcome
     - `message`: `{role, text}` — the human-facing content to display
     - `data`: kind-specific structured payload (request ids, command output, …)
-    - `directive`: an optional frontend action (`quit`, `clear`)
+    - `directive`: an optional frontend action (`quit`, `clear`, `confirm`)
     """
 
     kind: str
@@ -244,6 +245,12 @@ class InternalCommand:
     handler: CommandHandler
     summary: str = ""
 
+    @property
+    def path(self) -> tuple[str, ...]:
+        """Return the dotted command name as hierarchical path segments."""
+
+        return tuple(self.name.split("."))
+
 
 class CommandRegistry:
     """Hold the internal commands a frontend or the layer registers."""
@@ -256,17 +263,50 @@ class CommandRegistry:
     def register(self, name: str, handler: CommandHandler, summary: str = "") -> None:
         """Register (or replace) one internal command by name."""
 
-        self._commands[name] = InternalCommand(name=name, handler=handler, summary=summary)
+        normalized = self._normalize_name(name)
+        self._commands[normalized] = InternalCommand(
+            name=normalized,
+            handler=handler,
+            summary=summary,
+        )
 
     def get(self, name: str) -> InternalCommand | None:
         """Return one command by name, or None when it does not exist."""
 
-        return self._commands.get(name)
+        try:
+            normalized = self._normalize_name(name)
+        except ValueError:
+            return None
+        return self._commands.get(normalized)
 
     def all(self) -> list[InternalCommand]:
         """Return the registered commands in stable name order."""
 
         return [self._commands[name] for name in sorted(self._commands)]
+
+    def children(self, parent: str) -> list[InternalCommand]:
+        """Return the direct subcommands registered below one parent command."""
+
+        try:
+            normalized = self._normalize_name(parent)
+        except ValueError:
+            return []
+        parent_depth = normalized.count(".")
+        prefix = normalized + "."
+        return [
+            self._commands[name]
+            for name in sorted(self._commands)
+            if name.startswith(prefix) and name.count(".") == parent_depth + 1
+        ]
+
+    @staticmethod
+    def _normalize_name(name: str) -> str:
+        """Validate and normalize a dotted command name."""
+
+        normalized = name.strip().lower()
+        if not normalized or any(not segment for segment in normalized.split(".")):
+            raise ValueError(f"Invalid command name: {name!r}")
+        return normalized
 
 
 def build_default_registry() -> CommandRegistry:
@@ -276,7 +316,18 @@ def build_default_registry() -> CommandRegistry:
     registry.register("help", _cmd_help, "List internal commands.")
     registry.register("stop", _cmd_stop, "Interrupt the active run.")
     registry.register("status", _cmd_status, "Show session, run, and key status.")
-    registry.register("api", _cmd_api, "Set or clear the model API key: /api <key>.")
+    registry.register("secret", _cmd_secret, "Show secret-management subcommands.")
+    registry.register("secret.list", _cmd_secret_list, "List configured secret item names.")
+    registry.register(
+        "secret.clear",
+        _cmd_secret_clear,
+        "Clear a configured secret: /secret.clear <item_name>.",
+    )
+    registry.register(
+        "secret.set",
+        _cmd_secret_set,
+        "Set a configured secret: /secret.set <item_name> <value>.",
+    )
     registry.register("model", _cmd_model, "List or select a configured model.")
     registry.register("reinit", _cmd_reinit, "Recreate the .aiix workspace (reset config).")
     registry.register("exit", _cmd_exit, "Quit the frontend.")
@@ -340,17 +391,141 @@ def _cmd_status(ctx: CommandContext) -> InterfaceResponse:
     )
 
 
-def _cmd_api(ctx: CommandContext) -> InterfaceResponse:
-    """Set or clear the model API key through the layer's secret handling."""
+def _cmd_secret(ctx: CommandContext) -> InterfaceResponse:
+    """Show help for the secret command family."""
 
-    status = ctx.protocol.set_secret(ctx.argument.strip())
-    if not status.get("is_set"):
-        return command_response(ctx.raw_input, "API key cleared.", data={"secret": status})
-    if status.get("persisted"):
-        text = f"API key saved to {status.get('store')}; it will load automatically next time."
-    else:
-        text = "API key set for this session (not persisted)."
-    return command_response(ctx.raw_input, text, data={"secret": status})
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "/secret does not accept arguments. Use one of its subcommands.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    subcommands = ctx.protocol.list_subcommands("secret")
+    lines = ["Secret commands:"]
+    lines.extend(f"  /{command.name} - {command.summary}" for command in subcommands)
+    return command_response(
+        ctx.raw_input,
+        "\n".join(lines),
+        data={
+            "parent": "secret",
+            "subcommands": [
+                {"name": command.name, "summary": command.summary}
+                for command in subcommands
+            ],
+        },
+    )
+
+
+def _cmd_secret_list(ctx: CommandContext) -> InterfaceResponse:
+    """List configured secret names and whether each currently has a value."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "/secret.list does not accept arguments.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    names = ctx.protocol.available_secret_names()
+    if not names:
+        return error_response(
+            ctx.raw_input,
+            "No secret items are configured.",
+            code="NO_SECRETS",
+            kind="internal_command",
+        )
+    items = [{"name": name, "is_set": ctx.protocol.has_secret(name)} for name in names]
+    lines = ["Secret items:"]
+    lines.extend(
+        f"  {item['name']} ({'set' if item['is_set'] else 'not set'})"
+        for item in items
+    )
+    return command_response(ctx.raw_input, "\n".join(lines), data={"secrets": items})
+
+
+def _cmd_secret_clear(ctx: CommandContext) -> InterfaceResponse:
+    """Request confirmation before clearing one configured secret."""
+
+    parts = ctx.argument.split()
+    if len(parts) != 1:
+        return error_response(
+            ctx.raw_input,
+            "Usage: /secret.clear <item_name>.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    item_name = parts[0]
+    if item_name not in ctx.protocol.available_secret_names():
+        return _unknown_secret_response(ctx.raw_input, item_name)
+
+    safe_input = f"/secret.clear {item_name}"
+    protocol = ctx.protocol
+
+    def clear_secret() -> InterfaceResponse:
+        status = protocol.set_named_secret(item_name, "")
+        return command_response(
+            safe_input,
+            f"Secret cleared: {item_name}.",
+            data={"secret": status, "confirmed": True},
+        )
+
+    return protocol.request_confirmation(
+        raw_input=safe_input,
+        prompt=f"Clear secret '{item_name}'?",
+        action="secret.clear",
+        details={"item_name": item_name},
+        on_confirm=clear_secret,
+    )
+
+
+def _cmd_secret_set(ctx: CommandContext) -> InterfaceResponse:
+    """Set a named secret, confirming first when a value already exists."""
+
+    parts = ctx.argument.split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].strip():
+        safe_input = "/secret.set <redacted>" if ctx.argument.strip() else "/secret.set"
+        return error_response(
+            safe_input,
+            "Usage: /secret.set <item_name> <value>.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    item_name, value = parts[0], parts[1].strip()
+    safe_input = f"/secret.set {item_name} <redacted>"
+    if item_name not in ctx.protocol.available_secret_names():
+        return _unknown_secret_response(safe_input, item_name)
+
+    protocol = ctx.protocol
+
+    def set_secret(confirmed: bool = False) -> InterfaceResponse:
+        status = protocol.set_named_secret(item_name, value)
+        return command_response(
+            safe_input,
+            f"Secret set: {item_name}.",
+            data={"secret": status, "confirmed": confirmed},
+        )
+
+    if not protocol.has_secret(item_name):
+        return set_secret()
+    return protocol.request_confirmation(
+        raw_input=safe_input,
+        prompt=f"Secret '{item_name}' already has a value. Overwrite it?",
+        action="secret.set",
+        details={"item_name": item_name},
+        on_confirm=lambda: set_secret(True),
+    )
+
+
+def _unknown_secret_response(raw_input: str, item_name: str) -> InterfaceResponse:
+    """Return a consistent configured-secret lookup error."""
+
+    return error_response(
+        raw_input,
+        f"Unknown secret item: {item_name}. Use /secret.list to see available names.",
+        code="UNKNOWN_SECRET",
+        kind="internal_command",
+    )
 
 
 def _cmd_model(ctx: CommandContext) -> InterfaceResponse:

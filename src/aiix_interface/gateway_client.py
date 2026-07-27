@@ -1,12 +1,10 @@
 """The frontend-side client for the orchestration layer's gateway conduit.
 
-`GatewayClient` is the thin seam a frontend drives. It replaces the old
-`InterfaceProtocol`: there is no subprocess and no transport anymore — the frontend
-and the orchestrator share one in-process `EventBus`. The client's whole job is
-to turn frontend intent into gateway **contract requests** (envelope dicts with
-`source: "frontend"`) put on the IO input/emergency planes, and to expose the small
-surface the command handlers and the CLI need. Rendering the orchestrator's output
-is the frontend's separate concern (it drains the IO output plane).
+`GatewayClient` turns protocol actions into typed backend contract events. There
+is no subprocess transport: the frontend and orchestrator share one in-process
+`EventBus`. User-language parsing, `/commands`, and `!terminal` execution belong
+to `aiix_interface.protocol.InterfaceProtocol`; rendering remains a frontend
+concern.
 
 Two request styles:
 
@@ -18,9 +16,8 @@ Two request styles:
   matching reply arrives. These are used only during **startup**, before the
   frontend's output-draining printer is running — never concurrently with it.
 
-Input classification (`/command`, `!terminal`, plain text) is frontend-local
-(`handle_input`); a plain message becomes a `request.run.message`, while commands
-and terminal calls never touch the runtime.
+A plain protocol message becomes a `request.run.message`; interface and terminal
+commands never touch the agent runtime.
 """
 
 from __future__ import annotations
@@ -44,17 +41,6 @@ from aiix.orchestration.event_contract import (
     WorkspaceInit,
 )
 
-from aiix_interface.commands import (
-    CommandContext,
-    CommandHandler,
-    InterfaceResponse,
-    InternalCommand,
-    build_default_registry,
-    command_response,
-    conversation_response,
-    error_response,
-    run_terminal_command,
-)
 from aiix.orchestration.event_bus import EventBus
 
 from aiix_interface.config import InterfaceConfig
@@ -95,8 +81,6 @@ class GatewayClient:
         else:
             self._secret_store = InMemorySecretStore()
         self._session_id: str | None = None
-        self._commands = build_default_registry()
-        self._awaiting_model_selection = False
 
     # -- Configuration ----------------------------------------------------------
 
@@ -129,10 +113,10 @@ class GatewayClient:
 
         return list(self._config.models)
 
-    def begin_model_selection(self) -> None:
-        """Treat the next plain input as a numbered model choice."""
+    def available_secret_names(self) -> list[str]:
+        """Return configured credential names in display order."""
 
-        self._awaiting_model_selection = True
+        return list(self._config.secrets)
 
     def select_model(self, selector: str) -> dict[str, Any]:
         """Resolve a model number/name and ask the orchestrator to persist it."""
@@ -158,8 +142,10 @@ class GatewayClient:
         self._config.credential_name = backend["credential_name"]
         self._config.session_config["model"] = model
         stored_key = self.load_stored_api_key()
-        self._config.api_key = stored_key
-        self._awaiting_model_selection = False
+        available_key = stored_key or self._config.load_environment_api_key(
+            backend["credential_name"]
+        )
+        self._config.api_key = available_key
         self._bus.put_input(
             self._build_event(
                 EventType.SESSION_CONFIG_UPDATE,
@@ -167,11 +153,11 @@ class GatewayClient:
                 session_id=self._session_id,
             )
         )
-        if stored_key:
+        if available_key:
             self._bus.put_input(
                 self._build_event(
                     EventType.SECRET_SET,
-                    SecretSet(value=stored_key, secret_name=backend["credential_name"]),
+                    SecretSet(value=available_key, secret_name=backend["credential_name"]),
                 )
             )
         return {
@@ -301,7 +287,8 @@ class GatewayClient:
         if persist:
             persisted = self._persist_secret(name, normalized)
 
-        self._config.api_key = normalized or None
+        if name == self._config.credential_name:
+            self._config.api_key = normalized or None
 
         self._bus.put_input(
             self._build_event(
@@ -328,16 +315,34 @@ class GatewayClient:
         )
         return self._secret_status(events)
 
-    def load_stored_api_key(self) -> str | None:
-        """Return the API key saved in the OS credential vault, if any."""
+    def load_stored_secret(self, secret_name: str | None = None) -> str | None:
+        """Return one credential saved in the OS vault, if any."""
 
+        name = secret_name or self._config.credential_name
         try:
             return self._secret_store.get_secret(
                 self._config.credential_service,
-                self._config.credential_name,
+                name,
             )
         except SecretStoreError:
             return None
+
+    def load_stored_api_key(self) -> str | None:
+        """Return the selected model's API key from the OS vault, if any."""
+
+        return self.load_stored_secret()
+
+    def has_secret(self, secret_name: str) -> bool:
+        """Return whether a configured credential currently has a value."""
+
+        name = secret_name.strip()
+        if not name:
+            return False
+        if self.load_stored_secret(name):
+            return True
+        if name == self._config.credential_name and self._config.api_key:
+            return True
+        return bool(self._config.load_environment_api_key(name))
 
     def has_stored_api_key(self) -> bool:
         """Return whether a persisted API key is available to auto-load."""
@@ -405,96 +410,6 @@ class GatewayClient:
                 return True
             time.sleep(0.05)
         return not self.has_active_work()
-
-    # -- Input handling ---------------------------------------------------------
-
-    def handle_input(self, text: str) -> InterfaceResponse:
-        """Classify one line of input, act on it, and emit the structured result.
-
-        Classification by leading symbol:
-        - no prefix -> a conversation message sent to the orchestration layer
-        - `/`       -> an internal command (executed, or `UNKNOWN_COMMAND`)
-        - `!`       -> a terminal command run in the local shell
-        - `//`/`!!` -> an escape: a literal message starting with `/` or `!`
-
-        The result is pushed onto the IO output plane (so the frontend's single
-        renderer draws it) and also returned.
-        """
-
-        response = self._classify_and_dispatch(text)
-        self._bus.emit_response(response.to_dict())
-        return response
-
-    def _classify_and_dispatch(self, text: str) -> InterfaceResponse:
-        """Classify one input line and dispatch it to the right handler."""
-
-        stripped = text.strip()
-        if not stripped:
-            return error_response(text, "Empty input.", code="EMPTY_INPUT")
-
-        if self._awaiting_model_selection and not stripped.startswith(("/", "!")):
-            try:
-                selected = self.select_model(stripped)
-            except InterfaceError as exc:
-                return error_response(text, str(exc), code="INVALID_MODEL_SELECTION")
-            return command_response(
-                text,
-                f"Model selected: {selected['model']}",
-                data=selected,
-            )
-
-        if stripped.startswith("//") or stripped.startswith("!!"):
-            return self._dispatch_conversation(text, stripped[1:])
-        if stripped.startswith("/"):
-            return self._dispatch_internal_command(text, stripped[1:])
-        if stripped.startswith("!"):
-            return run_terminal_command(text, stripped[1:].strip())
-        return self._dispatch_conversation(text, stripped)
-
-    def register_command(self, name: str, handler: CommandHandler, summary: str = "") -> None:
-        """Register (or override) an internal command a frontend adds."""
-
-        self._commands.register(name, handler, summary)
-
-    def list_commands(self) -> list[InternalCommand]:
-        """Return the registered internal commands in stable order."""
-
-        return self._commands.all()
-
-    def _dispatch_conversation(self, raw_input: str, content: str) -> InterfaceResponse:
-        """Send one message to the orchestration layer and acknowledge it."""
-
-        try:
-            request_id = self.send_message(content)
-        except InterfaceError as exc:
-            return error_response(raw_input, str(exc), code="SEND_FAILED")
-        return conversation_response(raw_input, request_id, self._session_id)
-
-    def _dispatch_internal_command(self, raw_input: str, body: str) -> InterfaceResponse:
-        """Resolve and run one `/` command, or report that it does not exist."""
-
-        parts = body.split(maxsplit=1)
-        name = parts[0].lower() if parts else ""
-        argument = parts[1] if len(parts) > 1 else ""
-
-        command = self._commands.get(name)
-        if command is None:
-            return error_response(
-                raw_input,
-                f"Unknown command: /{name}. Type /help for a list.",
-                code="UNKNOWN_COMMAND",
-            )
-
-        context = CommandContext(
-            protocol=self,
-            name=name,
-            argument=argument,
-            raw_input=raw_input,
-        )
-        try:
-            return command.handler(context)
-        except InterfaceError as exc:
-            return error_response(raw_input, str(exc), code="COMMAND_FAILED")
 
     # -- Request internals ------------------------------------------------------
 

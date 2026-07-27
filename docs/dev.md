@@ -14,11 +14,13 @@ It is meant to serve two roles:
 These decisions are currently in scope for the prototype unless later updated.
 
 - Language: `Python`
-- Client transport: `stdio`
-- First model provider: `OpenAI API`
+- Client transport: in-process typed `EventBus`; a future external UI needs a bridge
+- Model providers: OpenAI and Anthropic through the routing model gateway
 - Storage approach: filesystem-first
 - SQLite: not implemented in the prototype now
-- Secret handling: in-memory only for now
+- Secret handling: OS credential vault in `GatewayClient`, in-memory only inside backend
+- Reference frontend language: optional `InterfaceProtocol` parser and command
+  registry, composed by this repository's CLI/TUI wrappers
 - Session config: default JSON file plus optional UI override
 - Memory system: skipped for now
 - Memory module: keep placeholder interfaces/signatures only
@@ -315,6 +317,11 @@ Completed notes:
 - added `--log` with `raw` and scaffolded `format` output modes
 - masked `api_key` in CLI log output while still forwarding the real value to the backend
 - added `--api_key` to override the session API key on startup
+- replaced frontend-specific parsing with the shared `InterfaceProtocol`
+- added hierarchical `/parent.subcommand` registration and lookup
+- added `/secret.*` commands with opaque confirmation continuations
+- wired CLI `[y/N]` handling through `resolve_confirmation(id, accepted)`
+- kept raw secret values out of `InterfaceResponse` and renderer payloads
 
 ### Task 10: Add tool-call events, approval flow, and framed stream transport
 
@@ -369,6 +376,9 @@ Notes:
 - the current policy layer already exists
 - the current default policy allows all tool calls, so this task should focus on the paused-flow mechanics
 - later policies should be able to reuse the same interaction storage and resume path
+- this backend tool-confirmation task is separate from frontend-local command
+  confirmation in `InterfaceProtocol`; its `tool_call_id` and
+  `request.tool.confirm` must not reuse a command continuation ID
 
 ### Task 12: Strengthen recovery payloads and paused-run resume metadata
 
@@ -450,6 +460,11 @@ Notes:
 - sessions now inject backend-generated runtime environment heads-up context as a `system` message
 - runtime environment inspection is provided as injected context, not as a model-callable tool
 - model-specific and API-specific handling is expected to stay inside the model gateway instead of leaking into runtime or application services
+- frontend text parsing, dotted commands, terminal commands, and local
+  confirmation continuations now live in `aiix_interface.InterfaceProtocol`
+- CLI secret overwrite/clear confirmation uses an opaque one-time ID; the TUI
+  wrapper design consumes the same toolkit contract, while third-party frontends
+  may use it or integrate directly with the backend `EventContract`
 - interactive confirmation requests still have placeholder backend handling and need the paused-flow implementation
 - recovery metadata is still shallow and should be expanded before full confirmation/resume support is considered complete
 

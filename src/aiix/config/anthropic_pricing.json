@@ -1,0 +1,10 @@
+{
+  "models": {
+    "claude-sonnet-4-6": {
+      "input_per_million": 3.0,
+      "cache_write_per_million": 3.75,
+      "cached_input_per_million": 0.3,
+      "output_per_million": 15.0
+    }
+  }
+}
