@@ -87,7 +87,7 @@ active.
 ### 2.2 Optional frontend language actions are not backend events
 
 `aiix_interface` is an optional reusable frontend module, not part of the
-`EventBus` contract. This repository's CLI wrapper and TUI design
+`EventBus` contract. This repository's CLI and TUI wrappers
 compose [`InterfaceProtocol`](interface-protocol.md) for input classification,
 dotted `/commands`, and local `!terminal` execution. `GatewayClient` performs
 request construction and correlation for those wrappers.
@@ -346,6 +346,53 @@ Payload:
 The event must carry the target `session_id`. If that session has an active run,
 the orchestrator returns `signal.busy`; otherwise it emits `signal.accepted`
 followed by `signal.session.updated`.
+
+### 6.2.2 `request.session.list`
+
+Purpose:
+
+- list durable sessions for a frontend resume picker
+
+Payload:
+
+```json
+{}
+```
+
+Expected orchestrator flow:
+
+- `signal.accepted`
+- `info.session.catalog`
+
+The catalog is ordered by `updated_at`, newest first. Each summary contains
+`session_id`, `title`, `status`, `updated_at`, visible `message_count`, and a
+short latest-message `preview`. Frontends may also use `assistant_count` and
+`latest_message_role` together with `last_run_status` to distinguish sessions
+whose run ended before an assistant reply was saved. It never contains
+system-message content, credentials, or full conversation history.
+
+### 6.2.3 `request.session.resume`
+
+Purpose:
+
+- reactivate one durable session and retrieve the state needed to resume its
+  frontend conversation
+
+Payload:
+
+```json
+{
+  "session_id": "sess_123"
+}
+```
+
+The envelope carries the same `session_id`. A stale persisted active run is
+marked interrupted before the session is reactivated.
+
+Expected orchestrator flow:
+
+- `signal.accepted`
+- `info.session.resumed`
 
 ### 6.3 `request.run.message`
 
@@ -779,6 +826,40 @@ Example:
   }
 }
 ```
+
+### 7.5.2 `info.session.catalog`
+
+Meaning:
+
+- newest-first durable session summaries returned for `request.session.list`
+
+Data:
+
+- `sessions` — an ordered array of summary objects with `session_id`, `title`,
+  `status`, `updated_at`, `message_count`, `assistant_count`,
+  `latest_message_role`, `last_run_status`, and `preview`
+
+### 7.5.3 `info.session.resumed`
+
+Meaning:
+
+- durable session state returned for `request.session.resume`
+
+Data:
+
+- `title`
+- `status`
+- `updated_at`
+- `session_config`
+- `session_metadata`
+- `messages` — ordered visible `user` and `assistant` messages
+- `runs` — ordered durable run records, used to reconstruct terminal outcomes
+  such as `interrupted` and `failed`
+
+Backend-only system messages remain stored and continue to participate in model
+context, but are intentionally omitted from this frontend history payload.
+Transient stream chunks are presentation events and are not part of the durable
+resume payload.
 
 ### 7.6 `info.run.response`
 

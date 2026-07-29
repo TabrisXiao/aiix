@@ -105,26 +105,10 @@ def _run_interactive(
     """
 
     from prompt_toolkit import PromptSession
-    from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.patch_stdout import patch_stdout
     from prompt_toolkit.shortcuts import clear as _pt_clear
 
-    from aiix_cli.clipboard import read_clipboard_text
-
-    # prompt_toolkit's built-in clipboard is in-memory only, so Ctrl+V would paste
-    # nothing. Bind it to the real OS clipboard so the input line pastes like a
-    # native text field. Terminals that intercept Ctrl+V for their own paste (e.g.
-    # Windows Terminal) still work through bracketed paste; this covers the rest.
-    key_bindings = KeyBindings()
-
-    @key_bindings.add("c-v")
-    def _paste_from_clipboard(event) -> None:
-        """Insert the OS clipboard's text at the cursor."""
-
-        text = read_clipboard_text()
-        if text:
-            event.current_buffer.insert_text(text)
-
+    key_bindings = _build_cli_key_bindings(client)
     session: PromptSession = PromptSession(key_bindings=key_bindings)
     with patch_stdout():
         # Created inside patch_stdout so it writes through the patched stdout.
@@ -142,6 +126,34 @@ def _run_interactive(
             read_line,
             clear_screen=_pt_clear,
         )
+
+
+def _build_cli_key_bindings(client: GatewayClient):
+    """Build interactive bindings for clipboard paste and run interruption."""
+
+    from prompt_toolkit.key_binding import KeyBindings
+
+    from aiix_cli.clipboard import read_clipboard_text
+
+    key_bindings = KeyBindings()
+
+    @key_bindings.add("c-v")
+    def _paste_from_clipboard(event) -> None:
+        """Insert the OS clipboard's text at the cursor."""
+
+        text = read_clipboard_text()
+        if text:
+            event.current_buffer.insert_text(text)
+
+    @key_bindings.add("escape", eager=True)
+    def _interrupt_on_escape(event) -> None:
+        """Interrupt active work without submitting or changing the input line."""
+
+        _ = event
+        if client.has_active_work():
+            client.interrupt_run()
+
+    return key_bindings
 
 
 def _run_batch(
