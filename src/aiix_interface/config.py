@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -144,8 +145,8 @@ class InterfaceConfig:
     develop_mode: bool = False
 
     # Session settings forwarded to the backend as `session_config`. These are set
-    # programmatically (e.g. `session_overrides`), not from config.json — the
-    # config file holds no session information.
+    # programmatically (e.g. `session_overrides`). The default selected model is
+    # loaded separately from `config.json`'s `core.agent.model`.
     session_title: str = "CLI Session"
     session_config: dict[str, Any] = field(default_factory=dict)
     api_key: str | None = None
@@ -299,6 +300,67 @@ class InterfaceConfig:
         if self.api_key:
             merged["api_key"] = self.api_key
         return merged or None
+
+    def persist_selected_model(self, model: str) -> None:
+        """Atomically save the default model used by future frontend sessions.
+
+        Model selection is session-effective immediately, but it is also a user
+        preference: saving it under ``core.agent.model`` makes the next CLI/TUI
+        launch start with the same model. The integrated config is read and
+        rewritten as a whole so unrelated backend, frontend, secret, and unknown
+        extension keys remain intact.
+        """
+
+        normalized = model.strip()
+        if not normalized:
+            raise ValueError("The selected model must be a non-empty string.")
+
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        if self.config_path.exists():
+            try:
+                parsed = json.loads(self.config_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"Cannot update invalid configuration at '{self.config_path}'."
+                ) from exc
+        else:
+            parsed = json.loads(self._factory_config_text())
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                f"Cannot update configuration at '{self.config_path}': "
+                "the root value is not an object."
+            )
+
+        core = parsed.setdefault("core", {})
+        if not isinstance(core, dict):
+            raise ValueError("Cannot save the model because 'core' is not an object.")
+        agent = core.setdefault("agent", {})
+        if not isinstance(agent, dict):
+            raise ValueError("Cannot save the model because 'core.agent' is not an object.")
+        agent["model"] = normalized
+
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.config_path.parent,
+                prefix=f".{self.config_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary:
+                json.dump(parsed, temporary, indent=2, ensure_ascii=True)
+                temporary.write("\n")
+                temporary.flush()
+                os.fsync(temporary.fileno())
+                temporary_path = Path(temporary.name)
+            os.replace(temporary_path, self.config_path)
+        finally:
+            if temporary_path is not None and temporary_path.exists():
+                try:
+                    temporary_path.unlink()
+                except OSError:
+                    pass
 
     def load_environment_api_key(self, credential_name: str | None = None) -> str | None:
         """Return the provider key exported for one logical credential."""

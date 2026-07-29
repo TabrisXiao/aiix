@@ -74,7 +74,7 @@ frames, final responses) leaves on the IO output plane. Every message carries a
 | `OutputChannel` + `CoreRuntimeEventSink` | `aiix/orchestration/event_sink.py` (`GatewayEventSink`, writes to `EventBus`) |
 | `aiix_interface/io.py` (`InterfaceIO`) | `aiix/orchestration/event_bus.py` (`EventBus`) — the shared event bus owned by orchestration |
 | `aiix_interface/protocol.py` (`InterfaceProtocol`) | **dissolved**: correlation/run-state/dispatch → `Orchestrator`; contract-building + blocking startup → `aiix_interface/gateway_client.py` (`GatewayClient`); input classification/commands/secrets → stay frontend-side (**[D3]**) |
-| `aiix/boundary/stdio_server.py`, `stdio_transport.py` | **retired** from the run path (**[D1]**). Files may remain unused for a possible future external-UI bridge but are not wired in. |
+| `aiix/boundary/stdio_server.py`, `stdio_transport.py` | **removed** from the run path (**[D1]**). A future external UI can add a new bridge over the same typed event contract. |
 | `aiix/main.py` (stdio entry) | runs the in-process orchestrator, or is folded into the CLI entry |
 | `aiix_cli/` | frontend: parse→contract + render; shares the orchestration's `EventBus` via `GatewayClient` |
 
