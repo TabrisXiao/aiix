@@ -1,40 +1,48 @@
-"""aiix TUI — chat with live activity, session info, and a protocol inspector.
+"""aiix TUI wrapper over the shared interface protocol and typed event contract.
 
-Implements docs/tui.md Stages 1–4 (single session throughout):
-
-- Stage 1: send a message, see the reply
-- Stage 2: stream live run status, tool activity, and stdout/stderr
-- Stage 3: show the backend-assigned session title/category and token/cost status;
-  indent delegated subagent activity under its parent
-- Stage 4: a toggleable protocol inspector (Ctrl+L) showing raw frames
-
-The transport lives in ``client.py``; this module is the UI. Backend I/O runs in
-Textual thread workers so the input box stays responsive.
-
-Stage 5 (interactive tool confirmation / resume) is not built: the backend still
-returns NOT_IMPLEMENTED for request.tool.confirm, and its stdio loop processes one
-request fully before reading the next, so mid-run stop/confirm cannot be serviced.
+The widgets in this module own presentation and frontend directives. Parsing,
+slash commands, terminal commands, secret continuations, correlation, and typed
+backend requests are provided by ``aiix_interface``. The orchestrator and TUI run
+in one process and communicate through a shared ``EventBus``.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
+import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
-from textual.widgets import Footer, Header, Input, RichLog, Static
+from textual.containers import Container, Horizontal
+from textual.geometry import Size
+from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets import Button, Label, OptionList, RichLog, Static, TextArea
+from textual.widgets.option_list import Option
 
-from .client import BackendClient
+from aiix.bootstrap import build_orchestrator
+from aiix.orchestration.event_contract import Event, EventType
+from aiix_tui import __version__
+from aiix_interface import (
+    EventBus,
+    GatewayClient,
+    InputKind,
+    InterfaceConfig,
+    InterfaceProtocol,
+    InterfaceResponse,
+    RenderNotice,
+)
 
 # Two ESC presses within this many seconds clear the input box.
 DOUBLE_ESCAPE_SECONDS = 0.5
+MAX_COMPOSER_LINES = 4
 
 
 def _read_via_command(command: list[str]) -> str | None:
@@ -50,12 +58,7 @@ def _read_via_command(command: list[str]) -> str | None:
 
 
 def _read_windows_clipboard() -> str | None:
-    """Read Unicode text from the Windows clipboard via the Win32 API.
-
-    The clipboard is a shared, briefly-locked resource, so ``OpenClipboard`` can
-    fail transiently while another process holds it; we retry a few times rather
-    than give up (and return a stale value from elsewhere).
-    """
+    """Read Unicode text from the Windows clipboard via the Win32 API."""
 
     try:
         import ctypes
@@ -102,12 +105,7 @@ def _read_windows_clipboard() -> str | None:
 
 
 def read_os_clipboard() -> str | None:
-    """Best-effort read of the operating-system clipboard as text.
-
-    The stock Textual Ctrl+V pastes from Textual's *internal* clipboard, which is
-    empty for content copied outside the app. This reaches the real OS clipboard so
-    Ctrl+V works with normally-copied text. Returns None when no method succeeds.
-    """
+    """Best-effort read of the operating-system clipboard as text."""
 
     if sys.platform == "win32":
         return _read_windows_clipboard()
@@ -124,22 +122,85 @@ def read_os_clipboard() -> str | None:
     return None
 
 
-class Composer(Input):
-    """Single-line chat input that keeps the whole pasted payload.
+class Composer(TextArea):
+    """Wrapped multiline input with submission history and run interruption."""
 
-    The stock ``Input`` drops everything after the first newline on paste, so a
-    multi-line clipboard (a message, a code snippet) silently loses all but its
-    first line. A single-line field cannot show real newlines, so we flatten them
-    to spaces — the full content still gets in as one message. Ctrl+V is also
-    redirected to the OS clipboard (see ``action_paste``).
-    """
+    @dataclass
+    class Submitted(Message):
+        """Posted when Enter submits the current composer contents."""
+
+        composer: "Composer"
+        value: str
+
+        @property
+        def control(self) -> "Composer":
+            """Return the composer that submitted the value."""
+
+            return self.composer
+
+    @dataclass
+    class HeightChanged(Message):
+        """Posted when wrapping changes the desired visible line count."""
+
+        composer: "Composer"
+        lines: int
 
     _last_escape_time: float = 0.0
 
-    def on_key(self, event: events.Key) -> None:
-        """Clear the input when ESC is pressed twice in quick succession."""
+    def __init__(self, **kwargs: Any) -> None:
+        """Create a compact editor and initialize submitted-input history."""
 
+        super().__init__(
+            soft_wrap=True,
+            show_line_numbers=False,
+            highlight_cursor_line=False,
+            compact=True,
+            **kwargs,
+        )
+        self._submitted_history: list[str] = []
+        self._history_index: int | None = None
+        self._history_draft = ""
+
+    @property
+    def value(self) -> str:
+        """Compatibility alias for the editor text."""
+
+        return self.text
+
+    @value.setter
+    def value(self, text: str) -> None:
+        self.load_text(text)
+        lines = text.splitlines() or [""]
+        self.move_cursor((len(lines) - 1, len(lines[-1])))
+
+    def on_key(self, event: events.Key) -> None:
+        """Implement the TUI's complete composer key contract."""
+
+        if event.key == "enter":
+            self.post_message(self.Submitted(self, self.text))
+            event.stop()
+            event.prevent_default()
+            return
+        if event.key == "shift+enter":
+            self._history_index = None
+            self.insert("\n", maintain_selection_offset=False)
+            event.stop()
+            event.prevent_default()
+            return
+        if event.key == "up":
+            self._show_previous_input()
+            event.stop()
+            event.prevent_default()
+            return
         if event.key != "escape":
+            self._history_index = None
+            return
+
+        interrupt = getattr(self.app, "interrupt_from_escape", None)
+        if callable(interrupt) and interrupt():
+            self._last_escape_time = 0.0
+            event.stop()
+            event.prevent_default()
             return
         now = time.monotonic()
         if now - self._last_escape_time <= DOUBLE_ESCAPE_SECONDS:
@@ -150,35 +211,48 @@ class Composer(Input):
         event.stop()
         event.prevent_default()
 
-    def _insert_pasted_text(self, text: str) -> None:
-        """Insert clipboard text at the cursor, flattening newlines to spaces."""
+    def remember(self, value: str) -> None:
+        """Record one submitted command or conversation for Up-key retrieval."""
 
-        flattened = " ".join(text.splitlines())
-        selection = self.selection
-        if selection.is_empty:
-            self.insert_text_at_cursor(flattened)
-        else:
-            self.replace(flattened, *selection)
+        if value:
+            self._submitted_history.append(value)
+        self._history_index = None
+        self._history_draft = ""
+
+    def _show_previous_input(self) -> None:
+        """Replace the editor text with the previous submitted input."""
+
+        if not self._submitted_history:
+            return
+        if self._history_index is None:
+            self._history_draft = self.text
+            self._history_index = len(self._submitted_history) - 1
+        elif self._history_index > 0:
+            self._history_index -= 1
+        self.value = self._submitted_history[self._history_index]
+
+    def watch_virtual_size(self, size: Size) -> None:
+        """Request between one and four visible lines as wrapping changes."""
+
+        if self.is_mounted:
+            lines = max(1, min(MAX_COMPOSER_LINES, size.height))
+            self.post_message(self.HeightChanged(self, lines))
+
+    def _insert_pasted_text(self, text: str) -> None:
+        """Insert clipboard text at the cursor, preserving newlines."""
+
+        start, end = self.selection
+        self.replace(text, start, end, maintain_selection_offset=False)
 
     def action_paste(self) -> None:
-        """Handle Ctrl+V by pasting from the OS clipboard.
-
-        We deliberately do not fall back to Textual's internal clipboard: when the
-        OS read fails, inserting stale internal content would paste the *wrong*
-        text, which is worse than pasting nothing.
-        """
+        """Handle Ctrl+V by pasting from the operating-system clipboard."""
 
         text = read_os_clipboard()
         if text:
             self._insert_pasted_text(text)
 
     def _on_paste(self, event: events.Paste) -> None:
-        """Insert the entire pasted text with newlines normalized to spaces.
-
-        ``prevent_default`` suppresses the base ``Input._on_paste`` — Textual
-        dispatches the handler for every class in the MRO, so without it the stock
-        first-line-only insert would run too and duplicate the paste.
-        """
+        """Insert the entire pasted text with newlines normalized to spaces."""
 
         if event.text:
             self._insert_pasted_text(event.text)
@@ -186,23 +260,205 @@ class Composer(Input):
         event.stop()
 
 
-class AiixApp(App[None]):
-    """Chat app: transcript, activity panel, session info, and protocol inspector."""
+class SessionOptionList(OptionList, inherit_bindings=False):
+    """Session choices limited to the requested picker keys."""
 
-    TITLE = "aiix"
+    BINDINGS = [
+        ("up", "cursor_up", "Previous"),
+        ("down", "cursor_down", "Next"),
+        ("enter", "select", "Load"),
+    ]
+
+
+class SessionPickerScreen(ModalScreen[str | None], inherit_bindings=False):
+    """Choose one durable session before the normal TUI becomes interactive."""
 
     CSS = """
+    SessionPickerScreen {
+        align: center middle;
+        background: $background 70%;
+    }
+    #session-picker-dialog {
+        width: 90%;
+        max-width: 110;
+        height: 80%;
+        max-height: 30;
+        padding: 1 2;
+        border: round $accent;
+        background: $surface;
+    }
+    #session-picker-title {
+        height: 2;
+        text-style: bold;
+        color: $accent;
+    }
+    #session-options {
+        height: 1fr;
+        margin: 1 0;
+    }
+    #session-picker-help {
+        height: 1;
+        color: $text-muted;
+    }
+    """
+
+    BINDINGS = [("escape", "cancel", "New session")]
+
+    def __init__(self, sessions: list[dict[str, Any]]) -> None:
+        """Store already-ranked summaries returned by the gateway."""
+
+        super().__init__()
+        self._sessions = sessions
+
+    def compose(self) -> ComposeResult:
+        """Render the newest session first in a keyboard-driven option list."""
+
+        options = [
+            Option(self._format_summary(session), id=str(session["session_id"]))
+            for session in self._sessions
+        ]
+        with Container(id="session-picker-dialog"):
+            yield Label("Resume a session", id="session-picker-title")
+            yield SessionOptionList(*options, id="session-options", markup=False)
+            yield Label(
+                "Up/Down move  Enter load  Esc start new session",
+                id="session-picker-help",
+            )
+
+    def on_mount(self) -> None:
+        """Focus and highlight the newest session."""
+
+        options = self.query_one("#session-options", SessionOptionList)
+        options.highlighted = 0
+        options.focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        """Return the stable identifier of the selected session."""
+
+        if event.option.id:
+            self.dismiss(str(event.option.id))
+
+    def action_cancel(self) -> None:
+        """Cancel loading and let startup create a fresh session."""
+
+        self.dismiss(None)
+
+    @staticmethod
+    def _format_summary(session: dict[str, Any]) -> str:
+        """Build the requested name-and-last-edit picker row."""
+
+        title = str(session.get("title") or "Untitled session").replace("\n", " ")
+        updated = str(session.get("updated_at") or "unknown time")
+        updated = updated.replace("T", " ")[:19]
+        return f" - {title}  :  {updated}"
+
+
+class ConfirmationScreen(ModalScreen[bool]):
+    """Ask the user to approve one protocol continuation."""
+
+    CSS = """
+    ConfirmationScreen {
+        align: center middle;
+    }
+    #confirmation-dialog {
+        width: 72;
+        height: auto;
+        padding: 1 2;
+        border: round $accent;
+        background: $surface;
+    }
+    #confirmation-prompt {
+        width: 1fr;
+        height: auto;
+        margin-bottom: 1;
+    }
+    #confirmation-buttons {
+        width: 1fr;
+        height: auto;
+        align-horizontal: right;
+    }
+    #confirmation-buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self, prompt: str) -> None:
+        """Store the safe, display-only prompt supplied by the protocol."""
+
+        super().__init__()
+        self._prompt = prompt
+
+    def compose(self) -> ComposeResult:
+        """Render the prompt with an explicit safe default."""
+
+        with Container(id="confirmation-dialog"):
+            yield Label(self._prompt, id="confirmation-prompt")
+            with Horizontal(id="confirmation-buttons"):
+                yield Button("No", id="confirmation-no")
+                yield Button("Yes", variant="primary", id="confirmation-yes")
+
+    def on_mount(self) -> None:
+        """Focus the default, non-destructive answer."""
+
+        self.query_one("#confirmation-no", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Return the selected answer to the TUI wrapper."""
+
+        self.dismiss(event.button.id == "confirmation-yes")
+
+    def action_cancel(self) -> None:
+        """Treat Escape as a negative answer."""
+
+        self.dismiss(False)
+
+
+class AiixApp(App[None], inherit_bindings=False):
+    """One-session chat UI composed with the reusable interface protocol."""
+
+    TITLE = "aiix"
+    ENABLE_COMMAND_PALETTE = False
+
+    CSS = """
+    Screen {
+        layout: vertical;
+    }
+    #app-header {
+        width: 1fr;
+        height: 3;
+        background: $boost;
+        border-bottom: solid $accent;
+    }
+    #app-brand {
+        width: 12;
+        height: 1fr;
+        content-align: center middle;
+        border-right: solid $panel;
+        color: $accent;
+        text-style: bold;
+    }
+    #app-context {
+        width: 1fr;
+        height: 1fr;
+        padding: 0 1;
+        content-align: left middle;
+        color: $text-muted;
+        overflow: hidden hidden;
+    }
+    #app-version {
+        width: auto;
+        min-width: 10;
+        height: 1fr;
+        padding: 0 2;
+        content-align: right middle;
+        color: $text-muted;
+    }
     #transcript {
         height: 1fr;
         padding: 0 1;
         background: $surface;
-    }
-    #activity {
-        height: 8;
-        padding: 0 1;
-        border: round $panel;
-        color: $text-muted;
-        display: none;
     }
     #inspector {
         height: 12;
@@ -211,138 +467,363 @@ class AiixApp(App[None]):
         color: $text-muted;
         display: none;
     }
-    #status {
-        height: 1;
-        padding: 0 1;
-        color: $text-muted;
+    #composer-row {
+        width: 1fr;
+        height: 3;
+        background: $surface;
+        border-top: solid $panel;
+        border-bottom: solid $panel;
+    }
+    #composer-prompt {
+        width: 3;
+        height: 1fr;
+        content-align: center middle;
+        color: $accent;
+        text-style: bold;
     }
     #composer {
-        margin: 0 1 1 1;
+        width: 1fr;
+        height: 1fr;
+        padding: 0 1;
+        border: none;
+        background: transparent;
+    }
+    #assistant-bar {
+        width: 1fr;
+        height: 3;
+        background: $boost;
+    }
+    #status {
+        width: 1fr;
+        height: 1fr;
+        padding: 0 1;
+        content-align: left middle;
+        color: $text-muted;
+    }
+    #assistant-hint {
+        width: auto;
+        max-width: 55%;
+        height: 1fr;
+        padding: 0 1;
+        content-align: right middle;
+        color: $text-disabled;
     }
     """
 
-    BINDINGS = [
-        ("ctrl+q", "quit", "Quit"),
-        ("ctrl+l", "toggle_inspector", "Inspector"),
-    ]
+    BINDINGS = []
 
-    def __init__(self, api_key: str | None = None) -> None:
-        """Create the app with an optional API key for the backend session."""
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        load_session: bool = False,
+    ) -> None:
+        """Compose the shared interface stack with an optional key override."""
 
         super().__init__()
-        self._client = BackendClient(api_key=api_key)
+        self._config = InterfaceConfig.load(api_key=api_key)
+        self._bus = EventBus()
+        self._orchestrator, _ = build_orchestrator(bus=self._bus)
+        self._client = GatewayClient(self._config, self._bus)
+        self._protocol = InterfaceProtocol(self._client)
+        self._orchestrator_thread: threading.Thread | None = None
+        self._stop_output = threading.Event()
+        self._protocol_lock = threading.RLock()
         self._connected = False
         self._run_state = "connecting"
         self._conv_status: dict[str, Any] | None = None
         self._session_title: str | None = None
         self._agent_category: str | None = None
-        self._activity_indent = 0
+        self._progress_indent = 0
+        self._load_session = load_session
+        self._session_choice_ready = threading.Event()
+        self._selected_session_id: str | None = None
+        self._startup_notice: str | None = None
 
     def compose(self) -> ComposeResult:
-        """Lay out the header, transcript, activity, inspector, status, input."""
+        """Lay out the header, history, input row, and assistant status bar."""
 
-        yield Header()
+        with Horizontal(id="app-header"):
+            yield Static("aiix", id="app-brand")
+            yield Static("starting session...", id="app-context")
+            yield Static(f"v{__version__}", id="app-version")
         yield RichLog(id="transcript", wrap=True, markup=False)
-        yield RichLog(id="activity", wrap=True, markup=False)
         yield RichLog(id="inspector", wrap=True, markup=False)
-        yield Static("connecting…", id="status")
-        yield Composer(id="composer", placeholder="Connecting to backend…", disabled=True)
-        yield Footer()
+        with Horizontal(id="composer-row"):
+            yield Static(">", id="composer-prompt")
+            yield Composer(
+                id="composer",
+                placeholder="Connecting to backend...",
+                disabled=True,
+            )
+        with Horizontal(id="assistant-bar"):
+            yield Static("connecting...", id="status")
+            yield Static("Enter send  Esc Esc clear", id="assistant-hint")
 
     def on_mount(self) -> None:
-        """Label the panels, wire the inspector observer, and connect."""
+        """Label the panels and establish the shared in-process session."""
 
-        self.query_one("#activity", RichLog).border_title = "activity"
-        self.query_one("#inspector", RichLog).border_title = "protocol inspector"
-        self._client.set_observer(
-            lambda kind, payload: self.call_from_thread(self._inspect, kind, payload)
-        )
+        self.query_one("#inspector", RichLog).border_title = "event inspector"
         self._connect()
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        """Handle one submitted line: a slash command or a chat message."""
+    def on_composer_submitted(self, event: Composer.Submitted) -> None:
+        """Give one submitted multiline value to the shared interface protocol."""
 
         if not self._connected:
             return
         content = event.value.strip()
         if not content:
             return
-        event.input.value = ""
+        event.composer.remember(content)
+        event.composer.value = ""
 
-        # A leading "//" escapes to a literal chat message that starts with "/".
-        if content.startswith("//"):
-            message = content[1:]
-            self._user(message)
-            self._send(message)
-            return
-        if content.startswith("/"):
-            self._handle_command(content)
-            return
-
-        self._user(content)
-        self._send(content)
-
-    def _handle_command(self, line: str) -> None:
-        """Reject commands until this legacy client adopts `InterfaceProtocol`."""
-
-        parts = line[1:].split(maxsplit=1)
-        name = parts[0].lower() if parts else ""
-
-        self._system(f"unknown command: /{name}")
-
-    def action_toggle_inspector(self) -> None:
-        """Show or hide the protocol inspector panel."""
-
-        inspector = self.query_one("#inspector", RichLog)
-        inspector.display = not inspector.display
-
-    @work(thread=True, group="backend")
-    def _connect(self) -> None:
-        """Start the backend, create a session, and load any available key."""
-
-        try:
-            self._client.start()
-        except Exception as exc:  # noqa: BLE001 - surface any startup failure to the UI
-            self.call_from_thread(self._error, f"could not start backend: {exc}")
-            return
-        self.call_from_thread(self._on_connected)
-
-        # Ask the backend to adopt whatever key is already available (e.g. an
-        # OPENAI_API_KEY in the environment) and report its status.
-        try:
-            status = self._client.load_secret_status()
-            self.call_from_thread(self._system, self._format_secret_status(status, context="startup"))
-        except Exception as exc:  # noqa: BLE001 - a key check failure must not block chat
-            self.call_from_thread(self._system, f"could not check API key: {exc}")
-
-    @work(thread=True, group="backend")
-    def _send(self, content: str) -> None:
-        """Send one message, streaming live activity, and render the reply."""
-
-        self.call_from_thread(self._set_input_enabled, False)
-        self.call_from_thread(self._begin_activity)
-        try:
-            reply = self._client.run_message(
-                content,
-                on_control=lambda message: self.call_from_thread(self._on_control_event, message),
-                on_stream=lambda headers, text: self.call_from_thread(self._on_stream_chunk, headers, text),
+        parsed = self._protocol.parse_input(content)
+        is_chat = (
+            parsed.kind is InputKind.CONVERSATION
+            and not (
+                self._protocol.awaiting_model_selection
+                and not parsed.escaped
             )
-            self.call_from_thread(self._assistant, reply)
-        except Exception as exc:  # noqa: BLE001 - surface request failures to the UI
-            self.call_from_thread(self._error, str(exc))
-        finally:
-            self.call_from_thread(self._end_activity)
-            self.call_from_thread(self._set_input_enabled, True)
+        )
+        if is_chat:
+            self._user(parsed.content)
+            if not self._client.has_active_work():
+                self._begin_run()
+        self._handle_input(content)
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        """Show safe, contextual input help in the assistant bar."""
+
+        if event.text_area.id == "composer":
+            self._refresh_assistant_hint(event.text_area.text)
+
+    def on_composer_height_changed(self, event: Composer.HeightChanged) -> None:
+        """Resize the composer row to show at most four wrapped content lines."""
+
+        self.query_one("#composer-row", Horizontal).styles.height = event.lines + 2
+
+    def _open_session_picker(self, sessions: list[dict[str, Any]]) -> None:
+        """Present durable sessions and continue startup from the callback."""
+
+        self.push_screen(SessionPickerScreen(sessions), self._on_session_picked)
+
+    def _on_session_picked(self, session_id: str | None) -> None:
+        """Return the modal selection to the connection worker."""
+
+        self._selected_session_id = session_id
+        self._session_choice_ready.set()
+
+    def interrupt_from_escape(self) -> bool:
+        """Interrupt active work for Composer and report whether Escape was used."""
+
+        if not self._connected or not self._client.has_active_work():
+            return False
+        self._handle_input("/stop")
+        return True
+
+    @work(thread=True, group="connection", exclusive=True)
+    def _connect(self) -> None:
+        """Start the orchestrator, complete startup, then drain its output plane."""
+
+        try:
+            self._config.ensure_workspace()
+            self._orchestrator_thread = threading.Thread(
+                target=self._orchestrator.run_forever,
+                name="aiix-orchestrator",
+                daemon=True,
+            )
+            self._orchestrator_thread.start()
+            self._client.init_workspace()
+            self._client.check_status()
+            restored: dict[str, Any] | None = None
+            if self._load_session:
+                sessions = self._client.list_sessions()
+                if sessions:
+                    self.call_from_thread(self._open_session_picker, sessions)
+                    while not self._session_choice_ready.wait(0.1):
+                        if self._stop_output.is_set():
+                            return
+                    if self._stop_output.is_set():
+                        return
+                    if self._selected_session_id:
+                        restored = self._client.resume_session(self._selected_session_id)
+                        session_id = str(restored["session_id"])
+                    else:
+                        self._startup_notice = (
+                            "session loading cancelled; started a new session"
+                        )
+                        session_id = self._client.create_session()
+                else:
+                    self._startup_notice = "no saved sessions found; started a new session"
+                    session_id = self._client.create_session()
+            else:
+                session_id = self._client.create_session()
+            secret_status = self._client.refresh_secret_status()
+        except Exception as exc:  # noqa: BLE001 - surface startup failures in the UI
+            self.call_from_thread(self._error, f"could not start backend: {exc}")
+            self._bus.close_input()
+            return
+
+        self.call_from_thread(self._on_connected, session_id, secret_status, restored)
+        while not self._stop_output.is_set():
+            item = self._bus.poll_output(timeout=0.15)
+            if item is not None:
+                self._consume_output_item(item)
+
+    @work(thread=True, group="interface")
+    def _handle_input(self, content: str) -> None:
+        """Execute one input without blocking Textual's event loop."""
+
+        try:
+            with self._protocol_lock:
+                response = self._protocol.handle_input(content)
+            self.call_from_thread(self._handle_directive, response)
+        except Exception as exc:  # noqa: BLE001 - keep frontend failures visible
+            self.call_from_thread(self._error, f"interface command failed: {exc}")
+
+    @work(thread=True, group="interface")
+    def _resolve_confirmation(self, confirmation_id: str, accepted: bool) -> None:
+        """Return a modal answer to the pending protocol continuation."""
+
+        with self._protocol_lock:
+            response = self._protocol.resolve_confirmation(confirmation_id, accepted)
+        self.call_from_thread(self._handle_directive, response)
 
     def on_unmount(self) -> None:
-        """Tear down the backend process when the app closes."""
+        """Stop the shared session and wake the orchestrator/output workers."""
 
-        self._client.stop()
+        self._connected = False
+        self._stop_output.set()
+        self._session_choice_ready.set()
+        if self._client.has_active_work():
+            self._client.interrupt_run()
+        self._client.stop_session()
+        self._bus.close_input()
+        if self._orchestrator_thread is not None:
+            self._orchestrator_thread.join(timeout=2)
 
-    # --- Live event handling (run on the main thread) ----------------------
+    def _consume_output_item(self, item: Event | RenderNotice) -> None:
+        """Track and schedule one output-plane item from the worker thread."""
+
+        if isinstance(item, Event):
+            self._client.note_output(item)
+        self.call_from_thread(self._render_output_item, item)
+
+    # --- Output rendering (main Textual thread) -----------------------------
+
+    def _render_output_item(self, item: Event | RenderNotice) -> None:
+        """Render one typed backend event or frontend-local notice."""
+
+        if isinstance(item, Event):
+            self._inspect("event", item.to_dict())
+            self._on_event(item)
+            return
+
+        if item.kind == "request" and isinstance(item.payload, Event):
+            self._inspect("request", item.payload.to_dict())
+        elif item.kind == "response" and isinstance(item.payload, dict):
+            self._render_interface_response(item.payload)
+        elif item.kind == "system":
+            self._system(str(item.payload or ""))
+        elif item.kind == "closed":
+            self._error("backend connection closed")
+
+    def _on_event(self, event: Event) -> None:
+        """Route one typed event to history or session chrome."""
+
+        if event.type is EventType.STREAM_CHUNK:
+            self._on_stream_chunk(event)
+            return
+        if event.type is EventType.RUN_RESPONSE:
+            content = str(getattr(event.payload, "content", "") or "")
+            mode = str(getattr(event.payload, "mode", "final"))
+            if mode == "interrupted":
+                suffix = f": {content}" if content else ""
+                self._system(f"run interrupted{suffix}")
+            else:
+                self._assistant(content)
+            if not self._client.has_active_work():
+                self._end_run()
+            return
+        if event.type is EventType.BUSY:
+            self._system("the previous message is still running; use /stop to interrupt it")
+            return
+        if event.type is EventType.ERROR:
+            message = str(getattr(event.payload, "message", "Unknown backend error."))
+            self._error(message)
+            if not self._client.has_active_work():
+                self._end_run()
+            return
+        self._on_control_event(event.to_dict())
+
+    def _render_interface_response(self, response: dict[str, Any]) -> None:
+        """Render one structured result produced by ``InterfaceProtocol``."""
+
+        if response.get("kind") == "conversation":
+            return
+        if response.get("directive") == "confirm":
+            return
+        if response.get("kind") == "terminal_command":
+            data = response.get("data")
+            data = data if isinstance(data, dict) else {}
+            stdout = str(data.get("stdout", "") or "")
+            stderr = str(data.get("stderr", "") or "")
+            if stdout:
+                self._log().write(Text(stdout.rstrip("\r\n")))
+            if stderr:
+                self._log().write(Text(stderr.rstrip("\r\n"), style="red"))
+            self._system(f"[exit {data.get('return_code')}]")
+            return
+
+        message = response.get("message")
+        message = message if isinstance(message, dict) else {}
+        text = str(message.get("text", "") or "")
+        if not text:
+            return
+        if message.get("role") == "error":
+            self._error(text)
+            status = response.get("status")
+            if isinstance(status, dict) and status.get("code") == "SEND_FAILED":
+                self._end_run()
+        else:
+            self._system(text)
+            data = response.get("data")
+            if isinstance(data, dict) and data.get("model"):
+                self._refresh_status()
+
+    def _handle_directive(self, response: InterfaceResponse) -> None:
+        """Honor an explicit frontend action from the protocol result."""
+
+        composer = self.query_one("#composer", Composer)
+        self._refresh_assistant_hint(composer.value)
+        if response.directive == "quit":
+            self.exit()
+            return
+        if response.directive == "clear":
+            self._clear_interface()
+            return
+        if response.directive != "confirm":
+            return
+
+        confirmation = response.data.get("confirmation")
+        if not isinstance(confirmation, dict):
+            self._resolve_confirmation("", False)
+            return
+        confirmation_id = confirmation.get("id")
+        if not isinstance(confirmation_id, str) or not confirmation_id:
+            self._resolve_confirmation("", False)
+            return
+        prompt = str(confirmation.get("prompt") or "Confirm this action?")
+        self.push_screen(
+            ConfirmationScreen(prompt),
+            lambda accepted: self._resolve_confirmation(
+                confirmation_id,
+                bool(accepted),
+            ),
+        )
 
     def _on_control_event(self, message: dict[str, Any]) -> None:
-        """Route one control-plane event to status, header, or activity panel."""
+        """Route a non-terminal contract event to status or main history."""
 
         message_type = str(message.get("type", ""))
         data = message.get("data")
@@ -361,48 +842,51 @@ class AiixApp(App[None]):
             return
         if message_type == "signal.tool.call_requested":
             label, detail = self._describe_tool(data)
-            self._activity(f"> {label}: {detail}".rstrip(), style="cyan")
+            self._progress(f"{label}: {detail}".rstrip(), style="cyan")
+            self._set_run_state(f"running {label}...")
+            return
+        if message_type == "signal.tool.started":
+            label, _ = self._describe_tool(data)
             self._set_run_state(f"running {label}...")
             return
         if message_type == "signal.tool.completed":
             label, _ = self._describe_tool(data)
             return_code = data.get("return_code")
             suffix = f" (exit {return_code})" if return_code is not None else ""
-            self._activity(f"  {label} done{suffix}", style="green")
+            self._progress(f"{label} done{suffix}", style="green")
             return
         if message_type == "signal.tool.failed":
             label, _ = self._describe_tool(data)
             error = str(data.get("error") or "failed")
-            self._activity(f"  {label} FAILED: {error}", style="red")
+            self._progress(f"{label} FAILED: {error}", style="red")
             return
         if message_type == "signal.subagent.started":
             subagent = str(data.get("subagent_type", "subagent"))
-            self._activity(f"> delegating to {subagent}...", style="cyan")
-            self._activity_indent += 1
+            self._progress(f"delegating to {subagent}...", style="cyan")
+            self._progress_indent += 1
             self._set_run_state(f"delegating to {subagent}...")
             return
         if message_type == "signal.subagent.completed":
             subagent = str(data.get("subagent_type", "subagent"))
-            self._activity_indent = max(0, self._activity_indent - 1)
-            self._activity(f"{subagent} done", style="green")
+            self._progress_indent = max(0, self._progress_indent - 1)
+            self._progress(f"{subagent} done", style="green")
             return
         if message_type == "signal.subagent.failed":
             subagent = str(data.get("subagent_type", "subagent"))
-            self._activity_indent = max(0, self._activity_indent - 1)
-            self._activity(f"{subagent} FAILED", style="red")
-            return
-        # info.run.response, session.status, signal.accepted: not shown as activity.
+            self._progress_indent = max(0, self._progress_indent - 1)
+            self._progress(f"{subagent} FAILED", style="red")
 
-    def _on_stream_chunk(self, headers: dict[str, str], text: str) -> None:
-        """Render one streamed tool stdout/stderr chunk in the activity panel."""
+    def _on_stream_chunk(self, event: Event) -> None:
+        """Render one typed tool stdout/stderr chunk in the main history."""
 
-        channel = headers.get("X-Channel", "stdout")
+        channel = str(getattr(event.payload, "channel", "stdout"))
+        text = str(getattr(event.payload, "content", ""))
         for line in text.splitlines():
             if line:
-                self._activity(f"    {channel}: {line}", style="dim")
+                self._progress(f"{channel}: {line}", style="dim")
 
     def _apply_session_update(self, data: dict[str, Any]) -> None:
-        """Apply a backend session-metadata update to the header and status."""
+        """Apply backend session metadata to the header and status."""
 
         title = data.get("title")
         if isinstance(title, str) and title:
@@ -419,19 +903,15 @@ class AiixApp(App[None]):
                 self._conv_status = conversation_status
                 self._refresh_status()
 
-    def _inspect(self, kind: str, payload: Any) -> None:
-        """Log one wire frame into the protocol inspector panel."""
+    def _inspect(self, kind: str, payload: dict[str, Any]) -> None:
+        """Log one typed contract item into the event inspector panel."""
 
         inspector = self.query_one("#inspector", RichLog)
         if kind == "request":
-            inspector.write(Text(f"→ {payload.get('type', '?')}", style="yellow"))
-        elif kind == "control":
-            body = json.dumps(payload.get("data", {}), ensure_ascii=False)
-            inspector.write(Text(f"← {payload.get('type', '?')}  {body}", style="dim"))
-        elif kind == "stream":
-            headers = payload.get("headers", {})
-            channel = headers.get("X-Channel", "stream")
-            inspector.write(Text(f"← [stream {channel}] {payload.get('text', '')!r}", style="dim"))
+            inspector.write(Text(f"-> {payload.get('type', '?')}", style="yellow"))
+        elif kind == "event":
+            body = json.dumps(payload.get("data", {}), ensure_ascii=False, default=str)
+            inspector.write(Text(f"<- {payload.get('type', '?')}  {body}", style="dim"))
 
     @staticmethod
     def _describe_run_status(status: str) -> str:
@@ -463,32 +943,102 @@ class AiixApp(App[None]):
                 detail = ", ".join(f"{key}={value}" for key, value in arguments.items())
         return label, detail
 
-    # --- UI helpers (run on the main thread) -------------------------------
+    # --- UI helpers ----------------------------------------------------------
 
-    def _on_connected(self) -> None:
+    def _on_connected(
+        self,
+        session_id: str,
+        secret_status: dict[str, Any],
+        restored: dict[str, Any] | None = None,
+    ) -> None:
         """Mark the session ready and enable input."""
 
         self._connected = True
+        if restored is not None:
+            self._restore_session(restored)
+        self._refresh_header()
         self._set_run_state("ready")
-        self._system(f"session started: {self._client.session_id}")
-        composer = self.query_one("#composer", Input)
-        composer.placeholder = "Type a message and press Enter…"
+        action = "resumed" if restored is not None else "started"
+        self._system(f"session {action}: {session_id}")
+        if self._startup_notice:
+            self._system(self._startup_notice)
+        self._system(self._format_secret_status(secret_status))
+        self._system(
+            "Type a message and press Enter. /help for commands, "
+            "!<cmd> for shell, /q to quit."
+        )
+        composer = self.query_one("#composer", Composer)
+        composer.placeholder = "Type a message and press Enter..."
         composer.disabled = False
         composer.focus()
 
-    def _begin_activity(self) -> None:
-        """Clear and reveal the activity panel at the start of a run."""
+    def _restore_session(self, restored: dict[str, Any]) -> None:
+        """Render visible history and restore session-owned presentation metadata."""
 
-        activity = self.query_one("#activity", RichLog)
-        activity.clear()
-        activity.display = True
-        self._activity_indent = 0
+        self._log().clear()
+        self._session_title = str(restored.get("title") or "") or None
+        session_config = restored.get("session_config")
+        if isinstance(session_config, dict):
+            category = session_config.get("agent_category")
+            self._agent_category = (
+                category if isinstance(category, str) and category else None
+            )
+        metadata = restored.get("session_metadata")
+        if isinstance(metadata, dict):
+            conversation_status = metadata.get("conversation_status")
+            if isinstance(conversation_status, dict):
+                self._conv_status = dict(conversation_status)
+        timeline: list[tuple[str, int, str, str]] = []
+        messages = restored.get("messages")
+        if isinstance(messages, list):
+            for index, message in enumerate(messages):
+                if not isinstance(message, dict):
+                    continue
+                role = str(message.get("role") or "")
+                if role not in {"user", "assistant"}:
+                    continue
+                timeline.append(
+                    (
+                        str(message.get("created_at") or ""),
+                        index,
+                        role,
+                        str(message.get("content") or ""),
+                    )
+                )
+        runs = restored.get("runs")
+        if isinstance(runs, list):
+            for index, run in enumerate(runs, start=len(timeline)):
+                if not isinstance(run, dict):
+                    continue
+                status = str(run.get("status") or "")
+                if status not in {"interrupted", "failed"}:
+                    continue
+                timeline.append(
+                    (
+                        str(run.get("finished_at") or run.get("started_at") or ""),
+                        index,
+                        "status",
+                        f"run {status}",
+                    )
+                )
+        for _timestamp, _index, role, content in sorted(timeline):
+            if role == "user":
+                self._user(content)
+            elif role == "assistant":
+                self._assistant(content)
+            else:
+                self._system(content)
+
+    def _begin_run(self) -> None:
+        """Reset progress nesting and mark a newly submitted run as active."""
+
+        self._progress_indent = 0
         self._set_run_state("working...")
 
-    def _end_activity(self) -> None:
-        """Return the status line to idle when a run finishes."""
+    def _end_run(self) -> None:
+        """Return the status line to idle when no run remains."""
 
-        self._activity_indent = 0
+        self._progress_indent = 0
         self._set_run_state("ready")
 
     def _set_run_state(self, text: str) -> None:
@@ -496,13 +1046,17 @@ class AiixApp(App[None]):
 
         self._run_state = text
         self._refresh_status()
+        composer = self.query_one("#composer", Composer)
+        self._refresh_assistant_hint(composer.value)
 
     def _refresh_status(self) -> None:
-        """Rebuild the status line from run state plus session token/cost info."""
+        """Rebuild the status line from model, run state, tokens, and cost."""
 
         parts: list[str] = []
         conv = self._conv_status or {}
-        model = conv.get("model")
+        # The frontend selection changes immediately; usage metadata may still
+        # describe the previous completed turn until the backend's next update.
+        model = self._client.current_model or conv.get("model")
         if isinstance(model, str) and model:
             parts.append(model)
         parts.append(self._run_state)
@@ -512,46 +1066,73 @@ class AiixApp(App[None]):
         cost = conv.get("estimated_cost_usd")
         if isinstance(cost, (int, float)):
             parts.append(f"~${cost:.5f}")
-        self.query_one("#status", Static).update(" · ".join(parts))
+        self.query_one("#status", Static).update(" | ".join(parts))
 
     def _refresh_header(self) -> None:
-        """Show the session title and agent category in the header sub-title."""
+        """Show session context beside the brand while preserving version chrome."""
 
-        if not self._session_title:
-            return
-        if self._agent_category:
-            self.sub_title = f"{self._session_title} · [{self._agent_category}]"
+        if self._session_title and self._agent_category:
+            context = f"{self._session_title} | [{self._agent_category}]"
+        elif self._session_title:
+            context = self._session_title
+        elif self._client.session_id:
+            context = f"session {self._client.session_id[:8]}"
         else:
-            self.sub_title = self._session_title
+            context = "starting session..."
+        self.query_one("#app-context", Static).update(context)
 
-    def _activity(self, text: str, style: str = "") -> None:
-        """Append one line to the activity panel, indented by subagent depth."""
+    def _refresh_assistant_hint(self, value: str) -> None:
+        """Show command candidates or concise composer help without echoing secrets."""
 
-        prefix = "  " * self._activity_indent
-        self.query_one("#activity", RichLog).write(Text(prefix + text, style=style))
+        if self._protocol.awaiting_model_selection:
+            hint = "Enter select  Up history  Esc Esc clear"
+        elif value.startswith("/") and not any(character.isspace() for character in value):
+            prefix = value[1:].lower()
+            candidates = [
+                f"/{command.name}"
+                for command in self._protocol.list_commands()
+                if command.name.startswith(prefix)
+            ]
+            visible = candidates[:4]
+            hint = "  ".join(visible)
+            if len(candidates) > len(visible):
+                hint = f"{hint}  ..."
+            if not hint:
+                hint = "No matching commands"
+        elif value.startswith("!"):
+            hint = "Enter run  Shift+Enter newline  Up history"
+        elif value.startswith("/"):
+            hint = "Enter run  Shift+Enter newline  Up history"
+        elif self._run_state not in {"ready", "connecting"}:
+            hint = "Esc stop  Enter send  Shift+Enter newline"
+        else:
+            hint = "Enter send  Shift+Enter newline  Up history  Esc Esc clear"
+        self.query_one("#assistant-hint", Static).update(hint)
 
-    def _set_input_enabled(self, enabled: bool) -> None:
-        """Enable or disable the composer while a request is in flight."""
+    def _progress(self, text: str, style: str = "") -> None:
+        """Append compact tool/subagent progress to the main history."""
 
-        composer = self.query_one("#composer", Input)
-        composer.disabled = not enabled
-        if enabled:
-            composer.focus()
+        prefix = "  " * self._progress_indent
+        self._log().write(
+            Text.assemble(
+                ("run> ", "dim cyan"),
+                Text(prefix + text, style=style),
+            )
+        )
 
-    @staticmethod
-    def _format_secret_status(status: dict[str, Any], *, context: str) -> str:
-        """Turn a secret status into a user-facing line (never shows the key)."""
+    def _format_secret_status(self, status: dict[str, Any]) -> str:
+        """Describe startup secret state without exposing its value."""
 
-        is_set = status.get("is_set")
-        masked = status.get("masked") or "set"
-        if context == "startup":
-            if is_set:
-                return f"API key loaded: {masked}"
-            return "no API key found — set the provider environment variable or restart with --api_key"
-        # context == "set"
-        if is_set:
-            return f"API key stored: {masked}"
-        return "API key cleared"
+        name = str(status.get("secret_name") or self._config.credential_name)
+        if status.get("is_set"):
+            return f"credential loaded: {name}"
+        return f"no credential set for {name}; use /secret.set {name} <value>"
+
+    def _clear_interface(self) -> None:
+        """Clear all visible logs in response to the shared ``/clear`` directive."""
+
+        self._log().clear()
+        self.query_one("#inspector", RichLog).clear()
 
     def _user(self, text: str) -> None:
         """Render one user message."""
@@ -566,7 +1147,7 @@ class AiixApp(App[None]):
     def _system(self, text: str) -> None:
         """Render one subdued system line."""
 
-        self._log().write(Text(f"· {text}", style="dim"))
+        self._log().write(Text(f"sys> {text}", style="dim"))
 
     def _error(self, text: str) -> None:
         """Render one error line."""
@@ -585,7 +1166,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="aiix terminal UI")
     parser.add_argument(
         "--api_key",
-        help="OpenAI API key for this session (falls back to the OPENAI_API_KEY env var).",
+        help="Override the selected model's API key for this session.",
+    )
+    parser.add_argument(
+        "--load",
+        action="store_true",
+        help="Choose a saved session to resume, newest first.",
     )
     return parser
 
@@ -594,8 +1180,7 @@ def main(argv: list[str] | None = None) -> int:
     """Parse arguments and run the TUI."""
 
     args = build_parser().parse_args(argv)
-    api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
-    AiixApp(api_key=api_key).run()
+    AiixApp(api_key=args.api_key, load_session=args.load).run()
     return 0
 
 

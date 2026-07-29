@@ -37,6 +37,7 @@ from aiix.orchestration.event_contract import (
     SecretStatusRequest,
     SessionCreate,
     SessionConfigUpdate,
+    SessionResume,
     Source,
     WorkspaceInit,
 )
@@ -119,7 +120,7 @@ class GatewayClient:
         return list(self._config.secrets)
 
     def select_model(self, selector: str) -> dict[str, Any]:
-        """Resolve a model number/name and ask the orchestrator to persist it."""
+        """Resolve, persist, and apply a model to the active session."""
 
         if not self._session_id:
             raise InterfaceError("No active session exists.")
@@ -138,6 +139,10 @@ class GatewayClient:
             raise InterfaceError(f"Unknown model selection: {selector}.")
 
         backend = self._config.models[model]
+        try:
+            self._config.persist_selected_model(model)
+        except (OSError, ValueError) as exc:
+            raise InterfaceError(f"Could not save model selection: {exc}") from exc
         self._config.current_model = model
         self._config.credential_name = backend["credential_name"]
         self._config.session_config["model"] = model
@@ -228,6 +233,74 @@ class GatewayClient:
             raise InterfaceError("Orchestrator did not return a session_id for session creation.")
         self._session_id = session_id
         return session_id
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        """Return durable session summaries ordered from newest to oldest."""
+
+        events = self._request_blocking(
+            self._build_event(EventType.SESSION_LIST, Empty()),
+            stop_when=lambda event: event.type in {EventType.SESSION_CATALOG, EventType.ERROR},
+        )
+        catalog = self._find(events, EventType.SESSION_CATALOG)
+        sessions = getattr(catalog.payload, "sessions", ())
+        return [dict(session) for session in sessions if isinstance(session, dict)]
+
+    def resume_session(self, session_id: str) -> dict[str, Any]:
+        """Resume one durable session and adopt its model and visible history."""
+
+        normalized = session_id.strip()
+        if not normalized:
+            raise InterfaceError("A session_id is required to resume a session.")
+        events = self._request_blocking(
+            self._build_event(
+                EventType.SESSION_RESUME,
+                SessionResume(session_id=normalized),
+                session_id=normalized,
+            ),
+            stop_when=lambda event: event.type in {EventType.SESSION_RESUMED, EventType.ERROR},
+        )
+        resumed = self._find(events, EventType.SESSION_RESUMED)
+        if not resumed.session_id:
+            raise InterfaceError("Orchestrator did not identify the resumed session.")
+
+        payload = resumed.payload
+        session_config = dict(getattr(payload, "session_config", {}) or {})
+        model = session_config.get("model")
+        if isinstance(model, str) and model in self._config.models:
+            backend = self._config.models[model]
+            self._config.current_model = model
+            self._config.credential_name = backend["credential_name"]
+            self._config.session_config["model"] = model
+            available_key = self.load_stored_api_key() or self._config.load_environment_api_key(
+                backend["credential_name"]
+            )
+            self._config.api_key = available_key
+            if available_key:
+                self._bus.put_input(
+                    self._build_event(
+                        EventType.SECRET_SET,
+                        SecretSet(
+                            value=available_key,
+                            secret_name=backend["credential_name"],
+                        ),
+                    )
+                )
+
+        self._session_id = resumed.session_id
+        messages = getattr(payload, "messages", ())
+        runs = getattr(payload, "runs", ())
+        return {
+            "session_id": resumed.session_id,
+            "title": str(getattr(payload, "title", "") or ""),
+            "status": str(getattr(payload, "status", "") or ""),
+            "updated_at": str(getattr(payload, "updated_at", "") or ""),
+            "session_config": session_config,
+            "session_metadata": dict(getattr(payload, "session_metadata", {}) or {}),
+            "messages": [
+                dict(message) for message in messages if isinstance(message, dict)
+            ],
+            "runs": [dict(run) for run in runs if isinstance(run, dict)],
+        }
 
     def send_message(self, content: str) -> str:
         """Send one chat message without blocking; return its request id."""

@@ -88,6 +88,14 @@ def main() -> int:
             assert selected.data["model"] == "claude-sonnet-4-6"
             assert selected.data["adapter_type"] == "anthropic"
             assert selected.data["credential_name"] == "claude_api_key"
+            saved_config = json.loads(
+                workspace.joinpath("config.json").read_text(encoding="utf-8")
+            )
+            assert saved_config["core"]["agent"]["model"] == "claude-sonnet-4-6"
+            assert saved_config["core"]["models"]["gpt-4.4"]["adapter_type"] == "openai"
+            reloaded = InterfaceConfig.load(workspace=workspace)
+            assert reloaded.current_model == "claude-sonnet-4-6"
+            assert reloaded.credential_name == "claude_api_key"
 
             deadline = time.monotonic() + 2
             update_seen = False

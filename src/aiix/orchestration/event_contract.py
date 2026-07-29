@@ -42,6 +42,8 @@ class EventType(Enum):
     WORKSPACE_INIT = "request.workspace.init"
     STATUS_CHECK = "request.backend.status_check"
     SESSION_CREATE = "request.session.create"
+    SESSION_LIST = "request.session.list"
+    SESSION_RESUME = "request.session.resume"
     SESSION_CONFIG_UPDATE = "request.session.update_config"
     SESSION_STOP = "request.session.stop"
     RUN_MESSAGE = "request.run.message"
@@ -73,6 +75,8 @@ class EventType(Enum):
     SUBAGENT_FAILED = "signal.subagent.failed"
 
     # -- outbound info: content the client consumes as the result --
+    SESSION_CATALOG = "info.session.catalog"
+    SESSION_RESUMED = "info.session.resumed"
     RUN_RESPONSE = "info.run.response"
 
     # -- stream plane --
@@ -125,6 +129,13 @@ class SessionCreate(Payload):
 
     title: str | None = None
     session_config: dict[str, Any] | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class SessionResume(Payload):
+    """Resume one durable session selected by its stable identifier."""
+
+    session_id: str
 
 
 @dataclass(slots=True, frozen=True)
@@ -345,6 +356,26 @@ class SubagentFailed(Payload):
 
 
 # -- Outbound info payloads ---------------------------------------------------
+
+
+@dataclass(slots=True, frozen=True)
+class SessionCatalog(Payload):
+    """Newest-first summaries of the durable sessions available to resume."""
+
+    sessions: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class SessionResumed(Payload):
+    """The durable state needed for a frontend to resume one conversation."""
+
+    title: str
+    status: str
+    updated_at: str
+    session_config: dict[str, Any] = field(default_factory=dict)
+    session_metadata: dict[str, Any] = field(default_factory=dict)
+    messages: tuple[dict[str, str], ...] = ()
+    runs: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(slots=True, frozen=True)

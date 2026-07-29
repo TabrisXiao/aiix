@@ -157,6 +157,12 @@ class InterfaceProtocol:
         return self._client.current_model
 
     @property
+    def awaiting_model_selection(self) -> bool:
+        """Return whether the next unescaped conversation input selects a model."""
+
+        return self._awaiting_model_selection
+
+    @property
     def secret_store_label(self) -> str:
         """Return the active credential store's display label."""
 

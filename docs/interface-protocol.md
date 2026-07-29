@@ -15,11 +15,11 @@ The module has two deliberately separate parts:
   requests on the shared `EventBus`, while owning correlation, session/run state,
   model selection, and credential handling.
 
-This repository's CLI is a thin wrapper around this module: it supplies the input
-loop and renderer while `InterfaceProtocol` and `GatewayClient` supply the shared
-language and backend-client behavior. The TUI design uses the same composition
-with widgets in place of the CLI renderer. Other frontends remain free to use the
-module, replace either part, or implement the typed backend contract themselves.
+This repository's CLI and TUI are thin wrappers around this module. They supply
+their own input interaction and presentation while `InterfaceProtocol` and
+`GatewayClient` supply the shared language and backend-client behavior. Other
+frontends remain free to use the module, replace either part, or implement the
+typed backend contract themselves.
 
 ### Current implementation map
 
@@ -34,6 +34,7 @@ This document describes the current in-process implementation:
 | [`aiix_interface/secrets.py`](../src/aiix_interface/secrets.py) | OS credential-vault adapters |
 | [`aiix_cli/app.py`](../src/aiix_cli/app.py) | CLI wrapper: lifecycle, input, and directive handling |
 | [`aiix_cli/renderer.py`](../src/aiix_cli/renderer.py) | CLI presentation only |
+| [`aiix_tui/app.py`](../src/aiix_tui/app.py) | Textual wrapper: lifecycle, widgets, modal directives, and typed-event rendering |
 
 ```mermaid
 flowchart LR
@@ -90,6 +91,8 @@ Construct `InterfaceProtocol(GatewayClient(config, bus))`, then drive it through
 - `register_command(name, handler, summary="")` / `list_commands()` — extend or
   inspect the shared internal-command system
 - `list_subcommands(parent)` — inspect direct children of a dotted command path
+- `awaiting_model_selection` — presentation hint for the protocol-owned
+  two-step `/model` flow
 - `request_confirmation(...)` — create a safe deferred frontend action
 - `resolve_confirmation(id, accepted)` — consume and resolve that action
 - `client` — the composed `GatewayClient` for explicit lifecycle actions such as
@@ -187,7 +190,9 @@ parent's direct children. Built-ins: `/help`, `/stop`, `/status`, `/secret`,
 (+ `/quit`, `/q`), and `/clear`. Credential changes use the named `/secret.*`
 family; there is no `/api` alias.
 `/model` lists `core.models` and accepts either `/model <number-or-name>` or a
-number on the next input line. `/exit` and
+number on the next input line. A successful selection updates the active session
+and atomically saves `core.agent.model` in the workspace `config.json`, so future
+CLI/TUI launches keep the selection. `/exit` and
 `/clear` carry a `directive`; the rest map to layer actions (`/reinit` recreates
 the `.aiix` workspace — see §6). Frontends add their own with `register_command`,
 so the command set is the single seam where UI- or plugin-defined commands plug in.
@@ -218,8 +223,8 @@ The protocol retains the deferred callback in memory. Raw secret values never
 appear in this response, its `input`, logs, or renderer queue. A frontend displays
 the prompt and calls `resolve_confirmation(id, accepted)`. The method consumes the
 continuation, executes it only when accepted, and emits the final
-`InterfaceResponse`. The CLI uses a `[y/N]` prompt; a TUI can use a modal over the
-same contract.
+`InterfaceResponse`. The CLI uses a `[y/N]` prompt; the reference TUI uses a
+default-no modal over the same contract.
 
 #### Why the confirmation has an ID
 
@@ -386,9 +391,11 @@ the backend secret store, never persisted by the backend), `secret_name` /
 secret storage, see §7),
 and `request_timeout` / `drain_timeout`.
 
-`config.json` **holds no session information** — session settings
-(`session_config` / `session_title`) are set programmatically, not from the file.
-Its `cli` section holds interface behavior; today the only option is
+`config.json` **holds no individual session state** — session settings
+(`session_config` / `session_title`) are set programmatically. The
+`core.agent.model` value is the persisted default for newly launched frontend
+sessions and is updated by `/model`. Its `cli` section holds interface behavior;
+today the only option is
 `develop_mode`, which turns on the protocol trace log by default (the CLI renders
 it as if `--log` were passed; an explicit `--log` still wins).
 
@@ -465,8 +472,9 @@ tests.
     response `directive` (`quit` ends, `clear` clears, `confirm` opens a `[y/N]`
     continuation prompt). Processing is **serial**
     (one line at a time); backend message dispatch is non-blocking so the prompt
-    returns at once and the run streams above it. `Ctrl+C` calls
-    `client.interrupt_run()`; `client.drain()` runs before exit.
+    returns at once and the run streams above it. `Escape` interrupts an active
+    run without submitting or modifying the current input line; `Ctrl+C` retains
+    the same interrupt behavior. `client.drain()` runs before exit.
 
 So the CLI wrapper no longer parses commands itself — classification,
 `/commands`, `!terminal`, and secrets all live in the composed toolkit. The CLI
@@ -482,11 +490,18 @@ the wire; startup chrome is suppressed so the output stays pure JSON.
 
 ## 9. How the reference TUI composes it
 
-The repository's TUI design keeps its own presentation widgets but constructs the same
-`GatewayClient(config, bus)` + `InterfaceProtocol(client)` pair. Its input widget
-calls `handle_input`; its render loop drains the bus output plane. That gives it
-the shared command language, model-selection prompt state, terminal execution,
-busy/interrupt behavior, and credential handling without a private parser.
+The repository TUI keeps its own Textual widgets but constructs the same
+`GatewayClient(config, bus)` + `InterfaceProtocol(client)` pair. Its Composer
+calls `handle_input`, and one worker drains the bus output plane into transcript,
+activity, status, and inspector widgets. It honors `quit` and `clear` directives
+directly and renders `confirm` as a default-no modal before calling
+`resolve_confirmation(id, accepted)`.
+
+This gives the TUI the shared dotted command language, model-selection state,
+terminal execution, busy/interrupt behavior, and credential handling without a
+private parser or stdio client. `Escape` and `Ctrl+C` route through the shared
+`/stop` command. See [tui.md](tui.md) for its wrapper lifecycle and rendering
+behavior.
 
 ## 10. Boundary Rules
 
@@ -508,4 +523,7 @@ busy/interrupt behavior, and credential handling without a private parser.
   prompt path and verifies the `[y/N]` continuation without renderer leakage.
 - [`scripts/test_model_selection.py`](../scripts/test_model_selection.py) covers
   the protocol-owned two-step `/model` input state.
+- [`scripts/test_tui_interface.py`](../scripts/test_tui_interface.py) runs the
+  Textual app headlessly and covers shared commands, terminal execution,
+  confirmation modal resolution, chat rendering, and shutdown.
 - [smoke-test.md](smoke-test.md) lists the commands for focused and full runs.
