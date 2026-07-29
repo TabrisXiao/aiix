@@ -41,7 +41,10 @@ from aiix.orchestration.event_contract import (
     EventType,
     RunResponse,
     SecretStatus,
+    SessionCatalog,
     SessionConfigUpdate,
+    SessionResume,
+    SessionResumed,
     SessionStatus,
     SessionUpdated,
     Source,
@@ -297,6 +300,8 @@ class Orchestrator(AiixUnit):
 
         handlers = {
             EventType.SESSION_CREATE: self._handle_session_create,
+            EventType.SESSION_LIST: self._handle_session_list,
+            EventType.SESSION_RESUME: self._handle_session_resume,
             EventType.SESSION_CONFIG_UPDATE: self._handle_session_config_update,
             EventType.RUN_MESSAGE: self._handle_run_message,
             EventType.RUN_STOP: self._handle_run_stop,
@@ -447,6 +452,107 @@ class Orchestrator(AiixUnit):
             EventType.SESSION_STATUS,
             SessionStatus(status="created"),
             session_id=session.session_id,
+        )
+
+    def _handle_session_list(self, request: Event) -> None:
+        """Return newest-first summaries of all durable sessions."""
+
+        sessions = [
+            session
+            for session in self._ctx.session_service.list_sessions()
+            if not session.title.startswith("subagent:")
+            and any(
+                message.role in {"user", "assistant"} for message in session.messages
+            )
+        ]
+        summaries = tuple(
+            {
+                "session_id": session.session_id,
+                "title": session.title,
+                "status": session.status,
+                "updated_at": session.updated_at,
+                "message_count": sum(
+                    message.role in {"user", "assistant"} for message in session.messages
+                ),
+                "assistant_count": sum(
+                    message.role == "assistant" for message in session.messages
+                ),
+                "latest_message_role": next(
+                    (
+                        message.role
+                        for message in reversed(session.messages)
+                        if message.role in {"user", "assistant"}
+                    ),
+                    None,
+                ),
+                "last_run_status": session.runs[-1].status if session.runs else None,
+                "preview": next(
+                    (
+                        " ".join(message.content.split())[:100]
+                        for message in reversed(session.messages)
+                        if message.role in {"user", "assistant"} and message.content.strip()
+                    ),
+                    "",
+                ),
+            }
+            for session in sessions
+        )
+        self._accept(request, "Session catalog ready.")
+        self._reply(
+            request,
+            EventType.SESSION_CATALOG,
+            SessionCatalog(sessions=summaries),
+        )
+
+    def _handle_session_resume(self, request: Event) -> None:
+        """Reactivate one durable session and return its visible history."""
+
+        payload = request.payload
+        session_id = (
+            payload.session_id if isinstance(payload, SessionResume) else request.session_id
+        )
+        if not isinstance(session_id, str) or not session_id:
+            self._reject(request, "A session_id is required to resume a session.")
+            return
+        if self.has_active_run(session_id):
+            self._reply(
+                request,
+                EventType.BUSY,
+                Busy(request_type=request.type.value),
+                session_id=session_id,
+            )
+            return
+        try:
+            stale_run = self._ctx.run_service.get_active_run(session_id)
+            if stale_run is not None:
+                self._ctx.run_service.interrupt_run(stale_run.run_id)
+            session = self._ctx.session_service.touch_session(session_id, status="active")
+        except RuntimeError as exc:
+            self._reject(request, str(exc), code="REQUEST_FAILED")
+            return
+
+        self._accept(request, "Session resumed.", session_id=session_id)
+        self._reply(
+            request,
+            EventType.SESSION_RESUMED,
+            SessionResumed(
+                title=session.title,
+                status=session.status,
+                updated_at=session.updated_at,
+                session_config=dict(session.session_config),
+                session_metadata=dict(session.session_metadata),
+                messages=tuple(
+                    {
+                        "role": message.role,
+                        "content": message.content,
+                        "created_at": message.created_at,
+                    }
+                    for message in session.messages
+                    if message.role in {"user", "assistant"}
+                ),
+                runs=tuple(run.to_dict() for run in session.runs),
+            ),
+            session_id=session_id,
         )
 
     def _handle_session_config_update(self, request: Event) -> None:

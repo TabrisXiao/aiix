@@ -253,7 +253,7 @@ A frontend owns presentation and translates user intent into the typed
 `EventContract`. It may implement that adapter itself or compose the optional
 `aiix_interface` toolkit.
 
-- Reference frontend wrapper (the CLI and the TUI design in this repository)
+- Reference frontend wrappers (the CLI and TUI in this repository)
   - composes `InterfaceProtocol` instead of implementing another text parser or
     built-in command system
   - calls `InterfaceProtocol.handle_input()` for plain text, dotted `/commands`,
@@ -1250,7 +1250,7 @@ conduit directly (contract messages are typed `Event` objects). A separate-proce
 client connects by serializing those events through a transport bridge. This keeps
 the design compatible with:
 
-- an in-process CLI (today)
+- the in-process CLI and TUI (today)
 - a separate UI process, over a transport bridge
 - mock frontend testing
 
@@ -1259,7 +1259,7 @@ the design compatible with:
 The language protocol is an optional frontend-local unit above the backend
 EventContract. It centralizes input parsing, dotted command dispatch, terminal
 execution, and command confirmation for frontends that adopt it. The repository's
-CLI wrapper and TUI design do so; other clients may implement the EventContract
+CLI and TUI wrappers do so; other clients may implement the EventContract
 directly.
 
 `InterfaceProtocol.handle_input()` returns an `InterfaceResponse`. When a local
@@ -1385,11 +1385,9 @@ This design is recommended because it:
 ## 14. Repository Shape
 
 The current layout. The backend package (`aiix`) hosts the orchestration layer and
-the runtime; `aiix_interface` is an optional frontend-side toolkit; `aiix_cli` is
-a wrapper built on it. The `aiix_tui` target architecture uses the same
-composition, although its current client migration onto the toolkit and
-in-process conduit is pending. Each frontend is its own top-level package, so the
-backend package holds no frontend code.
+the runtime; `aiix_interface` is an optional frontend-side toolkit; and both
+`aiix_cli` and `aiix_tui` are wrappers built on it. Each frontend is its own
+top-level package, so the backend package holds no frontend code.
 
 ```text
 aiix/
@@ -1412,7 +1410,7 @@ aiix/
       main.py         # compatibility entry point -> delegates to aiix_cli
     aiix_interface/   # protocol.py, gateway_client.py, commands.py, config.py, secrets.py
     aiix_cli/         # CLI frontend: app.py (session loop + main), renderer.py
-    aiix_tui/         # separate TUI frontend (migration pending)
+    aiix_tui/         # Textual wrapper over aiix_interface + EventBus
 ```
 
 ## 15. V1 Implementation Priorities
