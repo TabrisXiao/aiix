@@ -2,7 +2,7 @@
 
 This test drives the runtime in-process with a recording model gateway so it can
 show exactly what the major agent's model sees versus what the subagent's model
-sees. It then asserts the core isolation guarantee: the subagent's search/read
+sees. It then asserts the core isolation guarantee: the subagent's detailed tool
 "churn" stays in the subagent context and never reaches the major conversation.
 
 Run it with:
@@ -12,6 +12,7 @@ Run it with:
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -22,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_application  # noqa: E402
+from aiix.domain.models import MessageRecord  # noqa: E402
 from aiix.runtime.agent import NullRuntimeEventSink, SubagentEventInfo  # noqa: E402
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 
@@ -29,6 +31,8 @@ from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 # summary that is allowed to cross back into the major context.
 CHURN_MARKER = "SUBAGENT_SCAN"
 SUMMARY_MARKER = "ShellCommandPolicy"
+CRITICAL_STEP_MARKER = "Hypothesis:"
+TASK_NAME = "inspect shell command policy"
 
 
 @dataclass
@@ -58,7 +62,7 @@ class RecordingModelGateway:
         role = "other"
         if "delegate_to_subagent" in tool_names:
             role = "major"
-        elif system_prompt and "codebase explorer" in system_prompt.lower():
+        elif system_prompt and "coding engineer" in system_prompt.lower():
             role = "subagent"
         self.calls.append(
             RecordedCall(
@@ -106,6 +110,12 @@ class ConsoleEventSink(NullRuntimeEventSink):
     def __init__(self) -> None:
         self._subagent_sessions: set[str] = set()
 
+    @property
+    def subagent_session_ids(self) -> set[str]:
+        """Return the isolated sessions announced by subagent start events."""
+
+        return set(self._subagent_sessions)
+
     def _marker(self, session_id: str) -> str:
         return "  sub|" if session_id in self._subagent_sessions else "major|"
 
@@ -147,6 +157,22 @@ def _print_context(title: str, call: RecordedCall) -> None:
 def main() -> int:
     """Run the delegation scenario and assert context isolation."""
 
+    legacy_message = MessageRecord.from_dict(
+        {
+            "message_id": "msg_legacy",
+            "session_id": "sess_legacy",
+            "role": "assistant",
+            "content": "Legacy final answer.",
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+    )
+    if (
+        legacy_message.tool_call_id is not None
+        or legacy_message.name is not None
+        or legacy_message.tool_calls
+    ):
+        raise RuntimeError("Legacy message defaults were not restored safely.")
+
     with tempfile.TemporaryDirectory() as temp_dir:
         os.environ["AIIX_MODEL_BACKEND"] = "mock"
         recorder = RecordingModelGateway(inner=MockModelGateway())
@@ -156,10 +182,11 @@ def main() -> int:
         print(f"session: {session.session_id}")
         print(f"major instruction chain: {session.session_config['instruction_names']}\n")
 
+        event_sink = ConsoleEventSink()
         result = app.runtime.run_message(
             session_id=session.session_id,
             user_message="run subagent demo",
-            event_sink=ConsoleEventSink(),
+            event_sink=event_sink,
         )
         print(f"\nfinal assistant reply:\n  {result.response_text}")
 
@@ -184,10 +211,40 @@ def main() -> int:
                 content = content[:157] + "..."
             print(f"  - [{message.role}] {content}")
 
+        if len(event_sink.subagent_session_ids) != 1:
+            raise RuntimeError(
+                "Expected exactly one durable subagent session, found "
+                f"{sorted(event_sink.subagent_session_ids)}."
+            )
+        subagent_session_id = next(iter(event_sink.subagent_session_ids))
+        expected_delegation_record = (
+            f"delegate the {TASK_NAME} to the subagent "
+            f"(agent_id: {subagent_session_id})"
+        )
+        stored_subagent = app.session_service.list_messages(subagent_session_id)
+
+        # Drive a later turn through the normal storage-backed context builder.
+        # Its first model call must still contain the prior compact delegate
+        # result, proving the summary crossed the persistence boundary.
+        prior_call_count = len(recorder.calls)
+        app.runtime.run_message(
+            session_id=session.session_id,
+            user_message="follow-up after delegation",
+            event_sink=NullRuntimeEventSink(),
+        )
+        follow_up_calls = recorder.calls[prior_call_count:]
+        follow_up_major = next(
+            (call for call in follow_up_calls if call.role == "major"),
+            None,
+        )
+
         # --- Assertions: the isolation guarantee ---
         major_context = "\n".join(call.context_text() for call in major_calls)
         subagent_context = "\n".join(call.context_text() for call in subagent_calls)
         stored_text = "\n".join(message.content for message in stored)
+        stored_subagent_text = "\n".join(
+            message.content for message in stored_subagent
+        )
 
         failures: list[str] = []
         if CHURN_MARKER in major_context:
@@ -195,16 +252,110 @@ def main() -> int:
         if CHURN_MARKER not in subagent_context:
             failures.append("subagent context did not contain the search churn it produced")
         if SUMMARY_MARKER not in final_major.context_text():
-            failures.append("major final context is missing the subagent summary")
+            failures.append("major final context is missing the subagent result")
         if CHURN_MARKER in stored_text:
             failures.append("stored major messages leaked subagent search churn")
+        if [message.role for message in stored] != [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+        ]:
+            failures.append("stored major messages are missing the delegate tool turn")
+        delegate_request = next(
+            (message for message in stored if message.tool_calls),
+            None,
+        )
+        if (
+            delegate_request is None
+            or len(delegate_request.tool_calls) != 1
+            or delegate_request.tool_calls[0].get("name") != "delegate_to_subagent"
+        ):
+            failures.append("stored major assistant message is missing the delegate request")
+        elif (
+            delegate_request.tool_calls[0].get("arguments", {}).get("task_name")
+            != TASK_NAME
+        ):
+            failures.append("stored delegate request is missing the model-provided task_name")
+        delegate_result = next(
+            (message for message in stored if message.role == "tool"),
+            None,
+        )
+        if delegate_result is None or SUMMARY_MARKER not in delegate_result.content:
+            failures.append("stored major tool result is missing the subagent result")
+            delegate_output: dict[str, object] = {}
+        else:
+            delegate_payload = json.loads(delegate_result.content)
+            raw_output = delegate_payload.get("output", {})
+            delegate_output = raw_output if isinstance(raw_output, dict) else {}
+        if delegate_output.get("task_name") != TASK_NAME:
+            failures.append("main context is missing the delegated task name")
+        if delegate_output.get("agent_id") != subagent_session_id:
+            failures.append("main context agent_id does not match the subagent session_id")
+        if delegate_output.get("delegation_record") != expected_delegation_record:
+            failures.append("main context is missing the explicit delegation record")
+        if "agent_feedback" in delegate_output:
+            failures.append("main context still contains the removed agent_feedback wrapper")
+        critical_steps = delegate_output.get("critical_steps")
+        if (
+            not isinstance(critical_steps, list)
+            or not critical_steps
+            or CRITICAL_STEP_MARKER not in str(critical_steps[0])
+        ):
+            failures.append("main context is missing the subagent's critical steps")
+        task_result = delegate_output.get("result")
+        if not isinstance(task_result, str) or SUMMARY_MARKER not in task_result:
+            failures.append("main context is missing the subagent result")
+        if [message.role for message in stored_subagent] != [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+            "assistant",
+        ]:
+            failures.append("stored subagent messages are missing shell tool turns")
+        if sum(len(message.tool_calls) for message in stored_subagent) != 2:
+            failures.append("stored subagent transcript does not identify both shell calls")
+        if CHURN_MARKER not in stored_subagent_text:
+            failures.append("stored subagent transcript is missing shell results")
+        if follow_up_major is None:
+            failures.append("no later major-agent model call was recorded")
+        else:
+            follow_up_context = follow_up_major.context_text()
+            if SUMMARY_MARKER not in follow_up_context:
+                failures.append("later major context lost the persisted subagent result")
+            if CRITICAL_STEP_MARKER not in follow_up_context:
+                failures.append("later major context lost the persisted critical steps")
+            if expected_delegation_record not in follow_up_context:
+                failures.append("later major context lost the persisted delegation record")
+            if CHURN_MARKER in follow_up_context:
+                failures.append("later major context leaked persisted subagent shell churn")
 
         print("\n=== ISOLATION CHECKS ===")
         print(f"major model calls: {len(major_calls)}, subagent model calls: {len(subagent_calls)}")
         print(f"churn marker '{CHURN_MARKER}' in major context: {CHURN_MARKER in major_context}")
         print(f"churn marker '{CHURN_MARKER}' in subagent context: {CHURN_MARKER in subagent_context}")
-        print(f"summary marker '{SUMMARY_MARKER}' in major final context: "
+        print(f"result marker '{SUMMARY_MARKER}' in major final context: "
               f"{SUMMARY_MARKER in final_major.context_text()}")
+        print(
+            f"result marker persisted into later major context: "
+            f"{follow_up_major is not None and SUMMARY_MARKER in follow_up_major.context_text()}"
+        )
+        print(
+            f"critical steps persisted into later major context: "
+            f"{follow_up_major is not None and CRITICAL_STEP_MARKER in follow_up_major.context_text()}"
+        )
+        print(
+            f"delegation record persisted into later major context: "
+            f"{follow_up_major is not None and expected_delegation_record in follow_up_major.context_text()}"
+        )
+        print(
+            f"stored subagent shell calls: "
+            f"{sum(len(message.tool_calls) for message in stored_subagent)}"
+        )
 
         if failures:
             raise RuntimeError("Isolation checks failed:\n- " + "\n- ".join(failures))

@@ -1,6 +1,10 @@
 {
   "cli": {
-    "develop_mode": false
+    "develop_mode": false,
+    "setup": {
+      "suppress_tool_output": true,
+      "tool_call_policy": "auto"
+    }
   },
   "secrets": {
     "openai_api_key": {

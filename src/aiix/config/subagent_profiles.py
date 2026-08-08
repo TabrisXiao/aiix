@@ -1,4 +1,4 @@
-"""Subagent profile registry for delegated investigation agents."""
+"""Subagent profile registry for delegated specialist agents."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ class SubagentProfileRegistry:
 
     Subagent profiles are internal backend assets. The delegate tool exposes the
     available types to the major agent, and the subagent runner uses the matching
-    profile to seed an isolated investigation loop.
+    profile to seed an isolated specialist loop.
     """
 
     def __init__(self, prompt_collection: PromptCollection | None = None) -> None:

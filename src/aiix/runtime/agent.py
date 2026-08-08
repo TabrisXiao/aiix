@@ -343,13 +343,22 @@ class AgentRuntime(AiixUnit):
 
                 self._raise_if_cancelled(cancellation)
                 self._run_service.update_run_status(run.run_id, "waiting")
-                conversation.append(
-                    ModelMessage(
-                        role="assistant",
-                        content=model_response.content or "",
-                        tool_calls=model_response.tool_calls,
-                    )
+                assistant_tool_message = ModelMessage(
+                    role="assistant",
+                    content=model_response.content or "",
+                    tool_calls=model_response.tool_calls,
                 )
+                conversation.append(assistant_tool_message)
+                persisted_tool_turn: list[dict[str, object]] = [
+                    {
+                        "role": assistant_tool_message.role,
+                        "content": assistant_tool_message.content,
+                        "tool_calls": [
+                            self._requested_tool_call_to_dict(tool_call)
+                            for tool_call in assistant_tool_message.tool_calls
+                        ],
+                    }
+                ]
 
                 for tool_call in model_response.tool_calls:
                     self._raise_if_cancelled(cancellation)
@@ -364,14 +373,30 @@ class AgentRuntime(AiixUnit):
                         cancellation=cancellation,
                         request_id=request_id,
                     )
-                    conversation.append(
-                        ModelMessage(
-                            role="tool",
-                            name=tool_call.name,
-                            tool_call_id=tool_call.id,
-                            content=json.dumps(tool_result.to_dict(), ensure_ascii=True),
-                        )
+                    serialized_tool_result = json.dumps(
+                        tool_result.to_dict(),
+                        ensure_ascii=True,
                     )
+                    tool_message = ModelMessage(
+                        role="tool",
+                        name=tool_call.name,
+                        tool_call_id=tool_call.id,
+                        content=serialized_tool_result,
+                    )
+                    conversation.append(tool_message)
+                    persisted_tool_turn.append(
+                        {
+                            "role": tool_message.role,
+                            "content": tool_message.content,
+                            "name": tool_message.name,
+                            "tool_call_id": tool_message.tool_call_id,
+                        }
+                    )
+
+                self._session_service.save_messages(
+                    session_id=session_id,
+                    messages=persisted_tool_turn,
+                )
 
                 self._run_service.update_run_status(run.run_id, "running")
 
@@ -424,7 +449,34 @@ class AgentRuntime(AiixUnit):
     def _message_record_to_model_message(self, message: MessageRecord) -> ModelMessage:
         """Convert one stored message record into a model-facing message."""
 
-        return ModelMessage(role=message.role, content=message.content)
+        return ModelMessage(
+            role=message.role,
+            content=message.content,
+            tool_call_id=message.tool_call_id,
+            name=message.name,
+            tool_calls=[
+                RequestedToolCall(
+                    id=str(tool_call.get("id", "")),
+                    name=str(tool_call.get("name", "")),
+                    arguments=(
+                        dict(tool_call.get("arguments", {}))
+                        if isinstance(tool_call.get("arguments"), dict)
+                        else {}
+                    ),
+                )
+                for tool_call in message.tool_calls
+            ],
+        )
+
+    @staticmethod
+    def _requested_tool_call_to_dict(tool_call: RequestedToolCall) -> dict[str, object]:
+        """Convert one provider-neutral tool request into persisted fields."""
+
+        return {
+            "id": tool_call.id,
+            "name": tool_call.name,
+            "arguments": dict(tool_call.arguments),
+        }
 
     def _execute_tool_call(
         self,

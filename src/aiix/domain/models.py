@@ -79,13 +79,22 @@ class RunRecord:
 
 @dataclass(slots=True)
 class MessageRecord:
-    """Represent one user, assistant, or system message."""
+    """Represent one persisted model-facing conversation message.
+
+    Tool-call fields are optional so existing session files containing only
+    plain user/assistant/system messages remain loadable. Keeping the structured
+    fields here lets a resumed session reconstruct the exact provider-facing
+    assistant/tool turn instead of retaining only its final prose response.
+    """
 
     message_id: str
     session_id: str
     role: str
     content: str
     created_at: str
+    tool_call_id: str | None = None
+    name: str | None = None
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert the record into a plain serializable dictionary."""
@@ -96,12 +105,24 @@ class MessageRecord:
     def from_dict(cls, payload: dict[str, Any]) -> "MessageRecord":
         """Build a message record from stored JSON data."""
 
+        raw_tool_calls = payload.get("tool_calls", []) or []
         return cls(
             message_id=str(payload["message_id"]),
             session_id=str(payload["session_id"]),
             role=str(payload["role"]),
             content=str(payload["content"]),
             created_at=str(payload["created_at"]),
+            tool_call_id=(
+                str(payload["tool_call_id"])
+                if payload.get("tool_call_id") is not None
+                else None
+            ),
+            name=str(payload["name"]) if payload.get("name") is not None else None,
+            tool_calls=[
+                dict(tool_call)
+                for tool_call in raw_tool_calls
+                if isinstance(tool_call, dict)
+            ],
         )
 
 

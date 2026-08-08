@@ -1,8 +1,8 @@
-"""Test the CLI activity trace and streamed tool output from the mock backend.
+"""Test CLI tool lifecycle output with raw tool streams suppressed by default.
 
 Enables `core.stream_activity` so the orchestrator echoes each inbound request onto
-the output plane; the CLI (`--log`) then renders the one-line `[trace] ...` activity
-log, updating it in place as each signal arrives.
+the output plane. One run checks the CLI trace and a second normal-mode run checks
+the concise running/finished lifecycle notices.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 def main() -> int:
-    """Run the CLI against the mock backend and assert the trace + stream output."""
+    """Assert lifecycle visibility and default tool-stream suppression."""
 
     repo_root = Path(__file__).resolve().parents[1]
     env = dict(os.environ)
@@ -39,6 +39,15 @@ def main() -> int:
             capture_output=True,
             check=False,
         )
+        plain_completed = subprocess.run(
+            [sys.executable, "aiix.cli"],
+            cwd=repo_root,
+            env=env,
+            input="run mock stream tool\n/exit\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
 
     if completed.returncode != 0:
         raise RuntimeError(
@@ -52,12 +61,9 @@ def main() -> int:
         "[trace] run.message --> accepted",
         "[trace] agent.inference(start)",
         "[trace] tool.call_requested(shell_command)",
+        "[trace] tool.started(shell_command)",
         "[trace] tool.completed(shell_command)",
         "[trace] run.response",
-        # Streamed tool output still renders as its own lines.
-        "stdout: mock stdout",
-        "stdout: mock done",
-        "stderr: mock stderr",
         "aiix> Mock stream tool finished.",
     ]
     missing = [fragment for fragment in required_fragments if fragment not in completed.stdout]
@@ -67,6 +73,52 @@ def main() -> int:
             f"Missing: {missing}\n"
             f"stdout:\n{completed.stdout}\n"
             f"stderr:\n{completed.stderr}"
+        )
+
+    suppressed_fragments = [
+        "stdout: mock stdout",
+        "stdout: mock done",
+        "stderr: mock stderr",
+    ]
+    leaked = [fragment for fragment in suppressed_fragments if fragment in completed.stdout]
+    if leaked:
+        raise RuntimeError(
+            "CLI rendered tool output despite suppress_tool_output=true.\n"
+            f"Unexpected: {leaked}\n"
+            f"stdout:\n{completed.stdout}\n"
+            f"stderr:\n{completed.stderr}"
+        )
+
+    if plain_completed.returncode != 0:
+        raise RuntimeError(
+            "Normal CLI lifecycle test failed.\n"
+            f"stdout:\n{plain_completed.stdout}\n"
+            f"stderr:\n{plain_completed.stderr}"
+        )
+    plain_required = [
+        "sys> shell command running.",
+        "sys> shell command finished.",
+        "aiix> Mock stream tool finished.",
+    ]
+    plain_missing = [
+        fragment for fragment in plain_required if fragment not in plain_completed.stdout
+    ]
+    if plain_missing:
+        raise RuntimeError(
+            "Normal CLI did not show all tool lifecycle notices.\n"
+            f"Missing: {plain_missing}\n"
+            f"stdout:\n{plain_completed.stdout}\n"
+            f"stderr:\n{plain_completed.stderr}"
+        )
+    plain_leaked = [
+        fragment for fragment in suppressed_fragments if fragment in plain_completed.stdout
+    ]
+    if plain_leaked:
+        raise RuntimeError(
+            "Normal CLI rendered suppressed tool output.\n"
+            f"Unexpected: {plain_leaked}\n"
+            f"stdout:\n{plain_completed.stdout}\n"
+            f"stderr:\n{plain_completed.stderr}"
         )
 
     print("cli mock stream test passed")

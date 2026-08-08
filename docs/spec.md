@@ -1035,9 +1035,24 @@ The following logical records are the simplest useful starting point for the arc
 
 - `message_id` - stable ID for one chat message.
 - `session_id` - the session this message belongs to.
-- `role` - sender type such as `user`, `assistant`, or `system`.
+- `role` - sender type such as `user`, `assistant`, `tool`, or `system`.
 - `content` - plain text message content.
 - `created_at` - time the message was created.
+- `tool_calls` - optional structured tool requests on an assistant message.
+- `tool_call_id` - optional provider tool-call correlation on a tool-result message.
+- `name` - optional tool name on a tool-result message.
+
+Persistence rule:
+
+- save each complete assistant tool-request turn and all of its tool-result
+  messages as one ordered batch
+- these messages are durable model context but are not rendered as additional
+  frontend chat messages
+- a delegated subagent's compact result is stored in the major session as the
+  `delegate_to_subagent` tool result, including its model-supplied `task_name`,
+  subagent session ID as `agent_id`, human-readable delegation record, and agent
+  `critical_steps` and `result`
+- the subagent's detailed tool turns stay in its isolated subagent session
 
 ### User Profile
 

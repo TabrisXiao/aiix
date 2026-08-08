@@ -31,7 +31,12 @@ from aiix_interface import (  # noqa: E402
     InterfaceConfig,
     InterfaceProtocol,
 )
-from aiix.orchestration.event_contract import RunMessage, Source  # noqa: E402
+from aiix.orchestration.event_contract import (  # noqa: E402
+    RunMessage,
+    Source,
+    StreamChunk,
+    ToolStarted,
+)
 from aiix_interface.config import bundled_config_text  # noqa: E402
 from aiix_interface.commands import command_response  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
@@ -57,6 +62,30 @@ def main() -> int:
         protocol = app.protocol
         app.start()
         try:
+            # Debug context dumping uses the active session and defaults to ./ctx.json.
+            original_cwd = Path.cwd()
+            os.chdir(temp_dir)
+            try:
+                default_dump = protocol.handle_input("/debug.context.dump")
+            finally:
+                os.chdir(original_cwd)
+            default_dump_path = Path(temp_dir) / "ctx.json"
+            assert default_dump.status["code"] == "CONTEXT_DUMPED"
+            assert Path(default_dump.data["path"]) == default_dump_path
+            dumped = json.loads(default_dump_path.read_text(encoding="utf-8"))
+            assert dumped["session"]["session_id"] == client.session_id
+            assert "prepared_context" in dumped
+            assert "provider_request" in dumped
+
+            explicit_dump_path = Path(temp_dir) / "context dumps" / "current.json"
+            explicit_dump = protocol.handle_input(
+                f'/debug.context.dump "{explicit_dump_path}"'
+            )
+            assert explicit_dump.status["code"] == "CONTEXT_DUMPED"
+            assert Path(explicit_dump.data["path"]) == explicit_dump_path
+            assert explicit_dump_path.is_file()
+            print("debug context dump command: ok")
+
             # Conversation input crosses the backend boundary as the typed event
             # contract, not as a raw string or free-form dict.
             contract_bus = EventBus()
@@ -77,6 +106,35 @@ def main() -> int:
             assert inbound.payload.content == "typed contract"
             assert contract_response.data["request_id"] == inbound.request_id
             print("language input to typed EventContract: ok")
+
+            # Shared setup policy hides backend tool stdout/stderr while preserving
+            # lifecycle events that let every frontend show running/finished/failed.
+            stream_event = Event(
+                type=EventType.STREAM_CHUNK,
+                source=Source.ORCHESTRATOR,
+                payload=StreamChunk(
+                    stream_id="stream_test",
+                    tool_call_id="tool_test",
+                    channel="stdout",
+                    content="hidden output",
+                ),
+            )
+            started_event = Event(
+                type=EventType.TOOL_STARTED,
+                source=Source.ORCHESTRATOR,
+                payload=ToolStarted(
+                    tool_call_id="tool_test",
+                    tool_name="shell_command",
+                ),
+            )
+            assert config.suppress_tool_output is True
+            assert config.tool_call_policy == "auto"
+            assert contract_protocol.filter_output_item(stream_event) is None
+            assert contract_protocol.filter_output_item(started_event) is started_event
+            config.suppress_tool_output = False
+            assert contract_protocol.filter_output_item(stream_event) is stream_event
+            config.suppress_tool_output = True
+            print("tool output suppression policy: ok")
 
             # The standalone parser exposes the same language contract to any
             # frontend before execution.
@@ -253,6 +311,30 @@ def main() -> int:
             assert reset_data.get("cli") == frontend_defaults["cli"]
             assert reset_data.get("secrets") == frontend_defaults["secrets"]
             print("split config seed + /reinit reset: ok")
+
+            setup_path = Path(temp_dir) / "setup-config.json"
+            setup_path.write_text(
+                json.dumps(
+                    {
+                        "cli": {
+                            "develop_mode": True,
+                            "setup": {
+                                "suppress_tool_output": False,
+                                "tool_call_policy": "AUTO",
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            setup_config = InterfaceConfig.load(
+                workspace=Path(temp_dir),
+                config_path=setup_path,
+            )
+            assert setup_config.develop_mode is True
+            assert setup_config.suppress_tool_output is False
+            assert setup_config.tool_call_policy == "auto"
+            print("nested cli setup config: ok")
 
             # The selected model's credential name indexes the canonical mapping.
             keyed_path = Path(temp_dir) / "keyed-config.json"

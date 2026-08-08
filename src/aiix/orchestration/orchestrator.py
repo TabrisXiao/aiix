@@ -461,9 +461,7 @@ class Orchestrator(AiixUnit):
             session
             for session in self._ctx.session_service.list_sessions()
             if not session.title.startswith("subagent:")
-            and any(
-                message.role in {"user", "assistant"} for message in session.messages
-            )
+            and any(_is_visible_chat_message(message) for message in session.messages)
         ]
         summaries = tuple(
             {
@@ -472,16 +470,17 @@ class Orchestrator(AiixUnit):
                 "status": session.status,
                 "updated_at": session.updated_at,
                 "message_count": sum(
-                    message.role in {"user", "assistant"} for message in session.messages
+                    _is_visible_chat_message(message) for message in session.messages
                 ),
                 "assistant_count": sum(
-                    message.role == "assistant" for message in session.messages
+                    message.role == "assistant" and not message.tool_calls
+                    for message in session.messages
                 ),
                 "latest_message_role": next(
                     (
                         message.role
                         for message in reversed(session.messages)
-                        if message.role in {"user", "assistant"}
+                        if _is_visible_chat_message(message)
                     ),
                     None,
                 ),
@@ -490,7 +489,7 @@ class Orchestrator(AiixUnit):
                     (
                         " ".join(message.content.split())[:100]
                         for message in reversed(session.messages)
-                        if message.role in {"user", "assistant"} and message.content.strip()
+                        if _is_visible_chat_message(message) and message.content.strip()
                     ),
                     "",
                 ),
@@ -548,7 +547,7 @@ class Orchestrator(AiixUnit):
                         "created_at": message.created_at,
                     }
                     for message in session.messages
-                    if message.role in {"user", "assistant"}
+                    if _is_visible_chat_message(message)
                 ),
                 runs=tuple(run.to_dict() for run in session.runs),
             ),
@@ -975,3 +974,11 @@ def _should_run_initial_triage(session) -> bool:
             return False
 
     return True
+
+
+def _is_visible_chat_message(message) -> bool:
+    """Return whether a persisted model message belongs in frontend chat history."""
+
+    return message.role == "user" or (
+        message.role == "assistant" and not message.tool_calls
+    )
