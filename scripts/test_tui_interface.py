@@ -219,14 +219,34 @@ async def _run() -> None:
                 await _submit(app, pilot, "what's my python version?")
                 await _wait_for(app, pilot, "run> shell: python --version")
                 await _wait_for(app, pilot, "Your Python version is")
+                assert "run> stdout:" not in _transcript(app)
 
-                os.environ["AIIX_MOCK_STREAM_COMMAND"] = (
-                    f'"{sys.executable}" -c "import time; time.sleep(4)"'
+        with tempfile.TemporaryDirectory() as interrupt_workspace:
+            os.environ["AIIX_HOME"] = interrupt_workspace
+            os.environ["AIIX_MODEL_BACKEND"] = "mock"
+            os.environ["AIIX_MOCK_STREAM_COMMAND"] = (
+                f'"{sys.executable}" -c "import time; time.sleep(4)"'
+            )
+            interrupt_app = AiixApp()
+            async with interrupt_app.run_test() as pilot:
+                for _ in range(100):
+                    if interrupt_app._connected:
+                        break
+                    await pilot.pause(0.05)
+                assert interrupt_app._connected, _transcript(interrupt_app)
+
+                await _submit(interrupt_app, pilot, "run mock stream tool")
+                await _wait_for(interrupt_app, pilot, "run> shell:")
+                assert interrupt_app._client.has_active_work(), _transcript(
+                    interrupt_app
                 )
-                await _submit(app, pilot, "run mock stream tool")
-                await _wait_for(app, pilot, "run> shell:")
                 await pilot.press("escape")
-                await _wait_for(app, pilot, "run interrupted")
+                await _wait_for(
+                    interrupt_app,
+                    pilot,
+                    "run interrupted",
+                    timeout=10.0,
+                )
 
         with tempfile.TemporaryDirectory() as load_workspace_text:
             load_workspace = Path(load_workspace_text)

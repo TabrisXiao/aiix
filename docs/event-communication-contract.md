@@ -996,7 +996,7 @@ Frontend guidance:
 
 - group and indent inner events whose `session_id` matches the `subagent_session_id` from `started`, under the delegating `parent_tool_call_id`
 - treat subagent activity as nested tool/progress display, never as assistant chat text
-- the subagent summary reaches the user only inside the major agent's final `info.run.response`; the intermediate subagent search/read output is informational
+- the subagent's critical steps and result reach the user only through the major agent's final `info.run.response`; intermediate subagent tool output is informational
 
 ## 8. Stream Events
 

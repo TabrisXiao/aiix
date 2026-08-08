@@ -179,6 +179,10 @@ class SessionService:
         role: str,
         content: str,
         message_id: str | None = None,
+        *,
+        tool_call_id: str | None = None,
+        name: str | None = None,
+        tool_calls: list[dict[str, object]] | None = None,
     ) -> MessageRecord:
         """Create and persist one message for a session.
 
@@ -186,18 +190,70 @@ class SessionService:
         yet have a dedicated conversation service implementation.
         """
 
+        return self.save_messages(
+            session_id,
+            [
+                {
+                    "role": role,
+                    "content": content,
+                    "message_id": message_id,
+                    "tool_call_id": tool_call_id,
+                    "name": name,
+                    "tool_calls": list(tool_calls or []),
+                }
+            ],
+        )[0]
+
+    def save_messages(
+        self,
+        session_id: str,
+        messages: list[dict[str, object]],
+    ) -> list[MessageRecord]:
+        """Persist an ordered batch of model-facing messages in one session write.
+
+        A model may request multiple tools in one assistant response. Saving the
+        assistant request and all corresponding tool results together prevents a
+        resumed session from observing a partially persisted provider turn.
+        """
+
         session = self.get_session(session_id)
-        message = MessageRecord(
-            message_id=message_id or f"msg_{uuid4().hex[:12]}",
-            session_id=session_id,
-            role=role,
-            content=content,
-            created_at=utc_now_iso(),
-        )
-        session.messages.append(message)
+        records: list[MessageRecord] = []
+        for payload in messages:
+            raw_tool_calls = payload.get("tool_calls", [])
+            tool_calls = (
+                [
+                    dict(tool_call)
+                    for tool_call in raw_tool_calls
+                    if isinstance(tool_call, dict)
+                ]
+                if isinstance(raw_tool_calls, list)
+                else []
+            )
+            raw_message_id = payload.get("message_id")
+            raw_tool_call_id = payload.get("tool_call_id")
+            raw_name = payload.get("name")
+            record = MessageRecord(
+                message_id=(
+                    str(raw_message_id)
+                    if isinstance(raw_message_id, str) and raw_message_id
+                    else f"msg_{uuid4().hex[:12]}"
+                ),
+                session_id=session_id,
+                role=str(payload.get("role", "")),
+                content=str(payload.get("content", "")),
+                created_at=utc_now_iso(),
+                tool_call_id=(
+                    str(raw_tool_call_id) if raw_tool_call_id is not None else None
+                ),
+                name=str(raw_name) if raw_name is not None else None,
+                tool_calls=tool_calls,
+            )
+            records.append(record)
+
+        session.messages.extend(records)
         session.updated_at = utc_now_iso()
         self._storage.sessions.save(session)
-        return message
+        return records
 
     def _save_session_start_heads_up(self, session_id: str) -> MessageRecord:
         """Persist backend-generated runtime context for the model.

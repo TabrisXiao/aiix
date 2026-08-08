@@ -143,9 +143,9 @@ python scripts\test_anthropic_gateway.py
 
 ### Subagent Context Test
 
-Drives one delegated investigation against the mock backend and prints what the
+Drives one delegated coding task against the mock backend and prints what the
 major agent's model context looks like versus the subagent's, then asserts the
-subagent's search/read churn never leaks into the major context:
+subagent's detailed work never leaks into the major context:
 
 ```powershell
 python scripts\test_subagent_context.py
@@ -168,7 +168,7 @@ python scripts\test_subagent_context.py
   in-memory only inside the backend
 - new sessions include a backend-generated runtime environment heads-up message for the model
 - the major agent can call `shell_command` and `delegate_to_subagent`
-- multi-step investigation is delegated to a `codebase_explorer` subagent that works in an isolated context and returns only a compact summary, keeping the major context tight
+- codebase investigation and substantive coding work are delegated to a `coding_engineer` subagent; the major context keeps a compact task-name/agent-ID delegation record plus the critical steps and result while detailed subagent work remains isolated
 - tool-call confirmation uses a policy layer; `ShellCommandPolicy` classifies read-only shell commands so they run directly
 
 ## More Design Detail

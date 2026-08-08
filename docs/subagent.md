@@ -29,7 +29,7 @@ There are two distinct "contexts" in the runtime, and this feature concerns only
 
 The mechanism is therefore simple:
 
-> A subagent runs its own model/tool loop in its own throwaway conversation. The major agent invokes it through a single `delegate_to_subagent` tool call. Only the subagent's final summary crosses back into the major conversation, as one normal tool result. The subagent's conversation is discarded.
+> A subagent runs its own model/tool loop in its own isolated conversation. The major agent invokes it through a single `delegate_to_subagent` tool call. A compact delegation record (task name plus subagent session ID), critical steps, and result cross back as one normal tool result. The detailed subagent conversation remains durable only under the subagent session and is never merged into the major conversation.
 
 Everything else in this design follows from that one rule.
 
@@ -38,8 +38,8 @@ Everything else in this design follows from that one rule.
 These were confirmed before writing this document.
 
 - **Process model:** in-process nested loop. The subagent runs synchronously in the same backend process and reuses the existing runtime machinery. No subprocess transport in v1; no parallel subagents in v1.
-- **Scope:** a general typed-subagent framework (registry + generic delegate tool + generic runner), populated with exactly one subagent type in v1: `codebase_explorer`. Adding more types later is a JSON entry plus a prompt file, with no code refactor.
-- **Tools:** no custom file tools. The subagent uses the existing `shell_command` tool ([src/aiix/runtime/shell_tool.py](C:/Users/Tabris/project/aiix/src/aiix/runtime/shell_tool.py)) for all search and read work. The subagent is given an accurate OS/shell brief and chooses its own commands. A **shell policy layer** classifies read-only commands so they execute directly.
+- **Scope:** a general typed-subagent framework (registry + generic delegate tool + generic runner), populated with exactly one subagent type in v1: `coding_engineer`. Adding more types later is a JSON entry plus a prompt file, with no code refactor.
+- **Tools:** no custom file tools. The subagent uses the existing `shell_command` tool ([src/aiix/runtime/shell_tool.py](C:/Users/Tabris/project/aiix/src/aiix/runtime/shell_tool.py)) for codebase work and verification. It can also solve conceptual coding tasks without a tool. The subagent is given an accurate OS/shell brief and chooses its own commands. A **shell policy layer** classifies read-only commands so they execute directly.
 - **Observability:** subagent activity mirrors the major agent's full event set. Every run-status change, inference pass, tool call, tool stream chunk, and completion is communicated to the UI and logged in the CLI, tagged as nested under the delegating tool call.
 - **Isolation strategy:** behavioral. Because both the major agent and the subagent hold `shell_command`, isolation rests on a prompt decision rule plus the delegate tool being the natural path for investigation (see Section 7).
 
@@ -49,19 +49,19 @@ These were confirmed before writing this document.
 flowchart TD
     U["User asks a code question"] --> MR["Major AgentRuntime loop"]
     MR --> MM["Model decides to delegate"]
-    MM --> DT["Tool call: delegate_to_subagent(subagent_type, task)"]
+    MM --> DT["Tool call: delegate_to_subagent(subagent_type, task_name, task)"]
     DT --> SR["SubagentRunner starts (own conversation)"]
 
-    subgraph SUB["Subagent context (discarded after return)"]
+    subgraph SUB["Subagent context (durable but isolated)"]
         SR --> SL["Subagent model/tool loop"]
         SL --> T1["shell_command: grep / dir / findstr ..."]
         T1 --> T2["shell_command: type / more (read targeted ranges)"]
         T2 --> SL
-        SL --> SUM["Produce SubagentResult: summary + references"]
+        SL --> SUM["Produce SubagentResult: session ID + critical steps + result"]
     end
 
-    SUM --> TR["ToolResult returned for the delegate call"]
-    TR --> MC["ONE tool message appended to major conversation"]
+    SUM --> TR["Build delegation record + critical steps + result"]
+    TR --> MC["ONE durable tool message appended to major context"]
     MC --> MA["Major agent answers the user from the compact summary"]
 ```
 
@@ -78,7 +78,7 @@ flowchart TD
     D -- "delegate_to_subagent" --> F["Spawn SubagentRunner"]
     F --> G["Subagent loops on shell_command in isolated context"]
     G --> H["Subagent returns summary + references"]
-    H --> I["Append ONE tool result (summary) to major conversation"]
+    H --> I["Append ONE compact tool result to major conversation"]
     I --> B
     D -- "shell_command" --> J["Execute discrete action, append result"]
     J --> B
@@ -94,14 +94,14 @@ The contamination vector is the **multi-step information-gathering loop**, not a
 
 A new modular instruction (`delegation_policy`, see Section 11) is added to the major agent's instruction chain. It states the boundary explicitly:
 
-- **Investigation → subagent.** Any task that needs to locate files, search for symbols, read file contents, or run multi-step investigation must be delegated via `delegate_to_subagent(codebase_explorer, ...)`.
+- **Engineering work → subagent.** Codebase investigation and substantive coding tasks such as debugging, design, implementation, refactoring, and focused verification must be delegated via `delegate_to_subagent(coding_engineer, ...)`.
 - **Discrete action → shell.** `shell_command` on the major agent is reserved for single, side-effecting actions the user explicitly requested (run tests, start a server, check a version) whose output is genuinely needed verbatim.
 
-One-line rule: *investigation goes to a subagent; a discrete action may use shell.*
+One-line rule: *substantive coding work goes to the subagent; a discrete action may use shell.*
 
 ### 7.2 Ergonomics (supporting)
 
-`delegate_to_subagent` is a first-class tool with a clear description, and the `codebase_explorer` subagent carries the instructions and the read-friendly shell policy that make investigation efficient. Delegating is the path of least resistance for any task that would otherwise require several search/read commands.
+`delegate_to_subagent` is a first-class tool with a clear description, and the `coding_engineer` subagent carries instructions for investigation, reasoning, implementation, and verification. Delegating is the path of least resistance for substantive software-engineering work.
 
 ### 7.3 Why Isolation Is Behavioral In v1
 
@@ -112,7 +112,7 @@ An earlier draft proposed giving the subagent dedicated read-only tools the majo
 These must hold for the feature to deliver its benefit:
 
 1. The subagent conversation is a local variable inside `SubagentRunner`. It is never merged into the major `conversation` list.
-2. Only `SubagentResult.summary` and `SubagentResult.references` (both bounded) cross the boundary, packaged as a single tool result.
+2. Only the model-supplied `task_name`, the subagent session ID as `agent_id`, bounded critical steps/result/references, and their delegation record cross the boundary, packaged as a single tool result.
 3. The subagent never writes to the major session's message store; it does not call `SessionService.save_message` on the major session.
 4. Recursion guard: the subagent tool set excludes `delegate_to_subagent`. No nested subagents in v1.
 
@@ -141,11 +141,11 @@ Mirrors the existing agent-profile pattern in [src/aiix/config/agent_profiles.py
 
 Each subagent profile defines:
 
-- `subagent_type` — stable name, e.g. `codebase_explorer`.
+- `subagent_type` — stable name, e.g. `coding_engineer`.
 - `description` — tells the major agent *when* to delegate to this type (surfaced in the `delegate_to_subagent` tool schema).
 - `instruction_names` — prompt chain resolved through `PromptCollection`.
 - `max_iterations` — loop cap for the subagent.
-- `summary_budget` — maximum characters of summary returned to the major agent.
+- `summary_budget` — maximum characters of the result returned to the major agent.
 - optional `model` — lets a subagent use a cheaper/faster model than the major session.
 
 v1 ships one entry:
@@ -153,11 +153,11 @@ v1 ships one entry:
 ```json
 [
   {
-    "subagent_type": "codebase_explorer",
-    "description": "Investigate the codebase or local files: locate files, search for symbols, read and understand code, and return a compact summary with file:line references. Use for any multi-step search/read task.",
-    "instruction_names": ["core_identity", "codebase_explorer"],
-    "max_iterations": 12,
-    "summary_budget": 2000
+    "subagent_type": "coding_engineer",
+    "description": "Handle codebase investigation and general coding work: explain code, solve programming problems, diagnose bugs, design changes, implement or refactor code, and run focused verification. Returns a compact engineering summary with references.",
+    "instruction_names": ["core_identity", "coding_engineer"],
+    "max_iterations": 20,
+    "summary_budget": 6000
   }
 ]
 ```
@@ -175,7 +175,9 @@ The subagent does **not** re-implement the model/tool loop. It reuses a normal `
 class SubagentResult:
     subagent_type: str
     success: bool
-    summary: str
+    result: str
+    subagent_session_id: str | None = None
+    critical_steps: list[str] = field(default_factory=list)
     references: list[str] = field(default_factory=list)  # e.g. ["agent.py:152"]
     confidence: float = 0.0  # clamped 0.0-1.0, mirroring TriageDecision.confidence
     tool_calls: int = 0
@@ -196,7 +198,7 @@ class SubagentService:
         # 5. subagent_runtime.run_message(subagent_session_id, task, event_sink)
         #      -> the reused loop drives inference/tools and emits the full
         #         lifecycle through the same event sink
-        # 6. parse the final SUMMARY / REFERENCES / CONFIDENCE reply
+        # 6. parse the final CRITICAL STEPS / RESULT / REFERENCES / CONFIDENCE reply
         #      (Section 8.9) into SubagentResult; truncate to summary_budget
         # 7. emit signal.subagent.completed / failed
 ```
@@ -205,7 +207,7 @@ Why this shape:
 
 - **Reuse over duplication.** There is no second loop to keep in sync with `AgentRuntime`; new runtime features (better ACE context policies, streaming, richer events) reach subagents for free.
 - **Customization by config.** A subagent's behavior is defined entirely by its profile-derived session config and tool set, not by a separate code path. Adding or tuning a subagent type is a JSON/prompt change.
-- **Isolation preserved.** The subagent runs on its own session, so its search/read churn is stored under that session and never enters the major conversation. Only the parsed summary crosses back through the delegate tool result. The environment heads-up (working directory, platform, shell) is injected into that session at creation via `format_runtime_environment_heads_up()`, so the subagent still gets an OS/shell brief without the wrapper assembling one by hand.
+- **Isolation preserved.** The subagent runs on its own session, so its detailed reasoning and tool activity are stored under that session and never enter the major conversation. Only the task/agent delegation record, critical steps, result, references, and confidence cross back through the delegate tool result. The environment heads-up (working directory, platform, shell) is injected into that session at creation via `format_runtime_environment_heads_up()`, so the subagent still gets an OS/shell brief without the wrapper assembling one by hand.
 - **Memory off.** The subagent runtime is wired with `memory_service=None` and its session disables the memory flags, keeping it a stateless worker.
 
 A subagent session is a durable side effect (it persists to storage like any session). This is intentional: it doubles as the "subagent transcript" store noted in Section 13, keyed by its own `session_id`, without touching the major session.
@@ -221,15 +223,16 @@ Tool schema:
 ```json
 {
   "name": "delegate_to_subagent",
-  "description": "Delegate a multi-step investigation to a specialized subagent. The subagent works in an isolated context and returns only a compact summary. Available subagent types: <generated from the registry descriptions>.",
+  "description": "Delegate codebase investigation or a general coding task to a specialized subagent. Provide a short task_name for later context. Available subagent types: <generated from the registry descriptions>.",
   "input_schema": {
     "type": "object",
     "properties": {
-      "subagent_type": {"type": "string", "enum": ["codebase_explorer"]},
+      "subagent_type": {"type": "string", "enum": ["coding_engineer"]},
+      "task_name": {"type": "string", "description": "Short, specific name for this delegated task."},
       "task": {"type": "string", "description": "Self-contained instruction for the subagent."},
       "context_hints": {"type": "string", "description": "Optional brief background to focus the subagent."}
     },
-    "required": ["subagent_type", "task"]
+    "required": ["subagent_type", "task_name", "task"]
   }
 }
 ```
@@ -242,7 +245,11 @@ ToolResult(
     success=result.success,
     output={
         "subagent_type": result.subagent_type,
-        "summary": result.summary,
+        "task_name": resolved_task_name,
+        "agent_id": result.subagent_session_id,
+        "delegation_record": "delegate the <task_name> to the subagent (agent_id: <session_id>)",
+        "critical_steps": result.critical_steps,
+        "result": result.result,
         "references": result.references,
         "confidence": result.confidence,
     },
@@ -250,7 +257,11 @@ ToolResult(
 )
 ```
 
-Because the major loop already serializes `ToolResult.to_dict()` into the tool message ([agent.py](C:/Users/Tabris/project/aiix/src/aiix/runtime/agent.py) line ~280), the summary flows into the major conversation with no change to the loop body.
+The tool result is the context-merge boundary. Because normal tool turns are
+persisted, later major-agent turns retain both the exact delegation record and
+the subagent's critical steps and result without importing its detailed transcript.
+
+Because the major loop already serializes `ToolResult.to_dict()` into the tool message ([agent.py](C:/Users/Tabris/project/aiix/src/aiix/runtime/agent.py) line ~280), these fields flow into the major conversation with no change to the loop body.
 
 ### 8.5 Changed: tool execution context
 
@@ -298,22 +309,23 @@ Grouping: the `started` bracket announces `subagent_session_id`. Inner events fo
 
 Two prompt files are added to the collection ([src/aiix/config/prompts/](C:/Users/Tabris/project/aiix/src/aiix/config/prompts/)). Both follow the existing structured style of `triage_router.md`.
 
-#### `codebase_explorer.md` — the subagent role and behavior
+#### `coding_engineer.md` — the subagent role and behavior
 
-This prompt defines who the subagent is, how it works, what it must not do, and the exact shape of its final answer. The runner parses the two final sections (`SUMMARY` / `REFERENCES`) into `SubagentResult`. Draft:
+This prompt defines who the subagent is, how it handles investigation and general coding work, its safety constraints, and the exact shape of its final answer. The runner parses the final sections (`CRITICAL STEPS` / `RESULT` / `REFERENCES` / `CONFIDENCE`) into `SubagentResult`. The source of truth is [coding_engineer.md](C:/Users/Tabris/project/aiix/src/aiix/config/prompts/coding_engineer.md).
 
 ```markdown
-You are the aiix codebase explorer, a subagent that investigates a codebase or
-local filesystem on behalf of the main agent.
+You are the aiix coding engineer, a subagent that handles codebase investigation
+and general software-engineering tasks on behalf of the main agent.
 
-Your job is to answer one investigation task by searching and reading files,
-then return a compact summary. The main agent sees only your final summary, not
-your intermediate commands, so the summary must be self-contained.
+Your job is to complete one self-contained coding task and return a compact,
+actionable result. Tasks may include explanation, problem solving, diagnosis,
+design, implementation, refactoring, and focused verification.
 
 Working method:
 
-- Work only through the shell_command tool, using commands valid for the shell
-  named in the environment brief.
+- Solve conceptual coding problems directly when repository context is not needed.
+- For repository work, use shell_command with commands valid for the shell named
+  in the environment brief.
 - Search before you read: locate candidates with a search command, then open
   only the relevant parts.
 - Read narrowly. Prefer filtered or ranged reads over printing whole files, so
@@ -323,8 +335,8 @@ Working method:
 
 Constraints:
 
-- Investigate only. Do not modify, create, move, or delete files, and do not run
-  build, install, or other side-effecting commands.
+- For implementation tasks, make the smallest coherent change, preserve unrelated
+  work, and verify the result in proportion to risk.
 - Stay within the working directory described in the environment brief unless the
   task explicitly requires otherwise.
 - Do not invent file paths, symbols, or line numbers. Cite only what you actually
@@ -332,12 +344,15 @@ Constraints:
 
 Final answer:
 
-When the investigation is complete, stop calling tools and reply with exactly
-these three sections:
+When the task is complete, stop calling tools and reply with exactly
+these four sections:
 
-SUMMARY:
-<a concise, self-contained answer to the task: what was found and where, in a
-few sentences>
+CRITICAL STEPS:
+- <a concise critical step, observed pattern, or hypothesis used>
+- <another critical step, pattern, hypothesis, or verification outcome>
+
+RESULT:
+<a concise, self-contained engineering result, changes, verification, and caveats>
 
 REFERENCES:
 - <path:line> - <short note on what is there>
@@ -346,32 +361,31 @@ REFERENCES:
 CONFIDENCE: <a number from 0.0 to 1.0 for how well the evidence supports your
 answer>
 
-Keep the summary tight. If you could not fully resolve the task, say what you did
-find and what remains uncertain, and lower your confidence accordingly.
+Keep both sections tight. If you could not fully resolve the task, say what you
+did find and what remains uncertain, and lower your confidence accordingly.
 ```
 
-This prompt is chained after `core_identity` (`["core_identity", "codebase_explorer"]`), so the subagent still inherits the shared aiix identity before its specialist role. The OS/shell brief from Section 9 is supplied separately as the seed user message, which is why the prompt refers to "the environment brief" rather than naming a specific shell.
+This prompt is chained after `core_identity` (`["core_identity", "coding_engineer"]`), so the subagent still inherits the shared aiix identity before its specialist role. The OS/shell brief from Section 9 is supplied separately as the seed user message, which is why the prompt refers to "the environment brief" rather than naming a specific shell.
 
-The runner parses the three sections into `SubagentResult`: `SUMMARY` becomes `summary`, each `REFERENCES` bullet becomes a `references` entry, and `CONFIDENCE` is parsed as a float and clamped to `0.0-1.0` (falling back to a default if absent or unparseable, the same way `AgentTriageService` handles it).
+The runner parses the four sections into `SubagentResult`: `CRITICAL STEPS` becomes a compact list of decision-relevant steps, patterns, and hypotheses; `RESULT` becomes `result`; each `REFERENCES` bullet becomes a `references` entry; and `CONFIDENCE` is parsed as a float and clamped to `0.0-1.0` (falling back to a default if absent or unparseable, the same way `AgentTriageService` handles it).
 
 #### `delegation_policy.md` — the major-agent decision rule
 
 Added to the default chain and the agent profiles so the major agent knows when to delegate (Section 7.1). Draft:
 
 ```markdown
-When a task requires gathering information from the codebase or filesystem -
-locating files, searching for symbols, reading file contents, or any
-investigation likely to span multiple search or read steps - delegate it to a
-codebase_explorer subagent with delegate_to_subagent. Do not investigate
-yourself with shell_command.
+Delegate codebase investigation and substantive software-engineering work to the
+coding_engineer subagent with delegate_to_subagent. This includes explanation,
+problem solving, diagnosis, design, implementation, refactoring, and focused
+verification.
 
 Reserve shell_command for discrete actions the user explicitly requested, such
 as running tests, starting a server, or checking a version, where you genuinely
 need the command output verbatim.
 
-When you delegate, write a self-contained task describing exactly what to find
-out. You will receive only the subagent's summary, so include any context it
-needs in the task itself.
+When you delegate, write a self-contained task with the desired outcome,
+constraints, relevant context, and verification expectations. Also provide a
+short, specific task_name that labels the durable delegation record.
 ```
 
 ### 8.10 Optional: session config knob
@@ -382,7 +396,7 @@ A `enable_subagents` boolean could be added to `default_session.json` and `PERSI
 
 The subagent does **not** receive the major conversation history. Seeding happens through the isolated session `SubagentService` creates for it, so the same context path as any session produces:
 
-1. **System prompt** — assembled by ACE from the isolated session's `instruction_names`, which the wrapper sets to the profile's chain (`core_identity` + `codebase_explorer`).
+1. **System prompt** — assembled by ACE from the isolated session's `instruction_names`, which the wrapper sets to the profile's chain (`core_identity` + `coding_engineer`).
 2. **User message** — the `task` string supplied by the major agent's tool call, optionally followed by `context_hints`.
 3. **OS/shell brief** — injected automatically as the session's start heads-up (`format_runtime_environment_heads_up()`), giving working directory, platform, and shell so the subagent emits valid commands (e.g. cmd.exe syntax on Windows). Today that helper reports a *login* shell hint that may differ from the executing shell; Section 15 makes this field authoritative.
 
@@ -392,18 +406,18 @@ Keeping the brief minimal is the point: the major agent (the LLM) is responsible
 
 To keep both contexts bounded:
 
-- The shell tool already imposes a 30s timeout; large outputs should be truncated in the subagent before being appended to its conversation (the `codebase_explorer` prompt also steers toward bounded commands such as `findstr` and ranged reads).
+- The shell tool already imposes a 30s timeout; large outputs should be truncated in the subagent before being appended to its conversation (the `coding_engineer` prompt also steers toward bounded searches and ranged reads).
 - The subagent loop is capped by `profile.max_iterations`.
-- The returned summary is truncated to `profile.summary_budget` characters.
+- The returned result is truncated to `profile.summary_budget` characters.
 - `references` is a short list of `path:line` strings, not file contents.
 
 ## 11. Example: End-To-End
 
 1. User: "Where is the tool-call confirmation policy decided?"
-2. Major agent model calls `delegate_to_subagent(subagent_type="codebase_explorer", task="Find where tool-call confirmation is decided in the runtime and summarize the relevant files and functions.")`.
+2. Major agent model calls `delegate_to_subagent(subagent_type="coding_engineer", task_name="inspect tool-call confirmation", task="Find where tool-call confirmation is decided in the runtime and summarize the relevant files and functions.")`.
 3. `SubagentService` creates an isolated session (seeded with the OS/shell brief) and runs the subagent runtime, which loops on `shell_command`: `findstr /s /n "requires_confirmation" src\*.py` → `type src\aiix\runtime\tool_policy.py` → ranged read around `_execute_tool_call` in `agent.py`. Every command and its stdout is streamed to the CLI/UI as nested subagent events.
 4. Subagent returns: *"Confirmation is decided by `ToolCallPolicy.evaluate` in `tool_policy.py`; the default `AllowAllToolCallPolicy` never requires confirmation. The runtime consults it in `AgentRuntime._execute_tool_call` (`agent.py:335`) and pauses the run to `waiting_instruction` when confirmation is required."* references: `["tool_policy.py:46", "agent.py:335"]`.
-5. The major conversation gains one tool message containing that summary. All the shell commands and their output stay in the discarded subagent context.
+5. The major conversation gains one durable tool message containing `delegate the inspect tool-call confirmation to the subagent (agent_id: <session_id>)`, the critical steps, and the result. All shell commands and their output stay in the isolated subagent session.
 6. Major agent answers the user from the summary.
 
 ## 12. Phased Implementation Plan
@@ -417,7 +431,7 @@ A future task should implement in this order, keeping each step independently te
 ### Phase 2 — Subagent wrapper, registry, prompt
 - Add `subagent_profiles.json` + `subagent_profiles.py`.
 - Add `subagent.py` (`SubagentService`, `SubagentResult`) as a thin wrapper over a reused `AgentRuntime`: resolve profile, seed an isolated session, run, parse.
-- Add `codebase_explorer.md` prompt.
+- Add `coding_engineer.md` prompt.
 - Test the wrapper with a mock gateway scripted to run shell reads then summarize.
 
 ### Phase 3 — Delegate tool and wiring
@@ -462,7 +476,7 @@ This section is a follow-up enhancement, not part of the shipped v1. It fixes a 
 
 But the runtime brief reports `detect_shell_hint()` ([src/aiix/runtime/runtime_environment.py](C:/Users/Tabris/project/aiix/src/aiix/runtime/runtime_environment.py)), which prefers `$SHELL` — the user's *interactive login* shell (Git Bash `bash.exe`, zsh, fish, etc.). On this repo's Windows machine the brief reported `bash.exe` while commands executed in `cmd.exe`.
 
-Why it matters for subagents specifically: the `codebase_explorer` is told "use the shell named in the environment brief." If that name is wrong, it emits syntax for the wrong shell (`grep`, POSIX quoting, `ls`), the command fails, and the loop retries. The subagent context absorbs that failed-command churn, but it still burns the step budget and lowers answer quality — weakening the exact value the subagent exists to provide.
+Why it matters for subagents specifically: the `coding_engineer` is told "use the shell named in the environment brief." If that name is wrong, it emits syntax for the wrong shell (`grep`, POSIX quoting, `ls`), the command fails, and the loop retries. The subagent context absorbs that failed-command churn, but it still burns the step budget and lowers answer quality — weakening the exact value the subagent exists to provide.
 
 ### 15.2 Idea: One Execution-Shell Source Of Truth
 
@@ -490,7 +504,7 @@ Resolution order — deterministic, mirroring what `subprocess` actually does, w
 - **Environment brief** replaces the single ambiguous `shell` line with two fields:
   - `command_shell: <display_name>` — authoritative; the shell command syntax must target.
   - `login_shell_hint: <detect_shell_hint()>` — informational only, clearly labeled.
-- **Subagent seed / `codebase_explorer.md`** keys off `command_shell` ("emit commands valid for the command shell named in the environment brief"). The prompt already says "the shell named in the environment brief"; this just makes that name trustworthy.
+- **Subagent seed / `coding_engineer.md`** keys off `command_shell` ("emit commands valid for the command shell named in the environment brief"). The prompt already says "the shell named in the environment brief"; this just makes that name trustworthy.
 - **`ShellCommandPolicy`** ([src/aiix/runtime/tool_policy.py](C:/Users/Tabris/project/aiix/src/aiix/runtime/tool_policy.py)) keeps its superset allowlist (cmd + Unix + PowerShell read cmdlets), so it stays tolerant, and may optionally scope classification to `shell.kind` once the active shell is known authoritatively.
 
 ### 15.4 Two Adoption Levels
@@ -509,6 +523,6 @@ The tool, the brief, and the policy must agree on the active shell. With the res
 1. Add `ExecutionShell` + `resolve_execution_shell()` to `runtime_environment.py`.
 2. Switch `shell_command` to launch the resolved interpreter.
 3. Split the brief into `command_shell` (authoritative) + `login_shell_hint` (informational).
-4. Point `codebase_explorer.md` at `command_shell`.
+4. Point `coding_engineer.md` at `command_shell`.
 5. (Optional) Honor `AIIX_SHELL` and scope `ShellCommandPolicy` to `shell.kind`.
 6. Extend `scripts/test_subagent_context.py` to assert the brief's `command_shell` matches the interpreter the tool actually used.

@@ -26,6 +26,7 @@ from __future__ import annotations
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 INTERFACE_SCHEMA_VERSION = "0.1"
@@ -329,6 +330,11 @@ def build_default_registry() -> CommandRegistry:
         "Set a configured secret: /secret.set <item_name> <value>.",
     )
     registry.register("model", _cmd_model, "List or select a configured model.")
+    registry.register(
+        "debug.context.dump",
+        _cmd_debug_context_dump,
+        "Dump the current inference context: /debug.context.dump [file_path].",
+    )
     registry.register("reinit", _cmd_reinit, "Recreate the .aiix workspace (reset config).")
     registry.register("exit", _cmd_exit, "Quit the frontend.")
     registry.register("quit", _cmd_exit, "Quit the frontend.")
@@ -573,6 +579,26 @@ def _cmd_reinit(ctx: CommandContext) -> InterfaceResponse:
         f"  temp/:       {info.get('temp_dir')}",
     ]
     return command_response(ctx.raw_input, "\n".join(lines), data=info)
+
+
+def _cmd_debug_context_dump(ctx: CommandContext) -> InterfaceResponse:
+    """Dump the active session's model-facing context to a local JSON file."""
+
+    raw_path = ctx.argument.strip()
+    if (
+        len(raw_path) >= 2
+        and raw_path[0] in {'"', "'"}
+        and raw_path[-1] == raw_path[0]
+    ):
+        raw_path = raw_path[1:-1]
+    destination = Path(raw_path) if raw_path else Path.cwd() / "ctx.json"
+    written_path = ctx.protocol.dump_context(destination)
+    return command_response(
+        ctx.raw_input,
+        f"Context dumped to: {written_path}",
+        code="CONTEXT_DUMPED",
+        data={"path": str(written_path), "session_id": ctx.protocol.session_id},
+    )
 
 
 def _cmd_exit(ctx: CommandContext) -> InterfaceResponse:
