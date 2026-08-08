@@ -1,9 +1,9 @@
 [
   {
-    "subagent_type": "codebase_explorer",
-    "description": "Investigate the codebase or local files: locate files, search for symbols, read and understand code, and return a compact summary with file:line references. Use for any multi-step search or read task.",
-    "instruction_names": ["core_identity", "codebase_explorer"],
-    "max_iterations": 12,
-    "summary_budget": 2000
+    "subagent_type": "coding_engineer",
+    "description": "Handle codebase investigation and general coding work: explain code, solve programming problems, diagnose bugs, design changes, implement or refactor code, and run focused verification. Returns a compact engineering summary with references.",
+    "instruction_names": ["core_identity", "coding_engineer"],
+    "max_iterations": 20,
+    "summary_budget": 6000
   }
 ]

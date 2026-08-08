@@ -52,7 +52,7 @@ class MockModelGateway(AiixUnit):
         # them apart by the available tools and the system prompt.
         tool_names = {getattr(tool, "name", None) for tool in tools}
         is_major_with_delegate = "delegate_to_subagent" in tool_names
-        is_subagent = bool(system_prompt) and "codebase explorer" in system_prompt.lower()
+        is_subagent = bool(system_prompt) and "coding engineer" in system_prompt.lower()
 
         if is_subagent:
             return self._mock_subagent_turn(tool_messages)
@@ -150,7 +150,10 @@ class MockModelGateway(AiixUnit):
             )
 
         final_text = (
-            "SUMMARY:\n"
+            "CRITICAL STEPS:\n"
+            "- Hypothesis: shell confirmation behavior is centralized in a policy class.\n"
+            "- Pattern: classification and evaluation are separate policy operations.\n\n"
+            "RESULT:\n"
             "The read-only shell policy is implemented by the ShellCommandPolicy class, "
             "which classifies each shell command and lets read-only ones run without "
             "confirmation.\n\n"
@@ -175,7 +178,8 @@ class MockModelGateway(AiixUnit):
                         id="tool_delegate_1",
                         name="delegate_to_subagent",
                         arguments={
-                            "subagent_type": "codebase_explorer",
+                            "subagent_type": "coding_engineer",
+                            "task_name": "inspect shell command policy",
                             "task": (
                                 "Find where the read-only shell-command policy is defined "
                                 "and summarize it."
@@ -186,15 +190,15 @@ class MockModelGateway(AiixUnit):
                 usage=self._build_mock_usage("This needs a codebase investigation; I'll delegate it."),
             )
 
-        summary = self._extract_subagent_summary(tool_messages[-1].content)
-        if summary:
-            final_text = f"Here is what I found. {summary}"
+        task_result = self._extract_subagent_result(tool_messages[-1].content)
+        if task_result:
+            final_text = f"Here is what I found. {task_result}"
             return ModelResponse(content=final_text, usage=self._build_mock_usage(final_text))
         final_text = "The subagent did not return a usable summary."
         return ModelResponse(content=final_text, usage=self._build_mock_usage(final_text))
 
-    def _extract_subagent_summary(self, raw_tool_content: str) -> str:
-        """Extract the summary field from one serialized delegate tool result."""
+    def _extract_subagent_result(self, raw_tool_content: str) -> str:
+        """Extract the result field from one serialized delegate tool result."""
 
         try:
             payload = json.loads(raw_tool_content)
@@ -205,8 +209,10 @@ class MockModelGateway(AiixUnit):
         output = payload.get("output")
         if not isinstance(output, dict):
             return ""
-        summary = output.get("summary")
-        return summary if isinstance(summary, str) else ""
+        task_result = output.get("result")
+        if not isinstance(task_result, str):
+            task_result = output.get("summary")
+        return task_result if isinstance(task_result, str) else ""
 
     def _extract_tool_stdout(self, raw_tool_content: str) -> str:
         """Extract the first stdout line from one serialized tool result."""

@@ -186,7 +186,8 @@ Every result serializes (`.to_dict()` / `.to_json()`) to the same section layout
 
 A `CommandRegistry` maps normalized dotted paths to handlers and can enumerate a
 parent's direct children. Built-ins: `/help`, `/stop`, `/status`, `/secret`,
-`/secret.list`, `/secret.set`, `/secret.clear`, `/model`, `/reinit`, `/exit`
+`/secret.list`, `/secret.set`, `/secret.clear`, `/model`,
+`/debug.context.dump`, `/reinit`, `/exit`
 (+ `/quit`, `/q`), and `/clear`. Credential changes use the named `/secret.*`
 family; there is no `/api` alias.
 `/model` lists `core.models` and accepts either `/model <number-or-name>` or a
@@ -201,6 +202,13 @@ so the command set is the single seam where UI- or plugin-defined commands plug 
 credential names and set/not-set status. `/secret.set <item_name> <value>` sets a
 new value immediately but requests confirmation before overwriting an existing
 one. `/secret.clear <item_name>` always requests confirmation.
+
+`/debug.context.dump [file_path]` regenerates the active session's complete
+model-facing context and writes it as formatted JSON without calling the model or
+modifying the session. The payload contains aiix's prepared context, tool
+definitions, and the provider-ready request. A relative path is resolved from the
+frontend's current working directory. If the argument is omitted, the command
+writes `ctx.json` in that directory.
 
 ### Confirmation continuation contract
 
@@ -384,7 +392,8 @@ The `/reinit` command routes through `InterfaceProtocol` to
 4. explicit overrides from the frontend (CLI flags, TUI options)
 
 Fields: `workspace` (the `.aiix` folder; derived `config_path` / `sessions_dir` /
-`temp_dir`), `develop_mode` (interface behavior — see below), `backend_command` /
+`temp_dir`), `develop_mode`, `suppress_tool_output`, `tool_call_policy`
+(interface behavior — see below), `backend_command` /
 `backend_cwd` / `backend_env` (how to launch the backend), `api_key` (seeded into
 the backend secret store, never persisted by the backend), `secret_name` /
 `credential_name` / `credential_service` / `use_credential_store` (persistent
@@ -394,16 +403,25 @@ and `request_timeout` / `drain_timeout`.
 `config.json` **holds no individual session state** — session settings
 (`session_config` / `session_title`) are set programmatically. The
 `core.agent.model` value is the persisted default for newly launched frontend
-sessions and is updated by `/model`. Its `cli` section holds interface behavior;
-today the only option is
-`develop_mode`, which turns on the protocol trace log by default (the CLI renders
-it as if `--log` were passed; an explicit `--log` still wins).
+sessions and is updated by `/model`. Its `cli` section holds interface behavior.
+`develop_mode` turns on the protocol trace log by default (the CLI renders it as
+if `--log` were passed; an explicit `--log` still wins). Under `cli.setup`,
+`suppress_tool_output` removes tool stdout/stderr `stream.chunk` events from the
+frontend-visible output while retaining tool running, finished, and failed
+lifecycle events. Local `!terminal` output is unaffected. `tool_call_policy`
+records the frontend tool-call handling mode; `auto` is the current default.
 
 `config.json` shape (all optional; unknown keys ignored):
 
 ```json
 {
-  "cli": { "develop_mode": false },
+  "cli": {
+    "develop_mode": false,
+    "setup": {
+      "suppress_tool_output": true,
+      "tool_call_policy": "auto"
+    }
+  },
   "backend": { "python": "python", "args": ["-m", "aiix.main", "--mode", "stdio"] },
   "secrets": {
     "openai_api_key": { "type": "PAT", "use_credential_store": true },

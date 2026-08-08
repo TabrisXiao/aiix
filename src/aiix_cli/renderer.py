@@ -453,9 +453,16 @@ class CliRenderer:
 
         payload = event.payload
 
+        if event.type is EventType.TOOL_STARTED:
+            tool_name = self._format_system_tool_name(
+                str(getattr(payload, "tool_name", "tool"))
+            )
+            self._write_system_message(f"sys> {tool_name} running.")
+            return
+
         if event.type is EventType.TOOL_COMPLETED:
             tool_name = self._format_system_tool_name(str(getattr(payload, "tool_name", "tool")))
-            self._write_system_message(f"sys> ran {tool_name}.")
+            self._write_system_message(f"sys> {tool_name} finished.")
             return
 
         if event.type is EventType.TOOL_FAILED:
@@ -656,4 +663,3 @@ class CliRenderer:
             return True
         except Exception:
             return False
-

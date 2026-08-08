@@ -46,7 +46,11 @@ BUNDLED_CONFIG_PACKAGE = "aiix_interface"
 BUNDLED_CONFIG_RESOURCE = "default_config.json"
 _FALLBACK_CONFIG_TEXT = """{
   "cli": {
-    "develop_mode": false
+    "develop_mode": false,
+    "setup": {
+      "suppress_tool_output": true,
+      "tool_call_policy": "auto"
+    }
   },
   "secrets": {
     "openai_api_key": {
@@ -143,6 +147,8 @@ class InterfaceConfig:
 
     # Interface-layer behavior (the `cli` section of config.json).
     develop_mode: bool = False
+    suppress_tool_output: bool = True
+    tool_call_policy: str = "auto"
 
     # Session settings forwarded to the backend as `session_config`. These are set
     # programmatically (e.g. `session_overrides`). The default selected model is
@@ -403,6 +409,14 @@ class InterfaceConfig:
             develop_mode = cli.get("develop_mode")
             if isinstance(develop_mode, bool):
                 self.develop_mode = develop_mode
+            setup = cli.get("setup")
+            if isinstance(setup, dict):
+                suppress_tool_output = setup.get("suppress_tool_output")
+                if isinstance(suppress_tool_output, bool):
+                    self.suppress_tool_output = suppress_tool_output
+                tool_call_policy = setup.get("tool_call_policy")
+                if isinstance(tool_call_policy, str) and tool_call_policy.strip():
+                    self.tool_call_policy = tool_call_policy.strip().lower()
 
         # The selected agent model resolves its adapter and credential through the
         # core.models catalog. A legacy core.agent.credential_name remains a

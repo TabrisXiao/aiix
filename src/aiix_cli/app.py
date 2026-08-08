@@ -26,20 +26,26 @@ from aiix_interface import (
 from aiix_cli.renderer import CliRenderer
 
 
-def _render_output_item(client: GatewayClient, renderer: CliRenderer, item) -> None:
-    """Update run-completion tracking, then render one output-plane item.
+def _render_output_item(
+    protocol: InterfaceProtocol,
+    renderer: CliRenderer,
+    item,
+) -> None:
+    """Track, filter, and render one output-plane item.
 
     The client is told about each contract event *before* rendering so
     `has_active_work()` clears exactly when the user sees a turn's terminal event.
     """
 
     if isinstance(item, Event):
-        client.note_output(item)
-    renderer.render_item(item)
+        protocol.client.note_output(item)
+    filtered = protocol.filter_output_item(item)
+    if filtered is not None:
+        renderer.render_item(filtered)
 
 
 def _printer_loop(
-    client: GatewayClient,
+    protocol: InterfaceProtocol,
     bus: EventBus,
     renderer: CliRenderer,
     stop_event: threading.Event,
@@ -54,9 +60,9 @@ def _printer_loop(
     while not stop_event.is_set():
         item = bus.poll_output(timeout=0.15)
         if item is not None:
-            _render_output_item(client, renderer, item)
+            _render_output_item(protocol, renderer, item)
     for item in bus.drain_output():
-        _render_output_item(client, renderer, item)
+        _render_output_item(protocol, renderer, item)
 
 
 def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int:
@@ -231,7 +237,7 @@ def _serve(
         # the two never both drain the output plane.
         printer = threading.Thread(
             target=_printer_loop,
-            args=(client, bus, renderer, stop_event),
+            args=(protocol, bus, renderer, stop_event),
             name="aiix-cli-printer",
             daemon=True,
         )
@@ -281,7 +287,7 @@ def _serve(
         bus.close_input()
         loop_thread.join(timeout=5)
         for item in bus.drain_output():
-            _render_output_item(client, renderer, item)
+            _render_output_item(protocol, renderer, item)
 
 
 def _resolve_cli_confirmation(

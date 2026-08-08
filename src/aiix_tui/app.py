@@ -703,11 +703,13 @@ class AiixApp(App[None], inherit_bindings=False):
             self._orchestrator_thread.join(timeout=2)
 
     def _consume_output_item(self, item: Event | RenderNotice) -> None:
-        """Track and schedule one output-plane item from the worker thread."""
+        """Track, apply protocol output policy, and schedule one visible item."""
 
         if isinstance(item, Event):
             self._client.note_output(item)
-        self.call_from_thread(self._render_output_item, item)
+        filtered = self._protocol.filter_output_item(item)
+        if filtered is not None:
+            self.call_from_thread(self._render_output_item, filtered)
 
     # --- Output rendering (main Textual thread) -----------------------------
 
@@ -842,7 +844,8 @@ class AiixApp(App[None], inherit_bindings=False):
             return
         if message_type == "signal.tool.call_requested":
             label, detail = self._describe_tool(data)
-            self._progress(f"{label}: {detail}".rstrip(), style="cyan")
+            description = f"{label}: {detail}".rstrip(": ")
+            self._progress(f"{description} (running)", style="cyan")
             self._set_run_state(f"running {label}...")
             return
         if message_type == "signal.tool.started":
@@ -853,12 +856,12 @@ class AiixApp(App[None], inherit_bindings=False):
             label, _ = self._describe_tool(data)
             return_code = data.get("return_code")
             suffix = f" (exit {return_code})" if return_code is not None else ""
-            self._progress(f"{label} done{suffix}", style="green")
+            self._progress(f"{label} finished{suffix}", style="green")
             return
         if message_type == "signal.tool.failed":
             label, _ = self._describe_tool(data)
             error = str(data.get("error") or "failed")
-            self._progress(f"{label} FAILED: {error}", style="red")
+            self._progress(f"{label} failed: {error}", style="red")
             return
         if message_type == "signal.subagent.started":
             subagent = str(data.get("subagent_type", "subagent"))
