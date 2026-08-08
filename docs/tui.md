@@ -104,6 +104,10 @@ up to four matching command names; entered arguments are never echoed there.
 Tool and subagent progress is written compactly into the conversation history;
 there is no separate activity panel.
 
+When `cli.setup.suppress_tool_output` is `true` (the default), raw tool stdout and
+stderr are hidden while running, finished, and failed lifecycle notices remain
+visible. Setting it to `false` restores the streamed output lines.
+
 ## Composition
 
 ```mermaid
@@ -160,6 +164,7 @@ The current shared command set includes:
 /status
 /stop
 /model [number-or-name]
+/debug.context.dump [file_path]
 /secret
 /secret.list
 /secret.set <item_name> <value>

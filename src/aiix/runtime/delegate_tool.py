@@ -1,8 +1,9 @@
-"""The delegate tool that hands investigation work to a subagent.
+"""The delegate tool that hands coding work to a subagent.
 
 This is the only new tool the major agent sees. Its handler runs a subagent in an
-isolated context (via `SubagentService`) and returns just the summary, so the
-search/read churn never enters the major conversation.
+isolated context (via `SubagentService`) and returns a compact delegation record,
+critical steps, and result, so detailed engineering work never enters the major
+conversation.
 """
 
 from __future__ import annotations
@@ -30,9 +31,13 @@ def build_delegate_tool(
     definition = ToolDefinition(
         name=DELEGATE_TOOL_NAME,
         description=(
-            "Delegate a multi-step investigation to a specialized subagent. The "
+            "Delegate codebase investigation or a general coding task to a "
+            "specialized subagent. The "
             "subagent works in an isolated context and returns only a compact "
-            "summary, keeping your own context clean. Available subagent types:\n"
+            "delegation record, critical steps, and result, keeping your own "
+            "context clean. "
+            "Provide a short task_name that can identify the work in later "
+            "context. Available subagent types:\n"
             f"{type_lines}"
         ),
         input_schema={
@@ -43,23 +48,28 @@ def build_delegate_tool(
                     "enum": type_names,
                     "description": "Which subagent type should handle the task.",
                 },
+                "task_name": {
+                    "type": "string",
+                    "description": "Short, specific name for this delegated task.",
+                },
                 "task": {
                     "type": "string",
-                    "description": "Self-contained instruction describing what to find out.",
+                    "description": "Self-contained coding task with the desired outcome and constraints.",
                 },
                 "context_hints": {
                     "type": "string",
                     "description": "Optional background to focus the subagent.",
                 },
             },
-            "required": ["subagent_type", "task"],
+            "required": ["subagent_type", "task_name", "task"],
         },
     )
 
     def handler(payload: dict[str, object], context: ToolExecutionContext) -> ToolResult:
-        """Run the requested subagent and return its summary as a tool result."""
+        """Run a subagent and return its durable delegation context record."""
 
         subagent_type = payload.get("subagent_type")
+        task_name = payload.get("task_name")
         task = payload.get("task")
         if not isinstance(subagent_type, str) or not subagent_type.strip():
             return ToolResult(
@@ -73,6 +83,14 @@ def build_delegate_tool(
                 success=False,
                 error="Missing required string field 'task'.",
             )
+        if not isinstance(task_name, str) or not task_name.strip():
+            return ToolResult(
+                tool_name=DELEGATE_TOOL_NAME,
+                success=False,
+                error="Missing required string field 'task_name'.",
+            )
+
+        resolved_task_name = task_name.strip()
 
         context_hints = payload.get("context_hints")
         if not isinstance(context_hints, str):
@@ -90,12 +108,22 @@ def build_delegate_tool(
             cancellation=context.cancellation,
             request_id=context.request_id,
         )
+        agent_id = result.subagent_session_id
+        delegation_record = (
+            f"delegate the {resolved_task_name} to the subagent "
+            f"(agent_id: {agent_id or 'unavailable'})"
+        )
+        task_result = result.result if result.success else (result.error or "")
         return ToolResult(
             tool_name=DELEGATE_TOOL_NAME,
             success=result.success,
             output={
                 "subagent_type": result.subagent_type,
-                "summary": result.summary,
+                "task_name": resolved_task_name,
+                "agent_id": agent_id,
+                "delegation_record": delegation_record,
+                "critical_steps": result.critical_steps,
+                "result": task_result,
                 "references": result.references,
                 "confidence": result.confidence,
             },

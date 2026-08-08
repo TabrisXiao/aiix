@@ -17,9 +17,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from aiix.domain.protocol import new_message_id
+from aiix.orchestration.event_contract import Event, EventType
 from aiix_interface.commands import (
     CommandContext,
     CommandHandler,
@@ -181,6 +183,24 @@ class InterfaceProtocol:
         self._emit_response(response)
         return response
 
+    def filter_output_item(self, item: Any) -> Any | None:
+        """Apply shared presentation policy to one output-plane item.
+
+        Tool lifecycle events remain visible so frontends can report running,
+        finished, and failed calls. Only the high-volume stdout/stderr stream
+        chunks are omitted when ``cli.setup.suppress_tool_output`` is enabled.
+        Frontend-local terminal commands are unaffected because their captured
+        output is an ``InterfaceResponse``, not a backend tool stream.
+        """
+
+        if (
+            self.config.suppress_tool_output
+            and isinstance(item, Event)
+            and item.type is EventType.STREAM_CHUNK
+        ):
+            return None
+        return item
+
     def register_command(self, name: str, handler: CommandHandler, summary: str = "") -> None:
         """Register or replace a command for every frontend using this instance."""
 
@@ -326,6 +346,22 @@ class InterfaceProtocol:
         """Reset the shared workspace configuration."""
 
         return self._client.reinitialize_workspace()
+
+    def dump_context(self, destination: Path) -> Path:
+        """Write the active session's regenerated inference context to JSON."""
+
+        if not self.session_id:
+            raise InterfaceError("No active session exists.")
+        try:
+            from aiix.inference_context import dump_session_inference_context
+
+            return dump_session_inference_context(
+                self.config.workspace,
+                self.session_id,
+                destination,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InterfaceError(f"Could not dump session context: {exc}") from exc
 
     def _emit_response(self, response: InterfaceResponse) -> None:
         """Emit one frontend-local response on the shared output plane."""
