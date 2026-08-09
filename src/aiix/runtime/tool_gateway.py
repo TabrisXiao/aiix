@@ -35,7 +35,9 @@ class ToolExecRequest:
     tool_name: str
     arguments: dict[str, object] = field(default_factory=dict)
     session_id: str = ""
+    agent_id: str = ""
     run_id: str = ""
+    workspace: str = ""
     stream_id: str | None = None
     # The originating gateway request id, threaded so the orchestrator can
     # correlate stream frames and nested (subagent) events back to the run.
@@ -89,7 +91,9 @@ class LocalToolGateway:
             ),
             event_sink=event_sink,
             session_id=exec_request.session_id,
+            agent_id=exec_request.agent_id,
             run_id=exec_request.run_id,
+            workspace=exec_request.workspace,
             session_config=session_config,
             cancellation=cancellation,
             request_id=exec_request.request_id,

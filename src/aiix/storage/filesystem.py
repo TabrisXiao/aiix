@@ -21,9 +21,9 @@ class FilesystemLayout:
     """Manage filesystem paths for the first storage adapter.
 
     The root is the orchestrator's **workspace** folder. Sessions are
-    self-contained (each session file carries its own messages and runs), so there
-    are no separate message or run stores — only the cross-session profile and
-    memory stores sit alongside `sessions/`.
+    self-contained (each session file carries its agents, and every agent carries
+    its own messages and runs), so there are no separate agent, message, or run
+    stores — only cross-session profile and memory stores sit alongside `sessions/`.
     """
 
     def __init__(self, root: Path) -> None:
@@ -100,21 +100,31 @@ class FilesystemSessionRepository(SessionRepository):
         self._layout.write_json(self._layout.session_path(session.session_id), session.to_dict())
 
     def load(self, session_id: str) -> SessionRecord | None:
-        """Load one session record from disk if it exists."""
+        """Load one current-schema session, ignoring discarded legacy files."""
 
         payload = self._layout.read_json(self._layout.session_path(session_id))
         if payload is None:
             return None
-        return SessionRecord.from_dict(payload)
+        try:
+            return SessionRecord.from_dict(payload)
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def list_all(self) -> list[SessionRecord]:
         """Return all stored sessions ordered by update time."""
 
-        sessions = [
-            SessionRecord.from_dict(payload)
-            for path in self._layout.list_json_files(self._layout.sessions_dir)
-            if (payload := self._layout.read_json(path)) is not None
-        ]
+        sessions: list[SessionRecord] = []
+        for path in self._layout.list_json_files(self._layout.sessions_dir):
+            payload = self._layout.read_json(path)
+            if payload is None:
+                continue
+            try:
+                sessions.append(SessionRecord.from_dict(payload))
+            except (KeyError, TypeError, ValueError):
+                # Session schema v1 is intentionally not migrated. Keeping the
+                # file untouched is safer than deleting it, but it is excluded
+                # from all current session catalogs and lookups.
+                continue
         return list(reversed(_sort_records_by_timestamp(sessions, "updated_at")))
 
 

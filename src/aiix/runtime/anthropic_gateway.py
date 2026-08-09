@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from aiix.domain.inference import CanonicalInferenceContext
 from aiix.runtime.model_gateway import (
     ModelConfigurationError,
     ModelMessage,
     ModelResponse,
     RequestedToolCall,
+    canonical_gateway_inputs,
 )
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.runtime.usage_cost_plugin import (
@@ -114,6 +116,21 @@ class AnthropicModelGateway(AiixUnit):
             content="".join(text_blocks),
             tool_calls=tool_calls,
             usage=usage,
+        )
+
+    def complete_context(
+        self,
+        context: CanonicalInferenceContext,
+    ) -> ModelResponse:
+        """Convert canonical context into the dedicated Anthropic request shape."""
+
+        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        return self.complete(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            model=context.target.model,
+            secret_name=context.target.credential_name,
         )
 
     def complete_for_session(

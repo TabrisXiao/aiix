@@ -5,7 +5,15 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from typing import Protocol
+from uuid import uuid4
 
+from aiix.domain.inference import (
+    CanonicalMessage,
+    CanonicalToolCall,
+    InformationMetadata,
+    InferenceOrigin,
+    InferenceTarget,
+)
 from aiix.orchestration.run_service import RunService
 from aiix.orchestration.session_service import SessionService
 from aiix.domain.protocol import utc_now_iso
@@ -13,7 +21,7 @@ from aiix.domain.models import MessageRecord
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.cancellation import CancellationToken, RunCancelled
 from aiix.runtime.memory import SimpleMemoryService
-from aiix.runtime.model_gateway import ModelGateway, ModelMessage, RequestedToolCall
+from aiix.runtime.model_gateway import ModelGateway, RequestedToolCall
 from aiix.runtime.tool_gateway import LocalToolGateway, ToolExecRequest, ToolGateway
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
 from aiix.runtime.tool_registry import ToolRegistry, ToolResult
@@ -27,6 +35,7 @@ class AgentRunResult:
 
     run_id: str
     session_id: str
+    agent_id: str
     response_text: str
     tool_call_count: int
     status: str
@@ -39,6 +48,7 @@ class ToolCallRequest:
 
     run_id: str
     session_id: str
+    agent_id: str
     tool_call_id: str
     tool_name: str
     arguments: dict[str, object] = field(default_factory=dict)
@@ -59,12 +69,15 @@ class ToolApprovalDecision:
 class RuntimeEventSink(Protocol):
     """Define the events the runtime may emit while handling one run."""
 
-    def on_run_status(self, session_id: str, run_id: str, status: str) -> None:
+    def on_run_status(
+        self, session_id: str, agent_id: str, run_id: str, status: str
+    ) -> None:
         """Receive one run status transition."""
 
     def on_agent_inference(
         self,
         session_id: str,
+        agent_id: str,
         run_id: str,
         phase: str,
         outcome: str | None = None,
@@ -108,17 +121,17 @@ class RuntimeEventSink(Protocol):
 class SubagentEventInfo:
     """Describe one delegated subagent run for observability events.
 
-    The subagent reuses `AgentRuntime` on its own isolated session, so its inner
-    activity is emitted through the normal tool/run/inference events carrying the
-    `subagent_session_id`. These bracket events tie that nested run back to the
-    delegating tool call so a client can group and indent it.
+    The delegated agent reuses `AgentRuntime` inside the parent session. Its
+    normal lifecycle events carry `subagent_agent_id`; these bracket events tie
+    that nested run back to the delegating tool call.
     """
 
     parent_session_id: str
     parent_run_id: str
     parent_tool_call_id: str
-    subagent_session_id: str
+    subagent_agent_id: str
     subagent_type: str
+    task_name: str | None = None
     task: str | None = None
     tool_calls: int = 0
     reference_count: int = 0
@@ -129,16 +142,20 @@ class SubagentEventInfo:
 class NullRuntimeEventSink:
     """Provide a no-op runtime event sink for callers that do not need events."""
 
-    def on_run_status(self, session_id: str, run_id: str, status: str) -> None:
+    def on_run_status(
+        self, session_id: str, agent_id: str, run_id: str, status: str
+    ) -> None:
         """Ignore a run status change."""
 
         _ = session_id
+        _ = agent_id
         _ = run_id
         _ = status
 
     def on_agent_inference(
         self,
         session_id: str,
+        agent_id: str,
         run_id: str,
         phase: str,
         outcome: str | None = None,
@@ -146,6 +163,7 @@ class NullRuntimeEventSink:
         """Ignore an agent inference event."""
 
         _ = session_id
+        _ = agent_id
         _ = run_id
         _ = phase
         _ = outcome
@@ -252,6 +270,7 @@ class AgentRuntime(AiixUnit):
         self,
         session_id: str,
         user_message: str,
+        agent_id: str | None = None,
         event_sink: RuntimeEventSink | None = None,
         cancellation: CancellationToken | None = None,
         request_id: str | None = None,
@@ -272,17 +291,45 @@ class AgentRuntime(AiixUnit):
             raise RuntimeError("Agent runtime is not started.")
         active_event_sink = event_sink or NullRuntimeEventSink()
         session = self._session_service.get_session(session_id)
-        session_config = session.session_config
-        run = self._run_service.start_run(session_id)
-        self._session_service.save_message(session_id=session_id, role="user", content=user_message)
+        active_agent = self._session_service.get_agent(session_id, agent_id)
+        resolved_agent_id = active_agent.agent_id
+        session_config = dict(active_agent.config)
+        session_config.update(
+            {
+                "model": active_agent.model,
+                "adapter_type": active_agent.adapter_type,
+                "credential_name": active_agent.credential_name,
+            }
+        )
+        run = self._run_service.start_run(session_id, agent_id=resolved_agent_id)
+        user_record = self._session_service.save_message(
+            session_id=session_id,
+            agent_id=resolved_agent_id,
+            role="user",
+            content=user_message,
+        )
         if self._memory_service is not None and bool(session_config.get("enable_session_memory", True)):
             self._memory_service.capture_session_memory_from_user_message(
                 session_id=session_id,
                 content=user_message,
             )
         self._run_service.update_run_status(run.run_id, "running")
+        active_event_sink.on_run_status(
+            session_id, resolved_agent_id, run.run_id, "running"
+        )
 
-        conversation = self._build_conversation(session_id)
+        conversation = self._build_conversation(session_id, resolved_agent_id)
+        if active_agent.appended_message:
+            conversation.append(
+                CanonicalMessage(
+                    sys=InformationMetadata(
+                        info_id=f"info_{uuid4().hex[:12]}",
+                        parent_id=user_record.sys.info_id,
+                    ),
+                    role="user",
+                    content=active_agent.appended_message,
+                )
+            )
         tool_call_count = 0
         max_iterations = int(session_config.get("max_iterations", self._max_iterations))
         usage_snapshots: list[UsageSnapshot] = []
@@ -290,23 +337,34 @@ class AgentRuntime(AiixUnit):
         try:
             for _ in range(max_iterations):
                 self._raise_if_cancelled(cancellation)
-                prepared_context = self._context_engineer.prepare_context(
-                    session_id=session_id,
+                canonical_context = self._context_engineer.prepare_context(
+                    origin=InferenceOrigin(
+                        session_id=session_id,
+                        agent_id=resolved_agent_id,
+                        agent_type=active_agent.agent_type,
+                        workspace=active_agent.workspace,
+                        parent_agent_id=active_agent.parent_agent_id,
+                    ),
+                    target=InferenceTarget(
+                        model=active_agent.model,
+                        adapter_type=active_agent.adapter_type,
+                        credential_name=active_agent.credential_name,
+                    ),
                     messages=conversation,
-                    session_config=session_config,
-                )
-                active_event_sink.on_agent_inference(session_id, run.run_id, "start")
-                model_response = self._model_gateway.complete_for_session(
-                    session_config=session_config,
-                    messages=prepared_context.messages,
                     tools=self._tool_registry.list_definitions(),
-                    system_prompt=prepared_context.system_prompt or self._system_prompt,
+                    session_config=session_config,
+                    fallback_system_prompt=self._system_prompt,
                 )
+                active_event_sink.on_agent_inference(
+                    session_id, resolved_agent_id, run.run_id, "start"
+                )
+                model_response = self._model_gateway.complete_context(canonical_context)
                 if model_response.usage is not None:
                     usage_snapshots.append(model_response.usage)
                 inference_outcome = "tool_call" if model_response.tool_calls else "response"
                 active_event_sink.on_agent_inference(
                     session_id,
+                    resolved_agent_id,
                     run.run_id,
                     "done",
                     outcome=inference_outcome,
@@ -320,12 +378,20 @@ class AgentRuntime(AiixUnit):
                     assistant_text = model_response.content or ""
                     self._session_service.save_message(
                         session_id=session_id,
+                        agent_id=resolved_agent_id,
                         role="assistant",
                         content=assistant_text,
+                        parent_id=(
+                            conversation[-1].sys.info_id if conversation else None
+                        ),
                     )
                     self._run_service.complete_run(run.run_id)
-                    updated_session = self._update_conversation_status(
+                    active_event_sink.on_run_status(
+                        session_id, resolved_agent_id, run.run_id, "completed"
+                    )
+                    updated_metadata = self._update_conversation_status(
                         session_id=session_id,
+                        agent_id=resolved_agent_id,
                         run_id=run.run_id,
                         run_status="completed",
                         session_config=session_config,
@@ -335,36 +401,72 @@ class AgentRuntime(AiixUnit):
                     return AgentRunResult(
                         run_id=run.run_id,
                         session_id=session_id,
+                        agent_id=resolved_agent_id,
                         response_text=assistant_text,
                         tool_call_count=tool_call_count,
                         status="completed",
-                        session_metadata=dict(updated_session.session_metadata),
+                        session_metadata=updated_metadata,
                     )
 
                 self._raise_if_cancelled(cancellation)
                 self._run_service.update_run_status(run.run_id, "waiting")
-                assistant_tool_message = ModelMessage(
+                active_event_sink.on_run_status(
+                    session_id, resolved_agent_id, run.run_id, "waiting"
+                )
+                normalized_tool_calls = [
+                    RequestedToolCall(
+                        id=f"info_{uuid4().hex[:12]}",
+                        name=tool_call.name,
+                        arguments=dict(tool_call.arguments),
+                    )
+                    for tool_call in model_response.tool_calls
+                ]
+                assistant_info_id = f"info_{uuid4().hex[:12]}"
+                assistant_tool_message = CanonicalMessage(
+                    sys=InformationMetadata(
+                        info_id=assistant_info_id,
+                        parent_id=(
+                            conversation[-1].sys.info_id if conversation else None
+                        ),
+                    ),
                     role="assistant",
                     content=model_response.content or "",
-                    tool_calls=model_response.tool_calls,
+                    tool_calls=tuple(
+                        CanonicalToolCall(
+                            sys=InformationMetadata(
+                                info_id=tool_call.id,
+                                parent_id=assistant_info_id,
+                            ),
+                            name=tool_call.name,
+                            arguments=tool_call.arguments,
+                        )
+                        for tool_call in normalized_tool_calls
+                    ),
                 )
                 conversation.append(assistant_tool_message)
                 persisted_tool_turn: list[dict[str, object]] = [
                     {
                         "role": assistant_tool_message.role,
                         "content": assistant_tool_message.content,
+                        "info_id": assistant_tool_message.sys.info_id,
+                        "parent_id": assistant_tool_message.sys.parent_id,
                         "tool_calls": [
-                            self._requested_tool_call_to_dict(tool_call)
+                            self._requested_tool_call_to_dict(
+                                tool_call,
+                                assistant_info_id,
+                            )
                             for tool_call in assistant_tool_message.tool_calls
                         ],
                     }
                 ]
 
-                for tool_call in model_response.tool_calls:
+                for tool_call in normalized_tool_calls:
                     self._raise_if_cancelled(cancellation)
                     tool_call_count += 1
                     tool_result = self._execute_tool_call(
                         session_id=session_id,
+                        agent_id=resolved_agent_id,
+                        workspace=active_agent.workspace,
                         run_id=run.run_id,
                         model_response_content=model_response.content or "",
                         tool_call=tool_call,
@@ -377,10 +479,13 @@ class AgentRuntime(AiixUnit):
                         tool_result.to_dict(),
                         ensure_ascii=True,
                     )
-                    tool_message = ModelMessage(
+                    tool_message = CanonicalMessage(
+                        sys=InformationMetadata(
+                            info_id=f"info_{uuid4().hex[:12]}",
+                            parent_id=tool_call.id,
+                        ),
                         role="tool",
                         name=tool_call.name,
-                        tool_call_id=tool_call.id,
                         content=serialized_tool_result,
                     )
                     conversation.append(tool_message)
@@ -389,24 +494,33 @@ class AgentRuntime(AiixUnit):
                             "role": tool_message.role,
                             "content": tool_message.content,
                             "name": tool_message.name,
-                            "tool_call_id": tool_message.tool_call_id,
+                            "info_id": tool_message.sys.info_id,
+                            "parent_id": tool_message.sys.parent_id,
                         }
                     )
 
                 self._session_service.save_messages(
                     session_id=session_id,
                     messages=persisted_tool_turn,
+                    agent_id=resolved_agent_id,
                 )
 
                 self._run_service.update_run_status(run.run_id, "running")
+                active_event_sink.on_run_status(
+                    session_id, resolved_agent_id, run.run_id, "running"
+                )
 
             raise RuntimeError(
                 f"Agent runtime exceeded the maximum iteration count of {max_iterations}."
             )
         except RunCancelled:
             self._run_service.interrupt_run(run.run_id)
-            updated_session = self._update_conversation_status(
+            active_event_sink.on_run_status(
+                session_id, resolved_agent_id, run.run_id, "interrupted"
+            )
+            updated_metadata = self._update_conversation_status(
                 session_id=session_id,
+                agent_id=resolved_agent_id,
                 run_id=run.run_id,
                 run_status="interrupted",
                 session_config=session_config,
@@ -416,15 +530,20 @@ class AgentRuntime(AiixUnit):
             return AgentRunResult(
                 run_id=run.run_id,
                 session_id=session_id,
+                agent_id=resolved_agent_id,
                 response_text="",
                 tool_call_count=tool_call_count,
                 status="interrupted",
-                session_metadata=dict(updated_session.session_metadata),
+                session_metadata=updated_metadata,
             )
         except Exception:
             self._run_service.fail_run(run.run_id)
+            active_event_sink.on_run_status(
+                session_id, resolved_agent_id, run.run_id, "failed"
+            )
             self._update_conversation_status(
                 session_id=session_id,
+                agent_id=resolved_agent_id,
                 run_id=run.run_id,
                 run_status="failed",
                 session_config=session_config,
@@ -440,23 +559,34 @@ class AgentRuntime(AiixUnit):
         if cancellation is not None and cancellation.is_cancelled():
             raise RunCancelled()
 
-    def _build_conversation(self, session_id: str) -> list[ModelMessage]:
-        """Build model-facing conversation messages from stored session history."""
+    def _build_conversation(
+        self,
+        session_id: str,
+        agent_id: str,
+    ) -> list[CanonicalMessage]:
+        """Build model-facing conversation messages for one session agent."""
 
-        messages = self._session_service.list_messages(session_id)
+        messages = self._session_service.list_messages(session_id, agent_id)
         return [self._message_record_to_model_message(message) for message in messages]
 
-    def _message_record_to_model_message(self, message: MessageRecord) -> ModelMessage:
-        """Convert one stored message record into a model-facing message."""
+    def _message_record_to_model_message(self, message: MessageRecord) -> CanonicalMessage:
+        """Convert one stored message into the canonical context shape."""
 
-        return ModelMessage(
+        return CanonicalMessage(
+            sys=message.sys,
             role=message.role,
             content=message.content,
-            tool_call_id=message.tool_call_id,
             name=message.name,
-            tool_calls=[
-                RequestedToolCall(
-                    id=str(tool_call.get("id", "")),
+            tool_calls=tuple(
+                CanonicalToolCall(
+                    sys=InformationMetadata(
+                        info_id=str(tool_call.get("sys", {}).get("info_id", "")),
+                        parent_id=(
+                            str(tool_call.get("sys", {}).get("parent_id"))
+                            if tool_call.get("sys", {}).get("parent_id") is not None
+                            else None
+                        ),
+                    ),
                     name=str(tool_call.get("name", "")),
                     arguments=(
                         dict(tool_call.get("arguments", {}))
@@ -465,15 +595,21 @@ class AgentRuntime(AiixUnit):
                     ),
                 )
                 for tool_call in message.tool_calls
-            ],
+            ),
         )
 
     @staticmethod
-    def _requested_tool_call_to_dict(tool_call: RequestedToolCall) -> dict[str, object]:
-        """Convert one provider-neutral tool request into persisted fields."""
+    def _requested_tool_call_to_dict(
+        tool_call: CanonicalToolCall,
+        parent_id: str,
+    ) -> dict[str, object]:
+        """Convert one canonical tool request into persisted fields."""
 
         return {
-            "id": tool_call.id,
+            "sys": {
+                "info_id": tool_call.sys.info_id,
+                "parent_id": parent_id,
+            },
             "name": tool_call.name,
             "arguments": dict(tool_call.arguments),
         }
@@ -481,6 +617,8 @@ class AgentRuntime(AiixUnit):
     def _execute_tool_call(
         self,
         session_id: str,
+        agent_id: str,
+        workspace: str,
         run_id: str,
         model_response_content: str,
         tool_call: RequestedToolCall,
@@ -511,6 +649,7 @@ class AgentRuntime(AiixUnit):
         request = ToolCallRequest(
             run_id=run_id,
             session_id=session_id,
+            agent_id=agent_id,
             tool_call_id=tool_call.id,
             tool_name=tool_name,
             arguments=payload,
@@ -539,7 +678,9 @@ class AgentRuntime(AiixUnit):
             tool_name=tool_name,
             arguments=payload,
             session_id=session_id,
+            agent_id=agent_id,
             run_id=run_id,
+            workspace=workspace,
             stream_id=request.stream_id,
             request_id=request_id,
         )
@@ -567,6 +708,7 @@ class AgentRuntime(AiixUnit):
     def _update_conversation_status(
         self,
         session_id: str,
+        agent_id: str,
         run_id: str,
         run_status: str,
         session_config: dict[str, object],
@@ -579,8 +721,8 @@ class AgentRuntime(AiixUnit):
         the UI to reconstruct usage totals from raw run history.
         """
 
-        session = self._session_service.get_session(session_id)
-        existing_metadata = dict(session.session_metadata)
+        agent = self._session_service.get_agent(session_id, agent_id)
+        existing_metadata = dict(agent.metadata)
         existing_status = existing_metadata.get("conversation_status", {})
         if not isinstance(existing_status, dict):
             existing_status = {}
@@ -628,11 +770,13 @@ class AgentRuntime(AiixUnit):
             "last_run_estimated_cost_usd": round(run_estimated_cost_usd, 8),
             "updated_at": utc_now_iso(),
         }
-        return self._session_service.update_session_metadata(
+        updated_agent = self._session_service.update_agent_metadata(
             session_id=session_id,
+            agent_id=agent_id,
             metadata=existing_metadata,
             merge=False,
         )
+        return dict(updated_agent.metadata)
 
     def _resolve_status_model_name(
         self,

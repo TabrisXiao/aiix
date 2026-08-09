@@ -66,8 +66,9 @@ class StorageProvider(Protocol):
     def sessions(self) -> SessionRepository:
         """Return the configured session repository.
 
-        Sessions are self-contained: each record carries its own messages and run
-        history, so there are no separate message or run repositories.
+        Sessions are self-contained: each record carries its agents and their
+        message/run histories, so there are no separate agent, message, or run
+        repositories.
         """
 
     @property

@@ -37,7 +37,9 @@ class ToolExecutionContext:
     emit_stream: Callable[[str, str], None] | None = None
     event_sink: Any | None = None
     session_id: str | None = None
+    agent_id: str | None = None
     run_id: str | None = None
+    workspace: str | None = None
     session_config: dict[str, object] | None = None
     cancellation: Any | None = None
     # The originating gateway request id, so coordination tools (the delegate

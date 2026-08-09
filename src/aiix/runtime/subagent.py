@@ -5,8 +5,8 @@ Rather than re-implementing the model/tool loop, a subagent reuses the normal
 runtime:
 
 - resolve the requested subagent profile
-- turn the profile into an isolated session config and seed conversation
-- drive a dedicated (shell-only) `AgentRuntime` on that isolated session
+- turn the profile into an independently configured nested agent
+- drive a dedicated (shell-only) `AgentRuntime` on that agent
 - parse the final assistant reply into a structured `SubagentResult`
 
 Because the runtime is reused, every major-agent capability (context assembly,
@@ -14,10 +14,9 @@ the tool loop, lifecycle events, the tool policy, the injected environment brief
 applies to subagents automatically. Subagent behavior is customized purely by the
 profile/config handed to the runtime, not by a separate execution path.
 
-Isolation of the major context still holds: the subagent runs on its own session,
-so its detailed reasoning and tool activity are stored under that session and
-never reach the major conversation. Only the compact delegation record and parsed
-feedback cross back through the delegate tool.
+Isolation of the major context still holds: each agent owns a separate transcript
+inside the shared session. Only the compact delegation record and parsed feedback
+cross back through the delegate tool.
 """
 
 from __future__ import annotations
@@ -46,7 +45,7 @@ class SubagentResult:
     subagent_type: str
     success: bool
     result: str
-    subagent_session_id: str | None = None
+    agent_id: str | None = None
     critical_steps: list[str] = field(default_factory=list)
     references: list[str] = field(default_factory=list)
     confidence: float = 0.0
@@ -57,7 +56,7 @@ class SubagentResult:
 class SubagentService:
     """Run delegated subagents by reusing a dedicated `AgentRuntime`.
 
-    The service owns profile resolution, isolated-session seeding, the
+    The service owns profile resolution, nested-agent creation, the
     `signal.subagent.*` brackets, result parsing, and error handling. The actual
     inference loop belongs to the injected `subagent_runtime`.
     """
@@ -82,11 +81,13 @@ class SubagentService:
     def run(
         self,
         subagent_type: str,
+        task_name: str,
         task: str,
         context_hints: str | None,
         session_config: dict[str, object] | None,
         event_sink: RuntimeEventSink | None,
         parent_session_id: str,
+        parent_agent_id: str,
         parent_run_id: str,
         parent_tool_call_id: str,
         cancellation: CancellationToken | None = None,
@@ -111,13 +112,15 @@ class SubagentService:
                 error=str(exc),
             )
 
-        # A fresh, isolated session carries the profile's instruction chain and
-        # runtime limits. Creating it also injects the environment heads-up as a
-        # system message, so the subagent knows the working directory and shell.
+        # A fresh agent inside the parent session carries its own prompt chain,
+        # model settings, transcript, run history, and environment heads-up.
         subagent_config = self._build_subagent_config(profile, session_config)
-        session = self._session_service.create_session(
-            title=f"subagent:{profile.subagent_type}",
-            session_config=subagent_config,
+        agent = self._session_service.create_agent(
+            parent_session_id,
+            agent_type=profile.subagent_type,
+            agent_config=subagent_config,
+            parent_agent_id=parent_agent_id,
+            task_name=task_name,
         )
         task_text = self._compose_task(task, context_hints)
 
@@ -126,8 +129,9 @@ class SubagentService:
                 "parent_session_id": parent_session_id,
                 "parent_run_id": parent_run_id,
                 "parent_tool_call_id": parent_tool_call_id,
-                "subagent_session_id": session.session_id,
+                "subagent_agent_id": agent.agent_id,
                 "subagent_type": profile.subagent_type,
+                "task_name": task_name,
             }
             base.update(overrides)
             return SubagentEventInfo(**base)  # type: ignore[arg-type]
@@ -136,7 +140,8 @@ class SubagentService:
 
         try:
             run_result = self._subagent_runtime.run_message(
-                session_id=session.session_id,
+                session_id=parent_session_id,
+                agent_id=agent.agent_id,
                 user_message=task_text,
                 event_sink=active_event_sink,
                 cancellation=cancellation,
@@ -148,7 +153,7 @@ class SubagentService:
                 subagent_type=profile.subagent_type,
                 success=False,
                 result="",
-                subagent_session_id=session.session_id,
+                agent_id=agent.agent_id,
                 error=str(exc),
             )
 
@@ -166,7 +171,7 @@ class SubagentService:
             subagent_type=profile.subagent_type,
             success=True,
             result=result[: profile.summary_budget],
-            subagent_session_id=session.session_id,
+            agent_id=agent.agent_id,
             critical_steps=critical_steps,
             references=references,
             confidence=confidence,
@@ -178,9 +183,9 @@ class SubagentService:
         profile: SubagentProfile,
         parent_config: dict[str, object] | None,
     ) -> dict[str, object]:
-        """Turn a subagent profile into an isolated session config override.
+        """Turn a subagent profile into an isolated agent config override.
 
-        Provider/model/secret settings are inherited from the parent session so
+        Provider/model/credential settings are inherited from the parent agent so
         the subagent uses the same model access. Everything else comes from the
         profile, and memory layers are disabled so the subagent stays a pure,
         stateless worker.
