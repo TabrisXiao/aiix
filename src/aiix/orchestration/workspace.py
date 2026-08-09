@@ -11,12 +11,13 @@ owns at runtime inside the given path::
     <workspace>/
       config.json   # written by the frontend before init; the backend only reads it
       temp/         # temp files / scratch scripts
-      sessions/     # one self-contained file per session (config, context, runs)
+      sessions/     # one self-contained file per session (agents, context, runs)
       profiles/     # cross-session user profile records
       memories/     # cross-session memory records
 
-Sessions are self-contained — each session file carries its own messages and run
-history — so there is no separate message or run store.
+Sessions are self-contained — each session file carries its agents and each
+agent's messages and run history — so there is no separate agent, message, or
+run store.
 
 Configuration
 -------------

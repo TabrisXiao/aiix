@@ -1,8 +1,4 @@
-"""Print the model-facing inference context for one persisted aiix session.
-
-The payload is generated locally without making a model request or modifying the
-session. Pass ``--message`` to simulate the next user turn in memory only.
-"""
+"""Print canonical contexts for every agent in one persisted aiix session."""
 
 from __future__ import annotations
 
@@ -62,8 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Print aiix's prepared and provider-specific inference context for "
-            "a persisted session without calling the model."
+            "Print aiix's canonical provider-neutral contexts for every agent "
+            "in a persisted session without calling the model."
         )
     )
     parser.add_argument(
@@ -76,19 +72,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--workspace",
         type=Path,
         help="aiix workspace root; defaults to AIIX_HOME or ~/.aiix.",
-    )
-    parser.add_argument(
-        "--message",
-        help=(
-            "Append a non-persisted user message before preparing context, "
-            "simulating the next inference call."
-        ),
-    )
-    parser.add_argument(
-        "--view",
-        choices=("all", "prepared", "provider"),
-        default="all",
-        help="Select which context representation to print (default: all).",
     )
     return parser
 
@@ -108,8 +91,6 @@ def main(argv: list[str] | None = None) -> int:
         output = build_session_inference_context(
             workspace,
             session_id,
-            appended_message=args.message,
-            view=args.view,
         )
     except (RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

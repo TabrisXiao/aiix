@@ -203,12 +203,14 @@ credential names and set/not-set status. `/secret.set <item_name> <value>` sets 
 new value immediately but requests confirmation before overwriting an existing
 one. `/secret.clear <item_name>` always requests confirmation.
 
-`/debug.context.dump [file_path]` regenerates the active session's complete
-model-facing context and writes it as formatted JSON without calling the model or
-modifying the session. The payload contains aiix's prepared context, tool
-definitions, and the provider-ready request. A relative path is resolved from the
-frontend's current working directory. If the argument is omitted, the command
-writes `ctx.json` in that directory.
+`/debug.context.dump [file_path]` regenerates one provider-neutral
+`CanonicalInferenceContext` for every agent in the active session and writes
+them as a formatted top-level JSON array without calling the model or modifying
+the session. Each item contains that agent's origin, target, ordered
+instructions, isolated messages, available tools, and inference options. The
+dump contains no provider request, provider context, or extra inspection
+envelope. A relative path is resolved from the frontend's current working
+directory. If omitted, the command writes `ctx.json` there.
 
 ### Confirmation continuation contract
 

@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 import os
 
-from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall
+from aiix.domain.inference import CanonicalInferenceContext
+from aiix.runtime.model_gateway import (
+    ModelResponse,
+    RequestedToolCall,
+    canonical_gateway_inputs,
+)
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
 from aiix.unit import AiixUnit
 
@@ -51,7 +56,7 @@ class MockModelGateway(AiixUnit):
         # gateway is shared by the major loop and the subagent loop, so it tells
         # them apart by the available tools and the system prompt.
         tool_names = {getattr(tool, "name", None) for tool in tools}
-        is_major_with_delegate = "delegate_to_subagent" in tool_names
+        is_major_with_delegate = "call_subagent" in tool_names
         is_subagent = bool(system_prompt) and "coding engineer" in system_prompt.lower()
 
         if is_subagent:
@@ -126,6 +131,21 @@ class MockModelGateway(AiixUnit):
             system_prompt=system_prompt,
         )
 
+    def complete_context(
+        self,
+        context: CanonicalInferenceContext,
+    ) -> ModelResponse:
+        """Complete one canonical context through the deterministic mock."""
+
+        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        return self.complete(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            model=context.target.model,
+            secret_name=context.target.credential_name,
+        )
+
     def _mock_subagent_turn(self, tool_messages) -> ModelResponse:
         """Drive the subagent: run two read-only shell scans, then summarize.
 
@@ -168,7 +188,7 @@ class MockModelGateway(AiixUnit):
         """Drive the major agent: delegate once, then answer from the summary."""
 
         already_delegated = any(
-            "delegate_to_subagent" in message.content for message in tool_messages
+            "call_subagent" in message.content for message in tool_messages
         )
         if not already_delegated:
             return ModelResponse(
@@ -176,7 +196,7 @@ class MockModelGateway(AiixUnit):
                 tool_calls=[
                     RequestedToolCall(
                         id="tool_delegate_1",
-                        name="delegate_to_subagent",
+                        name="call_subagent",
                         arguments={
                             "subagent_type": "coding_engineer",
                             "task_name": "inspect shell command policy",

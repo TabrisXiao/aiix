@@ -62,7 +62,19 @@ def main() -> int:
         protocol = app.protocol
         app.start()
         try:
-            # Debug context dumping uses the active session and defaults to ./ctx.json.
+            # Debug context dumping includes one canonical context per agent and
+            # defaults to ./ctx.json.
+            nested_agent = app.context.session_service.create_agent(
+                client.session_id,
+                agent_type="coding_engineer",
+                parent_agent_id="agent_main",
+                task_name="debug dump coverage",
+                agent_config={
+                    "agent_category": "coding_engineer",
+                    "instruction_names": ["core_identity", "coding_engineer"],
+                    "enable_session_memory": False,
+                },
+            )
             original_cwd = Path.cwd()
             os.chdir(temp_dir)
             try:
@@ -73,9 +85,26 @@ def main() -> int:
             assert default_dump.status["code"] == "CONTEXT_DUMPED"
             assert Path(default_dump.data["path"]) == default_dump_path
             dumped = json.loads(default_dump_path.read_text(encoding="utf-8"))
-            assert dumped["session"]["session_id"] == client.session_id
-            assert "prepared_context" in dumped
-            assert "provider_request" in dumped
+            assert isinstance(dumped, list) and len(dumped) == 2
+            contexts_by_agent = {
+                context["origin"]["agent_id"]: context for context in dumped
+            }
+            assert set(contexts_by_agent) == {"agent_main", nested_agent.agent_id}
+            for canonical in contexts_by_agent.values():
+                assert canonical["origin"]["session_id"] == client.session_id
+                assert "instructions" in canonical
+                assert "messages" in canonical
+                assert "tools" in canonical
+                assert "provider_request" not in canonical
+                assert all("sys" in message for message in canonical["messages"])
+            assert {
+                tool["name"]
+                for tool in contexts_by_agent["agent_main"]["tools"]
+            } == {"call_subagent", "shell_command"}
+            assert {
+                tool["name"]
+                for tool in contexts_by_agent[nested_agent.agent_id]["tools"]
+            } == {"shell_command"}
 
             explicit_dump_path = Path(temp_dir) / "context dumps" / "current.json"
             explicit_dump = protocol.handle_input(

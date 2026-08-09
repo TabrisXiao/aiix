@@ -49,7 +49,12 @@ def execute_shell_tool(
         )
 
     working_directory = payload.get("working_directory")
-    cwd = Path(working_directory) if isinstance(working_directory, str) else None
+    if isinstance(working_directory, str):
+        cwd = Path(working_directory)
+    elif context.workspace:
+        cwd = Path(context.workspace)
+    else:
+        cwd = None
 
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
