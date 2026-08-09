@@ -73,8 +73,10 @@ def _seed_session(
     }
     messages = [
         {
-            "message_id": f"msg_{session_id}_user",
-            "session_id": session_id,
+            "sys": {
+                "info_id": f"info_{session_id}_user",
+                "parent_id": None,
+            },
             "role": "user",
             "content": user_message,
             "created_at": updated_at,
@@ -83,8 +85,10 @@ def _seed_session(
     if assistant_message is not None:
         messages.append(
             {
-                "message_id": f"msg_{session_id}_assistant",
-                "session_id": session_id,
+                "sys": {
+                    "info_id": f"info_{session_id}_assistant",
+                    "parent_id": f"info_{session_id}_user",
+                },
                 "role": "assistant",
                 "content": assistant_message,
                 "created_at": updated_at,
@@ -95,22 +99,39 @@ def _seed_session(
         runs.append(
             {
                 "run_id": f"run_{session_id}",
-                "session_id": session_id,
                 "status": run_status,
                 "started_at": updated_at,
                 "finished_at": updated_at,
             }
         )
     payload = {
+        "schema_version": 3,
         "session_id": session_id,
         "title": title,
         "status": "idle",
         "updated_at": updated_at,
-        "session_config": session_config,
+        "main_agent_id": "agent_main",
+        "agents": {
+            "agent_main": {
+                "agent_id": "agent_main",
+                "agent_type": "main",
+                "workspace": str(workspace),
+                "model": "gpt-4.1-mini",
+                "adapter_type": "openai",
+                "credential_name": "openai_api_key",
+                "appended_message": None,
+                "parent_agent_id": None,
+                "task_name": None,
+                "config": session_config,
+                "metadata": {},
+                "messages": messages,
+                "runs": runs,
+                "created_at": updated_at,
+                "updated_at": updated_at,
+            }
+        },
         "session_metadata": {},
         "recovery_payload": {},
-        "messages": messages,
-        "runs": runs,
     }
     (sessions_dir / f"{session_id}.json").write_text(
         json.dumps(payload, indent=2),
@@ -314,7 +335,7 @@ async def _run() -> None:
             )
             visible_messages = [
                 (message["role"], message["content"])
-                for message in saved["messages"]
+                for message in saved["agents"][saved["main_agent_id"]]["messages"]
                 if message["role"] in {"user", "assistant"}
             ]
             assert visible_messages[-2:] == [

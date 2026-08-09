@@ -22,9 +22,8 @@ class ActiveRunExistsError(RuntimeError):
 class RunService:
     """Own run lifecycle rules for the backend.
 
-    This service enforces the prototype rule that only one run may be active in a
-    session at a time. Runs are stored **inside** their session record, so a session
-    file is self-contained (no separate run store).
+    This service enforces one active run per agent. Multiple agents may run inside
+    one session, and all runs remain stored in that self-contained session file.
     """
 
     def __init__(self, storage: StorageProvider) -> None:
@@ -32,27 +31,41 @@ class RunService:
 
         self._storage = storage
 
-    def start_run(self, session_id: str, run_id: str | None = None) -> RunRecord:
-        """Create and persist a new run after checking for active work."""
+    def start_run(
+        self,
+        session_id: str,
+        run_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> RunRecord:
+        """Create a run after checking for active work on the same agent."""
 
         session = self._storage.sessions.load(session_id)
         if session is None:
             raise RunNotFoundError(f"Cannot start run for unknown session: {session_id}")
 
-        active_run = self._find_active(session.runs)
+        resolved_agent_id = agent_id or session.main_agent_id
+        agent = session.agents.get(resolved_agent_id)
+        if agent is None:
+            raise RunNotFoundError(
+                f"Cannot start run for unknown agent '{resolved_agent_id}' "
+                f"in session '{session_id}'."
+            )
+
+        active_run = self._find_active(agent.runs)
         if active_run is not None:
             raise ActiveRunExistsError(
-                f"Session '{session_id}' already has an active run '{active_run.run_id}'."
+                f"Agent '{resolved_agent_id}' in session '{session_id}' already "
+                f"has an active run '{active_run.run_id}'."
             )
 
         run = RunRecord(
             run_id=run_id or f"run_{uuid4().hex[:12]}",
-            session_id=session_id,
             status="starting",
             started_at=utc_now_iso(),
             finished_at=None,
         )
-        session.runs.append(run)
+        agent.runs.append(run)
+        agent.updated_at = utc_now_iso()
         session.status = "active"
         session.updated_at = utc_now_iso()
         self._storage.sessions.save(session)
@@ -62,39 +75,67 @@ class RunService:
         """Load one run or raise a clear domain error."""
 
         for session in self._storage.sessions.list_all():
-            for run in session.runs:
-                if run.run_id == run_id:
-                    return run
+            for agent in session.agents.values():
+                for run in agent.runs:
+                    if run.run_id == run_id:
+                        return run
         raise RunNotFoundError(f"Unknown run: {run_id}")
 
-    def list_runs(self, session_id: str) -> list[RunRecord]:
-        """Return stored runs for one session."""
+    def list_runs(
+        self,
+        session_id: str,
+        agent_id: str | None = None,
+        *,
+        include_all_agents: bool = False,
+    ) -> list[RunRecord]:
+        """Return runs for one agent, or all agents when requested."""
 
         session = self._storage.sessions.load(session_id)
-        return list(session.runs) if session is not None else []
+        if session is None:
+            return []
+        if include_all_agents:
+            return [run for agent in session.agents.values() for run in agent.runs]
+        resolved_agent_id = agent_id or session.main_agent_id
+        agent = session.agents.get(resolved_agent_id)
+        return list(agent.runs) if agent is not None else []
 
-    def get_active_run(self, session_id: str) -> RunRecord | None:
-        """Return the current active run for a session if one exists."""
+    def get_active_run(
+        self,
+        session_id: str,
+        agent_id: str | None = None,
+    ) -> RunRecord | None:
+        """Return the current active run for one session agent."""
 
         session = self._storage.sessions.load(session_id)
         if session is None:
             return None
-        return self._find_active(session.runs)
+        agent = session.agents.get(agent_id or session.main_agent_id)
+        return self._find_active(agent.runs) if agent is not None else None
 
     def update_run_status(self, run_id: str, status: str) -> RunRecord:
         """Change a run status and set completion time when appropriate."""
 
         for session in self._storage.sessions.list_all():
-            for run in session.runs:
-                if run.run_id != run_id:
-                    continue
-                run.status = status
-                if status not in ACTIVE_RUN_STATUSES:
-                    run.finished_at = utc_now_iso()
-                session.status = "active" if status in ACTIVE_RUN_STATUSES else "idle"
-                session.updated_at = utc_now_iso()
-                self._storage.sessions.save(session)
-                return run
+            for agent in session.agents.values():
+                for run in agent.runs:
+                    if run.run_id != run_id:
+                        continue
+                    run.status = status
+                    if status not in ACTIVE_RUN_STATUSES:
+                        run.finished_at = utc_now_iso()
+                    timestamp = utc_now_iso()
+                    agent.updated_at = timestamp
+                    session.status = (
+                        "active"
+                        if any(
+                            self._find_active(candidate.runs) is not None
+                            for candidate in session.agents.values()
+                        )
+                        else "idle"
+                    )
+                    session.updated_at = timestamp
+                    self._storage.sessions.save(session)
+                    return run
         raise RunNotFoundError(f"Unknown run: {run_id}")
 
     @staticmethod

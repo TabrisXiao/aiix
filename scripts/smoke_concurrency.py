@@ -57,6 +57,11 @@ class BlockingGateway(MockModelGateway):
             system_prompt=system_prompt,
         )
 
+    def complete_context(self, context):
+        self._entered.set()
+        self._release.wait(timeout=5.0)
+        return super().complete_context(context)
+
 
 def _send(bus, event_type: EventType, payload: Payload, session_id: str | None = None) -> Event:
     """Build one frontend event and route it to the plane its type calls for."""

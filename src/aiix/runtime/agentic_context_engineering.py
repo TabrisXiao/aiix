@@ -1,21 +1,21 @@
-"""Agentic context engineering helpers for prompt and message preparation."""
+"""Build provider-neutral canonical inference contexts."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 from aiix.config.prompt_collection import PromptCollection
+from aiix.domain.inference import (
+    CanonicalInferenceContext,
+    CanonicalMessage,
+    CanonicalToolDefinition,
+    InferenceOptions,
+    InferenceOrigin,
+    InferenceTarget,
+    InstructionBlock,
+)
 from aiix.runtime.memory import SimpleMemoryService
-from aiix.runtime.model_gateway import ModelMessage
-
-
-@dataclass(slots=True)
-class PreparedModelContext:
-    """Hold the model-facing context built for one inference call."""
-
-    system_prompt: str
-    messages: list[ModelMessage]
+from aiix.runtime.tool_registry import ToolDefinition
 
 
 class AgenticContextEngineer:
@@ -38,11 +38,15 @@ class AgenticContextEngineer:
 
     def prepare_context(
         self,
-        session_id: str,
-        messages: list[ModelMessage],
+        origin: InferenceOrigin,
+        target: InferenceTarget,
+        messages: list[CanonicalMessage],
+        tools: list[ToolDefinition],
         session_config: dict[str, Any],
-    ) -> PreparedModelContext:
-        """Build the current model-facing context for one inference step."""
+        options: InferenceOptions | None = None,
+        fallback_system_prompt: str | None = None,
+    ) -> CanonicalInferenceContext:
+        """Build the canonical context for one agent inference."""
 
         instruction_names = session_config.get("instruction_names", [])
         if not isinstance(instruction_names, list):
@@ -55,40 +59,94 @@ class AgenticContextEngineer:
         if not isinstance(user_system_prompt, str):
             user_system_prompt = ""
 
-        memory_sections: list[str] = []
+        instruction_blocks = [
+            InstructionBlock(
+                kind="internal_instruction",
+                source=f"prompt:{instruction_name}",
+                content=self._prompt_collection.load_prompt(instruction_name),
+            )
+            for instruction_name in normalized_instruction_names
+        ]
+        if user_system_prompt.strip():
+            instruction_blocks.append(
+                InstructionBlock(
+                    kind="user_instruction",
+                    source="agent_config:user_system_prompt",
+                    content=user_system_prompt.strip(),
+                )
+            )
+
         if self._memory_service is not None:
             if bool(session_config.get("enable_session_memory", True)):
-                session_memory_block = self._memory_service.build_session_memory_block(session_id=session_id)
+                session_memory_block = self._memory_service.build_session_memory_block(
+                    session_id=origin.session_id
+                )
                 if session_memory_block:
-                    memory_sections.append(session_memory_block)
+                    instruction_blocks.append(
+                        InstructionBlock(
+                            kind="session_memory",
+                            source=f"session:{origin.session_id}",
+                            content=session_memory_block,
+                        )
+                    )
 
             # Scaffolds for later memory layers. These blocks stay disabled by
             # default until those memory types have a real implementation.
             if bool(session_config.get("enable_user_profile_memory", False)):
                 user_profile_records = self._memory_service.list_user_profile_memory()
                 if user_profile_records:
-                    memory_sections.append(
-                        "User profile memory:\n"
-                        + "\n".join(f"- {record.content}" for record in user_profile_records)
+                    instruction_blocks.append(
+                        InstructionBlock(
+                            kind="user_memory",
+                            source="user_profile",
+                            content=(
+                                "User profile memory:\n"
+                                + "\n".join(
+                                    f"- {record.content}"
+                                    for record in user_profile_records
+                                )
+                            ),
+                        )
                     )
             if bool(session_config.get("enable_long_term_memory", False)):
                 long_term_records = self._memory_service.list_long_term_memory()
                 if long_term_records:
-                    memory_sections.append(
-                        "Long-term memory:\n"
-                        + "\n".join(f"- {record.content}" for record in long_term_records)
+                    instruction_blocks.append(
+                        InstructionBlock(
+                            kind="long_term_memory",
+                            source="long_term_memory",
+                            content=(
+                                "Long-term memory:\n"
+                                + "\n".join(
+                                    f"- {record.content}"
+                                    for record in long_term_records
+                                )
+                            ),
+                        )
                     )
 
-        assembled_system_prompt = self._prompt_collection.assemble_prompt_chain(
-            instruction_names=normalized_instruction_names,
-            user_system_prompt=user_system_prompt,
-        )
-        if memory_sections:
-            assembled_system_prompt = (
-                assembled_system_prompt + "\n\n" + "\n\n".join(memory_sections)
-            ).strip()
+        if not instruction_blocks and fallback_system_prompt and fallback_system_prompt.strip():
+            instruction_blocks.append(
+                InstructionBlock(
+                    kind="internal_instruction",
+                    source="runtime:fallback_system_prompt",
+                    content=fallback_system_prompt.strip(),
+                )
+            )
 
-        return PreparedModelContext(
-            system_prompt=assembled_system_prompt,
-            messages=list(messages),
+        canonical_tools = tuple(
+            CanonicalToolDefinition(
+                name=tool.name,
+                description=tool.description,
+                input_schema=tool.input_schema,
+            )
+            for tool in tools
+        )
+        return CanonicalInferenceContext(
+            origin=origin,
+            target=target,
+            instructions=tuple(instruction_blocks),
+            messages=tuple(messages),
+            tools=canonical_tools,
+            options=options or InferenceOptions(),
         )

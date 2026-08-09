@@ -287,6 +287,7 @@ class GatewayClient:
                 )
 
         self._session_id = resumed.session_id
+        raw_agents = getattr(payload, "agents", {})
         messages = getattr(payload, "messages", ())
         runs = getattr(payload, "runs", ())
         return {
@@ -294,6 +295,14 @@ class GatewayClient:
             "title": str(getattr(payload, "title", "") or ""),
             "status": str(getattr(payload, "status", "") or ""),
             "updated_at": str(getattr(payload, "updated_at", "") or ""),
+            "main_agent_id": str(getattr(payload, "main_agent_id", "") or ""),
+            "agents": {
+                str(agent_id): dict(agent)
+                for agent_id, agent in (
+                    raw_agents.items() if isinstance(raw_agents, dict) else ()
+                )
+                if isinstance(agent, dict)
+            },
             "session_config": session_config,
             "session_metadata": dict(getattr(payload, "session_metadata", {}) or {}),
             "messages": [

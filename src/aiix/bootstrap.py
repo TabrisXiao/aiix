@@ -144,7 +144,11 @@ def build_application(
         agent_defaults=agent_defaults,
         model_catalog=model_catalog,
     )
-    session_service = SessionService(storage=storage, config_manager=config_manager)
+    session_service = SessionService(
+        storage=storage,
+        config_manager=config_manager,
+        workspace=str(resolved_data_root),
+    )
     run_service = RunService(storage=storage)
     memory_service = SimpleMemoryService(storage=storage)
     if model_gateway is not None:

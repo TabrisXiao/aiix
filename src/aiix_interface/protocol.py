@@ -348,7 +348,7 @@ class InterfaceProtocol:
         return self._client.reinitialize_workspace()
 
     def dump_context(self, destination: Path) -> Path:
-        """Write the active session's regenerated inference context to JSON."""
+        """Write every current session agent's canonical context to JSON."""
 
         if not self.session_id:
             raise InterfaceError("No active session exists.")

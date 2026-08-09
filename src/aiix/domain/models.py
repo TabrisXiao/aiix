@@ -5,25 +5,93 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from aiix.domain.inference import InformationMetadata
+
+MAIN_AGENT_ID = "agent_main"
+SESSION_SCHEMA_VERSION = 3
+
+
+@dataclass(slots=True)
+class AgentRecord:
+    """Represent one independently configured agent inside a session."""
+
+    agent_id: str
+    agent_type: str
+    workspace: str
+    model: str
+    adapter_type: str
+    credential_name: str
+    created_at: str
+    updated_at: str
+    appended_message: str | None = None
+    parent_agent_id: str | None = None
+    task_name: str | None = None
+    config: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    messages: list["MessageRecord"] = field(default_factory=list)
+    runs: list["RunRecord"] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert the record into a plain serializable dictionary."""
+
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "AgentRecord":
+        """Build an agent record from stored JSON data."""
+
+        return cls(
+            agent_id=str(payload["agent_id"]),
+            agent_type=str(payload["agent_type"]),
+            workspace=str(payload["workspace"]),
+            model=str(payload["model"]),
+            adapter_type=str(payload["adapter_type"]),
+            credential_name=str(payload["credential_name"]),
+            created_at=str(payload["created_at"]),
+            updated_at=str(payload["updated_at"]),
+            appended_message=(
+                str(payload["appended_message"])
+                if payload.get("appended_message") is not None
+                else None
+            ),
+            parent_agent_id=(
+                str(payload["parent_agent_id"])
+                if payload.get("parent_agent_id") is not None
+                else None
+            ),
+            task_name=(
+                str(payload["task_name"])
+                if payload.get("task_name") is not None
+                else None
+            ),
+            config=dict(payload.get("config", {})),
+            metadata=dict(payload.get("metadata", {})),
+            messages=[
+                MessageRecord.from_dict(item)
+                for item in payload.get("messages", []) or []
+            ],
+            runs=[RunRecord.from_dict(item) for item in payload.get("runs", []) or []],
+        )
+
 
 @dataclass(slots=True)
 class SessionRecord:
     """Represent one backend session/topic.
 
-    The session record is self-contained: it holds its own conversation context
-    (`messages`) and run history (`runs`) rather than pointing at separate stores.
-    One session file is therefore everything needed to restore the session.
+    A session owns multiple independently configured agents. Each agent contains
+    its own transcript and run history, while the session owns only shared
+    conversation metadata and lifecycle state.
     """
 
     session_id: str
     title: str
     status: str
     updated_at: str
-    session_config: dict[str, Any] = field(default_factory=dict)
+    main_agent_id: str = MAIN_AGENT_ID
+    agents: dict[str, AgentRecord] = field(default_factory=dict)
     session_metadata: dict[str, Any] = field(default_factory=dict)
     recovery_payload: dict[str, Any] = field(default_factory=dict)
-    messages: list["MessageRecord"] = field(default_factory=list)
-    runs: list["RunRecord"] = field(default_factory=list)
+    schema_version: int = SESSION_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         """Convert the record into a plain serializable dictionary."""
@@ -34,18 +102,72 @@ class SessionRecord:
     def from_dict(cls, payload: dict[str, Any]) -> "SessionRecord":
         """Build a session record from stored JSON data."""
 
+        schema_version = int(payload.get("schema_version", 0))
+        if schema_version != SESSION_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported session schema version: {schema_version}; "
+                f"expected {SESSION_SCHEMA_VERSION}."
+            )
+        main_agent_id = str(payload["main_agent_id"])
+        raw_agents = payload.get("agents")
+        if not isinstance(raw_agents, dict) or not raw_agents:
+            raise ValueError("Session agents must be a non-empty object.")
+        if any(not isinstance(item, dict) for item in raw_agents.values()):
+            raise ValueError("Every session agent must be an object.")
+        agents = {
+            str(agent_id): AgentRecord.from_dict(item)
+            for agent_id, item in raw_agents.items()
+        }
+        if main_agent_id not in agents:
+            raise ValueError(f"Session main agent does not exist: {main_agent_id}")
+        if any(key != agent.agent_id for key, agent in agents.items()):
+            raise ValueError("Session agent keys must match their agent_id fields.")
+        if agents[main_agent_id].parent_agent_id is not None:
+            raise ValueError("The main agent cannot have a parent_agent_id.")
+        missing_parents = {
+            agent.parent_agent_id
+            for agent in agents.values()
+            if agent.parent_agent_id is not None
+            and agent.parent_agent_id not in agents
+        }
+        if missing_parents:
+            raise ValueError(
+                "Session agents reference missing parents: "
+                + ", ".join(sorted(missing_parents))
+            )
+        for agent_id in agents:
+            seen: set[str] = set()
+            current_id: str | None = agent_id
+            while current_id is not None:
+                if current_id in seen:
+                    raise ValueError(
+                        f"Session agent parent cycle detected at: {current_id}"
+                    )
+                seen.add(current_id)
+                current_id = agents[current_id].parent_agent_id
+        information_ids = [
+            message.sys.info_id
+            for agent in agents.values()
+            for message in agent.messages
+        ]
+        information_ids.extend(
+            str(tool_call["sys"]["info_id"])
+            for agent in agents.values()
+            for message in agent.messages
+            for tool_call in message.tool_calls
+        )
+        if len(information_ids) != len(set(information_ids)):
+            raise ValueError("Session information IDs must be unique.")
         return cls(
             session_id=str(payload["session_id"]),
             title=str(payload["title"]),
             status=str(payload["status"]),
             updated_at=str(payload["updated_at"]),
-            session_config=dict(payload.get("session_config", {})),
+            main_agent_id=main_agent_id,
+            agents=agents,
             session_metadata=dict(payload.get("session_metadata", {})),
             recovery_payload=dict(payload.get("recovery_payload", {})),
-            messages=[
-                MessageRecord.from_dict(item) for item in payload.get("messages", []) or []
-            ],
-            runs=[RunRecord.from_dict(item) for item in payload.get("runs", []) or []],
+            schema_version=schema_version,
         )
 
 
@@ -54,7 +176,6 @@ class RunRecord:
     """Represent one run inside a session."""
 
     run_id: str
-    session_id: str
     status: str
     started_at: str
     finished_at: str | None = None
@@ -70,7 +191,6 @@ class RunRecord:
 
         return cls(
             run_id=str(payload["run_id"]),
-            session_id=str(payload["session_id"]),
             status=str(payload["status"]),
             started_at=str(payload["started_at"]),
             finished_at=payload.get("finished_at"),
@@ -81,18 +201,15 @@ class RunRecord:
 class MessageRecord:
     """Represent one persisted model-facing conversation message.
 
-    Tool-call fields are optional so existing session files containing only
-    plain user/assistant/system messages remain loadable. Keeping the structured
-    fields here lets a resumed session reconstruct the exact provider-facing
-    assistant/tool turn instead of retaining only its final prose response.
+    Tool-call fields are optional because ordinary user, assistant, and system
+    messages do not need them. Structured fields let a resumed agent reconstruct
+    the exact provider-facing assistant/tool turn.
     """
 
-    message_id: str
-    session_id: str
+    sys: InformationMetadata
     role: str
     content: str
     created_at: str
-    tool_call_id: str | None = None
     name: str | None = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
@@ -106,23 +223,47 @@ class MessageRecord:
         """Build a message record from stored JSON data."""
 
         raw_tool_calls = payload.get("tool_calls", []) or []
+        tool_calls: list[dict[str, Any]] = []
+        for raw_tool_call in raw_tool_calls:
+            if not isinstance(raw_tool_call, dict):
+                raise ValueError("Persisted tool calls must be objects.")
+            raw_sys = raw_tool_call.get("sys")
+            if not isinstance(raw_sys, dict):
+                raise ValueError("Persisted tool call requires a sys object.")
+            metadata = InformationMetadata(
+                info_id=str(raw_sys["info_id"]),
+                parent_id=(
+                    str(raw_sys["parent_id"])
+                    if raw_sys.get("parent_id") is not None
+                    else None
+                ),
+            )
+            raw_arguments = raw_tool_call.get("arguments", {})
+            tool_calls.append(
+                {
+                    "sys": metadata.to_dict(),
+                    "name": str(raw_tool_call["name"]),
+                    "arguments": (
+                        dict(raw_arguments)
+                        if isinstance(raw_arguments, dict)
+                        else {}
+                    ),
+                }
+            )
         return cls(
-            message_id=str(payload["message_id"]),
-            session_id=str(payload["session_id"]),
+            sys=InformationMetadata(
+                info_id=str(payload["sys"]["info_id"]),
+                parent_id=(
+                    str(payload["sys"]["parent_id"])
+                    if payload["sys"].get("parent_id") is not None
+                    else None
+                ),
+            ),
             role=str(payload["role"]),
             content=str(payload["content"]),
             created_at=str(payload["created_at"]),
-            tool_call_id=(
-                str(payload["tool_call_id"])
-                if payload.get("tool_call_id") is not None
-                else None
-            ),
             name=str(payload["name"]) if payload.get("name") is not None else None,
-            tool_calls=[
-                dict(tool_call)
-                for tool_call in raw_tool_calls
-                if isinstance(tool_call, dict)
-            ],
+            tool_calls=tool_calls,
         )
 
 

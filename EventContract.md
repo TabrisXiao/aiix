@@ -286,14 +286,14 @@ The full `type → payload` map (fields listed; each is one slotted dataclass):
 | SECRET_STATUS_EV | `secret_name`, `is_set`, `masked?` |
 | SESSION_STATUS | `status` |
 | SESSION_UPDATED | `title`, `title_source`, `agent_category?`, `instruction_names?`, `session_metadata?`, `model?` |
-| RUN_STATUS | `status` |
+| RUN_STATUS | `status`, `agent_id` |
 | RUN_RESPONSE | `mode`, `content` |
-| AGENT_INFERENCE | `phase`, `outcome?` |
-| TOOL_CALL_REQUESTED | `tool_call_id`, `tool_name`, `arguments`, `requires_confirmation`, `agent_message?`, `confirmation_options?` |
-| TOOL_STARTED | `tool_call_id`, `tool_name`, `stream_id?` |
-| TOOL_COMPLETED | `tool_call_id`, `tool_name`, `return_code?`, `stream_id?` |
-| TOOL_FAILED | `tool_call_id`, `tool_name`, `error`, `stream_id?` |
-| SUBAGENT_STARTED | `subagent_type`, `subagent_session_id`, `parent_run_id`, `parent_tool_call_id`, `task?` |
+| AGENT_INFERENCE | `agent_id`, `phase`, `outcome?` |
+| TOOL_CALL_REQUESTED | `agent_id`, `tool_call_id`, `tool_name`, `arguments`, `requires_confirmation`, `agent_message?`, `confirmation_options?` |
+| TOOL_STARTED | `agent_id`, `tool_call_id`, `tool_name`, `stream_id?` |
+| TOOL_COMPLETED | `agent_id`, `tool_call_id`, `tool_name`, `return_code?`, `stream_id?` |
+| TOOL_FAILED | `agent_id`, `tool_call_id`, `tool_name`, `error`, `stream_id?` |
+| SUBAGENT_STARTED | `subagent_type`, `subagent_agent_id`, `task_name?`, `parent_run_id`, `parent_tool_call_id`, `task?` |
 | SUBAGENT_COMPLETED | + `tool_calls`, `reference_count`, `confidence` |
 | SUBAGENT_FAILED | + `error` |
 | STREAM_CHUNK | see §5.1 |
