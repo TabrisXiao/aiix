@@ -333,7 +333,7 @@ def build_default_registry() -> CommandRegistry:
     registry.register(
         "debug.context.dump",
         _cmd_debug_context_dump,
-        "Dump the current inference context: /debug.context.dump [file_path].",
+        "Dump the canonical internal context: /debug.context.dump [file_path].",
     )
     registry.register("reinit", _cmd_reinit, "Recreate the .aiix workspace (reset config).")
     registry.register("exit", _cmd_exit, "Quit the frontend.")
@@ -582,7 +582,7 @@ def _cmd_reinit(ctx: CommandContext) -> InterfaceResponse:
 
 
 def _cmd_debug_context_dump(ctx: CommandContext) -> InterfaceResponse:
-    """Dump the active session's model-facing context to a local JSON file."""
+    """Dump all canonical agent contexts in the active session to JSON."""
 
     raw_path = ctx.argument.strip()
     if (

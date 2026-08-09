@@ -719,6 +719,11 @@ Meaning:
 
 - run lifecycle update
 
+Data:
+
+- `agent_id`
+- `status`
+
 Current values used by prototype:
 
 - `running`
@@ -850,6 +855,8 @@ Data:
 - `title`
 - `status`
 - `updated_at`
+- `main_agent_id`
+- `agents` — complete ID-keyed durable agent records
 - `session_config`
 - `session_metadata`
 - `messages` — ordered visible `user` and `assistant` messages
@@ -891,6 +898,7 @@ Meaning:
 
 Data:
 
+- `agent_id`
 - `phase`
 - optional `outcome`
 
@@ -909,6 +917,7 @@ Meaning:
 
 Data:
 
+- `agent_id`
 - `tool_call_id`
 - `tool_name`
 - `arguments`
@@ -931,6 +940,7 @@ Meaning:
 
 Data:
 
+- `agent_id`
 - `tool_call_id`
 - `tool_name`
 - optional `stream_id`
@@ -943,6 +953,7 @@ Meaning:
 
 Data:
 
+- `agent_id`
 - `tool_call_id`
 - `tool_name`
 - `return_code`
@@ -956,6 +967,7 @@ Meaning:
 
 Data:
 
+- `agent_id`
 - `tool_call_id`
 - `tool_name`
 - `error`
@@ -965,36 +977,36 @@ Data:
 
 Meaning:
 
-- the major agent delegated an investigation to a subagent that runs in an isolated context
+- the main agent delegated work to a nested agent with an isolated transcript
 
-The subagent runs on its own isolated `session_id`. Its activity is emitted
-through the normal `signal.run.status`, `signal.agent.inference`,
-`signal.tool.*`, and `stream.chunk` events carrying that `subagent_session_id`.
-The bracket events themselves have `source: "subagent"`.
+The delegated agent uses the parent's `session_id` and has its own `agent_id`.
+Normal run, inference, tool, and stream payloads carry `agent_id`; bracket events
+have `source: "subagent"`.
 
 Data (started):
 
 - `subagent_type`
-- `subagent_session_id`
+- `subagent_agent_id`
+- optional `task_name`
 - `parent_run_id`
 - `parent_tool_call_id`
 - optional `task`
 
 Data (completed):
 
-- `subagent_type`, `subagent_session_id`, `parent_run_id`, `parent_tool_call_id`
+- `subagent_type`, `subagent_agent_id`, `parent_run_id`, `parent_tool_call_id`
 - `tool_calls`
 - `reference_count`
 - `confidence`
 
 Data (failed):
 
-- `subagent_type`, `subagent_session_id`, `parent_run_id`, `parent_tool_call_id`
+- `subagent_type`, `subagent_agent_id`, `parent_run_id`, `parent_tool_call_id`
 - `error`
 
 Frontend guidance:
 
-- group and indent inner events whose `session_id` matches the `subagent_session_id` from `started`, under the delegating `parent_tool_call_id`
+- group and indent events whose payload `agent_id` matches the bracket's `subagent_agent_id`, under the delegating `parent_tool_call_id`
 - treat subagent activity as nested tool/progress display, never as assistant chat text
 - the subagent's critical steps and result reach the user only through the major agent's final `info.run.response`; intermediate subagent tool output is informational
 
@@ -1003,6 +1015,7 @@ Frontend guidance:
 Tool stdout/stderr are `EventType.STREAM_CHUNK` events on the output plane. Their
 typed `StreamChunk` payload contains:
 
+- `agent_id`
 - `stream_id`
 - `tool_call_id`
 - `channel`

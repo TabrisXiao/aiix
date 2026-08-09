@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from aiix.config.models import ModelCatalog
+from aiix.domain.inference import CanonicalInferenceContext
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.security.secret_store import SecretStore, load_secret_from_environment
 from aiix.runtime.usage_cost_plugin import OpenAIUsageCostPlugin, UsageCostPlugin, UsageSnapshot
@@ -44,6 +45,41 @@ class ModelResponse:
     usage: UsageSnapshot | None = None
 
 
+def canonical_gateway_inputs(
+    context: CanonicalInferenceContext,
+) -> tuple[list[ModelMessage], list[ToolDefinition], str]:
+    """Convert canonical context into provider-neutral gateway inputs."""
+
+    messages = [
+        ModelMessage(
+            role=message.role,
+            content=message.content,
+            tool_call_id=(
+                message.sys.parent_id if message.role == "tool" else None
+            ),
+            name=message.name,
+            tool_calls=[
+                RequestedToolCall(
+                    id=tool_call.sys.info_id,
+                    name=tool_call.name,
+                    arguments=dict(tool_call.arguments),
+                )
+                for tool_call in message.tool_calls
+            ],
+        )
+        for message in context.messages
+    ]
+    tools = [
+        ToolDefinition(
+            name=tool.name,
+            description=tool.description,
+            input_schema=dict(tool.input_schema),
+        )
+        for tool in context.tools
+    ]
+    return messages, tools, context.render_system_prompt()
+
+
 class ModelGateway(Protocol):
     """Define the minimal interface for a model provider adapter."""
 
@@ -58,6 +94,12 @@ class ModelGateway(Protocol):
 
     def reset(self) -> UnitStatus:
         """Restart the provider."""
+
+    def complete_context(
+        self,
+        context: CanonicalInferenceContext,
+    ) -> ModelResponse:
+        """Convert and complete one canonical inference context."""
 
     def complete(
         self,
@@ -134,13 +176,56 @@ class RoutingModelGateway(AiixUnit):
         tools: list[ToolDefinition],
         system_prompt: str | None = None,
     ) -> ModelResponse:
-        """Resolve the session's model through the configured catalog."""
+        """Resolve one agent's independently selected model adapter and credential."""
 
-        return self.complete(
+        selected_name = str(session_config.get("model", "") or self._default_model).strip()
+        try:
+            backend = self._catalog.require(selected_name)
+        except ValueError as exc:
+            raise ModelConfigurationError(str(exc)) from exc
+        adapter_type = str(
+            session_config.get("adapter_type") or backend.adapter_type
+        ).strip().lower()
+        credential_name = str(
+            session_config.get("credential_name") or backend.credential_name
+        ).strip()
+        adapter = self._adapters.get(adapter_type)
+        if adapter is None:
+            raise ModelConfigurationError(
+                f"Agent model '{selected_name}' uses unsupported adapter_type "
+                f"'{adapter_type}'."
+            )
+        return adapter.complete(
             messages=messages,
             tools=tools,
             system_prompt=system_prompt,
-            model=str(session_config.get("model", "") or self._default_model),
+            model=selected_name,
+            secret_name=credential_name,
+        )
+
+    def complete_context(
+        self,
+        context: CanonicalInferenceContext,
+    ) -> ModelResponse:
+        """Route one canonical context to its selected provider adapter."""
+
+        adapter_type = context.target.adapter_type.strip().lower()
+        adapter = self._adapters.get(adapter_type)
+        if adapter is None:
+            raise ModelConfigurationError(
+                f"Agent model '{context.target.model}' uses unsupported "
+                f"adapter_type '{adapter_type}'."
+            )
+        complete_context = getattr(adapter, "complete_context", None)
+        if callable(complete_context):
+            return complete_context(context)
+        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        return adapter.complete(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            model=context.target.model,
+            secret_name=context.target.credential_name,
         )
 
     def check_status(self) -> UnitStatus:
@@ -277,6 +362,21 @@ class OpenAIModelGateway(AiixUnit):
             content=message.content or "",
             tool_calls=tool_calls,
             usage=usage_snapshot,
+        )
+
+    def complete_context(
+        self,
+        context: CanonicalInferenceContext,
+    ) -> ModelResponse:
+        """Convert canonical context into the dedicated OpenAI request shape."""
+
+        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        return self.complete(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            model=context.target.model,
+            secret_name=context.target.credential_name,
         )
 
     def complete_for_session(

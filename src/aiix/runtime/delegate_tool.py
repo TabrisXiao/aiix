@@ -1,6 +1,6 @@
 """The delegate tool that hands coding work to a subagent.
 
-This is the only new tool the major agent sees. Its handler runs a subagent in an
+This is the only delegation tool the main agent sees. Its handler runs a subagent in an
 isolated context (via `SubagentService`) and returns a compact delegation record,
 critical steps, and result, so detailed engineering work never enters the major
 conversation.
@@ -11,7 +11,7 @@ from __future__ import annotations
 from aiix.runtime.subagent import SubagentService
 from aiix.runtime.tool_registry import ToolDefinition, ToolExecutionContext, ToolResult
 
-DELEGATE_TOOL_NAME = "delegate_to_subagent"
+DELEGATE_TOOL_NAME = "call_subagent"
 
 
 def build_delegate_tool(
@@ -98,17 +98,19 @@ def build_delegate_tool(
 
         result = subagent_service.run(
             subagent_type=subagent_type.strip(),
+            task_name=resolved_task_name,
             task=task,
             context_hints=context_hints,
             session_config=context.session_config,
             event_sink=context.event_sink,
             parent_session_id=context.session_id or "",
+            parent_agent_id=context.agent_id or "",
             parent_run_id=context.run_id or "",
             parent_tool_call_id=context.tool_call_id,
             cancellation=context.cancellation,
             request_id=context.request_id,
         )
-        agent_id = result.subagent_session_id
+        agent_id = result.agent_id
         delegation_record = (
             f"delegate the {resolved_task_name} to the subagent "
             f"(agent_id: {agent_id or 'unavailable'})"

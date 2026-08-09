@@ -191,6 +191,8 @@ class ToolExec(Payload):
     tool_call_id: str
     tool_name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+    agent_id: str = ""
+    workspace: str = ""
     stream_id: str | None = None
 
 
@@ -269,6 +271,7 @@ class RunStatus(Payload):
     """Run lifecycle indicator (`running`, `waiting`, `interrupted`, `completed`)."""
 
     status: str
+    agent_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -277,6 +280,7 @@ class AgentInference(Payload):
 
     phase: str
     outcome: str | None = None
+    agent_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -289,6 +293,7 @@ class ToolCallRequested(Payload):
     requires_confirmation: bool = False
     agent_message: str | None = None
     confirmation_options: tuple[str, ...] = ()
+    agent_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -298,6 +303,7 @@ class ToolStarted(Payload):
     tool_call_id: str
     tool_name: str
     stream_id: str | None = None
+    agent_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -308,6 +314,7 @@ class ToolCompleted(Payload):
     tool_name: str
     return_code: int | None = None
     stream_id: str | None = None
+    agent_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -318,16 +325,18 @@ class ToolFailed(Payload):
     tool_name: str
     error: str
     stream_id: str | None = None
+    agent_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
 class SubagentStarted(Payload):
-    """A delegated subagent run began in its own isolated session."""
+    """A delegated agent began inside the parent session."""
 
     subagent_type: str
-    subagent_session_id: str
+    subagent_agent_id: str
     parent_run_id: str
     parent_tool_call_id: str
+    task_name: str | None = None
     task: str | None = None
 
 
@@ -336,7 +345,7 @@ class SubagentCompleted(Payload):
     """A delegated subagent run finished."""
 
     subagent_type: str
-    subagent_session_id: str
+    subagent_agent_id: str
     parent_run_id: str
     parent_tool_call_id: str
     tool_calls: int = 0
@@ -349,7 +358,7 @@ class SubagentFailed(Payload):
     """A delegated subagent run failed."""
 
     subagent_type: str
-    subagent_session_id: str
+    subagent_agent_id: str
     parent_run_id: str
     parent_tool_call_id: str
     error: str
@@ -372,6 +381,8 @@ class SessionResumed(Payload):
     title: str
     status: str
     updated_at: str
+    main_agent_id: str = ""
+    agents: dict[str, dict[str, Any]] = field(default_factory=dict)
     session_config: dict[str, Any] = field(default_factory=dict)
     session_metadata: dict[str, Any] = field(default_factory=dict)
     messages: tuple[dict[str, str], ...] = ()
@@ -402,6 +413,7 @@ class StreamChunk(Payload):
     tool_call_id: str
     channel: str
     content: str
+    agent_id: str = ""
 
 
 # -- The envelope -------------------------------------------------------------

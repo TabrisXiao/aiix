@@ -26,6 +26,7 @@ from aiix.bootstrap import build_application  # noqa: E402
 from aiix.domain.models import MessageRecord  # noqa: E402
 from aiix.runtime.agent import NullRuntimeEventSink, SubagentEventInfo  # noqa: E402
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
+from aiix.runtime.model_gateway import canonical_gateway_inputs  # noqa: E402
 
 # The churn marker the subagent's shell scans emit, and a marker from the
 # summary that is allowed to cross back into the major context.
@@ -60,7 +61,7 @@ class RecordingModelGateway:
     def _record(self, system_prompt, messages, tools) -> None:
         tool_names = [getattr(tool, "name", "?") for tool in tools]
         role = "other"
-        if "delegate_to_subagent" in tool_names:
+        if "call_subagent" in tool_names:
             role = "major"
         elif system_prompt and "coding engineer" in system_prompt.lower():
             role = "subagent"
@@ -89,6 +90,11 @@ class RecordingModelGateway:
             system_prompt=system_prompt,
         )
 
+    def complete_context(self, context):
+        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        self._record(system_prompt, messages, tools)
+        return self.inner.complete_context(context)
+
     def complete(self, messages, tools, system_prompt=None, model=None, secret_name=None):
         self._record(system_prompt, messages, tools)
         return self.inner.complete(
@@ -103,33 +109,33 @@ class RecordingModelGateway:
 class ConsoleEventSink(NullRuntimeEventSink):
     """Print a concise trace of runtime activity, including subagent brackets.
 
-    Subagent inner events are recognized by their session id, which the start
-    bracket announces. This mirrors how a UI would group nested activity.
+    Subagent inner events are recognized by their agent id, which the start
+    bracket announces. This mirrors how a UI groups nested activity in one session.
     """
 
     def __init__(self) -> None:
-        self._subagent_sessions: set[str] = set()
+        self._subagent_agents: set[str] = set()
 
     @property
-    def subagent_session_ids(self) -> set[str]:
-        """Return the isolated sessions announced by subagent start events."""
+    def subagent_agent_ids(self) -> set[str]:
+        """Return nested agent ids announced by subagent start events."""
 
-        return set(self._subagent_sessions)
+        return set(self._subagent_agents)
 
-    def _marker(self, session_id: str) -> str:
-        return "  sub|" if session_id in self._subagent_sessions else "major|"
+    def _marker(self, agent_id: str) -> str:
+        return "  sub|" if agent_id in self._subagent_agents else "major|"
 
     def on_tool_call_requested(self, request) -> None:
-        print(f"{self._marker(request.session_id)} tool requested: "
+        print(f"{self._marker(request.agent_id)} tool requested: "
               f"{request.tool_name} {request.arguments}")
 
     def on_tool_completed(self, request, result) -> None:
-        print(f"{self._marker(request.session_id)} tool completed: "
+        print(f"{self._marker(request.agent_id)} tool completed: "
               f"{request.tool_name} (rc={result.return_code})")
 
     def on_subagent_started(self, info: SubagentEventInfo) -> None:
-        self._subagent_sessions.add(info.subagent_session_id)
-        print(f"major| >>> subagent started: {info.subagent_type} ({info.subagent_session_id})")
+        self._subagent_agents.add(info.subagent_agent_id)
+        print(f"major| >>> subagent started: {info.subagent_type} ({info.subagent_agent_id})")
 
     def on_subagent_completed(self, info: SubagentEventInfo) -> None:
         print(
@@ -157,21 +163,20 @@ def _print_context(title: str, call: RecordedCall) -> None:
 def main() -> int:
     """Run the delegation scenario and assert context isolation."""
 
-    legacy_message = MessageRecord.from_dict(
+    stored_message = MessageRecord.from_dict(
         {
-            "message_id": "msg_legacy",
-            "session_id": "sess_legacy",
+            "sys": {"info_id": "info_test", "parent_id": None},
             "role": "assistant",
             "content": "Legacy final answer.",
             "created_at": "2026-01-01T00:00:00Z",
         }
     )
     if (
-        legacy_message.tool_call_id is not None
-        or legacy_message.name is not None
-        or legacy_message.tool_calls
+        stored_message.sys.info_id != "info_test"
+        or stored_message.name is not None
+        or stored_message.tool_calls
     ):
-        raise RuntimeError("Legacy message defaults were not restored safely.")
+            raise RuntimeError("Message defaults were not restored safely.")
 
     with tempfile.TemporaryDirectory() as temp_dir:
         os.environ["AIIX_MODEL_BACKEND"] = "mock"
@@ -180,7 +185,8 @@ def main() -> int:
 
         session = app.session_service.create_session(title="subagent context test")
         print(f"session: {session.session_id}")
-        print(f"major instruction chain: {session.session_config['instruction_names']}\n")
+        main_agent = session.agents[session.main_agent_id]
+        print(f"major instruction chain: {main_agent.config['instruction_names']}\n")
 
         event_sink = ConsoleEventSink()
         result = app.runtime.run_message(
@@ -211,17 +217,20 @@ def main() -> int:
                 content = content[:157] + "..."
             print(f"  - [{message.role}] {content}")
 
-        if len(event_sink.subagent_session_ids) != 1:
+        if len(event_sink.subagent_agent_ids) != 1:
             raise RuntimeError(
-                "Expected exactly one durable subagent session, found "
-                f"{sorted(event_sink.subagent_session_ids)}."
+                "Expected exactly one nested subagent, found "
+                f"{sorted(event_sink.subagent_agent_ids)}."
             )
-        subagent_session_id = next(iter(event_sink.subagent_session_ids))
+        subagent_agent_id = next(iter(event_sink.subagent_agent_ids))
         expected_delegation_record = (
             f"delegate the {TASK_NAME} to the subagent "
-            f"(agent_id: {subagent_session_id})"
+            f"(agent_id: {subagent_agent_id})"
         )
-        stored_subagent = app.session_service.list_messages(subagent_session_id)
+        stored_subagent = app.session_service.list_messages(
+            session.session_id,
+            subagent_agent_id,
+        )
 
         # Drive a later turn through the normal storage-backed context builder.
         # Its first model call must still contain the prior compact delegate
@@ -270,7 +279,7 @@ def main() -> int:
         if (
             delegate_request is None
             or len(delegate_request.tool_calls) != 1
-            or delegate_request.tool_calls[0].get("name") != "delegate_to_subagent"
+            or delegate_request.tool_calls[0].get("name") != "call_subagent"
         ):
             failures.append("stored major assistant message is missing the delegate request")
         elif (
@@ -291,8 +300,8 @@ def main() -> int:
             delegate_output = raw_output if isinstance(raw_output, dict) else {}
         if delegate_output.get("task_name") != TASK_NAME:
             failures.append("main context is missing the delegated task name")
-        if delegate_output.get("agent_id") != subagent_session_id:
-            failures.append("main context agent_id does not match the subagent session_id")
+        if delegate_output.get("agent_id") != subagent_agent_id:
+            failures.append("main context agent_id does not match the nested agent id")
         if delegate_output.get("delegation_record") != expected_delegation_record:
             failures.append("main context is missing the explicit delegation record")
         if "agent_feedback" in delegate_output:
@@ -321,6 +330,21 @@ def main() -> int:
             failures.append("stored subagent transcript does not identify both shell calls")
         if CHURN_MARKER not in stored_subagent_text:
             failures.append("stored subagent transcript is missing shell results")
+        persisted_sessions = app.session_service.list_sessions()
+        if len(persisted_sessions) != 1:
+            failures.append("delegation created a standalone session")
+        else:
+            persisted_session = persisted_sessions[0]
+            if set(persisted_session.agents) != {
+                persisted_session.main_agent_id,
+                subagent_agent_id,
+            }:
+                failures.append("shared session does not contain both agent records")
+            nested_agent = persisted_session.agents.get(subagent_agent_id)
+            if nested_agent is None or nested_agent.parent_agent_id != persisted_session.main_agent_id:
+                failures.append("nested agent is missing its parent_agent_id")
+            if nested_agent is None or nested_agent.task_name != TASK_NAME:
+                failures.append("nested agent is missing its delegated task_name")
         if follow_up_major is None:
             failures.append("no later major-agent model call was recorded")
         else:

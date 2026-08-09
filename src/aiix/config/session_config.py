@@ -168,6 +168,33 @@ class SessionConfigManager:
 
         return {key: merged[key] for key in PERSISTED_CONFIG_KEYS}
 
+    def resolve_agent_properties(
+        self,
+        agent_config: dict[str, Any],
+        *,
+        workspace: str,
+        appended_message: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve the first-class model properties stored on one agent."""
+
+        model = str(agent_config.get("model", "")).strip()
+        backend = self._model_catalog.get(model) if self._model_catalog else None
+        return {
+            "workspace": workspace,
+            "model": model,
+            "adapter_type": (
+                backend.adapter_type
+                if backend is not None
+                else str(agent_config.get("adapter_type", "")).strip().lower()
+            ),
+            "credential_name": (
+                backend.credential_name
+                if backend is not None
+                else str(agent_config.get("credential_name", "")).strip()
+            ),
+            "appended_message": appended_message,
+        }
+
     def _apply_transient_secret_updates(
         self,
         merged_config: dict[str, Any],

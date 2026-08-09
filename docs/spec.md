@@ -1020,26 +1020,43 @@ The following logical records are the simplest useful starting point for the arc
 - `title` - short human-readable name for the session.
 - `status` - current session state such as `active`, `idle`, or `stopped`.
 - `updated_at` - last time the session changed.
-- `session_config` - persisted safe config used by the runtime for this session.
+- `main_agent_id` - the agent whose transcript is projected as the user-facing chat.
+- `agents` - ID-keyed collection of all agents participating in the session.
+- `session_metadata` - shared UI/accounting metadata for the topic.
 - `recovery_payload` - small backend-owned state used to restore the session later.
+- `schema_version` - exact persisted schema version; only version 3 is accepted.
+
+### Agent
+
+- `agent_id` - stable ID unique inside the session.
+- `agent_type` - runtime/profile role such as `main` or `coding_engineer`.
+- `parent_agent_id` - delegating agent, or `null` for the main agent.
+- `task_name` - the model-supplied delegated task name, when applicable.
+- `workspace`, `model`, `adapter_type`, `credential_name`, `appended_message` -
+  independently customizable first-class runtime properties.
+- `config` - behavioral settings only (prompt chain, memory flags, iteration limit);
+  first-class properties are not duplicated here.
+- `metadata` - agent-scoped usage and runtime status.
+- `messages` - this agent's isolated model transcript.
+- `runs` - this agent's run history.
 
 ### Run
 
 - `run_id` - stable ID for one execution inside a session.
-- `session_id` - the parent session for this run.
 - `status` - current run state such as `running`, `completed`, or `failed`.
 - `started_at` - time the run began.
 - `finished_at` - time the run ended, if it has ended.
 
 ### Message
 
-- `message_id` - stable ID for one chat message.
-- `session_id` - the session this message belongs to.
+- `sys.info_id` - stable information ID for one message.
+- `sys.parent_id` - optional semantic parent information ID; tool results use
+  the corresponding tool call's information ID.
 - `role` - sender type such as `user`, `assistant`, `tool`, or `system`.
 - `content` - plain text message content.
 - `created_at` - time the message was created.
-- `tool_calls` - optional structured tool requests on an assistant message.
-- `tool_call_id` - optional provider tool-call correlation on a tool-result message.
+- `tool_calls` - optional structured tool requests on an assistant message;
+  each call has its own `sys.info_id` and `sys.parent_id`.
 - `name` - optional tool name on a tool-result message.
 
 Persistence rule:
@@ -1049,10 +1066,45 @@ Persistence rule:
 - these messages are durable model context but are not rendered as additional
   frontend chat messages
 - a delegated subagent's compact result is stored in the major session as the
-  `delegate_to_subagent` tool result, including its model-supplied `task_name`,
-  subagent session ID as `agent_id`, human-readable delegation record, and agent
+  `call_subagent` tool result, including its model-supplied `task_name`,
+  nested agent ID, human-readable delegation record, and agent
   `critical_steps` and `result`
-- the subagent's detailed tool turns stay in its isolated subagent session
+- the subagent's detailed tool turns stay in its own agent transcript within the
+  same session
+
+Canonical filesystem shape (abbreviated):
+
+```json
+{
+  "schema_version": 3,
+  "session_id": "sess_123",
+  "title": "Implement caching",
+  "status": "idle",
+  "updated_at": "2026-08-08T12:00:00Z",
+  "main_agent_id": "agent_main",
+  "agents": {
+    "agent_main": {
+      "agent_id": "agent_main",
+      "agent_type": "main",
+      "parent_agent_id": null,
+      "task_name": null,
+      "workspace": "C:\\work\\repo",
+      "model": "claude-sonnet-4-6",
+      "adapter_type": "anthropic",
+      "credential_name": "claude_api_key",
+      "appended_message": null,
+      "config": {"instruction_names": ["core_identity", "reasoning_loop"]},
+      "metadata": {},
+      "messages": [],
+      "runs": []
+    }
+  },
+  "session_metadata": {},
+  "recovery_payload": {}
+}
+```
+
+Older session schemas are deliberately neither loaded nor migrated.
 
 ### User Profile
 
@@ -1101,9 +1153,10 @@ Use one storage module with:
   - top-level backend storage entry point; its root is the orchestrator's workspace
 - `SessionRepository`
   - read and write session records. A session record is **self-contained**: it
-    carries its own conversation context (`messages`) and run history (`runs`), so
-    one session file is everything needed to restore the session. There are no
-    separate message or run repositories.
+    carries an ID-keyed agent collection, and each agent carries its own
+    conversation context and run history. One session file is everything needed
+    to restore the complete agent tree; there are no separate agent, message, or
+    run repositories.
 - `ProfileRepository`
   - read and write user profile records (cross-session)
 - `MemoryRepository`

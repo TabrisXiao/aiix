@@ -160,6 +160,8 @@ class BusToolGateway:
                     tool_call_id=exec_request.tool_call_id,
                     tool_name=exec_request.tool_name,
                     arguments=exec_request.arguments,
+                    agent_id=exec_request.agent_id,
+                    workspace=exec_request.workspace,
                     stream_id=exec_request.stream_id,
                 ),
                 request_id=exec_request.request_id,
@@ -460,8 +462,10 @@ class Orchestrator(AiixUnit):
         sessions = [
             session
             for session in self._ctx.session_service.list_sessions()
-            if not session.title.startswith("subagent:")
-            and any(_is_visible_chat_message(message) for message in session.messages)
+            if any(
+                _is_visible_chat_message(message)
+                for message in _main_agent(session).messages
+            )
         ]
         summaries = tuple(
             {
@@ -470,25 +474,30 @@ class Orchestrator(AiixUnit):
                 "status": session.status,
                 "updated_at": session.updated_at,
                 "message_count": sum(
-                    _is_visible_chat_message(message) for message in session.messages
+                    _is_visible_chat_message(message)
+                    for message in _main_agent(session).messages
                 ),
                 "assistant_count": sum(
                     message.role == "assistant" and not message.tool_calls
-                    for message in session.messages
+                    for message in _main_agent(session).messages
                 ),
                 "latest_message_role": next(
                     (
                         message.role
-                        for message in reversed(session.messages)
+                        for message in reversed(_main_agent(session).messages)
                         if _is_visible_chat_message(message)
                     ),
                     None,
                 ),
-                "last_run_status": session.runs[-1].status if session.runs else None,
+                "last_run_status": (
+                    _main_agent(session).runs[-1].status
+                    if _main_agent(session).runs
+                    else None
+                ),
                 "preview": next(
                     (
                         " ".join(message.content.split())[:100]
-                        for message in reversed(session.messages)
+                        for message in reversed(_main_agent(session).messages)
                         if _is_visible_chat_message(message) and message.content.strip()
                     ),
                     "",
@@ -531,6 +540,7 @@ class Orchestrator(AiixUnit):
             return
 
         self._accept(request, "Session resumed.", session_id=session_id)
+        main_agent = _main_agent(session)
         self._reply(
             request,
             EventType.SESSION_RESUMED,
@@ -538,7 +548,15 @@ class Orchestrator(AiixUnit):
                 title=session.title,
                 status=session.status,
                 updated_at=session.updated_at,
-                session_config=dict(session.session_config),
+                main_agent_id=session.main_agent_id,
+                agents={
+                    agent_id: agent.to_dict()
+                    for agent_id, agent in session.agents.items()
+                },
+                session_config=self._ctx.session_service.get_agent_config(
+                    session_id,
+                    main_agent.agent_id,
+                ),
                 session_metadata=dict(session.session_metadata),
                 messages=tuple(
                     {
@@ -546,10 +564,10 @@ class Orchestrator(AiixUnit):
                         "content": message.content,
                         "created_at": message.created_at,
                     }
-                    for message in session.messages
+                    for message in main_agent.messages
                     if _is_visible_chat_message(message)
                 ),
-                runs=tuple(run.to_dict() for run in session.runs),
+                runs=tuple(run.to_dict() for run in main_agent.runs),
             ),
             session_id=session_id,
         )
@@ -867,7 +885,10 @@ class Orchestrator(AiixUnit):
 
         session_config: dict[str, object] | None = None
         try:
-            session_config = self._ctx.session_service.get_session(session_id).session_config
+            session_config = self._ctx.session_service.get_agent_config(
+                session_id,
+                payload.agent_id or None,
+            )
         except Exception:  # noqa: BLE001
             session_config = None
 
@@ -876,7 +897,9 @@ class Orchestrator(AiixUnit):
             tool_name=payload.tool_name,
             arguments=payload.arguments,
             session_id=session_id,
+            agent_id=payload.agent_id,
             run_id=run_id,
+            workspace=payload.workspace,
             stream_id=payload.stream_id,
             request_id=request.request_id,
         )
@@ -886,7 +909,9 @@ class Orchestrator(AiixUnit):
             emit_stream=lambda channel, content: sink.on_tool_stream(exec_ref, channel, content),
             event_sink=sink,
             session_id=session_id,
+            agent_id=payload.agent_id or None,
             run_id=run_id,
+            workspace=payload.workspace or None,
             session_config=session_config,
             cancellation=token,
             request_id=request.request_id,
@@ -901,9 +926,13 @@ class Orchestrator(AiixUnit):
         """Classify a new session and emit the resulting metadata update."""
 
         session = self._ctx.session_service.get_session(session_id)
+        main_agent = _main_agent(session)
         triage_decision = self._ctx.triage_service.triage_first_message(
             user_message=content,
-            session_config=session.session_config,
+            session_config=self._ctx.session_service.get_agent_config(
+                session_id,
+                main_agent.agent_id,
+            ),
         )
         session = self._ctx.session_service.apply_triage_result(
             session_id=session_id,
@@ -937,7 +966,8 @@ def _session_updated_payload(
 ) -> SessionUpdated:
     """Build the session-updated indicator from a session record."""
 
-    config = session.session_config if isinstance(session.session_config, dict) else {}
+    main_agent = _main_agent(session)
+    config = main_agent.config if isinstance(main_agent.config, dict) else {}
     category = config.get("agent_category")
     names = config.get("instruction_names")
     return SessionUpdated(
@@ -950,7 +980,7 @@ def _session_updated_payload(
             else ()
         ),
         session_metadata=dict(session_metadata) if session_metadata else None,
-        model=str(config.get("model")) if config.get("model") else None,
+        model=main_agent.model or None,
     )
 
 
@@ -964,16 +994,19 @@ def _should_run_initial_triage(session) -> bool:
     `RUN_MESSAGE` carries only content.)
     """
 
-    if not hasattr(session, "session_config"):
-        return False
-
-    session_config = session.session_config
+    session_config = _main_agent(session).config
     if isinstance(session_config, dict):
         existing_category = session_config.get("agent_category")
         if isinstance(existing_category, str) and existing_category.strip():
             return False
 
     return True
+
+
+def _main_agent(session):
+    """Return the session's designated user-facing agent."""
+
+    return session.agents[session.main_agent_id]
 
 
 def _is_visible_chat_message(message) -> bool:

@@ -84,14 +84,22 @@ class GatewayEventSink(RuntimeEventSink):
             )
         )
 
-    def on_run_status(self, session_id: str, run_id: str, status: str) -> None:
+    def on_run_status(
+        self, session_id: str, agent_id: str, run_id: str, status: str
+    ) -> None:
         """Emit a run status indicator while the runtime is active."""
 
-        self.emit(EventType.RUN_STATUS, RunStatus(status=status), session_id, run_id)
+        self.emit(
+            EventType.RUN_STATUS,
+            RunStatus(status=status, agent_id=agent_id),
+            session_id,
+            run_id,
+        )
 
     def on_agent_inference(
         self,
         session_id: str,
+        agent_id: str,
         run_id: str,
         phase: str,
         outcome: str | None = None,
@@ -100,7 +108,7 @@ class GatewayEventSink(RuntimeEventSink):
 
         self.emit(
             EventType.AGENT_INFERENCE,
-            AgentInference(phase=phase, outcome=outcome),
+            AgentInference(phase=phase, outcome=outcome, agent_id=agent_id),
             session_id,
             run_id,
         )
@@ -117,6 +125,7 @@ class GatewayEventSink(RuntimeEventSink):
                 requires_confirmation=request.requires_confirmation,
                 agent_message=request.agent_message,
                 confirmation_options=tuple(request.confirmation_options),
+                agent_id=request.agent_id,
             ),
             request.session_id,
             request.run_id,
@@ -140,6 +149,7 @@ class GatewayEventSink(RuntimeEventSink):
                 tool_call_id=request.tool_call_id,
                 tool_name=request.tool_name,
                 stream_id=request.stream_id,
+                agent_id=request.agent_id,
             ),
             request.session_id,
             request.run_id,
@@ -155,6 +165,7 @@ class GatewayEventSink(RuntimeEventSink):
                 tool_call_id=request.tool_call_id,
                 channel=channel,
                 content=content,
+                agent_id=request.agent_id,
             ),
             request.session_id,
             request.run_id,
@@ -170,6 +181,7 @@ class GatewayEventSink(RuntimeEventSink):
                 tool_name=request.tool_name,
                 return_code=result.return_code,
                 stream_id=request.stream_id,
+                agent_id=request.agent_id,
             ),
             request.session_id,
             request.run_id,
@@ -185,6 +197,7 @@ class GatewayEventSink(RuntimeEventSink):
                 tool_name=request.tool_name,
                 error=result.error or "Unknown tool failure.",
                 stream_id=request.stream_id,
+                agent_id=request.agent_id,
             ),
             request.session_id,
             request.run_id,
@@ -197,9 +210,10 @@ class GatewayEventSink(RuntimeEventSink):
             EventType.SUBAGENT_STARTED,
             SubagentStarted(
                 subagent_type=info.subagent_type,
-                subagent_session_id=info.subagent_session_id,
+                subagent_agent_id=info.subagent_agent_id,
                 parent_run_id=info.parent_run_id,
                 parent_tool_call_id=info.parent_tool_call_id,
+                task_name=info.task_name,
                 task=info.task,
             ),
             info.parent_session_id,
@@ -214,7 +228,7 @@ class GatewayEventSink(RuntimeEventSink):
             EventType.SUBAGENT_COMPLETED,
             SubagentCompleted(
                 subagent_type=info.subagent_type,
-                subagent_session_id=info.subagent_session_id,
+                subagent_agent_id=info.subagent_agent_id,
                 parent_run_id=info.parent_run_id,
                 parent_tool_call_id=info.parent_tool_call_id,
                 tool_calls=info.tool_calls,
@@ -233,7 +247,7 @@ class GatewayEventSink(RuntimeEventSink):
             EventType.SUBAGENT_FAILED,
             SubagentFailed(
                 subagent_type=info.subagent_type,
-                subagent_session_id=info.subagent_session_id,
+                subagent_agent_id=info.subagent_agent_id,
                 parent_run_id=info.parent_run_id,
                 parent_tool_call_id=info.parent_tool_call_id,
                 error=info.error or "Unknown subagent failure.",
