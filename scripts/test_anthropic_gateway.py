@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+from aiix.domain.inference import (
+    CanonicalInferenceContext,
+    CanonicalMessage,
+    CanonicalToolDefinition,
+    InferenceOrigin,
+    InferenceTarget,
+    InformationMetadata,
+)
 from aiix.runtime.anthropic_gateway import AnthropicModelGateway
-from aiix.runtime.model_gateway import ModelMessage, RequestedToolCall
+from aiix.runtime.model_gateway import (
+    ModelMessage,
+    RequestedToolCall,
+    canonical_gateway_inputs,
+)
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.security.secret_store import InMemorySecretStore
 
@@ -83,6 +96,53 @@ def _test_request_translation() -> None:
     print("anthropic request translation: ok")
 
 
+def _test_canonical_schema_is_json_serializable() -> None:
+    """Thaw recursively frozen canonical schemas before provider encoding."""
+
+    context = CanonicalInferenceContext(
+        origin=InferenceOrigin(
+            session_id="sess_serialization",
+            agent_id="agent_coding",
+            agent_type="coding_engineer",
+            workspace="C:\\workspace",
+        ),
+        target=InferenceTarget(
+            model="claude-sonnet-4-6",
+            adapter_type="anthropic",
+            credential_name="claude_api_key",
+        ),
+        instructions=(),
+        messages=(
+            CanonicalMessage(
+                sys=InformationMetadata(info_id="info_user"),
+                role="user",
+                content="Use the nested tool schema.",
+            ),
+        ),
+        tools=(
+            CanonicalToolDefinition(
+                name="nested",
+                description="Exercise recursively frozen schema values.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "payload": {
+                            "type": "object",
+                            "properties": {"value": {"type": "string"}},
+                        }
+                    },
+                },
+            ),
+        ),
+    )
+    messages, tools, system_prompt = canonical_gateway_inputs(context)
+    gateway = AnthropicModelGateway(InMemorySecretStore())
+    payload = gateway.build_request_payload(messages, tools, system_prompt)
+    json.dumps(payload)
+    assert isinstance(payload["tools"][0]["input_schema"]["properties"], dict)
+    print("canonical schema JSON serialization: ok")
+
+
 def _test_response_translation_and_environment_key() -> None:
     captured: dict[str, object] = {}
     response = SimpleNamespace(
@@ -143,6 +203,7 @@ def _test_response_translation_and_environment_key() -> None:
 
 def main() -> int:
     _test_request_translation()
+    _test_canonical_schema_is_json_serializable()
     _test_response_translation_and_environment_key()
     print("anthropic gateway test passed")
     return 0

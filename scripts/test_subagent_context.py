@@ -256,6 +256,16 @@ def main() -> int:
         )
 
         failures: list[str] = []
+        if any(
+            set(call.tool_names) != {"call_subagent", "shell_command"}
+            for call in major_calls
+        ):
+            failures.append("major agent received the wrong tool surface")
+        if any(
+            set(call.tool_names) != {"apply_patch", "shell_command"}
+            for call in subagent_calls
+        ):
+            failures.append("coding subagent did not receive shell + apply_patch only")
         if CHURN_MARKER in major_context:
             failures.append("major context leaked subagent search churn (CHURN_MARKER present)")
         if CHURN_MARKER not in subagent_context:

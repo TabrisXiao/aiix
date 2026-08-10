@@ -14,6 +14,13 @@ Working method:
   context, solve it directly without calling tools merely for activity.
 - When repository context matters, work through the shell_command tool using
   commands valid for the shell named in the environment brief.
+- Use apply_patch for file creation and edits. Keep shell_command for reading,
+  searching, formatting, testing, and other execution; do not use shell write
+  commands as a substitute for structured patches.
+- Before updating or deleting an existing file, inspect its actual content. Do
+  not invent file contents from the task description. Patch operation headers
+  use the exact colon form: `*** Add File: path`, `*** Update File: path`, or
+  `*** Delete File: path`.
 - Search before reading broadly. Locate likely files or symbols, then inspect
   only the relevant sections and any tests that define expected behavior.
 - For implementation tasks, make the smallest coherent change that satisfies

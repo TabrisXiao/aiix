@@ -6,6 +6,10 @@ import subprocess
 import threading
 from pathlib import Path
 
+from aiix.runtime.apply_patch_tool import (
+    APPLY_PATCH_TOOL_DEFINITION,
+    execute_apply_patch_tool,
+)
 from aiix.runtime.tool_registry import (
     ToolDefinition,
     ToolExecutionContext,
@@ -171,14 +175,16 @@ def execute_shell_tool(
     )
 
 
-def build_default_tool_registry() -> ToolRegistry:
+def build_default_tool_registry(*, include_apply_patch: bool = True) -> ToolRegistry:
     """Create the default tool registry for the prototype runtime.
 
-    The shell tool is intentionally the only model-callable local function in
-    the prototype. Runtime environment facts are injected as session context
-    instead of being exposed as a separate callable tool.
+    Shell commands cover inspection and execution; structured patches provide a
+    dedicated, workspace-scoped file mutation path. Runtime environment facts
+    are injected as session context instead of being a callable tool.
     """
 
     registry = ToolRegistry()
+    if include_apply_patch:
+        registry.register(APPLY_PATCH_TOOL_DEFINITION, execute_apply_patch_tool)
     registry.register(SHELL_TOOL_DEFINITION, execute_shell_tool)
     return registry

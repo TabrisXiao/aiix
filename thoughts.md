@@ -540,3 +540,322 @@ canonical dump contract.
    `system_prompt` for a smaller migration?
 5. Should provider-specific context dumping exist at all, and if so, how should
    potentially sensitive provider fields be redacted?
+
+## 12. Direct interface tool-call command
+
+Status: implemented in the session schema, core orchestration service, and
+shared interface protocol.
+
+### 12.1 Decision
+
+Add a dynamic Interface Protocol command family:
+
+```text
+/core.tool_call.<tool_name> <arg1> <arg2> ...
+```
+
+The command directly invokes any tool registered in the core execution
+registry. It does not ask a model to produce a tool call and does not run through
+`AgentRuntime`. The command call is nevertheless recorded durably in the current
+session JSON so tool activity and any agents it creates can be recovered
+together.
+
+Example:
+
+```text
+/core.tool_call.shell_command "git status" "C:\work\repo"
+```
+
+For the current `shell_command` schema, this becomes:
+
+```json
+{
+  "command": "git status",
+  "working_directory": "C:\\work\\repo"
+}
+```
+
+### 12.2 Core tool visibility is authoritative
+
+`<tool_name>` must match a `ToolDefinition.name` in the complete orchestrator
+execution registry. This command surface is intentionally independent from the
+smaller tool set prepared for a model inference. For example, even though the
+main model agent is not given `apply_patch`, a user may invoke it explicitly
+through `/core.tool_call.apply_patch`.
+
+If the suffix does not match an implemented core tool, dispatch returns the normal
+Interface Protocol error:
+
+```json
+{
+  "status": {
+    "ok": false,
+    "code": "UNKNOWN_COMMAND"
+  }
+}
+```
+
+The error should use the existing unknown-command wording. It should not reveal
+hidden executor tools through a distinct `UNKNOWN_TOOL` response.
+
+#### Listing available tool calls
+
+Add a companion discovery command:
+
+```text
+/core.list_tool_call
+```
+
+It lists every tool in the authoritative core execution registry, using the
+same discovery result as `/core.tool_call.<tool_name>`. Per-agent model tool
+visibility does not filter this explicit user-command surface.
+
+The human-readable output includes one callable command signature per tool:
+
+```text
+Available tool calls:
+  /core.tool_call.apply_patch <patch>
+  /core.tool_call.call_subagent <subagent_type> <task_name> <task> [context_hints]
+  /core.tool_call.shell_command <command> [working_directory]
+```
+
+Required positional fields use `<name>` and optional fields use `[name]`. Their
+order follows the positional mapping rule in Section 12.3.
+
+The structured response uses `TOOL_CALLS_LISTED` and includes enough schema
+information for a CLI, TUI, or future client to render richer help without
+reconstructing it:
+
+```json
+{
+  "agent_id": "agent_main",
+  "tools": [
+    {
+      "name": "shell_command",
+      "description": "Execute one local shell command and capture its output.",
+      "command": "/core.tool_call.shell_command",
+      "positional_arguments": [
+        {"name": "command", "required": true, "type": "string"},
+        {"name": "working_directory", "required": false, "type": "string"}
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {"type": "string"},
+          "working_directory": {"type": "string"}
+        },
+        "required": ["command"]
+      }
+    }
+  ]
+}
+```
+
+`/core.list_tool_call` accepts no arguments. Supplying any returns
+`INVALID_ARGUMENT`. It is read-only discovery: it does not execute a tool, add a
+`CommandToolCallRecord`, create an agent run, or change any agent transcript.
+
+### 12.3 Positional argument parsing
+
+The interface parses the command tail with a platform-independent quoted-token
+lexer. Whitespace separates arguments; single and double quotes preserve spaces;
+backslash escaping is handled by the lexer rather than by the local shell.
+
+Positional tokens map to tool input properties in this order:
+
+1. property names listed in the JSON Schema `required` array, in that order;
+2. remaining names from `properties`, preserving schema declaration order.
+
+Omitted optional properties are absent from the argument object. Missing
+required arguments or extra positional arguments return `INVALID_ARGUMENT` and
+the tool is not executed.
+
+Each token is coerced using its property's JSON Schema:
+
+- `string`: preserve the token as text;
+- `integer`: parse a base-10 integer;
+- `number`: parse a JSON-compatible number;
+- `boolean`: accept `true` or `false`, case-insensitively;
+- `null`: accept `null`;
+- `array` or `object`: parse the token as JSON;
+- `enum`: parse by the declared base type, then require membership in `enum`.
+
+Invalid coercion returns `INVALID_ARGUMENT` before execution. Schema constraints
+that are not meaningful for positional decoding remain the tool handler's
+responsibility. A future extension may add named `key=value` arguments, but v1
+has one unambiguous positional form.
+
+### 12.4 Direct execution boundary
+
+The resolved call goes to a core-owned direct tool-call service. That service:
+
+1. resolves the active session and user-facing agent;
+2. obtains that agent's provided tool definitions;
+3. checks the requested name against those definitions;
+4. creates a durable session-level `CommandToolCallRecord` with status
+   `running`;
+5. builds an ephemeral `ToolExecutionContext` with the agent's workspace, safe
+   configuration references, session ID, agent ID, and command-call ID;
+6. executes the registered handler;
+7. updates the durable record with the normalized `ToolResult`, completion time,
+   terminal status, and any nested agent IDs created by the tool.
+
+The interface response should use `TOOL_CALL_COMPLETED` or `TOOL_CALL_FAILED`
+and include:
+
+```json
+{
+  "command_call_id": "cmdtool_84bf1a",
+  "tool_name": "shell_command",
+  "arguments": {
+    "command": "git status",
+    "working_directory": "C:\\work\\repo"
+  },
+  "result": {
+    "tool_name": "shell_command",
+    "success": true,
+    "return_code": 0,
+    "output": {},
+    "error": null
+  },
+  "session_recorded": true,
+  "agent_transcript_recorded": false,
+  "spawned_agent_ids": []
+}
+```
+
+The direct service may use the orchestrator's executor registry only after the
+agent-visibility check succeeds.
+
+### 12.5 Session persistence and canonical-context isolation
+
+The session JSON gains a first-class ordered `command_tool_calls` collection.
+This is separate from every agent's `messages` and `runs` collections:
+
+```json
+{
+  "session_id": "sess_72bb4e928c91",
+  "main_agent_id": "agent_main",
+  "agents": {},
+  "command_tool_calls": [
+    {
+      "command_call_id": "cmdtool_84bf1a",
+      "agent_id": "agent_main",
+      "tool_name": "call_subagent",
+      "arguments": {
+        "subagent_type": "coding_engineer",
+        "task_name": "inspect persistence",
+        "task": "Inspect how session records are saved."
+      },
+      "status": "completed",
+      "requested_at": "2026-08-09T16:30:00Z",
+      "completed_at": "2026-08-09T16:30:12Z",
+      "result": {
+        "tool_name": "call_subagent",
+        "success": true,
+        "return_code": null,
+        "output": {
+          "agent_id": "agent_9d31aa"
+        },
+        "error": null
+      },
+      "spawned_agent_ids": ["agent_9d31aa"]
+    }
+  ]
+}
+```
+
+The command record is durable operational history, but it is not conversation
+information. The direct-command wrapper therefore must not:
+
+- create a `CanonicalMessage` or `CanonicalToolCall` for the invoking agent;
+- allocate message `sys.info_id` or `sys.parent_id` values for the wrapper;
+- call `SessionService.save_message` or `save_messages` for the invoking agent;
+- create a synthetic invoking-agent run merely to execute the wrapper;
+- append the command or its `ToolResult` to the invoking agent's transcript;
+- inject the `CommandToolCallRecord` into that agent's
+  `CanonicalInferenceContext`.
+
+The session is consulted for agent identity, permitted tools, workspace, tool
+configuration, and durable command history. A tool may still perform its own
+documented domain side effects, including creating agents and agent runs.
+
+#### `call_subagent` behavior
+
+When the direct command invokes `call_subagent`, it receives the current session
+ID, the active agent ID as `parent_agent_id`, and `command_call_id` as its durable
+origin. The subagent must be created inside the same `SessionRecord`, exactly as
+it is for a model-originated delegation. Its complete `AgentRecord`—properties,
+messages, runs, metadata, parent ID, and task name—is stored under
+`session.agents`.
+
+The command record stores the new agent ID in `spawned_agent_ids`, and the nested
+agent metadata stores an origin link such as:
+
+```json
+{
+  "created_by": {
+    "kind": "command_tool_call",
+    "command_call_id": "cmdtool_84bf1a"
+  }
+}
+```
+
+This gives bidirectional traceability without fabricating a main-agent assistant
+message or tool-result message. Since `/debug.context.dump` emits one canonical
+context per session agent, the newly created subagent context appears in later
+dumps. The session-level `CommandToolCallRecord` itself does not appear inside
+any canonical inference context.
+
+This keeps the canonical inference boundary unchanged:
+
+```text
+Interface command
+    -> direct core tool-call service
+    -> session.command_tool_calls
+    -> ToolResult -> InterfaceResponse
+
+                         -> nested AgentRecord (when the tool creates an agent)
+
+Agent transcript -> CanonicalInferenceContext -> model gateway
+```
+
+The operational record and agent transcripts share a session file but remain
+different context sources.
+
+### 12.6 Concurrency and errors
+
+- Reject the command while an agent run is active so direct workspace mutation
+  cannot race a model-driven tool call.
+- A missing session returns `COMMAND_FAILED`.
+- An unknown or unregistered tool returns `UNKNOWN_COMMAND`.
+- Tokenization, arity, or coercion failures return `INVALID_ARGUMENT`.
+- Handler failures return `TOOL_CALL_FAILED` with the normalized `ToolResult`.
+- Tool exceptions are normalized into a failed `ToolResult`; they must not crash
+  the interface loop.
+- A process interruption may leave a record in `running`; session recovery marks
+  such records `interrupted` rather than discarding them.
+
+### 12.7 Required tests
+
+- `/core.list_tool_call` lists every registered core execution tool in stable
+  name order and exposes positional signatures and schemas;
+- `/core.list_tool_call` is not filtered by per-agent model tool visibility and
+  rejects arguments;
+- listing tools does not change session JSON, messages, runs, or canonical
+  contexts;
+- a provided tool is dynamically recognized and executed;
+- an unregistered tool returns `UNKNOWN_COMMAND`;
+- quoted strings and optional positional fields map correctly;
+- integer, number, boolean, object, array, null, and enum coercion are covered;
+- missing, extra, and malformed arguments return `INVALID_ARGUMENT` without
+  calling the handler;
+- a handler failure produces `TOOL_CALL_FAILED`;
+- an active run prevents direct execution;
+- a direct ordinary tool call adds exactly one `CommandToolCallRecord` while
+  leaving invoking-agent message and run counts unchanged;
+- invoking `call_subagent` adds one command record and one nested `AgentRecord`
+  with its transcript and runs in the same session file;
+- command records never appear in an agent's canonical messages;
+- after `call_subagent`, `/debug.context.dump` gains the nested agent's canonical
+  context while the invoking agent's canonical messages remain unchanged.

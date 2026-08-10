@@ -8,7 +8,56 @@ from typing import Any
 from aiix.domain.inference import InformationMetadata
 
 MAIN_AGENT_ID = "agent_main"
-SESSION_SCHEMA_VERSION = 3
+SESSION_SCHEMA_VERSION = 4
+
+
+@dataclass(slots=True)
+class CommandToolCallRecord:
+    """Persist one interface-originated direct tool call in its session."""
+
+    command_call_id: str
+    agent_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    status: str
+    requested_at: str
+    completed_at: str | None = None
+    result: dict[str, Any] | None = None
+    spawned_agent_ids: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert the record into a plain serializable dictionary."""
+
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "CommandToolCallRecord":
+        """Build a direct tool-call record from stored JSON data."""
+
+        status = str(payload["status"])
+        if status not in {"running", "completed", "failed", "interrupted"}:
+            raise ValueError(f"Unsupported command tool-call status: {status}")
+        raw_result = payload.get("result")
+        if raw_result is not None and not isinstance(raw_result, dict):
+            raise ValueError("Command tool-call result must be an object or null.")
+        raw_spawned = payload.get("spawned_agent_ids", []) or []
+        if not isinstance(raw_spawned, list):
+            raise ValueError("spawned_agent_ids must be an array.")
+        return cls(
+            command_call_id=str(payload["command_call_id"]),
+            agent_id=str(payload["agent_id"]),
+            tool_name=str(payload["tool_name"]),
+            arguments=dict(payload.get("arguments", {})),
+            status=status,
+            requested_at=str(payload["requested_at"]),
+            completed_at=(
+                str(payload["completed_at"])
+                if payload.get("completed_at") is not None
+                else None
+            ),
+            result=dict(raw_result) if isinstance(raw_result, dict) else None,
+            spawned_agent_ids=[str(agent_id) for agent_id in raw_spawned],
+        )
 
 
 @dataclass(slots=True)
@@ -89,6 +138,7 @@ class SessionRecord:
     updated_at: str
     main_agent_id: str = MAIN_AGENT_ID
     agents: dict[str, AgentRecord] = field(default_factory=dict)
+    command_tool_calls: list[CommandToolCallRecord] = field(default_factory=list)
     session_metadata: dict[str, Any] = field(default_factory=dict)
     recovery_payload: dict[str, Any] = field(default_factory=dict)
     schema_version: int = SESSION_SCHEMA_VERSION
@@ -158,6 +208,27 @@ class SessionRecord:
         )
         if len(information_ids) != len(set(information_ids)):
             raise ValueError("Session information IDs must be unique.")
+        raw_command_calls = payload.get("command_tool_calls", []) or []
+        if not isinstance(raw_command_calls, list):
+            raise ValueError("Session command_tool_calls must be an array.")
+        command_tool_calls = [
+            CommandToolCallRecord.from_dict(item)
+            for item in raw_command_calls
+            if isinstance(item, dict)
+        ]
+        if len(command_tool_calls) != len(raw_command_calls):
+            raise ValueError("Every command tool-call record must be an object.")
+        command_call_ids = [call.command_call_id for call in command_tool_calls]
+        if len(command_call_ids) != len(set(command_call_ids)):
+            raise ValueError("Session command tool-call IDs must be unique.")
+        if any(call.agent_id not in agents for call in command_tool_calls):
+            raise ValueError("Command tool calls must reference existing agents.")
+        if any(
+            spawned_agent_id not in agents
+            for call in command_tool_calls
+            for spawned_agent_id in call.spawned_agent_ids
+        ):
+            raise ValueError("Command tool calls reference missing spawned agents.")
         return cls(
             session_id=str(payload["session_id"]),
             title=str(payload["title"]),
@@ -165,6 +236,7 @@ class SessionRecord:
             updated_at=str(payload["updated_at"]),
             main_agent_id=main_agent_id,
             agents=agents,
+            command_tool_calls=command_tool_calls,
             session_metadata=dict(payload.get("session_metadata", {})),
             recovery_payload=dict(payload.get("recovery_payload", {})),
             schema_version=schema_version,

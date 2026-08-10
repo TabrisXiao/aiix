@@ -53,6 +53,7 @@ class ApplicationContext:
     subagent_service: SubagentService
     runtime: AgentRuntime
     agent_runtimes: tuple[AgentRuntime, ...]
+    agent_tool_registries: tuple[ToolRegistry, ...]
     # The registry the orchestrator executes tools from (shell + delegate). The
     # major runtime advertises these same definitions to its model; execution is
     # routed here through the tool gateway.
@@ -79,6 +80,8 @@ class ApplicationContext:
 
         for runtime in self.agent_runtimes:
             runtime.stop()
+        for registry in self.agent_tool_registries:
+            registry.stop()
         self.exec_tool_registry.stop()
         stop_gateway = getattr(self.model_gateway, "stop", None)
         if callable(stop_gateway):
@@ -95,6 +98,8 @@ class ApplicationContext:
         if callable(start_gateway):
             start_gateway()
         self.exec_tool_registry.start()
+        for registry in self.agent_tool_registries:
+            registry.start()
         for runtime in self.agent_runtimes:
             runtime.start()
 
@@ -179,15 +184,15 @@ def build_application(
     # read-only commands execute directly in both contexts.
     shell_policy = ShellCommandPolicy()
 
-    # The subagent reuses a full AgentRuntime, but with a shell-only tool set (no
-    # delegate tool: recursion guard) and memory disabled so it stays a stateless
-    # worker. Its behavior is driven entirely by the profile-derived session it is
-    # given by SubagentService.
+    # The subagent reuses a full AgentRuntime with shell and structured patch
+    # tools (but no delegate tool, which is the recursion guard). Memory stays
+    # disabled so it is a stateless worker whose behavior comes from its profile.
+    subagent_tool_registry = build_default_tool_registry()
     subagent_runtime = AgentRuntime(
         session_service=session_service,
         run_service=run_service,
         model_gateway=resolved_model_gateway,
-        tool_registry=build_default_tool_registry(),
+        tool_registry=subagent_tool_registry,
         context_engineer=AgenticContextEngineer(
             prompt_collection=prompt_collection,
             memory_service=None,
@@ -202,18 +207,20 @@ def build_application(
         profile_registry=subagent_profile_registry,
     )
 
-    # The major agent gets shell plus the delegate tool. This same registry is the
-    # orchestrator's execution registry: the major runtime advertises its
-    # definitions to the model, and inverted tool calls execute against it.
+    # The execution registry is a superset because it handles inverted calls for
+    # both runtimes. The major agent advertises only shell + delegation; the
+    # coding subagent additionally advertises apply_patch.
     exec_tool_registry = build_default_tool_registry()
     delegate_definition, delegate_handler = build_delegate_tool(subagent_service)
     exec_tool_registry.register(delegate_definition, delegate_handler)
+    main_tool_registry = build_default_tool_registry(include_apply_patch=False)
+    main_tool_registry.register(delegate_definition, delegate_handler)
 
     runtime = AgentRuntime(
         session_service=session_service,
         run_service=run_service,
         model_gateway=resolved_model_gateway,
-        tool_registry=exec_tool_registry,
+        tool_registry=main_tool_registry,
         context_engineer=AgenticContextEngineer(
             prompt_collection=prompt_collection,
             memory_service=memory_service,
@@ -234,6 +241,7 @@ def build_application(
         subagent_service=subagent_service,
         runtime=runtime,
         agent_runtimes=(runtime, subagent_runtime),
+        agent_tool_registries=(main_tool_registry, subagent_tool_registry),
         exec_tool_registry=exec_tool_registry,
     )
 
