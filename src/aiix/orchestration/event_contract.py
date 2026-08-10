@@ -129,6 +129,7 @@ class SessionCreate(Payload):
 
     title: str | None = None
     session_config: dict[str, Any] | None = None
+    workspace: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -385,6 +386,7 @@ class SessionResumed(Payload):
     agents: dict[str, dict[str, Any]] = field(default_factory=dict)
     session_config: dict[str, Any] = field(default_factory=dict)
     session_metadata: dict[str, Any] = field(default_factory=dict)
+    command_tool_calls: tuple[dict[str, Any], ...] = ()
     messages: tuple[dict[str, str], ...] = ()
     runs: tuple[dict[str, Any], ...] = ()
 

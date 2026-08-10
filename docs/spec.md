@@ -643,6 +643,10 @@ Prototype tools:
 
 - `shell_command`
   - executes one local shell command and streams stdout/stderr
+- `apply_patch`
+  - creates, updates, or deletes files through a context-aware structured patch
+  - confines relative paths to the active agent workspace
+  - validates every operation and hunk before beginning filesystem mutation
 
 Runtime environment facts such as OS, platform, shell hint, Python version, and current working directory are injected as session context at creation time instead of being exposed as a model-callable tool.
 
@@ -1022,9 +1026,11 @@ The following logical records are the simplest useful starting point for the arc
 - `updated_at` - last time the session changed.
 - `main_agent_id` - the agent whose transcript is projected as the user-facing chat.
 - `agents` - ID-keyed collection of all agents participating in the session.
+- `command_tool_calls` - ordered durable history of interface-originated direct
+  tool calls; these records are not agent transcript messages.
 - `session_metadata` - shared UI/accounting metadata for the topic.
 - `recovery_payload` - small backend-owned state used to restore the session later.
-- `schema_version` - exact persisted schema version; only version 3 is accepted.
+- `schema_version` - exact persisted schema version; only version 4 is accepted.
 
 ### Agent
 
@@ -1046,6 +1052,23 @@ The following logical records are the simplest useful starting point for the arc
 - `status` - current run state such as `running`, `completed`, or `failed`.
 - `started_at` - time the run began.
 - `finished_at` - time the run ended, if it has ended.
+
+### Command Tool Call
+
+- `command_call_id` - stable ID for one `/core.tool_call.<tool_name>` execution.
+- `agent_id` - session agent whose workspace/config provide execution context;
+  direct-call authorization comes from the complete core execution registry.
+- `tool_name`, `arguments` - resolved tool invocation.
+- `status` - `running`, `completed`, `failed`, or recovery-marked `interrupted`.
+- `requested_at`, `completed_at` - durable lifecycle timestamps.
+- `result` - normalized `ToolResult`, or `null` while running.
+- `spawned_agent_ids` - agents created by the tool, including direct
+  `call_subagent` results.
+
+Command tool-call records are session operational history. They do not become
+messages or runs for the invoking agent and are excluded from that agent's
+`CanonicalInferenceContext`. Agents created by a command are ordinary nested
+agents and therefore retain their own messages, runs, and canonical contexts.
 
 ### Message
 
@@ -1076,7 +1099,7 @@ Canonical filesystem shape (abbreviated):
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "session_id": "sess_123",
   "title": "Implement caching",
   "status": "idle",
@@ -1099,6 +1122,7 @@ Canonical filesystem shape (abbreviated):
       "runs": []
     }
   },
+  "command_tool_calls": [],
   "session_metadata": {},
   "recovery_payload": {}
 }

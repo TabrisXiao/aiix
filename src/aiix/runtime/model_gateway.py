@@ -50,6 +50,7 @@ def canonical_gateway_inputs(
 ) -> tuple[list[ModelMessage], list[ToolDefinition], str]:
     """Convert canonical context into provider-neutral gateway inputs."""
 
+    serialized_messages = [message.to_dict() for message in context.messages]
     messages = [
         ModelMessage(
             role=message.role,
@@ -62,18 +63,26 @@ def canonical_gateway_inputs(
                 RequestedToolCall(
                     id=tool_call.sys.info_id,
                     name=tool_call.name,
-                    arguments=dict(tool_call.arguments),
+                    arguments=dict(serialized_tool_call["arguments"]),
                 )
-                for tool_call in message.tool_calls
+                for tool_call, serialized_tool_call in zip(
+                    message.tool_calls,
+                    serialized_message["tool_calls"],
+                    strict=True,
+                )
             ],
         )
-        for message in context.messages
+        for message, serialized_message in zip(
+            context.messages,
+            serialized_messages,
+            strict=True,
+        )
     ]
     tools = [
         ToolDefinition(
             name=tool.name,
             description=tool.description,
-            input_schema=dict(tool.input_schema),
+            input_schema=dict(tool.to_dict()["input_schema"]),
         )
         for tool in context.tools
     ]

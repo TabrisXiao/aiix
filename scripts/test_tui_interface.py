@@ -8,7 +8,12 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
+from rich.text import Text
+from textual import events
+from textual.geometry import Offset
+from textual.selection import Selection
 from textual.widgets import RichLog, Static
 
 from aiix_tui import __version__
@@ -52,9 +57,11 @@ def _seed_session(
     session_id: str,
     title: str,
     updated_at: str,
-    user_message: str,
+    user_message: str | None,
     assistant_message: str | None,
     run_status: str | None = None,
+    command_tool_calls: list[dict[str, object]] | None = None,
+    extra_agents: dict[str, dict[str, object]] | None = None,
 ) -> None:
     """Write one complete resumable session fixture."""
 
@@ -71,17 +78,19 @@ def _seed_session(
         "enable_long_term_memory": False,
         "max_iterations": 8,
     }
-    messages = [
-        {
-            "sys": {
-                "info_id": f"info_{session_id}_user",
-                "parent_id": None,
-            },
-            "role": "user",
-            "content": user_message,
-            "created_at": updated_at,
-        }
-    ]
+    messages = []
+    if user_message is not None:
+        messages.append(
+            {
+                "sys": {
+                    "info_id": f"info_{session_id}_user",
+                    "parent_id": None,
+                },
+                "role": "user",
+                "content": user_message,
+                "created_at": updated_at,
+            }
+        )
     if assistant_message is not None:
         messages.append(
             {
@@ -105,7 +114,7 @@ def _seed_session(
             }
         )
     payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "session_id": session_id,
         "title": title,
         "status": "idle",
@@ -131,8 +140,10 @@ def _seed_session(
             }
         },
         "session_metadata": {},
+        "command_tool_calls": command_tool_calls or [],
         "recovery_payload": {},
     }
+    payload["agents"].update(extra_agents or {})
     (sessions_dir / f"{session_id}.json").write_text(
         json.dumps(payload, indent=2),
         encoding="utf-8",
@@ -159,16 +170,78 @@ async def _run() -> None:
                 assert composer_row.region.y < assistant_bar.region.y
                 assert str(app.query_one("#app-brand", Static).render()) == "aiix"
                 assert str(app.query_one("#app-version", Static).render()) == f"v{__version__}"
-                assert app.BINDINGS == []
-                assert not app._bindings.key_to_bindings  # noqa: SLF001
+                assert any(binding.action == "copy" for binding in app.BINDINGS)
 
                 for _ in range(100):
                     if app._connected:
                         break
                     await pilot.pause(0.05)
                 assert app._connected, _transcript(app)
+                assert _transcript(app) == ""
 
                 composer = app.query_one("#composer")
+                composer.value = "copy from input"
+                composer.action_select_all()
+                with patch("aiix_tui.app.write_os_clipboard") as write_clipboard:
+                    await pilot.press("ctrl+c")
+                    write_clipboard.assert_called_once_with("copy from input")
+                assert app.clipboard == "copy from input"
+
+                title = app.query_one("#app-context", Static)
+                title.update("Copyable title")
+                app.screen.selections = {
+                    title: Selection.from_offsets(Offset(0, 0), Offset(14, 0))
+                }
+                with patch("aiix_tui.app.write_os_clipboard") as write_clipboard:
+                    await pilot.press("ctrl+c")
+                    write_clipboard.assert_called_once_with("Copyable title")
+                assert app.clipboard == "Copyable title"
+                app.screen.selections = {}
+
+                app._write_transcript(Text("copyable output"))  # noqa: SLF001
+                output_selection = Selection.from_offsets(
+                    Offset(0, 0), Offset(4, 0)
+                )
+                selected_output = transcript.get_selection(output_selection)
+                assert selected_output is not None and selected_output[0]
+                app.screen.selections = {transcript: output_selection}
+                with patch("aiix_tui.app.write_os_clipboard") as write_clipboard:
+                    await pilot.press("ctrl+c")
+                    write_clipboard.assert_called_once_with(selected_output[0])
+                assert app.clipboard == selected_output[0]
+                app.screen.selections = {}
+
+                app._clear_transcript()  # noqa: SLF001
+                app._write_transcript(Text("select partial text"))  # noqa: SLF001
+                await pilot.pause()
+                await pilot.mouse_down(transcript, offset=(8, 0))
+                await pilot._post_mouse_events(  # noqa: SLF001
+                    [events.MouseMove],
+                    transcript,
+                    offset=(14, 0),
+                    button=1,
+                )
+                await pilot.mouse_up(transcript, offset=(14, 0))
+                assert app.screen.get_selected_text() == "partial"
+                assert app.focused is composer
+                selected_line = transcript.render_line(0)
+                selection_style = app.screen.get_component_rich_style(
+                    "screen--selection",
+                    partial=True,
+                )
+                assert any(
+                    segment.style is not None
+                    and segment.style.bgcolor == selection_style.bgcolor
+                    for segment in selected_line
+                )
+                with patch("aiix_tui.app.write_os_clipboard") as write_clipboard:
+                    await pilot.press("ctrl+c")
+                    write_clipboard.assert_called_once_with("partial")
+                assert app.clipboard == "partial"
+                await pilot.press("x", "y", "z")
+                assert composer.value.endswith("xyz")
+                app.screen.selections = {}
+
                 composer.value = "/sec"
                 await pilot.pause()
                 hint = str(app.query_one("#assistant-hint", Static).render())
@@ -224,6 +297,27 @@ async def _run() -> None:
 
                 await _submit(app, pilot, "!python --version")
                 await _wait_for(app, pilot, "[exit 0]")
+
+                direct_command = (
+                    '/core.tool_call.shell_command "echo TUI_DIRECT_TOOL"'
+                )
+                await _submit(app, pilot, direct_command)
+                await _wait_for(app, pilot, f"you> {direct_command}")
+                await _wait_for(app, pilot, "TUI_DIRECT_TOOL")
+
+                history_path = (
+                    Path(workspace) / "conversation history" / "current chat.txt"
+                )
+                expected_history = app._conversation_history()  # noqa: SLF001
+                await _submit(
+                    app,
+                    pilot,
+                    f'/debug.history.dump "{history_path}"',
+                )
+                await _wait_for(app, pilot, "Conversation history dumped to:")
+                assert history_path.read_text(encoding="utf-8") == (
+                    expected_history + "\n"
+                )
 
                 await _submit(app, pilot, "/secret.clear openai_api_key")
                 for _ in range(100):
@@ -320,7 +414,7 @@ async def _run() -> None:
                 assert load_app._client.session_id == "sess_older"
                 await _wait_for(load_app, pilot, "you> older saved question")
                 await _wait_for(load_app, pilot, "aiix> older saved answer")
-                await _wait_for(load_app, pilot, "session resumed: sess_older")
+                assert "session resumed:" not in _transcript(load_app)
                 assert "Older topic" in str(
                     load_app.query_one("#app-context", Static).render()
                 )
@@ -342,6 +436,192 @@ async def _run() -> None:
                 ("user", "continued after load"),
                 ("assistant", "Mock reply: continued after load"),
             ]
+
+        with tempfile.TemporaryDirectory() as command_workspace_text:
+            command_workspace = Path(command_workspace_text)
+            os.environ["AIIX_HOME"] = command_workspace_text
+            os.environ["AIIX_MODEL_BACKEND"] = "mock"
+            _seed_session(
+                command_workspace,
+                session_id="sess_command_only",
+                title="Tool calls only",
+                updated_at="2026-02-02T10:00:00+00:00",
+                user_message=None,
+                assistant_message=None,
+                command_tool_calls=[
+                    {
+                        "command_call_id": "cmdtool_saved",
+                        "agent_id": "agent_main",
+                        "tool_name": "call_subagent",
+                        "arguments": {
+                            "subagent_type": "coding_engineer",
+                            "task_name": "saved task",
+                            "task": "inspect saved state",
+                        },
+                        "status": "completed",
+                        "requested_at": "2026-02-02T09:59:59+00:00",
+                        "completed_at": "2026-02-02T10:00:00+00:00",
+                        "result": {
+                            "tool_name": "call_subagent",
+                            "success": True,
+                            "return_code": None,
+                            "output": {"agent_id": "agent_saved"},
+                            "error": None,
+                        },
+                        "spawned_agent_ids": ["agent_saved"],
+                    }
+                ],
+                extra_agents={
+                    "agent_saved": {
+                        "agent_id": "agent_saved",
+                        "agent_type": "coding_engineer",
+                        "workspace": str(command_workspace),
+                        "model": "gpt-4.1-mini",
+                        "adapter_type": "openai",
+                        "credential_name": "openai_api_key",
+                        "appended_message": None,
+                        "parent_agent_id": "agent_main",
+                        "task_name": "saved task",
+                        "config": {},
+                        "metadata": {},
+                        "messages": [
+                            {
+                                "sys": {
+                                    "info_id": "info_saved_assistant",
+                                    "parent_id": None,
+                                },
+                                "role": "assistant",
+                                "content": "",
+                                "created_at": "2026-02-02T09:59:59.200000+00:00",
+                                "tool_calls": [
+                                    {
+                                        "sys": {
+                                            "info_id": "info_saved_shell",
+                                            "parent_id": "info_saved_assistant",
+                                        },
+                                        "name": "shell_command",
+                                        "arguments": {"command": "echo saved"},
+                                    }
+                                ],
+                            },
+                            {
+                                "sys": {
+                                    "info_id": "info_saved_result",
+                                    "parent_id": "info_saved_shell",
+                                },
+                                "role": "tool",
+                                "name": "shell_command",
+                                "content": json.dumps(
+                                    {
+                                        "tool_name": "shell_command",
+                                        "success": True,
+                                        "return_code": 0,
+                                        "output": {"stdout": "saved tool output"},
+                                        "error": None,
+                                    }
+                                ),
+                                "created_at": "2026-02-02T09:59:59.300000+00:00",
+                                "tool_calls": [],
+                            },
+                            {
+                                "sys": {
+                                    "info_id": "info_saved_patch_assistant",
+                                    "parent_id": "info_saved_result",
+                                },
+                                "role": "assistant",
+                                "content": "",
+                                "created_at": "2026-02-02T09:59:59.310000+00:00",
+                                "tool_calls": [
+                                    {
+                                        "sys": {
+                                            "info_id": "info_saved_patch",
+                                            "parent_id": "info_saved_patch_assistant",
+                                        },
+                                        "name": "apply_patch",
+                                        "arguments": {"patch": "saved patch"},
+                                    }
+                                ],
+                            },
+                            {
+                                "sys": {
+                                    "info_id": "info_saved_patch_result",
+                                    "parent_id": "info_saved_patch",
+                                },
+                                "role": "tool",
+                                "name": "apply_patch",
+                                "content": json.dumps(
+                                    {
+                                        "tool_name": "apply_patch",
+                                        "success": False,
+                                        "return_code": None,
+                                        "output": {},
+                                        "error": "saved failure",
+                                    }
+                                ),
+                                "created_at": "2026-02-02T09:59:59.320000+00:00",
+                                "tool_calls": [],
+                            },
+                        ],
+                        "runs": [
+                            {
+                                "run_id": "run_saved",
+                                "status": "completed",
+                                "started_at": "2026-02-02T09:59:59.100000+00:00",
+                                "finished_at": "2026-02-02T09:59:59.400000+00:00",
+                            }
+                        ],
+                        "created_at": "2026-02-02T09:59:59.100000+00:00",
+                        "updated_at": "2026-02-02T09:59:59.400000+00:00",
+                    }
+                },
+            )
+
+            command_app = AiixApp(load_session=True)
+            async with command_app.run_test() as pilot:
+                for _ in range(100):
+                    if isinstance(command_app.screen, SessionPickerScreen):
+                        break
+                    await pilot.pause(0.05)
+                assert isinstance(command_app.screen, SessionPickerScreen)
+                await pilot.press("enter")
+                for _ in range(100):
+                    if command_app._connected:
+                        break
+                    await pilot.pause(0.05)
+                assert command_app._connected
+                assert command_app._client.session_id == "sess_command_only"
+                await _wait_for(command_app, pilot, "coding_engineer done")
+                replayed = command_app._conversation_history()  # noqa: SLF001
+                assert (
+                    "you> /core.tool_call.call_subagent "
+                    '"coding_engineer" "saved task" "inspect saved state"'
+                    in replayed
+                )
+                assert "run> delegating to coding_engineer..." in replayed
+                assert "run>   shell: echo saved (running)" in replayed
+                assert "run>   shell finished (exit 0)" in replayed
+                assert "run>   apply patch failed: saved failure" in replayed
+                assert "run> coding_engineer done" in replayed
+                assert replayed.index("delegating to coding_engineer") < replayed.index(
+                    "shell: echo saved"
+                )
+                assert replayed.index("shell finished") < replayed.index(
+                    "coding_engineer done"
+                )
+                replay_log = command_app.query_one("#transcript", RichLog)
+                replay_lines = replay_log.lines
+
+                def line_has_style(fragment: str, color: str) -> bool:
+                    rendered_line = next(
+                        line for line in replay_lines if fragment in line.text
+                    )
+                    return any(
+                        color in str(segment.style) for segment in rendered_line
+                    )
+
+                assert line_has_style("delegating to coding_engineer", "cyan")
+                assert line_has_style("shell finished", "green")
+                assert line_has_style("apply patch failed", "red")
 
         with tempfile.TemporaryDirectory() as interrupted_workspace_text:
             interrupted_workspace = Path(interrupted_workspace_text)

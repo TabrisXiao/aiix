@@ -109,6 +109,7 @@ def build_delegate_tool(
             parent_tool_call_id=context.tool_call_id,
             cancellation=context.cancellation,
             request_id=context.request_id,
+            origin_command_call_id=context.command_call_id,
         )
         agent_id = result.agent_id
         delegation_record = (

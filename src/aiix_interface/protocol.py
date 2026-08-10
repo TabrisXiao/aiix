@@ -14,6 +14,7 @@ such as `quit`, `clear`, or `confirm`.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -21,7 +22,19 @@ from pathlib import Path
 from typing import Any
 
 from aiix.domain.protocol import new_message_id
-from aiix.orchestration.event_contract import Event, EventType
+from aiix.orchestration.event_bus import RenderNotice
+from aiix.orchestration.event_contract import (
+    Event,
+    EventType,
+    RunResponse,
+    Source,
+    SubagentCompleted,
+    SubagentFailed,
+    SubagentStarted,
+    ToolCallRequested,
+    ToolCompleted,
+    ToolFailed,
+)
 from aiix_interface.commands import (
     CommandContext,
     CommandHandler,
@@ -32,6 +45,7 @@ from aiix_interface.commands import (
     command_response,
     conversation_response,
     error_response,
+    parse_tool_call_arguments,
     run_terminal_command,
 )
 from aiix_interface.config import InterfaceConfig
@@ -101,8 +115,137 @@ class InterfaceInputParser:
         )
 
 
+def _format_command_tool_call(record: dict[str, Any]) -> str:
+    """Reconstruct a readable direct-tool command from durable arguments."""
+
+    tool_name = str(record.get("tool_name") or "unknown")
+    arguments = record.get("arguments")
+    if not isinstance(arguments, dict) or not arguments:
+        return f"/core.tool_call.{tool_name}"
+    rendered = [
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+        for value in arguments.values()
+    ]
+    return f"/core.tool_call.{tool_name} " + " ".join(rendered)
+
+
+def _command_tool_call_response(
+    command: str,
+    record: dict[str, Any],
+) -> InterfaceResponse | None:
+    """Recreate the structured interface response for one persisted direct call."""
+
+    result = record.get("result")
+    status = str(record.get("status") or "")
+    tool_name = str(record.get("tool_name") or "unknown")
+    if isinstance(result, dict):
+        if status == "failed" or not bool(result.get("success", True)):
+            return error_response(
+                command,
+                str(result.get("error") or f"Tool call failed: {tool_name}"),
+                code="TOOL_CALL_FAILED",
+                kind="internal_command",
+                data=record,
+            )
+        return command_response(
+            command,
+            json.dumps(result, indent=2, ensure_ascii=False, default=str),
+            code="TOOL_CALL_COMPLETED",
+            data=record,
+        )
+    if status in {"interrupted", "failed"}:
+        return error_response(
+            command,
+            f"Tool call {status}: {tool_name}",
+            code="TOOL_CALL_FAILED",
+            kind="internal_command",
+            data=record,
+        )
+    return None
+
+
+def _stored_tool_result(content: object) -> dict[str, Any]:
+    """Decode one persisted tool result without letting bad history break replay."""
+
+    if not isinstance(content, str):
+        return {"success": False, "error": "Invalid persisted tool result."}
+    try:
+        result = json.loads(content)
+    except (TypeError, ValueError):
+        return {"success": False, "error": content or "Invalid persisted tool result."}
+    if not isinstance(result, dict):
+        return {"success": False, "error": "Invalid persisted tool result."}
+    return result
+
+
+def _first_agent_user_message(agent: dict[str, Any]) -> str | None:
+    """Return the delegated task text stored as the child agent's first user turn."""
+
+    messages = agent.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "user":
+            content = str(message.get("content") or "")
+            return content or None
+    return None
+
+
+def _agent_tool_call_count(agent: dict[str, Any]) -> int:
+    """Count persisted model-originated tool calls for replay metadata."""
+
+    messages = agent.get("messages")
+    if not isinstance(messages, list):
+        return 0
+    return sum(
+        len(tool_calls)
+        for message in messages
+        if isinstance(message, dict)
+        for tool_calls in [message.get("tool_calls")]
+        if isinstance(tool_calls, list)
+    )
+
+
+def _subagent_parent_tool_calls(
+    agents: dict[str, Any],
+) -> dict[str, str]:
+    """Map spawned agents to the persisted call or command that created them."""
+
+    parent_calls: dict[str, str] = {}
+    for agent_id, raw_agent in agents.items():
+        if not isinstance(raw_agent, dict):
+            continue
+        metadata = raw_agent.get("metadata")
+        created_by = metadata.get("created_by") if isinstance(metadata, dict) else None
+        if isinstance(created_by, dict):
+            command_call_id = created_by.get("command_call_id")
+            if isinstance(command_call_id, str) and command_call_id:
+                parent_calls[str(agent_id)] = command_call_id
+
+    for raw_agent in agents.values():
+        if not isinstance(raw_agent, dict):
+            continue
+        messages = raw_agent.get("messages")
+        if not isinstance(messages, list):
+            continue
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") != "tool":
+                continue
+            result = _stored_tool_result(message.get("content"))
+            output = result.get("output")
+            child_id = output.get("agent_id") if isinstance(output, dict) else None
+            if not isinstance(child_id, str) or not child_id:
+                continue
+            raw_sys = message.get("sys")
+            parent_id = raw_sys.get("parent_id") if isinstance(raw_sys, dict) else None
+            if isinstance(parent_id, str) and parent_id:
+                parent_calls.setdefault(child_id, parent_id)
+    return parent_calls
+
+
 TerminalRunner = Callable[..., InterfaceResponse]
 ConfirmationHandler = Callable[[], InterfaceResponse]
+HistoryProvider = Callable[[], str]
 
 
 @dataclass(slots=True)
@@ -124,6 +267,7 @@ class InterfaceProtocol:
         parser: InterfaceInputParser | None = None,
         commands: CommandRegistry | None = None,
         terminal_runner: TerminalRunner = run_terminal_command,
+        history_provider: HistoryProvider | None = None,
     ) -> None:
         """Compose parsing, commands, local execution, and backend dispatch."""
 
@@ -131,6 +275,7 @@ class InterfaceProtocol:
         self._parser = parser or InterfaceInputParser()
         self._commands = commands or build_default_registry()
         self._terminal_runner = terminal_runner
+        self._history_provider = history_provider
         self._awaiting_model_selection = False
         self._pending_confirmations: dict[str, _PendingConfirmation] = {}
 
@@ -201,6 +346,309 @@ class InterfaceProtocol:
             return None
         return item
 
+    def replay_session(self, restored: dict[str, Any]) -> list[Event | RenderNotice]:
+        """Convert durable session state into ordinary interface output items.
+
+        Frontends render these through the same paths used for live input,
+        backend events, and command responses. The protocol owns reconstruction
+        and chronology; presentation remains entirely frontend-owned.
+        """
+
+        timeline: list[tuple[str, int, Event | RenderNotice]] = []
+        sequence = 0
+        session_id = str(restored.get("session_id") or "") or None
+
+        messages = restored.get("messages")
+        if isinstance(messages, list):
+            for message in messages:
+                if not isinstance(message, dict):
+                    continue
+                role = str(message.get("role") or "")
+                content = str(message.get("content") or "")
+                if role == "user":
+                    item: Event | RenderNotice = RenderNotice(
+                        kind="input",
+                        payload={"role": "user", "content": content},
+                    )
+                elif role == "assistant":
+                    item = Event(
+                        type=EventType.RUN_RESPONSE,
+                        source=Source.AGENT_RUNTIME,
+                        payload=RunResponse(content=content),
+                        session_id=session_id,
+                    )
+                else:
+                    continue
+                timeline.append(
+                    (str(message.get("created_at") or ""), sequence, item)
+                )
+                sequence += 1
+
+        command_tool_calls = restored.get("command_tool_calls")
+        if isinstance(command_tool_calls, list):
+            for record in command_tool_calls:
+                if not isinstance(record, dict):
+                    continue
+                command = _format_command_tool_call(record)
+                requested_at = str(record.get("requested_at") or "")
+                timeline.append(
+                    (
+                        requested_at,
+                        sequence,
+                        RenderNotice(
+                            kind="input",
+                            payload={"role": "user", "content": command},
+                        ),
+                    )
+                )
+                sequence += 1
+                response = _command_tool_call_response(command, record)
+                if response is not None:
+                    timeline.append(
+                        (
+                            str(record.get("completed_at") or requested_at),
+                            sequence,
+                            RenderNotice(kind="response", payload=response.to_dict()),
+                        )
+                    )
+                    sequence += 1
+
+        sequence = self._append_agent_replay_items(
+            restored,
+            timeline,
+            sequence,
+            session_id,
+        )
+
+        runs = restored.get("runs")
+        if isinstance(runs, list):
+            for run in runs:
+                if not isinstance(run, dict):
+                    continue
+                status = str(run.get("status") or "")
+                timestamp = str(
+                    run.get("finished_at") or run.get("started_at") or ""
+                )
+                if status == "interrupted":
+                    item = Event(
+                        type=EventType.RUN_RESPONSE,
+                        source=Source.ORCHESTRATOR,
+                        payload=RunResponse(content="", mode="interrupted"),
+                        session_id=session_id,
+                        run_id=str(run.get("run_id") or "") or None,
+                    )
+                elif status == "failed":
+                    item = RenderNotice(kind="system", payload="run failed")
+                else:
+                    continue
+                timeline.append((timestamp, sequence, item))
+                sequence += 1
+
+        return [item for _timestamp, _sequence, item in sorted(timeline)]
+
+    def _append_agent_replay_items(
+        self,
+        restored: dict[str, Any],
+        timeline: list[tuple[str, int, Event | RenderNotice]],
+        sequence: int,
+        session_id: str | None,
+    ) -> int:
+        """Append persisted delegation and tool lifecycle events to a replay."""
+
+        agents = restored.get("agents")
+        if not isinstance(agents, dict):
+            return sequence
+        main_agent_id = str(restored.get("main_agent_id") or "")
+        parent_tool_calls = _subagent_parent_tool_calls(agents)
+
+        for agent_id, raw_agent in agents.items():
+            if not isinstance(raw_agent, dict):
+                continue
+            resolved_agent_id = str(agent_id)
+            raw_runs = raw_agent.get("runs")
+            runs = (
+                [run for run in raw_runs if isinstance(run, dict)]
+                if isinstance(raw_runs, list)
+                else []
+            )
+            run = runs[-1] if runs else {}
+            run_id = str(run.get("run_id") or "") or None
+            source = (
+                Source.AGENT_RUNTIME
+                if resolved_agent_id == main_agent_id
+                else Source.SUBAGENT
+            )
+
+            if resolved_agent_id != main_agent_id:
+                parent_tool_call_id = parent_tool_calls.get(resolved_agent_id, "")
+                task = _first_agent_user_message(raw_agent)
+                timeline.append(
+                    (
+                        str(raw_agent.get("created_at") or ""),
+                        sequence,
+                        Event(
+                            type=EventType.SUBAGENT_STARTED,
+                            source=Source.SUBAGENT,
+                            payload=SubagentStarted(
+                                subagent_type=str(
+                                    raw_agent.get("agent_type") or "subagent"
+                                ),
+                                subagent_agent_id=resolved_agent_id,
+                                parent_run_id="",
+                                parent_tool_call_id=parent_tool_call_id,
+                                task_name=(
+                                    str(raw_agent["task_name"])
+                                    if raw_agent.get("task_name") is not None
+                                    else None
+                                ),
+                                task=task,
+                            ),
+                            session_id=session_id,
+                            run_id=run_id,
+                        ),
+                    )
+                )
+                sequence += 1
+
+            raw_messages = raw_agent.get("messages")
+            if isinstance(raw_messages, list):
+                for message in raw_messages:
+                    if not isinstance(message, dict):
+                        continue
+                    created_at = str(message.get("created_at") or "")
+                    tool_calls = message.get("tool_calls")
+                    if isinstance(tool_calls, list):
+                        for tool_call in tool_calls:
+                            if not isinstance(tool_call, dict):
+                                continue
+                            raw_sys = tool_call.get("sys")
+                            tool_call_id = (
+                                str(raw_sys.get("info_id") or "")
+                                if isinstance(raw_sys, dict)
+                                else ""
+                            )
+                            arguments = tool_call.get("arguments")
+                            timeline.append(
+                                (
+                                    created_at,
+                                    sequence,
+                                    Event(
+                                        type=EventType.TOOL_CALL_REQUESTED,
+                                        source=source,
+                                        payload=ToolCallRequested(
+                                            tool_call_id=tool_call_id,
+                                            tool_name=str(
+                                                tool_call.get("name") or "tool"
+                                            ),
+                                            arguments=(
+                                                dict(arguments)
+                                                if isinstance(arguments, dict)
+                                                else {}
+                                            ),
+                                            agent_message=(
+                                                str(message.get("content") or "")
+                                                or None
+                                            ),
+                                            agent_id=resolved_agent_id,
+                                        ),
+                                        session_id=session_id,
+                                        run_id=run_id,
+                                    ),
+                                )
+                            )
+                            sequence += 1
+                    if str(message.get("role") or "") != "tool":
+                        continue
+                    result = _stored_tool_result(message.get("content"))
+                    raw_sys = message.get("sys")
+                    tool_call_id = (
+                        str(raw_sys.get("parent_id") or "")
+                        if isinstance(raw_sys, dict)
+                        else ""
+                    )
+                    tool_name = str(message.get("name") or "tool")
+                    if bool(result.get("success")):
+                        event_type = EventType.TOOL_COMPLETED
+                        payload = ToolCompleted(
+                            tool_call_id=tool_call_id,
+                            tool_name=tool_name,
+                            return_code=(
+                                int(result["return_code"])
+                                if isinstance(result.get("return_code"), int)
+                                else None
+                            ),
+                            agent_id=resolved_agent_id,
+                        )
+                    else:
+                        event_type = EventType.TOOL_FAILED
+                        payload = ToolFailed(
+                            tool_call_id=tool_call_id,
+                            tool_name=tool_name,
+                            error=str(
+                                result.get("error") or "Unknown tool failure."
+                            ),
+                            agent_id=resolved_agent_id,
+                        )
+                    timeline.append(
+                        (
+                            created_at,
+                            sequence,
+                            Event(
+                                type=event_type,
+                                source=source,
+                                payload=payload,
+                                session_id=session_id,
+                                run_id=run_id,
+                            ),
+                        )
+                    )
+                    sequence += 1
+
+            if resolved_agent_id == main_agent_id:
+                continue
+            status = str(run.get("status") or "")
+            finished_at = str(
+                run.get("finished_at")
+                or raw_agent.get("updated_at")
+                or raw_agent.get("created_at")
+                or ""
+            )
+            subagent_type = str(raw_agent.get("agent_type") or "subagent")
+            parent_tool_call_id = parent_tool_calls.get(resolved_agent_id, "")
+            if status == "completed":
+                event_type = EventType.SUBAGENT_COMPLETED
+                payload = SubagentCompleted(
+                    subagent_type=subagent_type,
+                    subagent_agent_id=resolved_agent_id,
+                    parent_run_id="",
+                    parent_tool_call_id=parent_tool_call_id,
+                    tool_calls=_agent_tool_call_count(raw_agent),
+                )
+            else:
+                event_type = EventType.SUBAGENT_FAILED
+                payload = SubagentFailed(
+                    subagent_type=subagent_type,
+                    subagent_agent_id=resolved_agent_id,
+                    parent_run_id="",
+                    parent_tool_call_id=parent_tool_call_id,
+                    error=f"Persisted subagent run status: {status or 'unknown'}.",
+                )
+            timeline.append(
+                (
+                    finished_at,
+                    sequence,
+                    Event(
+                        type=event_type,
+                        source=Source.SUBAGENT,
+                        payload=payload,
+                        session_id=session_id,
+                        run_id=run_id,
+                    ),
+                )
+            )
+            sequence += 1
+        return sequence
+
     def register_command(self, name: str, handler: CommandHandler, summary: str = "") -> None:
         """Register or replace a command for every frontend using this instance."""
 
@@ -220,6 +668,20 @@ class InterfaceProtocol:
         """Return configured model names in display order."""
 
         return self._client.available_models()
+
+    def available_tool_calls(self) -> dict[str, object]:
+        """Return the complete direct core tool-call surface."""
+
+        return self._client.list_tool_calls()
+
+    def call_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, object],
+    ) -> dict[str, object]:
+        """Execute one direct tool call without creating an agent turn."""
+
+        return self._client.call_tool(tool_name, arguments)
 
     def begin_model_selection(self) -> None:
         """Treat the next conversation-shaped input as a model selector."""
@@ -363,6 +825,25 @@ class InterfaceProtocol:
         except (OSError, RuntimeError, ValueError) as exc:
             raise InterfaceError(f"Could not dump session context: {exc}") from exc
 
+    def dump_history(self, destination: Path) -> Path:
+        """Write the frontend's plain conversation-panel history to a text file."""
+
+        if self._history_provider is None:
+            raise InterfaceError(
+                "Conversation history dumping is unavailable for this frontend."
+            )
+        try:
+            history = self._history_provider()
+            resolved_destination = destination.expanduser().resolve()
+            resolved_destination.parent.mkdir(parents=True, exist_ok=True)
+            resolved_destination.write_text(
+                history + ("\n" if history and not history.endswith("\n") else ""),
+                encoding="utf-8",
+            )
+            return resolved_destination
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InterfaceError(f"Could not dump conversation history: {exc}") from exc
+
     def _emit_response(self, response: InterfaceResponse) -> None:
         """Emit one frontend-local response on the shared output plane."""
 
@@ -413,11 +894,12 @@ class InterfaceProtocol:
 
         command = self._commands.get(parsed.command_name)
         if command is None:
-            return error_response(
-                parsed.raw_input,
-                f"Unknown command: /{parsed.command_name}. Type /help for a list.",
-                code="UNKNOWN_COMMAND",
-            )
+            prefix = "core.tool_call."
+            if parsed.command_name.startswith(prefix):
+                tool_name = parsed.command_name[len(prefix) :]
+                if tool_name:
+                    return self._dispatch_core_tool_call(parsed, tool_name)
+            return self._unknown_command_response(parsed)
 
         context = CommandContext(
             protocol=self,
@@ -429,3 +911,76 @@ class InterfaceProtocol:
             return command.handler(context)
         except InterfaceError as exc:
             return error_response(parsed.raw_input, str(exc), code="COMMAND_FAILED")
+
+    def _dispatch_core_tool_call(
+        self,
+        parsed: ParsedInput,
+        tool_name: str,
+    ) -> InterfaceResponse:
+        """Resolve, parse, and directly execute one agent-provided tool."""
+
+        try:
+            description = self.available_tool_calls()
+        except InterfaceError as exc:
+            return error_response(
+                parsed.raw_input,
+                str(exc),
+                code="COMMAND_FAILED",
+                kind="internal_command",
+            )
+        raw_tools = description.get("tools", [])
+        tools = {
+            str(tool.get("name", "")): tool
+            for tool in raw_tools
+            if isinstance(tool, dict)
+        }
+        tool = tools.get(tool_name)
+        if tool is None:
+            return self._unknown_command_response(parsed)
+        raw_schema = tool.get("input_schema", {})
+        input_schema = dict(raw_schema) if isinstance(raw_schema, dict) else {}
+        try:
+            arguments = parse_tool_call_arguments(parsed.argument, input_schema)
+        except ValueError as exc:
+            return error_response(
+                parsed.raw_input,
+                str(exc),
+                code="INVALID_ARGUMENT",
+                kind="internal_command",
+            )
+        try:
+            data = self.call_tool(tool_name, arguments)
+        except InterfaceError as exc:
+            return error_response(
+                parsed.raw_input,
+                str(exc),
+                code="COMMAND_FAILED",
+                kind="internal_command",
+            )
+        raw_result = data.get("result", {})
+        result = raw_result if isinstance(raw_result, dict) else {}
+        result_text = json.dumps(result, indent=2, ensure_ascii=False)
+        if bool(result.get("success")):
+            return command_response(
+                parsed.raw_input,
+                result_text,
+                code="TOOL_CALL_COMPLETED",
+                data=data,
+            )
+        return error_response(
+            parsed.raw_input,
+            str(result.get("error") or f"Tool call failed: {tool_name}"),
+            code="TOOL_CALL_FAILED",
+            kind="internal_command",
+            data=data,
+        )
+
+    @staticmethod
+    def _unknown_command_response(parsed: ParsedInput) -> InterfaceResponse:
+        """Return the standard unknown-command response for dynamic misses."""
+
+        return error_response(
+            parsed.raw_input,
+            f"Unknown command: /{parsed.command_name}. Type /help for a list.",
+            code="UNKNOWN_COMMAND",
+        )

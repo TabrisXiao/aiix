@@ -23,6 +23,9 @@ stays in the frontend.
 
 from __future__ import annotations
 
+import json
+import math
+import shlex
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -331,9 +334,19 @@ def build_default_registry() -> CommandRegistry:
     )
     registry.register("model", _cmd_model, "List or select a configured model.")
     registry.register(
+        "core.list_tool_call",
+        _cmd_core_list_tool_call,
+        "List every implemented direct core tool call.",
+    )
+    registry.register(
         "debug.context.dump",
         _cmd_debug_context_dump,
         "Dump the canonical internal context: /debug.context.dump [file_path].",
+    )
+    registry.register(
+        "debug.history.dump",
+        _cmd_debug_history_dump,
+        "Dump the conversation panel: /debug.history.dump [file_path].",
     )
     registry.register("reinit", _cmd_reinit, "Recreate the .aiix workspace (reset config).")
     registry.register("exit", _cmd_exit, "Quit the frontend.")
@@ -568,6 +581,174 @@ def _cmd_model(ctx: CommandContext) -> InterfaceResponse:
     )
 
 
+def _cmd_core_list_tool_call(ctx: CommandContext) -> InterfaceResponse:
+    """List all implemented direct tool-call commands."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "/core.list_tool_call does not accept arguments.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    description = ctx.protocol.available_tool_calls()
+    raw_tools = description.get("tools", [])
+    tools = [dict(tool) for tool in raw_tools if isinstance(tool, dict)]
+    tools.sort(key=lambda tool: str(tool.get("name", "")))
+    rendered_tools: list[dict[str, object]] = []
+    lines = ["Available tool calls:"]
+    for tool in tools:
+        name = str(tool.get("name", ""))
+        input_schema = tool.get("input_schema", {})
+        schema = dict(input_schema) if isinstance(input_schema, dict) else {}
+        positional_arguments = positional_tool_arguments(schema)
+        signature_parts = [f"/core.tool_call.{name}"]
+        signature_parts.extend(
+            (
+                f"<{argument['name']}>"
+                if argument["required"]
+                else f"[{argument['name']}]"
+            )
+            for argument in positional_arguments
+        )
+        signature = " ".join(signature_parts)
+        lines.append(f"  {signature}")
+        rendered_tools.append(
+            {
+                "name": name,
+                "description": str(tool.get("description", "")),
+                "command": f"/core.tool_call.{name}",
+                "positional_arguments": positional_arguments,
+                "input_schema": schema,
+            }
+        )
+    return command_response(
+        ctx.raw_input,
+        "\n".join(lines),
+        code="TOOL_CALLS_LISTED",
+        data={
+            "agent_id": description.get("agent_id"),
+            "tools": rendered_tools,
+        },
+    )
+
+
+def positional_tool_arguments(
+    input_schema: dict[str, object],
+) -> list[dict[str, object]]:
+    """Describe the stable positional order derived from one tool schema."""
+
+    raw_properties = input_schema.get("properties", {})
+    properties = raw_properties if isinstance(raw_properties, dict) else {}
+    raw_required = input_schema.get("required", [])
+    required = (
+        [str(name) for name in raw_required if isinstance(name, str)]
+        if isinstance(raw_required, list)
+        else []
+    )
+    ordered_names = required + [name for name in properties if name not in required]
+    return [
+        {
+            "name": name,
+            "required": name in required,
+            "type": (
+                properties[name].get("type", "string")
+                if isinstance(properties.get(name), dict)
+                else "string"
+            ),
+        }
+        for name in ordered_names
+    ]
+
+
+def parse_tool_call_arguments(
+    raw_argument: str,
+    input_schema: dict[str, object],
+) -> dict[str, object]:
+    """Tokenize and coerce positional command arguments from a tool schema."""
+
+    raw_properties = input_schema.get("properties", {})
+    if not isinstance(raw_properties, dict):
+        raise ValueError("Tool input schema properties must be an object.")
+    raw_required = input_schema.get("required", [])
+    if not isinstance(raw_required, list) or any(
+        not isinstance(name, str) for name in raw_required
+    ):
+        raise ValueError("Tool input schema required must be an array of names.")
+    required = list(raw_required)
+    if any(name not in raw_properties for name in required):
+        raise ValueError("Tool input schema requires an undeclared property.")
+    ordered_names = required + [
+        name for name in raw_properties if name not in required
+    ]
+    try:
+        tokens = shlex.split(raw_argument, posix=True)
+    except ValueError as exc:
+        raise ValueError(f"Could not parse tool arguments: {exc}") from exc
+    if len(tokens) < len(required):
+        missing = required[len(tokens) :]
+        raise ValueError("Missing required arguments: " + ", ".join(missing))
+    if len(tokens) > len(ordered_names):
+        raise ValueError(
+            f"Expected at most {len(ordered_names)} arguments, got {len(tokens)}."
+        )
+
+    arguments: dict[str, object] = {}
+    for name, token in zip(ordered_names, tokens, strict=False):
+        raw_property_schema = raw_properties.get(name, {})
+        property_schema = (
+            raw_property_schema if isinstance(raw_property_schema, dict) else {}
+        )
+        arguments[name] = _coerce_tool_argument(name, token, property_schema)
+    return arguments
+
+
+def _coerce_tool_argument(
+    name: str,
+    token: str,
+    property_schema: dict[str, object],
+) -> object:
+    """Coerce one positional token according to its JSON Schema type."""
+
+    schema_type = property_schema.get("type", "string")
+    if not isinstance(schema_type, str):
+        raise ValueError(f"Argument '{name}' has an unsupported schema type.")
+    try:
+        if schema_type == "string":
+            value: object = token
+        elif schema_type == "integer":
+            value = int(token, 10)
+        elif schema_type == "number":
+            value = float(token)
+            if not math.isfinite(value):
+                raise ValueError("number must be finite")
+        elif schema_type == "boolean":
+            normalized = token.lower()
+            if normalized not in {"true", "false"}:
+                raise ValueError("expected true or false")
+            value = normalized == "true"
+        elif schema_type == "null":
+            if token.lower() != "null":
+                raise ValueError("expected null")
+            value = None
+        elif schema_type in {"array", "object"}:
+            value = json.loads(token)
+            expected_type = list if schema_type == "array" else dict
+            if not isinstance(value, expected_type):
+                raise ValueError(f"expected a JSON {schema_type}")
+        else:
+            raise ValueError(f"unsupported type '{schema_type}'")
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid value for argument '{name}': {exc}") from exc
+
+    enum_values = property_schema.get("enum")
+    if isinstance(enum_values, list) and value not in enum_values:
+        raise ValueError(
+            f"Invalid value for argument '{name}'; expected one of {enum_values}."
+        )
+    return value
+
+
 def _cmd_reinit(ctx: CommandContext) -> InterfaceResponse:
     """Recreate the `.aiix` workspace, resetting config.json to the initial one."""
 
@@ -598,6 +779,26 @@ def _cmd_debug_context_dump(ctx: CommandContext) -> InterfaceResponse:
         f"Context dumped to: {written_path}",
         code="CONTEXT_DUMPED",
         data={"path": str(written_path), "session_id": ctx.protocol.session_id},
+    )
+
+
+def _cmd_debug_history_dump(ctx: CommandContext) -> InterfaceResponse:
+    """Dump the frontend conversation panel's plain-text history."""
+
+    raw_path = ctx.argument.strip()
+    if (
+        len(raw_path) >= 2
+        and raw_path[0] in {'"', "'"}
+        and raw_path[-1] == raw_path[0]
+    ):
+        raw_path = raw_path[1:-1]
+    destination = Path(raw_path) if raw_path else Path.cwd() / "chat.txt"
+    written_path = ctx.protocol.dump_history(destination)
+    return command_response(
+        ctx.raw_input,
+        f"Conversation history dumped to: {written_path}",
+        code="HISTORY_DUMPED",
+        data={"path": str(written_path)},
     )
 
 

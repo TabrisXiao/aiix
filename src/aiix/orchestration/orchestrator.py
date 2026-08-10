@@ -204,6 +204,7 @@ class Orchestrator(AiixUnit):
         self._workspace: Workspace | None = None
         self._stop_requested = False
         self._active_runs: dict[str, _ActiveRun] = {}
+        self._active_command_tool_calls: set[str] = set()
         self._run_tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
         # When `core.stream_activity` is on, every inbound event is echoed onto the
@@ -222,6 +223,120 @@ class Orchestrator(AiixUnit):
         """Return the workspace-bound services, or None before initialization."""
 
         return self._ctx
+
+    def list_core_tool_definitions(self, session_id: str) -> dict[str, object]:
+        """Return every implemented tool available for direct core invocation."""
+
+        if self._ctx is None or self._exec_tools is None:
+            raise RuntimeError("The workspace is not initialized.")
+        session = self._ctx.session_service.get_session(session_id)
+        self._ctx.session_service.get_agent(session_id, session.main_agent_id)
+        return {
+            "agent_id": session.main_agent_id,
+            "tools": [
+                {
+                    "name": definition.name,
+                    "description": definition.description,
+                    "input_schema": dict(definition.input_schema),
+                }
+                for definition in self._exec_tools.list_definitions()
+            ],
+        }
+
+    def execute_direct_tool_call(
+        self,
+        session_id: str,
+        tool_name: str,
+        arguments: dict[str, object],
+    ) -> dict[str, object]:
+        """Execute and persist one interface-originated tool call.
+
+        The wrapper writes session-level operational history but deliberately
+        bypasses AgentRuntime, so the invoking agent gains no messages or runs.
+        Tools remain free to perform their own documented side effects, including
+        creating a nested agent through ``call_subagent``.
+        """
+
+        if self._ctx is None or self._exec_tools is None:
+            raise RuntimeError("The workspace is not initialized.")
+        session = self._ctx.session_service.get_session(session_id)
+        agent = self._ctx.session_service.get_agent(
+            session_id,
+            session.main_agent_id,
+        )
+        definitions = {
+            definition.name: definition
+            for definition in self._exec_tools.list_definitions()
+        }
+        if tool_name not in definitions:
+            raise KeyError(tool_name)
+
+        with self._lock:
+            if session_id in self._active_runs:
+                raise RuntimeError(
+                    "Cannot call a core tool while an agent run is active."
+                )
+            if session_id in self._active_command_tool_calls:
+                raise RuntimeError(
+                    "Another direct tool call is already active for this session."
+                )
+            self._active_command_tool_calls.add(session_id)
+
+        try:
+            record = self._ctx.session_service.start_command_tool_call(
+                session_id,
+                agent_id=agent.agent_id,
+                tool_name=tool_name,
+                arguments=arguments,
+            )
+            try:
+                event_sink = GatewayEventSink(self._bus, record.command_call_id)
+                execution_context = ToolExecutionContext(
+                    tool_call_id=record.command_call_id,
+                    event_sink=event_sink,
+                    session_id=session_id,
+                    agent_id=agent.agent_id,
+                    workspace=agent.workspace,
+                    session_config=self._ctx.session_service.get_agent_config(
+                        session_id,
+                        agent.agent_id,
+                    ),
+                    command_call_id=record.command_call_id,
+                    request_id=record.command_call_id,
+                )
+                result = self._exec_tools.call(
+                    tool_name,
+                    dict(arguments),
+                    execution_context,
+                )
+            except Exception as exc:  # noqa: BLE001
+                result = ToolResult(
+                    tool_name=tool_name,
+                    success=False,
+                    error=str(exc),
+                )
+            spawned_agent_ids: list[str] = []
+            spawned_agent_id = result.output.get("agent_id")
+            if isinstance(spawned_agent_id, str) and spawned_agent_id:
+                spawned_agent_ids.append(spawned_agent_id)
+            completed = self._ctx.session_service.finish_command_tool_call(
+                session_id,
+                record.command_call_id,
+                result=result.to_dict(),
+                spawned_agent_ids=spawned_agent_ids,
+            )
+            return {
+                "command_call_id": completed.command_call_id,
+                "tool_name": completed.tool_name,
+                "arguments": dict(completed.arguments),
+                "result": dict(completed.result or {}),
+                "session_recorded": True,
+                "agent_transcript_recorded": False,
+                "spawned_agent_ids": list(completed.spawned_agent_ids),
+            }
+        finally:
+            with self._lock:
+                self._active_command_tool_calls.discard(session_id)
 
     # -- Dispatch loop ----------------------------------------------------------
 
@@ -447,6 +562,7 @@ class Orchestrator(AiixUnit):
         session = self._ctx.session_service.create_session(
             title=str(getattr(payload, "title", None) or "New Session"),
             session_config=getattr(payload, "session_config", None),
+            workspace=getattr(payload, "workspace", None),
         )
         self._accept(request, "Session created.", session_id=session.session_id)
         self._reply(
@@ -462,7 +578,8 @@ class Orchestrator(AiixUnit):
         sessions = [
             session
             for session in self._ctx.session_service.list_sessions()
-            if any(
+            if session.command_tool_calls
+            or any(
                 _is_visible_chat_message(message)
                 for message in _main_agent(session).messages
             )
@@ -473,9 +590,12 @@ class Orchestrator(AiixUnit):
                 "title": session.title,
                 "status": session.status,
                 "updated_at": session.updated_at,
-                "message_count": sum(
-                    _is_visible_chat_message(message)
-                    for message in _main_agent(session).messages
+                "message_count": (
+                    sum(
+                        _is_visible_chat_message(message)
+                        for message in _main_agent(session).messages
+                    )
+                    + len(session.command_tool_calls) * 2
                 ),
                 "assistant_count": sum(
                     message.role == "assistant" and not message.tool_calls
@@ -500,7 +620,11 @@ class Orchestrator(AiixUnit):
                         for message in reversed(_main_agent(session).messages)
                         if _is_visible_chat_message(message) and message.content.strip()
                     ),
-                    "",
+                    (
+                        f"/core.tool_call.{session.command_tool_calls[-1].tool_name}"
+                        if session.command_tool_calls
+                        else ""
+                    ),
                 ),
             }
             for session in sessions
@@ -558,6 +682,9 @@ class Orchestrator(AiixUnit):
                     main_agent.agent_id,
                 ),
                 session_metadata=dict(session.session_metadata),
+                command_tool_calls=tuple(
+                    record.to_dict() for record in session.command_tool_calls
+                ),
                 messages=tuple(
                     {
                         "role": message.role,
@@ -746,7 +873,10 @@ class Orchestrator(AiixUnit):
 
         with self._lock:
             active_run = self._active_runs.get(session_id)
-        if active_run is not None and active_run.thread.is_alive():
+            direct_tool_call_active = session_id in self._active_command_tool_calls
+        if direct_tool_call_active or (
+            active_run is not None and active_run.thread.is_alive()
+        ):
             stored_run = self._ctx.run_service.get_active_run(session_id)
             self._reply(
                 request,

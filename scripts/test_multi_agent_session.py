@@ -1,4 +1,4 @@
-"""Verify the canonical schema-v2 multi-agent session format."""
+"""Verify the canonical schema-v4 multi-agent session format."""
 
 from __future__ import annotations
 
@@ -18,8 +18,22 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         app = build_application(data_root=root, model_gateway=MockModelGateway())
-        session = app.session_service.create_session("multi-agent schema")
+        project_workspace = root / "project-workspace"
+        project_workspace.mkdir()
+        session = app.session_service.create_session(
+            "multi-agent schema",
+            workspace=str(project_workspace),
+        )
         main_agent = session.agents[session.main_agent_id]
+        assert main_agent.workspace == str(project_workspace)
+
+        inherited_workspace_agent = app.session_service.create_agent(
+            session.session_id,
+            agent_type="coding_engineer",
+            parent_agent_id=main_agent.agent_id,
+            task_name="inherit workspace",
+        )
+        assert inherited_workspace_agent.workspace == main_agent.workspace
 
         nested = app.session_service.create_agent(
             session.session_id,
@@ -45,7 +59,11 @@ def main() -> int:
         app.run_service.complete_run(run.run_id)
 
         persisted = app.session_service.get_session(session.session_id)
-        assert set(persisted.agents) == {main_agent.agent_id, nested.agent_id}
+        assert set(persisted.agents) == {
+            main_agent.agent_id,
+            inherited_workspace_agent.agent_id,
+            nested.agent_id,
+        }
         assert len(app.session_service.list_sessions()) == 1
         assert not any(
             message.content == "nested-only message"
@@ -66,10 +84,20 @@ def main() -> int:
         )
         assert len(stored_nested.runs) == 1
 
+        running_command = app.session_service.start_command_tool_call(
+            session.session_id,
+            agent_id=main_agent.agent_id,
+            tool_name="shell_command",
+            arguments={"command": "echo recover me"},
+        )
+
         session_path = root / "sessions" / f"{session.session_id}.json"
         raw = json.loads(session_path.read_text(encoding="utf-8"))
-        assert raw["schema_version"] == 3
+        assert raw["schema_version"] == 4
         assert "agents" in raw and raw["main_agent_id"] == main_agent.agent_id
+        assert raw["command_tool_calls"][0]["command_call_id"] == (
+            running_command.command_call_id
+        )
         assert not ({"session_config", "messages", "runs"} & raw.keys())
 
         legacy_id = "sess_schema_v1"
@@ -92,6 +120,17 @@ def main() -> int:
             session.session_id
         ]
         app.stop()
+
+        recovered_app = build_application(
+            data_root=root,
+            model_gateway=MockModelGateway(),
+        )
+        recovered = recovered_app.session_service.get_session(session.session_id)
+        assert recovered.command_tool_calls[0].status == "interrupted"
+        assert recovered.command_tool_calls[0].completed_at is not None
+        assert recovered.command_tool_calls[0].result is not None
+        assert recovered.command_tool_calls[0].result["success"] is False
+        recovered_app.stop()
 
     print("multi-agent session schema test passed")
     return 0

@@ -303,6 +303,7 @@ Input:
 {
   "data": {
     "title": "CLI Session",
+    "workspace": "C:\\work\\repo",
     "session_config": {
       "provider": "openai",
       "model": "gpt-4.1-mini"
@@ -314,6 +315,8 @@ Input:
 Notes:
 
 - `title` is optional
+- `workspace` is optional; reference frontends send their current working
+  directory, which becomes the main agent's file/tool workspace
 - `session_config` is optional
 - if no config is provided, backend default config is used
 - if `session_config.api_key` is provided, it is kept in memory and not persisted
@@ -321,6 +324,8 @@ Notes:
 - this generated context is backend-owned and should not be rendered as a normal chat message
 - the initial title sent here may be provisional
 - the backend may rename the session later after first-turn triage by sending `signal.session.updated`
+- nested agents inherit their parent agent's workspace unless an explicit
+  per-agent workspace overrides it
 
 Expected orchestrator flow:
 

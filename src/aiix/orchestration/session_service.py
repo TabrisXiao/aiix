@@ -8,6 +8,7 @@ from aiix.config.session_config import SessionConfigManager
 from aiix.domain.models import (
     MAIN_AGENT_ID,
     AgentRecord,
+    CommandToolCallRecord,
     MessageRecord,
     SessionRecord,
 )
@@ -48,12 +49,14 @@ class SessionService:
         self._storage = storage
         self._config_manager = config_manager
         self._workspace = workspace
+        self._recover_interrupted_command_tool_calls()
 
     def create_session(
         self,
         title: str,
         session_id: str | None = None,
         session_config: dict[str, object] | None = None,
+        workspace: str | None = None,
     ) -> SessionRecord:
         """Create and persist a new session record.
 
@@ -71,6 +74,7 @@ class SessionService:
             task_name=None,
             appended_message=None,
             timestamp=timestamp,
+            workspace=workspace,
         )
         session = SessionRecord(
             session_id=session_id or f"sess_{uuid4().hex[:12]}",
@@ -108,12 +112,15 @@ class SessionService:
         credential_name: str | None = None,
         appended_message: str | None = None,
         agent_id: str | None = None,
+        metadata: dict[str, object] | None = None,
     ) -> AgentRecord:
         """Create one independently configured agent inside an existing session."""
 
         session = self.get_session(session_id)
         if parent_agent_id is not None:
-            self._find_agent(session, parent_agent_id)
+            parent_agent = self._find_agent(session, parent_agent_id)
+            if workspace is None:
+                workspace = parent_agent.workspace
         config_override = dict(agent_config or {})
         if model is not None:
             config_override["model"] = model
@@ -127,6 +134,8 @@ class SessionService:
             task_name=task_name,
             appended_message=appended_message,
             timestamp=timestamp,
+            metadata=metadata,
+            workspace=workspace,
         )
         explicit_properties = {
             "workspace": workspace,
@@ -240,6 +249,94 @@ class SessionService:
             session.session_metadata = dict(agent.metadata)
         self._storage.sessions.save(session)
         return agent
+
+    def start_command_tool_call(
+        self,
+        session_id: str,
+        *,
+        agent_id: str,
+        tool_name: str,
+        arguments: dict[str, object],
+        command_call_id: str | None = None,
+    ) -> CommandToolCallRecord:
+        """Persist a running interface-originated direct tool call."""
+
+        session = self.get_session(session_id)
+        self._find_agent(session, agent_id)
+        resolved_tool_name = tool_name.strip()
+        if not resolved_tool_name:
+            raise ValueError("Command tool-call name must not be empty.")
+        record = CommandToolCallRecord(
+            command_call_id=command_call_id or f"cmdtool_{uuid4().hex[:12]}",
+            agent_id=agent_id,
+            tool_name=resolved_tool_name,
+            arguments=dict(arguments),
+            status="running",
+            requested_at=utc_now_iso(),
+        )
+        if any(
+            existing.command_call_id == record.command_call_id
+            for existing in session.command_tool_calls
+        ):
+            raise ValueError(
+                f"Command tool-call ID already exists: {record.command_call_id}"
+            )
+        session.command_tool_calls.append(record)
+        session.updated_at = record.requested_at
+        self._storage.sessions.save(session)
+        return record
+
+    def finish_command_tool_call(
+        self,
+        session_id: str,
+        command_call_id: str,
+        *,
+        result: dict[str, object],
+        spawned_agent_ids: list[str] | None = None,
+    ) -> CommandToolCallRecord:
+        """Complete one durable direct tool-call record."""
+
+        session = self.get_session(session_id)
+        record = next(
+            (
+                candidate
+                for candidate in session.command_tool_calls
+                if candidate.command_call_id == command_call_id
+            ),
+            None,
+        )
+        if record is None:
+            raise ValueError(f"Unknown command tool call: {command_call_id}")
+        if record.status != "running":
+            raise ValueError(
+                f"Command tool call is already terminal: {command_call_id}"
+            )
+        resolved_spawned_ids = list(spawned_agent_ids or [])
+        missing_agents = [
+            agent_id
+            for agent_id in resolved_spawned_ids
+            if agent_id not in session.agents
+        ]
+        if missing_agents:
+            raise ValueError(
+                "Command tool call references missing spawned agents: "
+                + ", ".join(missing_agents)
+            )
+        record.result = dict(result)
+        record.spawned_agent_ids = resolved_spawned_ids
+        record.status = "completed" if bool(result.get("success")) else "failed"
+        record.completed_at = utc_now_iso()
+        session.updated_at = record.completed_at
+        self._storage.sessions.save(session)
+        return record
+
+    def list_command_tool_calls(
+        self,
+        session_id: str,
+    ) -> list[CommandToolCallRecord]:
+        """Return the ordered direct tool-call history for one session."""
+
+        return list(self.get_session(session_id).command_tool_calls)
 
     def list_sessions(self) -> list[SessionRecord]:
         """Return stored sessions for history or debugging views."""
@@ -524,10 +621,12 @@ class SessionService:
         task_name: str | None,
         appended_message: str | None,
         timestamp: str,
+        metadata: dict[str, object] | None = None,
+        workspace: str | None = None,
     ) -> AgentRecord:
         properties = self._config_manager.resolve_agent_properties(
             agent_config,
-            workspace=self._workspace,
+            workspace=workspace or self._workspace,
             appended_message=appended_message,
         )
         return AgentRecord(
@@ -545,9 +644,33 @@ class SessionService:
             parent_agent_id=parent_agent_id,
             task_name=task_name,
             config=self._behavior_config(agent_config),
+            metadata=dict(metadata or {}),
             created_at=timestamp,
             updated_at=timestamp,
         )
+
+    def _recover_interrupted_command_tool_calls(self) -> None:
+        """Mark direct calls left running by a prior process as interrupted."""
+
+        for session in self._storage.sessions.list_all():
+            changed = False
+            timestamp = utc_now_iso()
+            for record in session.command_tool_calls:
+                if record.status != "running":
+                    continue
+                record.status = "interrupted"
+                record.completed_at = timestamp
+                record.result = {
+                    "tool_name": record.tool_name,
+                    "success": False,
+                    "return_code": None,
+                    "output": {},
+                    "error": "Tool call was interrupted before the session was recovered.",
+                }
+                changed = True
+            if changed:
+                session.updated_at = timestamp
+                self._storage.sessions.save(session)
 
     def _apply_agent_config(
         self,
