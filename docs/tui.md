@@ -46,8 +46,9 @@ aiix-tui --load
 
 After backend initialization, `--load` opens a modal session picker before the
 composer is enabled. Sessions are ordered by `updated_at`, newest first. Each row
-uses the format ` - <session name>  :  <last edit date>`. Internal subagent
-sessions and sessions with no visible user or assistant messages are omitted.
+uses the format ` - <session name>  :  <last edit date>`. Sessions containing
+direct tool-call history remain selectable even when they have no ordinary chat
+messages.
 
 Picker controls:
 
@@ -58,16 +59,22 @@ Picker controls:
 | `Escape` | cancel loading and start a new session |
 
 Loading reactivates the same backend session rather than copying it. The TUI
-restores its saved user and assistant messages, session title, agent category,
-model, usage metadata, session configuration, and durable interrupted or failed
-run outcomes. Subsequent turns append to that same durable session and use its
-prior conversation as model context. Stored system/runtime messages remain
-available to the backend but are not rendered as chat history.
+restores its saved messages, title, agent category, model, usage metadata,
+configuration, and durable interrupted or failed run outcomes. It asks
+`InterfaceProtocol` to replay persisted inputs, structured responses, tool
+lifecycle events, and subagent lifecycle events through the same render paths
+used live. Reloaded history therefore retains its original prefixes, nesting,
+and cyan/green/red status colors instead of being appended as unstyled text.
+Subsequent turns append to that same durable session and use its prior
+conversation as model context. Stored system messages remain available to the
+backend but are not rendered as chat history.
 
-Live tool stdout, stderr, and progress notices are transient presentation output,
-so they are not reconstructed after relaunch. A completed assistant response is
-restored from the durable message history; when a run ended before one was saved,
-the history instead shows `run interrupted` or `run failed`.
+Persisted tool and subagent progress is reconstructed after relaunch. Individual
+stdout and stderr stream chunks remain transient and are not replayed separately;
+their captured values stay available inside persisted tool results. A completed
+assistant response is restored from durable message history; when a run ended
+before one was saved, the history instead shows `run interrupted` or
+`run failed`.
 
 If no sessions are available, the TUI starts a new session and reports that in
 the transcript.
@@ -193,12 +200,17 @@ The TUI-specific keyboard contract is:
 | `Up` | retrieve older submitted input, including commands and conversations |
 | `Enter` | submit the complete composer value |
 | `Shift+Enter` | insert a newline without submitting |
+| `Ctrl+C` | copy selected composer, transcript, inspector, or header text to the OS clipboard |
 
 Submitted values are retained in memory for the current TUI process. Repeated Up
 presses walk backward from the newest input and stop at the oldest entry.
 
-There are no other app-level TUI hotkeys. Standard editor behavior needed to
-enter and revise text remains available inside the composer.
+Text selected with the mouse in an output panel or the title/header can be
+copied with `Ctrl+C`, as can the composer's editor selection. Standard editor
+behavior needed to enter and revise text remains available inside the composer.
+Output panels remain non-focusable: clicking or dragging there does not move
+keyboard focus away from the composer, so subsequent typing still enters the
+input panel while the output selection remains available to copy.
 
 ## Frontend directives
 
@@ -235,7 +247,13 @@ The wrapper renders:
 - tool, subagent, and stream events as compact `run>` lines in the transcript;
 - session title/category and usage metadata in header/status chrome;
 - command and terminal results in the transcript;
+- direct `/core.tool_call.*` input as a `you>` line before its result;
 - errors and busy responses without taking over command parsing.
+
+`/debug.history.dump [file_path]` exports this conversation panel as plain UTF-8
+text. With no path it writes `chat.txt` in the current directory. The dump uses
+an internal thread-safe mirror of transcript writes, preserving logical lines
+without terminal-width wrapping or Rich styling.
 
 The Composer remains live during a run. A second conversation request receives
 the backend's normal busy response. `/stop` and `Escape` route through the shared

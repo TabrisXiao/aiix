@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from aiix.domain.protocol import new_message_id
@@ -68,11 +69,13 @@ class GatewayClient:
         config: InterfaceConfig,
         bus: EventBus,
         secret_store: SecretStore | None = None,
+        core_tool_service: Any | None = None,
     ) -> None:
         """Store configuration, the shared event bus, and the secret vault."""
 
         self._config = config
         self._bus = bus
+        self._core_tool_service = core_tool_service
         self._inflight: set[str] = set()
         self._inflight_lock = threading.Lock()
         if secret_store is not None:
@@ -173,6 +176,48 @@ class GatewayClient:
 
     # -- Actions ----------------------------------------------------------------
 
+    def list_tool_calls(self) -> dict[str, object]:
+        """Return every implemented tool exposed for direct core invocation."""
+
+        if not self._session_id:
+            raise InterfaceError("No active session exists.")
+        if self._core_tool_service is None:
+            raise InterfaceError("Direct core tool calls are unavailable.")
+        try:
+            description = self._core_tool_service.list_core_tool_definitions(
+                self._session_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise InterfaceError(f"Could not list agent tools: {exc}") from exc
+        return dict(description)
+
+    def call_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, object],
+    ) -> dict[str, object]:
+        """Execute one direct core tool call without creating an agent turn."""
+
+        if not self._session_id:
+            raise InterfaceError("No active session exists.")
+        if self.has_active_work():
+            raise InterfaceError(
+                "Cannot call a core tool while an agent run is active."
+            )
+        if self._core_tool_service is None:
+            raise InterfaceError("Direct core tool calls are unavailable.")
+        try:
+            result = self._core_tool_service.execute_direct_tool_call(
+                self._session_id,
+                tool_name,
+                dict(arguments),
+            )
+        except KeyError as exc:
+            raise InterfaceError(f"Unknown agent tool: {tool_name}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise InterfaceError(f"Could not execute agent tool: {exc}") from exc
+        return dict(result)
+
     def init_workspace(self, path: str | None = None) -> dict[str, Any]:
         """Establish the orchestrator's workspace (blocking; first startup step).
 
@@ -205,7 +250,7 @@ class GatewayClient:
             stop_when=lambda event: event.type is EventType.BACKEND_STATUS,
         )
 
-    def create_session(self) -> str:
+    def create_session(self, workspace: str | None = None) -> str:
         """Create one session and remember its id (blocking; startup only).
 
         If no explicit key was configured, a key stored in the OS credential vault
@@ -223,6 +268,7 @@ class GatewayClient:
                 SessionCreate(
                     title=self._config.session_title,
                     session_config=self._config.build_session_config(),
+                    workspace=workspace or str(Path.cwd().resolve()),
                 ),
             ),
             stop_when=lambda event: event.type in {EventType.SESSION_STATUS, EventType.ERROR},
@@ -290,6 +336,7 @@ class GatewayClient:
         raw_agents = getattr(payload, "agents", {})
         messages = getattr(payload, "messages", ())
         runs = getattr(payload, "runs", ())
+        command_tool_calls = getattr(payload, "command_tool_calls", ())
         return {
             "session_id": resumed.session_id,
             "title": str(getattr(payload, "title", "") or ""),
@@ -305,6 +352,11 @@ class GatewayClient:
             },
             "session_config": session_config,
             "session_metadata": dict(getattr(payload, "session_metadata", {}) or {}),
+            "command_tool_calls": [
+                dict(record)
+                for record in command_tool_calls
+                if isinstance(record, dict)
+            ],
             "messages": [
                 dict(message) for message in messages if isinstance(message, dict)
             ],

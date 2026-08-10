@@ -49,6 +49,7 @@ class RenderNotice:
     renderer. `kind` tells it how to present `payload`:
 
     - `request`  — an outgoing `Event` the frontend chose to trace
+    - `input`    — replayed input rendered like its live origin
     - `response` — an `InterfaceResponse.to_dict()` from `handle_input`
     - `system`   — chrome text
     - `closed`   — the orchestration loop closed unexpectedly

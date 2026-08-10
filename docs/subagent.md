@@ -39,7 +39,11 @@ These were confirmed before writing this document.
 
 - **Process model:** in-process nested loop. The subagent runs synchronously in the same backend process and reuses the existing runtime machinery. No subprocess transport in v1; no parallel subagents in v1.
 - **Scope:** a general typed-subagent framework (registry + generic delegate tool + generic runner), populated with exactly one subagent type in v1: `coding_engineer`. Adding more types later is a JSON entry plus a prompt file, with no code refactor.
-- **Tools:** no custom file tools. The subagent uses the existing `shell_command` tool ([src/aiix/runtime/shell_tool.py](C:/Users/Tabris/project/aiix/src/aiix/runtime/shell_tool.py)) for codebase work and verification. It can also solve conceptual coding tasks without a tool. The subagent is given an accurate OS/shell brief and chooses its own commands. A **shell policy layer** classifies read-only commands so they execute directly.
+- **Tools:** the subagent uses `shell_command` for inspection, formatting,
+  testing, and execution, plus `apply_patch` for workspace-scoped structured
+  file edits. It can also solve conceptual coding tasks without a tool. The
+  subagent receives an accurate OS/shell brief and chooses its own commands. A
+  **shell policy layer** classifies read-only commands so they execute directly.
 - **Observability:** subagent activity mirrors the major agent's full event set. Every run-status change, inference pass, tool call, tool stream chunk, and completion is communicated to the UI and logged in the CLI, tagged as nested under the delegating tool call.
 - **Isolation strategy:** behavioral. Because both the major agent and the subagent hold `shell_command`, isolation rests on a prompt decision rule plus the delegate tool being the natural path for investigation (see Section 7).
 
@@ -56,7 +60,8 @@ flowchart TD
         SR --> SL["Subagent model/tool loop"]
         SL --> T1["shell_command: grep / dir / findstr ..."]
         T1 --> T2["shell_command: type / more (read targeted ranges)"]
-        T2 --> SL
+        T2 --> T3["apply_patch: structured file edits when needed"]
+        T3 --> SL
         SL --> SUM["Produce SubagentResult: session ID + critical steps + result"]
     end
 
@@ -76,7 +81,7 @@ flowchart TD
     C --> D{"Tool calls?"}
     D -- "No" --> E["Persist assistant reply, complete run"]
     D -- "call_subagent" --> F["Spawn SubagentRunner"]
-    F --> G["Subagent loops on shell_command in isolated context"]
+    F --> G["Subagent loops on shell_command/apply_patch in isolated context"]
     G --> H["Subagent returns summary + references"]
     H --> I["Append ONE compact tool result to major conversation"]
     I --> B
@@ -162,7 +167,9 @@ v1 ships one entry:
 ]
 ```
 
-The subagent's tool set is implicitly `shell_command` only; v1 does not need a per-profile tool-set field. A `tool_set` field can be added later if a subagent type needs a different surface.
+The subagent's tool set is implicitly `shell_command` plus `apply_patch`; v1
+does not need a per-profile tool-set field. A `tool_set` field can be added later
+if a subagent type needs a different surface.
 
 ### 8.3 New: the subagent wrapper (reusing `AgentRuntime`)
 
@@ -210,6 +217,9 @@ Why this shape:
 - **Reuse over duplication.** There is no second loop to keep in sync with `AgentRuntime`; new runtime features (better ACE context policies, streaming, richer events) reach subagents for free.
 - **Customization by config.** A subagent's behavior is defined by its profile-derived agent config and independently stored runtime properties, not by a separate code path. Adding or tuning a subagent type is a JSON/prompt change.
 - **Isolation preserved.** The subagent and main agent share a session record but own separate transcripts and runs. Only the task/agent delegation record, critical steps, result, references, and confidence cross back through the delegate tool result. The environment heads-up uses that agent's own workspace.
+- **Workspace inherited.** Unless explicitly customized, a nested agent inherits
+  its parent agent's project workspace, so shell inspection and `apply_patch`
+  operate on the same codebase rather than the `.aiix` persistence directory.
 - **Memory off.** The subagent runtime is wired with `memory_service=None` and its session disables the memory flags, keeping it a stateless worker.
 
 Creating a subagent mutates the parent session by adding one durable `AgentRecord` keyed by `agent_id`. It never creates another `SessionRecord`.
@@ -275,14 +285,19 @@ Because the major loop already serializes `ToolResult.to_dict()` into the tool m
 - `session_id: str | None`
 - `run_id: str | None`
 
-These default to `None`, so existing tools (`shell_command`) are unaffected. `AgentRuntime._execute_tool_call` populates them when constructing the context.
+These default to `None`, so ordinary tools (`shell_command` and `apply_patch`)
+remain transport-agnostic. `AgentRuntime._execute_tool_call` populates them when
+constructing the context.
 
 ### 8.6 Changed: tool registries and wiring
 
 Because the subagent reuses `AgentRuntime`, wiring builds **two** runtime instances:
 
-- **Major runtime** — tool registry of `call_subagent` + `shell_command`, memory enabled, the shared `ShellCommandPolicy`.
-- **Subagent runtime** — tool registry of `shell_command` only (no delegate, per the recursion guard), `memory_service=None`, the same `ShellCommandPolicy`.
+- **Major runtime** — tool registry of `call_subagent` + `shell_command`, memory
+  enabled, the shared `ShellCommandPolicy`.
+- **Subagent runtime** — tool registry of `shell_command` + `apply_patch` (no
+  delegate, per the recursion guard), `memory_service=None`, the same
+  `ShellCommandPolicy`.
 
 `src/aiix/bootstrap.py` ([build_application](C:/Users/Tabris/project/aiix/src/aiix/bootstrap.py)) constructs both runtimes, the subagent registry/profiles, and a `SubagentService` bound to the subagent runtime. The delegate tool is built from that service and registered into the major runtime's registry. `build_application` also accepts an optional `model_gateway` override so tests can inject a recording gateway shared by both runtimes.
 
@@ -326,8 +341,9 @@ design, implementation, refactoring, and focused verification.
 Working method:
 
 - Solve conceptual coding problems directly when repository context is not needed.
-- For repository work, use shell_command with commands valid for the shell named
-  in the environment brief.
+- For repository work, use shell_command for inspection and execution with
+  commands valid for the shell named in the environment brief. Use apply_patch
+  for file creation and edits.
 - Search before you read: locate candidates with a search command, then open
   only the relevant parts.
 - Read narrowly. Prefer filtered or ranged reads over printing whole files, so
@@ -439,7 +455,9 @@ A future task should implement in this order, keeping each step independently te
 ### Phase 3 — Delegate tool and wiring
 - Extend `ToolExecutionContext` (optional event sink + correlation + session config).
 - Add `delegate_tool.py`.
-- Update `bootstrap.py` to build two `AgentRuntime` instances (major with delegate + shell; subagent shell-only, memory off), the `SubagentService`, and the shared policy.
+- Update `bootstrap.py` to build two `AgentRuntime` instances (major with
+  delegate and shell; subagent with shell and patch, memory off), the
+  `SubagentService`, and the shared policy.
 - Add `delegation_policy.md` to the default and profile chains.
 
 ### Phase 4 — Event parity and rendering
@@ -461,7 +479,7 @@ A future task should implement in this order, keeping each step independently te
 
 ## 14. Relationship To Existing Design
 
-- This is a concrete instance of the tool-set thinking in [ACE.md](C:/Users/Tabris/project/aiix/docs/ACE.md): `call_subagent` is a coordination tool, and the subagent owns its shell capability under a policy.
+- This is a concrete instance of the tool-set thinking in [ACE.md](C:/Users/Tabris/project/aiix/docs/ACE.md): `call_subagent` is a coordination tool, and the subagent owns its shell and structured-patch capabilities under policy.
 - It reuses the "one core, multiple clients" principle from [spec.md](C:/Users/Tabris/project/aiix/docs/spec.md): the subagent reuses the same model gateway, prompt collection, shell tool, and event sink as the major loop.
 - It keeps prompt assembly in the context-engineering layer and provider details in the model gateway, consistent with current module boundaries.
 

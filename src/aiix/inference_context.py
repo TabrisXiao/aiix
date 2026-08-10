@@ -96,7 +96,11 @@ def build_session_canonical_contexts(
                     )
                 )
             tools = all_tool_definitions
-            if agent.agent_id != session.main_agent_id:
+            if agent.agent_id == session.main_agent_id:
+                tools = [
+                    tool for tool in all_tool_definitions if tool.name != "apply_patch"
+                ]
+            else:
                 tools = [
                     tool
                     for tool in all_tool_definitions

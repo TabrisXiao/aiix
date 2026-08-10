@@ -24,7 +24,7 @@ from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.model_gateway import ModelGateway, RequestedToolCall
 from aiix.runtime.tool_gateway import LocalToolGateway, ToolExecRequest, ToolGateway
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
-from aiix.runtime.tool_registry import ToolRegistry, ToolResult
+from aiix.runtime.tool_registry import ToolDefinition, ToolRegistry, ToolResult
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
 from aiix.unit import AiixUnit
 
@@ -265,6 +265,11 @@ class AgentRuntime(AiixUnit):
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
         self.start()
+
+    def list_tool_definitions(self) -> list[ToolDefinition]:
+        """Return the exact tool surface advertised by this runtime."""
+
+        return self._tool_registry.list_definitions()
 
     def run_message(
         self,

@@ -17,13 +17,17 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from rich.segment import Segment
 from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Container, Horizontal
 from textual.geometry import Size
 from textual.message import Message
 from textual.screen import ModalScreen
+from textual.selection import Selection
+from textual.strip import Strip
 from textual.widgets import Button, Label, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
@@ -120,6 +124,69 @@ def read_os_clipboard() -> str | None:
         if text is not None:
             return text
     return None
+
+
+def write_os_clipboard(text: str) -> bool:
+    """Best-effort write of Unicode text to the operating-system clipboard."""
+
+    if not text:
+        return False
+    try:
+        import pyperclip
+
+        pyperclip.copy(text)
+        return True
+    except Exception:  # noqa: BLE001 - clipboard support must never break the UI
+        return False
+
+
+class SelectableRichLog(RichLog):
+    """RichLog that exposes its rendered lines to Textual text selection."""
+
+    can_focus = False
+
+    def render_line(self, y: int) -> Strip:
+        """Render one line with selectable offsets and visible selection style."""
+
+        scroll_x, scroll_y = self.scroll_offset
+        content_y = scroll_y + y
+        line = super().render_line(y)
+        selection = self.text_selection
+        if selection is not None:
+            span = selection.get_span(content_y)
+            if span is not None:
+                start, end = span
+                if end == -1:
+                    end = scroll_x + line.cell_length
+                visible_start = max(0, start - scroll_x)
+                visible_end = min(line.cell_length, end - scroll_x)
+                if visible_end > visible_start:
+                    selection_style = self.screen.get_component_rich_style(
+                        "screen--selection",
+                        partial=True,
+                    )
+                    selected = line.crop(visible_start, visible_end)
+                    selected = Strip(
+                        Segment.apply_style(
+                            selected,
+                            post_style=selection_style,
+                        ),
+                        selected.cell_length,
+                    )
+                    line = Strip.join(
+                        (
+                            line.crop(0, visible_start),
+                            selected,
+                            line.crop(visible_end),
+                        )
+                    )
+        return line.apply_offsets(scroll_x, content_y)
+
+    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+        """Extract selected text from the log's virtual rendered lines."""
+
+        text = "\n".join(line.text for line in self.lines)
+        return selection.extract(text), "\n"
 
 
 class Composer(TextArea):
@@ -510,7 +577,15 @@ class AiixApp(App[None], inherit_bindings=False):
     }
     """
 
-    BINDINGS = []
+    BINDINGS = [
+        Binding(
+            "ctrl+c",
+            "copy",
+            "Copy",
+            show=False,
+            priority=True,
+        )
+    ]
 
     def __init__(
         self,
@@ -524,8 +599,17 @@ class AiixApp(App[None], inherit_bindings=False):
         self._config = InterfaceConfig.load(api_key=api_key)
         self._bus = EventBus()
         self._orchestrator, _ = build_orchestrator(bus=self._bus)
-        self._client = GatewayClient(self._config, self._bus)
-        self._protocol = InterfaceProtocol(self._client)
+        self._history_lock = threading.Lock()
+        self._history_entries: list[str] = []
+        self._client = GatewayClient(
+            self._config,
+            self._bus,
+            core_tool_service=self._orchestrator,
+        )
+        self._protocol = InterfaceProtocol(
+            self._client,
+            history_provider=self._conversation_history,
+        )
         self._orchestrator_thread: threading.Thread | None = None
         self._stop_output = threading.Event()
         self._protocol_lock = threading.RLock()
@@ -547,8 +631,8 @@ class AiixApp(App[None], inherit_bindings=False):
             yield Static("aiix", id="app-brand")
             yield Static("starting session...", id="app-context")
             yield Static(f"v{__version__}", id="app-version")
-        yield RichLog(id="transcript", wrap=True, markup=False)
-        yield RichLog(id="inspector", wrap=True, markup=False)
+        yield SelectableRichLog(id="transcript", wrap=True, markup=False)
+        yield SelectableRichLog(id="inspector", wrap=True, markup=False)
         with Horizontal(id="composer-row"):
             yield Static(">", id="composer-prompt")
             yield Composer(
@@ -559,6 +643,22 @@ class AiixApp(App[None], inherit_bindings=False):
         with Horizontal(id="assistant-bar"):
             yield Static("connecting...", id="status")
             yield Static("Enter send  Esc Esc clear", id="assistant-hint")
+
+    def copy_to_clipboard(self, text: str) -> None:
+        """Copy through Textual and the native OS clipboard when available."""
+
+        super().copy_to_clipboard(text)
+        write_os_clipboard(text)
+
+    def action_copy(self) -> None:
+        """Copy selected composer, transcript, inspector, or header text."""
+
+        focused = self.focused
+        selected_text = self.screen.get_selected_text()
+        if not selected_text and isinstance(focused, TextArea):
+            selected_text = focused.selected_text
+        if selected_text:
+            self.copy_to_clipboard(selected_text)
 
     def on_mount(self) -> None:
         """Label the panels and establish the shared in-process session."""
@@ -585,8 +685,13 @@ class AiixApp(App[None], inherit_bindings=False):
                 and not parsed.escaped
             )
         )
+        is_direct_tool_call = (
+            parsed.kind is InputKind.INTERNAL_COMMAND
+            and parsed.command_name.startswith("core.tool_call.")
+        )
+        if is_chat or is_direct_tool_call:
+            self._user(parsed.content if is_chat else content)
         if is_chat:
-            self._user(parsed.content)
             if not self._client.has_active_work():
                 self._begin_run()
         self._handle_input(content)
@@ -723,6 +828,13 @@ class AiixApp(App[None], inherit_bindings=False):
 
         if item.kind == "request" and isinstance(item.payload, Event):
             self._inspect("request", item.payload.to_dict())
+        elif item.kind == "input" and isinstance(item.payload, dict):
+            role = str(item.payload.get("role") or "user")
+            content = str(item.payload.get("content") or "")
+            if role == "assistant":
+                self._assistant(content)
+            else:
+                self._user(content)
         elif item.kind == "response" and isinstance(item.payload, dict):
             self._render_interface_response(item.payload)
         elif item.kind == "system":
@@ -771,9 +883,11 @@ class AiixApp(App[None], inherit_bindings=False):
             stdout = str(data.get("stdout", "") or "")
             stderr = str(data.get("stderr", "") or "")
             if stdout:
-                self._log().write(Text(stdout.rstrip("\r\n")))
+                self._write_transcript(Text(stdout.rstrip("\r\n")))
             if stderr:
-                self._log().write(Text(stderr.rstrip("\r\n"), style="red"))
+                self._write_transcript(
+                    Text(stderr.rstrip("\r\n"), style="red")
+                )
             self._system(f"[exit {data.get('return_code')}]")
             return
 
@@ -950,8 +1064,8 @@ class AiixApp(App[None], inherit_bindings=False):
 
     def _on_connected(
         self,
-        session_id: str,
-        secret_status: dict[str, Any],
+        _session_id: str,
+        _secret_status: dict[str, Any],
         restored: dict[str, Any] | None = None,
     ) -> None:
         """Mark the session ready and enable input."""
@@ -961,15 +1075,8 @@ class AiixApp(App[None], inherit_bindings=False):
             self._restore_session(restored)
         self._refresh_header()
         self._set_run_state("ready")
-        action = "resumed" if restored is not None else "started"
-        self._system(f"session {action}: {session_id}")
         if self._startup_notice:
             self._system(self._startup_notice)
-        self._system(self._format_secret_status(secret_status))
-        self._system(
-            "Type a message and press Enter. /help for commands, "
-            "!<cmd> for shell, /q to quit."
-        )
         composer = self.query_one("#composer", Composer)
         composer.placeholder = "Type a message and press Enter..."
         composer.disabled = False
@@ -978,7 +1085,7 @@ class AiixApp(App[None], inherit_bindings=False):
     def _restore_session(self, restored: dict[str, Any]) -> None:
         """Render visible history and restore session-owned presentation metadata."""
 
-        self._log().clear()
+        self._clear_transcript()
         self._session_title = str(restored.get("title") or "") or None
         session_config = restored.get("session_config")
         if isinstance(session_config, dict):
@@ -991,46 +1098,12 @@ class AiixApp(App[None], inherit_bindings=False):
             conversation_status = metadata.get("conversation_status")
             if isinstance(conversation_status, dict):
                 self._conv_status = dict(conversation_status)
-        timeline: list[tuple[str, int, str, str]] = []
-        messages = restored.get("messages")
-        if isinstance(messages, list):
-            for index, message in enumerate(messages):
-                if not isinstance(message, dict):
-                    continue
-                role = str(message.get("role") or "")
-                if role not in {"user", "assistant"}:
-                    continue
-                timeline.append(
-                    (
-                        str(message.get("created_at") or ""),
-                        index,
-                        role,
-                        str(message.get("content") or ""),
-                    )
-                )
-        runs = restored.get("runs")
-        if isinstance(runs, list):
-            for index, run in enumerate(runs, start=len(timeline)):
-                if not isinstance(run, dict):
-                    continue
-                status = str(run.get("status") or "")
-                if status not in {"interrupted", "failed"}:
-                    continue
-                timeline.append(
-                    (
-                        str(run.get("finished_at") or run.get("started_at") or ""),
-                        index,
-                        "status",
-                        f"run {status}",
-                    )
-                )
-        for _timestamp, _index, role, content in sorted(timeline):
-            if role == "user":
-                self._user(content)
-            elif role == "assistant":
-                self._assistant(content)
-            else:
-                self._system(content)
+        self._progress_indent = 0
+        for item in self._protocol.replay_session(restored):
+            filtered = self._protocol.filter_output_item(item)
+            if filtered is not None:
+                self._render_output_item(filtered)
+        self._progress_indent = 0
 
     def _begin_run(self) -> None:
         """Reset progress nesting and mark a newly submitted run as active."""
@@ -1116,46 +1189,58 @@ class AiixApp(App[None], inherit_bindings=False):
         """Append compact tool/subagent progress to the main history."""
 
         prefix = "  " * self._progress_indent
-        self._log().write(
+        self._write_transcript(
             Text.assemble(
                 ("run> ", "dim cyan"),
                 Text(prefix + text, style=style),
             )
         )
 
-    def _format_secret_status(self, status: dict[str, Any]) -> str:
-        """Describe startup secret state without exposing its value."""
-
-        name = str(status.get("secret_name") or self._config.credential_name)
-        if status.get("is_set"):
-            return f"credential loaded: {name}"
-        return f"no credential set for {name}; use /secret.set {name} <value>"
-
     def _clear_interface(self) -> None:
         """Clear all visible logs in response to the shared ``/clear`` directive."""
 
-        self._log().clear()
+        self._clear_transcript()
         self.query_one("#inspector", RichLog).clear()
 
     def _user(self, text: str) -> None:
         """Render one user message."""
 
-        self._log().write(Text.assemble(("you> ", "bold cyan"), text))
+        self._write_transcript(Text.assemble(("you> ", "bold cyan"), text))
 
     def _assistant(self, text: str) -> None:
         """Render one assistant message."""
 
-        self._log().write(Text.assemble(("aiix> ", "bold green"), text))
+        self._write_transcript(Text.assemble(("aiix> ", "bold green"), text))
 
     def _system(self, text: str) -> None:
         """Render one subdued system line."""
 
-        self._log().write(Text(f"sys> {text}", style="dim"))
+        self._write_transcript(Text(f"sys> {text}", style="dim"))
 
     def _error(self, text: str) -> None:
         """Render one error line."""
 
-        self._log().write(Text(f"error: {text}", style="bold red"))
+        self._write_transcript(Text(f"error: {text}", style="bold red"))
+
+    def _write_transcript(self, content: Text) -> None:
+        """Write styled content and mirror its plain text for safe history dumps."""
+
+        with self._history_lock:
+            self._log().write(content)
+            self._history_entries.append(content.plain)
+
+    def _clear_transcript(self) -> None:
+        """Clear both the visible transcript and its plain-text mirror."""
+
+        with self._history_lock:
+            self._log().clear()
+            self._history_entries.clear()
+
+    def _conversation_history(self) -> str:
+        """Return a thread-safe snapshot of the conversation panel's plain text."""
+
+        with self._history_lock:
+            return "\n".join(self._history_entries)
 
     def _log(self) -> RichLog:
         """Return the transcript widget."""
