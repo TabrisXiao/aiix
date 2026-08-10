@@ -62,6 +62,11 @@ def main() -> int:
         protocol = app.protocol
         app.start()
         try:
+            active_session = app.context.session_service.get_session(client.session_id)
+            assert Path(
+                active_session.agents[active_session.main_agent_id].workspace
+            ).resolve() == Path.cwd().resolve()
+
             # Debug context dumping includes one canonical context per agent and
             # defaults to ./ctx.json.
             nested_agent = app.context.session_service.create_agent(
@@ -104,7 +109,7 @@ def main() -> int:
             assert {
                 tool["name"]
                 for tool in contexts_by_agent[nested_agent.agent_id]["tools"]
-            } == {"shell_command"}
+            } == {"apply_patch", "shell_command"}
 
             explicit_dump_path = Path(temp_dir) / "context dumps" / "current.json"
             explicit_dump = protocol.handle_input(
@@ -114,6 +119,186 @@ def main() -> int:
             assert Path(explicit_dump.data["path"]) == explicit_dump_path
             assert explicit_dump_path.is_file()
             print("debug context dump command: ok")
+
+            history_protocol = InterfaceProtocol(
+                client,
+                history_provider=lambda: "you> first line\naiix> second line",
+            )
+            original_cwd = Path.cwd()
+            os.chdir(temp_dir)
+            try:
+                default_history_dump = history_protocol.handle_input(
+                    "/debug.history.dump"
+                )
+            finally:
+                os.chdir(original_cwd)
+            default_history_path = Path(temp_dir) / "chat.txt"
+            assert default_history_dump.status["code"] == "HISTORY_DUMPED"
+            assert Path(default_history_dump.data["path"]) == default_history_path
+            assert default_history_path.read_text(encoding="utf-8") == (
+                "you> first line\naiix> second line\n"
+            )
+
+            explicit_history_path = Path(temp_dir) / "history dumps" / "chat log.txt"
+            explicit_history_dump = history_protocol.handle_input(
+                f'/debug.history.dump "{explicit_history_path}"'
+            )
+            assert explicit_history_dump.status["code"] == "HISTORY_DUMPED"
+            assert Path(explicit_history_dump.data["path"]) == explicit_history_path
+            assert explicit_history_path.read_text(encoding="utf-8") == (
+                "you> first line\naiix> second line\n"
+            )
+            assert (
+                protocol.handle_input("/debug.history.dump").status["code"]
+                == "COMMAND_FAILED"
+            )
+            print("debug history dump command: ok")
+
+            # Dynamic core tool commands expose the complete execution registry.
+            session_path = app.context.storage.layout.session_path(client.session_id)
+            before_discovery = session_path.read_bytes()
+            listed_tools = protocol.handle_input("/core.list_tool_call")
+            assert listed_tools.status["code"] == "TOOL_CALLS_LISTED"
+            assert [tool["name"] for tool in listed_tools.data["tools"]] == [
+                "apply_patch",
+                "call_subagent",
+                "shell_command",
+            ]
+            assert listed_tools.data["tools"][2]["positional_arguments"] == [
+                {"name": "command", "required": True, "type": "string"},
+                {
+                    "name": "working_directory",
+                    "required": False,
+                    "type": "string",
+                },
+            ]
+            assert session_path.read_bytes() == before_discovery
+            assert (
+                protocol.handle_input("/core.list_tool_call extra").status["code"]
+                == "INVALID_ARGUMENT"
+            )
+            assert (
+                protocol.handle_input(
+                    "/core.tool_call.not_implemented ignored"
+                ).status["code"]
+                == "UNKNOWN_COMMAND"
+            )
+            assert (
+                protocol.handle_input("/core.tool_call.shell_command").status["code"]
+                == "INVALID_ARGUMENT"
+            )
+            assert session_path.read_bytes() == before_discovery
+
+            session_before_tools = app.context.session_service.get_session(
+                client.session_id
+            )
+            main_before_tools = session_before_tools.agents[
+                session_before_tools.main_agent_id
+            ]
+            main_message_count = len(main_before_tools.messages)
+            main_run_count = len(main_before_tools.runs)
+            initial_agent_ids = set(session_before_tools.agents)
+
+            app.context.session_service.update_agent_config(
+                client.session_id,
+                main_before_tools.agent_id,
+                properties={"workspace": temp_dir},
+            )
+            patch_call = protocol.handle_input(
+                '/core.tool_call.apply_patch "*** Begin Patch\n'
+                "*** Add File: direct-core-tool.txt\n"
+                "+created by direct core invocation\n"
+                '*** End Patch"'
+            )
+            assert patch_call.status["code"] == "TOOL_CALL_COMPLETED"
+            assert (Path(temp_dir) / "direct-core-tool.txt").read_text(
+                encoding="utf-8"
+            ) == "created by direct core invocation\n"
+
+            shell_call = protocol.handle_input(
+                '/core.tool_call.shell_command "echo CORE_DIRECT_TOOL"'
+            )
+            assert shell_call.status["code"] == "TOOL_CALL_COMPLETED"
+            assert shell_call.data["session_recorded"] is True
+            assert shell_call.data["agent_transcript_recorded"] is False
+            assert "CORE_DIRECT_TOOL" in shell_call.data["result"]["output"]["stdout"]
+
+            failed_call = protocol.handle_input(
+                '/core.tool_call.shell_command "aiix_command_that_does_not_exist"'
+            )
+            assert failed_call.status["code"] == "TOOL_CALL_FAILED"
+
+            delegated_call = protocol.handle_input(
+                "/core.tool_call.call_subagent coding_engineer "
+                '"direct command subagent" '
+                '"Inspect direct command persistence."'
+            )
+            assert delegated_call.status["code"] == "TOOL_CALL_COMPLETED"
+            assert len(delegated_call.data["spawned_agent_ids"]) == 1
+            direct_subagent_id = delegated_call.data["spawned_agent_ids"][0]
+
+            session_after_tools = app.context.session_service.get_session(
+                client.session_id
+            )
+            main_after_tools = session_after_tools.agents[
+                session_after_tools.main_agent_id
+            ]
+            assert len(main_after_tools.messages) == main_message_count
+            assert len(main_after_tools.runs) == main_run_count
+            assert len(session_after_tools.command_tool_calls) == 4
+            assert [
+                record.status for record in session_after_tools.command_tool_calls
+            ] == ["completed", "completed", "failed", "completed"]
+            assert set(session_after_tools.agents) == initial_agent_ids | {
+                direct_subagent_id
+            }
+            direct_subagent = session_after_tools.agents[direct_subagent_id]
+            assert direct_subagent.messages and direct_subagent.runs
+            assert direct_subagent.workspace == main_after_tools.workspace
+            assert direct_subagent.metadata["created_by"] == {
+                "kind": "command_tool_call",
+                "command_call_id": delegated_call.data["command_call_id"],
+            }
+            assert session_after_tools.command_tool_calls[-1].spawned_agent_ids == [
+                direct_subagent_id
+            ]
+
+            after_tools_dump_path = Path(temp_dir) / "context-after-tools.json"
+            after_tools_dump = protocol.handle_input(
+                f'/debug.context.dump "{after_tools_dump_path}"'
+            )
+            assert after_tools_dump.status["code"] == "CONTEXT_DUMPED"
+            after_contexts = json.loads(
+                after_tools_dump_path.read_text(encoding="utf-8")
+            )
+            after_contexts_by_agent = {
+                context["origin"]["agent_id"]: context for context in after_contexts
+            }
+            assert direct_subagent_id in after_contexts_by_agent
+            assert (
+                after_contexts_by_agent["agent_main"]["messages"]
+                == contexts_by_agent["agent_main"]["messages"]
+            )
+            assert "command_tool_calls" not in json.dumps(after_contexts)
+
+            with client._inflight_lock:  # noqa: SLF001
+                client._inflight.add("req_busy_direct_tool_test")  # noqa: SLF001
+            try:
+                blocked_call = protocol.handle_input(
+                    '/core.tool_call.shell_command "echo SHOULD_NOT_RUN"'
+                )
+            finally:
+                with client._inflight_lock:  # noqa: SLF001
+                    client._inflight.discard(  # noqa: SLF001
+                        "req_busy_direct_tool_test"
+                    )
+            assert blocked_call.status["code"] == "COMMAND_FAILED"
+            assert len(
+                app.context.session_service.list_command_tool_calls(
+                    client.session_id
+                )
+            ) == 4
+            print("direct core tool-call commands: ok")
 
             # Conversation input crosses the backend boundary as the typed event
             # contract, not as a raw string or free-form dict.

@@ -40,7 +40,12 @@ class InProcApp:
         self.config = config
         self.bus = EventBus()
         self.orchestrator, _ = build_orchestrator(bus=self.bus)
-        self.client = GatewayClient(config, self.bus, secret_store=secret_store)
+        self.client = GatewayClient(
+            config,
+            self.bus,
+            secret_store=secret_store,
+            core_tool_service=self.orchestrator,
+        )
         self.protocol = InterfaceProtocol(self.client)
 
         self.events: list[Event] = []

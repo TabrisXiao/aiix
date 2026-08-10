@@ -6,7 +6,7 @@ runtime:
 
 - resolve the requested subagent profile
 - turn the profile into an independently configured nested agent
-- drive a dedicated (shell-only) `AgentRuntime` on that agent
+- drive a dedicated (`shell_command` + `apply_patch`) `AgentRuntime` on that agent
 - parse the final assistant reply into a structured `SubagentResult`
 
 Because the runtime is reused, every major-agent capability (context assembly,
@@ -92,6 +92,7 @@ class SubagentService:
         parent_tool_call_id: str,
         cancellation: CancellationToken | None = None,
         request_id: str | None = None,
+        origin_command_call_id: str | None = None,
     ) -> SubagentResult:
         """Run one delegated subagent and emit start/complete/failure brackets.
 
@@ -121,6 +122,16 @@ class SubagentService:
             agent_config=subagent_config,
             parent_agent_id=parent_agent_id,
             task_name=task_name,
+            metadata=(
+                {
+                    "created_by": {
+                        "kind": "command_tool_call",
+                        "command_call_id": origin_command_call_id,
+                    }
+                }
+                if origin_command_call_id
+                else None
+            ),
         )
         task_text = self._compose_task(task, context_hints)
 

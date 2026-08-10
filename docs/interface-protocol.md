@@ -187,7 +187,7 @@ Every result serializes (`.to_dict()` / `.to_json()`) to the same section layout
 A `CommandRegistry` maps normalized dotted paths to handlers and can enumerate a
 parent's direct children. Built-ins: `/help`, `/stop`, `/status`, `/secret`,
 `/secret.list`, `/secret.set`, `/secret.clear`, `/model`,
-`/debug.context.dump`, `/reinit`, `/exit`
+`/core.list_tool_call`, `/debug.context.dump`, `/debug.history.dump`, `/reinit`, `/exit`
 (+ `/quit`, `/q`), and `/clear`. Credential changes use the named `/secret.*`
 family; there is no `/api` alias.
 `/model` lists `core.models` and accepts either `/model <number-or-name>` or a
@@ -203,6 +203,25 @@ credential names and set/not-set status. `/secret.set <item_name> <value>` sets 
 new value immediately but requests confirmation before overwriting an existing
 one. `/secret.clear <item_name>` always requests confirmation.
 
+`/core.list_tool_call` lists every tool registered in the core execution
+registry, including positional command signatures and JSON input schemas. This
+direct command surface is intentionally broader than any individual model
+agent's inference-time tools and does not modify session state.
+
+`/core.tool_call.<tool_name> <arg1> <arg2> ...` is a dynamic command family.
+`<tool_name>` may be any entry in `/core.list_tool_call`; otherwise dispatch uses
+the normal `UNKNOWN_COMMAND` response. Positional arguments map to required
+schema properties first and then optional properties in declaration order.
+Quoted strings preserve spaces, while integer, number, boolean, null, array,
+object, and enum values are schema-coerced before execution.
+
+Direct calls bypass the invoking agent's model loop, messages, and runs, but are
+durably stored in the session's `command_tool_calls`. A direct `call_subagent`
+stores its nested agent, transcript, and runs in the same session and links the
+agent to the command-call record. Successful and failed handlers return
+`TOOL_CALL_COMPLETED` and `TOOL_CALL_FAILED`, respectively. Direct calls are
+rejected while an agent run is active.
+
 `/debug.context.dump [file_path]` regenerates one provider-neutral
 `CanonicalInferenceContext` for every agent in the active session and writes
 them as a formatted top-level JSON array without calling the model or modifying
@@ -211,6 +230,14 @@ instructions, isolated messages, available tools, and inference options. The
 dump contains no provider request, provider context, or extra inspection
 envelope. A relative path is resolved from the frontend's current working
 directory. If omitted, the command writes `ctx.json` there.
+
+`/debug.history.dump [file_path]` writes a plain-text snapshot of the
+conversation panel. The reference TUI supplies a thread-safe history provider
+that includes user, assistant, system, error, terminal, and progress lines. A
+relative path is resolved from the frontend's current working directory. If
+omitted, the command writes `chat.txt` there; parent directories are created for
+an explicit path. The successful dump response is displayed after the snapshot
+and therefore is not included in the file it just created.
 
 ### Confirmation continuation contract
 
@@ -331,6 +358,8 @@ the output plane after handling each line.
 - typed backend `Event` objects (`signal.*`, `info.*`, and `stream.chunk`)
 - frontend-local `RenderNotice` objects:
   - `request` — an outgoing typed event included for trace/inspection
+  - `input` — a replayed input item that follows the normal frontend input
+    renderer
   - `response` — an `InterfaceResponse.to_dict()` from `handle_input` or
     `resolve_confirmation`
   - `system` — frontend chrome text
@@ -350,6 +379,16 @@ Message types a frontend typically renders (contract in
 `info.run.response`
 (`final` / `interrupted`), `signal.busy`, `signal.error`, `signal.run.status`,
 `signal.agent.inference`, `signal.tool.*`, `signal.subagent.*`.
+
+### Session replay
+
+`InterfaceProtocol.replay_session(restored)` converts a resumed session payload
+into a chronological list of the same output items used during live operation.
+It emits `input` and `response` notices for persisted direct commands and typed
+`info.run.response`, `signal.tool.*`, and `signal.subagent.*` events for persisted
+agent activity. Frontends feed those items through their ordinary renderers;
+they must not maintain a second plain-text history formatter. This preserves the
+same prefixes, nesting, colors, and failure presentation after reload.
 
 ## 6. `InterfaceConfig` and the `.aiix` workspace
 
@@ -519,9 +558,10 @@ directly and renders `confirm` as a default-no modal before calling
 
 This gives the TUI the shared dotted command language, model-selection state,
 terminal execution, busy/interrupt behavior, and credential handling without a
-private parser or stdio client. `Escape` and `Ctrl+C` route through the shared
-`/stop` command. See [tui.md](tui.md) for its wrapper lifecycle and rendering
-behavior.
+private parser or stdio client. `Escape` routes through the shared `/stop`
+command, while `Ctrl+C` copies selected composer, output-panel, or header text
+to the operating-system clipboard. See [tui.md](tui.md) for its wrapper
+lifecycle and rendering behavior.
 
 ## 10. Boundary Rules
 

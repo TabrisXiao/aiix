@@ -87,7 +87,7 @@ def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int
     config.ensure_workspace()
     bus = EventBus()
     orchestrator, _ = build_orchestrator(bus=bus)
-    client = GatewayClient(config, bus)
+    client = GatewayClient(config, bus, core_tool_service=orchestrator)
     protocol = InterfaceProtocol(client)
 
     interactive = (not raw) and sys.stdin.isatty() and sys.stdout.isatty()
