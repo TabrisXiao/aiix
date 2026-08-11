@@ -137,6 +137,10 @@ def main() -> int:
         assert "new-cli-sensitive" not in repr(renderer.items), (
             "secret value leaked into the renderer contract"
         )
+        rendered_items = repr(renderer.items)
+        assert "api key loaded successfully" not in rendered_items
+        assert "aiix session started" not in rendered_items
+        assert "Type a message and press Enter" not in rendered_items
         assert renderer.saw_interrupted_run(), "Escape did not interrupt the active CLI run"
         print("CLI confirmation continuation: ok")
         print("CLI Escape interrupt binding: ok")

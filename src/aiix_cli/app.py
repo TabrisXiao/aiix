@@ -224,13 +224,9 @@ def _serve(
         # succeeds, and stops outright if it fails.
         client.init_workspace()
         client.check_status()
-        session_id = client.create_session()
+        client.create_session()
         if not renderer._raw:
-            bus.emit_system(f"aiix session started: {session_id}")
-            _report_api_key_status(client, bus)
-            bus.emit_system(
-                "Type a message and press Enter. /help for commands, !<cmd> for shell, /q to quit."
-            )
+            _report_api_key_warning(client, bus)
         renderer.set_interactive(True)
 
         # Start the single output consumer only after the blocking handshake, so
@@ -238,7 +234,7 @@ def _serve(
         printer = threading.Thread(
             target=_printer_loop,
             args=(protocol, bus, renderer, stop_event),
-            name="aiix-cli-printer",
+            name="aiixc-printer",
             daemon=True,
         )
         printer.start()
@@ -319,14 +315,15 @@ def _resolve_cli_confirmation(
     return protocol.resolve_confirmation(confirmation_id, accepted), False
 
 
-def _report_api_key_status(client: GatewayClient, bus: EventBus) -> None:
-    """Tell the user whether a key was auto-loaded or still needs to be set."""
+def _report_api_key_warning(client: GatewayClient, bus: EventBus) -> None:
+    """Report only an actionable missing-key warning; success stays quiet."""
 
     status = client.refresh_secret_status()
-    store = client.secret_store_label
     if status.get("is_set"):
-        bus.emit_system("sys> api key loaded successfully.")
-    elif client.secret_store_is_persistent:
+        return
+
+    store = client.secret_store_label
+    if client.secret_store_is_persistent:
         bus.emit_system(
             "sys> no api key set. Use "
             f"/secret.set {client.config.credential_name} <value> to save one to {store}."

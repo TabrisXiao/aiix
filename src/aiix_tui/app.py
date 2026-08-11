@@ -28,6 +28,7 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.selection import Selection
 from textual.strip import Strip
+from textual.theme import Theme
 from textual.widgets import Button, Label, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
@@ -47,6 +48,25 @@ from aiix_interface import (
 # Two ESC presses within this many seconds clear the input box.
 DOUBLE_ESCAPE_SECONDS = 0.5
 MAX_COMPOSER_LINES = 4
+
+# App-wide Textual colors. CSS variables such as `$panel`, `$accent`, and
+# `$surface` resolve from this theme, so the palette can be adjusted here without
+# editing each widget rule.
+AIIX_THEME = Theme(
+    name="aiix",
+    primary="#0178D4",
+    secondary="#004578",
+    warning="#FEA62B",
+    error="#B93C5B",
+    success="#4EBF71",
+    accent="#FEA62B",
+    foreground="#E0E0E0",
+    background="#090909",
+    surface="#090909",
+    panel="#1C9FDC",
+    boost="#090909",
+    dark=True,
+)
 
 
 def _read_via_command(command: list[str]) -> str | None:
@@ -224,6 +244,9 @@ class Composer(TextArea):
             compact=True,
             **kwargs,
         )
+        # Keep the caret visible and stationary. Textual otherwise toggles it on a
+        # timer, which makes the input panel flash even when no text is changing.
+        self.cursor_blink = False
         self._submitted_history: list[str] = []
         self._history_index: int | None = None
         self._history_draft = ""
@@ -596,6 +619,8 @@ class AiixApp(App[None], inherit_bindings=False):
         """Compose the shared interface stack with an optional key override."""
 
         super().__init__()
+        self.register_theme(AIIX_THEME)
+        self.theme = AIIX_THEME.name
         self._config = InterfaceConfig.load(api_key=api_key)
         self._bus = EventBus()
         self._orchestrator, _ = build_orchestrator(bus=self._bus)
