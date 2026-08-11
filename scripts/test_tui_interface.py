@@ -160,6 +160,8 @@ async def _run() -> None:
             os.environ["AIIX_MODEL_BACKEND"] = "mock"
             app = AiixApp()
             async with app.run_test() as pilot:
+                assert app.theme == "aiix"
+                assert app.get_css_variables()["panel"] == "#242F38"
                 header = app.query_one("#app-header")
                 transcript = app.query_one("#transcript", RichLog)
                 composer_row = app.query_one("#composer-row")
@@ -180,6 +182,7 @@ async def _run() -> None:
                 assert _transcript(app) == ""
 
                 composer = app.query_one("#composer")
+                assert not composer.cursor_blink
                 composer.value = "copy from input"
                 composer.action_select_all()
                 with patch("aiix_tui.app.write_os_clipboard") as write_clipboard:

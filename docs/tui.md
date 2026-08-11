@@ -28,20 +28,20 @@ Install the optional Textual dependency and start the TUI:
 
 ```powershell
 python -m pip install -e ".[tui]"
-aiix-tui
+aiix
 ```
 
 For a provider-free local run:
 
 ```powershell
 $env:AIIX_MODEL_BACKEND="mock"
-aiix-tui
+aiix
 ```
 
 To resume an existing conversation:
 
 ```powershell
-aiix-tui --load
+aiix --load
 ```
 
 After backend initialization, `--load` opens a modal session picker before the

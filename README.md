@@ -1,6 +1,6 @@
 # aiix
 
-`aiix` is a prototype backend for an AI agent assistant. The project is backend-first, uses `stdio` as the current transport, and includes a CLI for local testing and inspection.
+`aiix` is a prototype backend for an AI agent assistant. The project is backend-first and includes a Textual TUI plus a CLI for local testing and inspection.
 
 ## Requirements
 
@@ -9,32 +9,46 @@
 
 ## Install
 
-From the repo root:
+From the repo root, install the TUI extra for the default `aiix` command:
 
 ```powershell
-python -m pip install -e .
+python -m pip install -e ".[tui]"
 ```
 
-After install, you can start the CLI with:
+After install, start the TUI with:
 
 ```powershell
-aiix-cli
+aiix
 ```
 
-If you do not want to install the package yet, the local launcher also works:
+The plain CLI remains available as:
 
 ```powershell
-python aiix.cli
+aiixc
 ```
 
 ## Main Ways To Run
+
+### Textual TUI
+
+Start the installed TUI:
+
+```powershell
+aiix
+```
+
+Resume an existing session:
+
+```powershell
+aiix --load
+```
 
 ### Interactive CLI
 
 Start the installed CLI:
 
 ```powershell
-aiix-cli
+aiixc
 ```
 
 Or start the repo-local launcher:
@@ -46,19 +60,19 @@ python aiix.cli
 Use formatted protocol logs:
 
 ```powershell
-aiix-cli --log
+aiixc --log
 ```
 
 Use raw protocol logs:
 
 ```powershell
-aiix-cli --log raw
+aiixc --log raw
 ```
 
 Override the API key for the current session:
 
 ```powershell
-aiix-cli --api_key=YOUR_API_KEY
+aiixc --api_key=YOUR_API_KEY
 ```
 
 Provider keys can also be supplied through the standard environment variables:
@@ -79,14 +93,6 @@ If you prefer the repo-local launcher, use:
 python aiix.cli --log
 ```
 
-### Backend Only
-
-Run the backend directly in `stdio` mode:
-
-```powershell
-python -m aiix.main --mode stdio
-```
-
 ## Mock Backend Mode
 
 For local testing without a live provider call, enable the mock backend.
@@ -94,7 +100,7 @@ For local testing without a live provider call, enable the mock backend.
 Set `AIIX_MODEL_BACKEND=mock` in your shell, then run:
 
 ```powershell
-aiix-cli --log
+aiixc --log
 ```
 
 ## Useful Test And Demo Scripts
