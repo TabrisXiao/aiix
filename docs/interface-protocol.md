@@ -193,7 +193,8 @@ family; there is no `/api` alias.
 `/model` lists `core.models` and accepts either `/model <number-or-name>` or a
 number on the next input line. A successful selection updates the active session
 and atomically saves `core.agent.model` in the workspace `config.json`, so future
-CLI/TUI launches keep the selection. `/exit` and
+CLI/TUI launches keep the selection. Each catalog entry also selects a protocol
+adapter: `openai_chat_completion`, `openai_response`, or `anthropic`. `/exit` and
 `/clear` carry a `directive`; the rest map to layer actions (`/reinit` recreates
 the `.aiix` workspace — see §6). Frontends add their own with `register_command`,
 so the command set is the single seam where UI- or plugin-defined commands plug in.

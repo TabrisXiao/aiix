@@ -72,10 +72,18 @@ class OpenAIUsageCostPlugin:
         if pricing is None or usage is None:
             return None
 
-        input_tokens = self._coerce_usage_value(self._read_usage_field(usage, "prompt_tokens"))
-        output_tokens = self._coerce_usage_value(self._read_usage_field(usage, "completion_tokens"))
+        input_tokens = self._coerce_usage_value(
+            self._first_usage_field(usage, "prompt_tokens", "input_tokens")
+        )
+        output_tokens = self._coerce_usage_value(
+            self._first_usage_field(usage, "completion_tokens", "output_tokens")
+        )
         total_tokens = self._coerce_usage_value(self._read_usage_field(usage, "total_tokens"))
-        prompt_details = self._read_usage_field(usage, "prompt_tokens_details")
+        prompt_details = self._first_usage_field(
+            usage,
+            "prompt_tokens_details",
+            "input_tokens_details",
+        )
         cached_input_tokens = self._coerce_usage_value(
             self._read_usage_field(prompt_details, "cached_tokens")
         )
@@ -152,6 +160,15 @@ class OpenAIUsageCostPlugin:
         if isinstance(payload, dict):
             return payload.get(field_name)
         return getattr(payload, field_name, None)
+
+    def _first_usage_field(self, payload: object, *field_names: str) -> object:
+        """Return the first present field across OpenAI API usage shapes."""
+
+        for field_name in field_names:
+            value = self._read_usage_field(payload, field_name)
+            if value is not None:
+                return value
+        return None
 
 
 @dataclass(frozen=True, slots=True)

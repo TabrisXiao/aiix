@@ -16,7 +16,11 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from aiix.config.session_config import SessionConfigManager  # noqa: E402
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer  # noqa: E402
 from aiix.runtime.memory import SimpleMemoryService  # noqa: E402
-from aiix.runtime.model_gateway import ModelMessage, OpenAIModelGateway, RequestedToolCall  # noqa: E402
+from aiix.runtime.model_gateway import (  # noqa: E402
+    ModelMessage,
+    OpenAIChatCompletionModelGateway,
+    RequestedToolCall,
+)
 from aiix.runtime.runtime_environment import format_runtime_environment_heads_up  # noqa: E402
 from aiix.runtime.shell_tool import build_default_tool_registry  # noqa: E402
 from aiix.security.secret_store import InMemorySecretStore  # noqa: E402
@@ -41,7 +45,7 @@ def main() -> int:
     memory_service = SimpleMemoryService(storage=storage)
     context_engineer = AgenticContextEngineer(memory_service=memory_service)
     tool_registry = build_default_tool_registry()
-    gateway = OpenAIModelGateway(
+    gateway = OpenAIChatCompletionModelGateway(
         secret_store=secret_store,
         model=str(session_config.get("model", "gpt-4.1-mini")),
         secret_name=str(session_config.get("credential_name", "openai_api_key")),

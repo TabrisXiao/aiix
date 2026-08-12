@@ -82,10 +82,35 @@ $env:OPENAI_API_KEY="..."
 $env:ANTHROPIC_API_KEY="..."
 ```
 
-Use `/model` to select `gpt-4.1-mini` or `claude-sonnet-4-6`. Manage credentials
-with `/secret`, `/secret.list`, `/secret.set <item_name> <value>`, and
-`/secret.clear <item_name>`. Overwrites and clears use a frontend confirmation
-continuation. The former `/api` command is not supported.
+Use `/model` to select `gpt-4.1-mini`, `gpt-5.6-luna`, `gpt-5.6-sol`, or
+`claude-sonnet-4-6`. Manage credentials with `/secret`, `/secret.list`,
+`/secret.set <item_name> <value>`, and `/secret.clear <item_name>`. Overwrites
+and clears use a frontend confirmation continuation. The former `/api` command
+is not supported.
+
+Each model selects its provider protocol through `core.models` in `config.json`.
+The bundled defaults keep GPT-4.1 mini on Chat Completions and use the Responses
+API for GPT-5.6 Luna and Sol:
+
+```json
+"models": {
+  "gpt-4.1-mini": {
+    "adapter_type": "openai_chat_completion",
+    "credential_name": "openai_api_key"
+  },
+  "gpt-5.6-luna": {
+    "adapter_type": "openai_response",
+    "credential_name": "openai_api_key"
+  },
+  "gpt-5.6-sol": {
+    "adapter_type": "openai_response",
+    "credential_name": "openai_api_key"
+  }
+}
+```
+
+Existing workspace files using `"adapter_type": "openai"` remain supported as
+a compatibility alias for `openai_chat_completion`.
 
 If you prefer the repo-local launcher, use:
 

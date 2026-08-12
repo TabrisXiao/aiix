@@ -787,6 +787,9 @@ Prototype rules:
 - the backend ships one default session config JSON file
 - `core.models` is an ordered object mapping model names to `adapter_type` and
   `credential_name`; the selected session `model` must exist in this catalog
+- OpenAI models select their endpoint adapter explicitly:
+  `openai_chat_completion` uses `/v1/chat/completions`, while `openai_response`
+  uses `/v1/responses`; legacy `openai` remains a Chat Completions alias
 - provider credentials are resolved from the selected catalog entry rather than
   duplicated in `core.agent`
 - if the UI sends no `session_config`, the backend uses the default config

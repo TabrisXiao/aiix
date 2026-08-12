@@ -190,7 +190,9 @@ Expected output:
 
 Completed notes:
 
-- `OpenAIModelGateway` now reads the API key from the in-memory secret store
+- `OpenAIChatCompletionModelGateway` and `OpenAIResponseModelGateway` read the
+  API key from the shared in-memory secret store
+- model catalog entries select Chat Completions or Responses independently
 - added clear configuration errors for missing secrets or missing package support
 - kept the API surface intentionally small with one simple text-generation method
 - triage and the main runtime loop now rely on the model gateway boundary instead of reading model-provider details directly

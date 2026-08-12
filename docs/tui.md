@@ -111,6 +111,17 @@ up to four matching command names; entered arguments are never echoed there.
 Tool and subagent progress is written compactly into the conversation history;
 there is no separate activity panel.
 
+Transcript prefixes use hanging indentation. Automatically wrapped text and
+explicit newlines align beneath the content after `aiix> `, `you> `, `sys> `,
+`run> `, `error: `, and `terminal> ` rather than returning to column zero. The
+entries are reflowed with the same alignment when the terminal is resized.
+
+Shell execution uses a `terminal> <command>` transcript entry followed by one
+aligned live status line. The status is highlighted as `Running ...` while the
+process is active and is replaced in place by `Success` or `Failed: <error>` when
+the terminal result arrives. Lifecycle updates for the same `tool_call_id` never
+accumulate as duplicate running, completed, and failed lines.
+
 When `cli.setup.suppress_tool_output` is `true` (the default), raw tool stdout and
 stderr are hidden while running, finished, and failed lifecycle notices remain
 visible. Setting it to `false` restores the streamed output lines.
@@ -211,6 +222,11 @@ behavior needed to enter and revise text remains available inside the composer.
 Output panels remain non-focusable: clicking or dragging there does not move
 keyboard focus away from the composer, so subsequent typing still enters the
 input panel while the output selection remains available to copy.
+
+The editor caret is steady rather than blinking. The separate physical terminal
+cursor remains hidden in application mode; the app reasserts that terminal state
+after resize events because some Windows terminals restore the cursor while the
+window is being resized.
 
 ## Frontend directives
 
