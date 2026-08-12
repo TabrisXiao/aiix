@@ -17,7 +17,9 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from rich.control import Control
 from rich.segment import Segment
+from rich.table import Table
 from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -48,6 +50,8 @@ from aiix_interface import (
 # Two ESC presses within this many seconds clear the input box.
 DOUBLE_ESCAPE_SECONDS = 0.5
 MAX_COMPOSER_LINES = 4
+HIDE_TERMINAL_CURSOR = Control.show_cursor(False).segment.text
+TERMINAL_PREFIX = "terminal> "
 
 # App-wide Textual colors. CSS variables such as `$panel`, `$accent`, and
 # `$surface` resolve from this theme, so the palette can be adjusted here without
@@ -244,8 +248,8 @@ class Composer(TextArea):
             compact=True,
             **kwargs,
         )
-        # Keep the caret visible and stationary. Textual otherwise toggles it on a
-        # timer, which makes the input panel flash even when no text is changing.
+        # This controls Textual's painted editor caret, not the physical terminal
+        # cursor. Keep the editor caret visible but steady.
         self.cursor_blink = False
         self._submitted_history: list[str] = []
         self._history_index: int | None = None
@@ -626,6 +630,8 @@ class AiixApp(App[None], inherit_bindings=False):
         self._orchestrator, _ = build_orchestrator(bus=self._bus)
         self._history_lock = threading.Lock()
         self._history_entries: list[str] = []
+        self._transcript_entries: list[Any] = []
+        self._transcript_entry_indices: dict[str, int] = {}
         self._client = GatewayClient(
             self._config,
             self._bus,
@@ -690,6 +696,26 @@ class AiixApp(App[None], inherit_bindings=False):
 
         self.query_one("#inspector", RichLog).border_title = "event inspector"
         self._connect()
+
+    def on_resize(self, event: events.Resize) -> None:
+        """Keep the physical terminal cursor hidden after a window resize.
+
+        Textual hides the terminal cursor when it enters application mode, but
+        some terminals—most notably Windows Terminal—restore it while resizing.
+        Reassert the application-mode cursor state immediately and once more
+        after Textual completes the resize redraw.
+        """
+
+        self._hide_terminal_cursor()
+        self.call_after_refresh(self._hide_terminal_cursor)
+        self.call_after_refresh(self._rerender_transcript)
+
+    def _hide_terminal_cursor(self) -> None:
+        """Send the terminal control sequence that hides its physical cursor."""
+
+        driver = getattr(self, "_driver", None)
+        if driver is not None:
+            driver.write(HIDE_TERMINAL_CURSOR)
 
     def on_composer_submitted(self, event: Composer.Submitted) -> None:
         """Give one submitted multiline value to the shared interface protocol."""
@@ -984,7 +1010,15 @@ class AiixApp(App[None], inherit_bindings=False):
         if message_type == "signal.tool.call_requested":
             label, detail = self._describe_tool(data)
             description = f"{label}: {detail}".rstrip(": ")
-            self._progress(f"{description} (running)", style="cyan")
+            if label == "shell":
+                self._write_prefixed_transcript(
+                    TERMINAL_PREFIX,
+                    detail,
+                    prefix_style="bold cyan",
+                )
+                self._set_shell_status(data, "Running ...", style="bold bright_cyan")
+            else:
+                self._progress(f"{description} (running)", style="cyan")
             self._set_run_state(f"running {label}...")
             return
         if message_type == "signal.tool.started":
@@ -993,6 +1027,9 @@ class AiixApp(App[None], inherit_bindings=False):
             return
         if message_type == "signal.tool.completed":
             label, _ = self._describe_tool(data)
+            if label == "shell":
+                self._set_shell_status(data, "Success", style="bold green")
+                return
             return_code = data.get("return_code")
             suffix = f" (exit {return_code})" if return_code is not None else ""
             self._progress(f"{label} finished{suffix}", style="green")
@@ -1000,6 +1037,9 @@ class AiixApp(App[None], inherit_bindings=False):
         if message_type == "signal.tool.failed":
             label, _ = self._describe_tool(data)
             error = str(data.get("error") or "failed")
+            if label == "shell":
+                self._set_shell_status(data, f"Failed: {error}", style="bold red")
+                return
             self._progress(f"{label} failed: {error}", style="red")
             return
         if message_type == "signal.subagent.started":
@@ -1210,16 +1250,50 @@ class AiixApp(App[None], inherit_bindings=False):
             hint = "Enter send  Shift+Enter newline  Up history  Esc Esc clear"
         self.query_one("#assistant-hint", Static).update(hint)
 
-    def _progress(self, text: str, style: str = "") -> None:
+    def _progress(
+        self,
+        text: str,
+        style: str = "",
+        *,
+        entry_id: str | None = None,
+        indent: int | None = None,
+    ) -> None:
         """Append compact tool/subagent progress to the main history."""
 
-        prefix = "  " * self._progress_indent
-        self._write_transcript(
-            Text.assemble(
-                ("run> ", "dim cyan"),
-                Text(prefix + text, style=style),
-            )
+        prefix = "  " * (self._progress_indent if indent is None else indent)
+        self._write_prefixed_transcript(
+            "run> ",
+            Text(prefix + text, style=style),
+            prefix_style="dim cyan",
+            entry_id=entry_id,
         )
+
+    @staticmethod
+    def _tool_status_entry_id(data: dict[str, Any]) -> str | None:
+        """Return the stable transcript entry ID for one tool lifecycle."""
+
+        tool_call_id = str(data.get("tool_call_id") or "").strip()
+        return f"tool-status:{tool_call_id}" if tool_call_id else None
+
+    def _set_shell_status(
+        self,
+        data: dict[str, Any],
+        text: str,
+        *,
+        style: str,
+    ) -> None:
+        """Create or replace the single visible status line for a shell call."""
+
+        entry_id = self._tool_status_entry_id(data)
+        prefix = " " * len(TERMINAL_PREFIX)
+        body = Text(text, style=style)
+        content = Text.assemble(prefix, body)
+        renderable = self._prefixed_renderable(prefix, body)
+        if entry_id is None:
+            self._write_transcript(content, renderable=renderable)
+            return
+        if not self._replace_transcript(entry_id, content, renderable=renderable):
+            self._write_transcript(content, entry_id=entry_id, renderable=renderable)
 
     def _clear_interface(self) -> None:
         """Clear all visible logs in response to the shared ``/clear`` directive."""
@@ -1230,29 +1304,108 @@ class AiixApp(App[None], inherit_bindings=False):
     def _user(self, text: str) -> None:
         """Render one user message."""
 
-        self._write_transcript(Text.assemble(("you> ", "bold cyan"), text))
+        self._write_prefixed_transcript("you> ", text, prefix_style="bold cyan")
 
     def _assistant(self, text: str) -> None:
         """Render one assistant message."""
 
-        self._write_transcript(Text.assemble(("aiix> ", "bold green"), text))
+        self._write_prefixed_transcript("aiix> ", text, prefix_style="bold green")
 
     def _system(self, text: str) -> None:
         """Render one subdued system line."""
 
-        self._write_transcript(Text(f"sys> {text}", style="dim"))
+        self._write_prefixed_transcript(
+            "sys> ",
+            Text(text, style="dim"),
+            prefix_style="dim",
+        )
 
     def _error(self, text: str) -> None:
         """Render one error line."""
 
-        self._write_transcript(Text(f"error: {text}", style="bold red"))
+        self._write_prefixed_transcript(
+            "error: ",
+            Text(text, style="bold red"),
+            prefix_style="bold red",
+        )
 
-    def _write_transcript(self, content: Text) -> None:
+    @staticmethod
+    def _prefixed_renderable(prefix: str, body: Text, prefix_style: str = "") -> Table:
+        """Build a borderless two-column entry with a hanging body indent."""
+
+        table = Table.grid(padding=0, expand=True)
+        table.add_column(width=len(prefix), no_wrap=True)
+        table.add_column(ratio=1)
+        table.add_row(Text(prefix, style=prefix_style), body)
+        return table
+
+    def _write_prefixed_transcript(
+        self,
+        prefix: str,
+        body: str | Text,
+        *,
+        prefix_style: str = "",
+        body_style: str = "",
+        entry_id: str | None = None,
+    ) -> None:
+        """Write an entry whose wrapped lines align after its fixed prefix."""
+
+        body_text = body if isinstance(body, Text) else Text(body, style=body_style)
+        plain = Text.assemble(Text(prefix), body_text)
+        self._write_transcript(
+            plain,
+            entry_id=entry_id,
+            renderable=self._prefixed_renderable(prefix, body_text, prefix_style),
+        )
+
+    def _write_transcript(
+        self,
+        content: Text,
+        *,
+        entry_id: str | None = None,
+        renderable: Any | None = None,
+    ) -> None:
         """Write styled content and mirror its plain text for safe history dumps."""
 
+        visible = content if renderable is None else renderable
         with self._history_lock:
-            self._log().write(content)
+            self._log().write(visible)
+            self._transcript_entries.append(visible)
             self._history_entries.append(content.plain)
+            if entry_id is not None:
+                self._transcript_entry_indices[entry_id] = len(self._history_entries) - 1
+
+    def _replace_transcript(
+        self,
+        entry_id: str,
+        content: Text,
+        *,
+        renderable: Any | None = None,
+    ) -> bool:
+        """Replace one keyed transcript entry while preserving its position."""
+
+        with self._history_lock:
+            index = self._transcript_entry_indices.get(entry_id)
+            if index is None:
+                return False
+            self._transcript_entries[index] = content if renderable is None else renderable
+            self._history_entries[index] = content.plain
+            self._rerender_transcript_locked()
+            return True
+
+    def _rerender_transcript(self) -> None:
+        """Reflow every transcript entry for the current terminal width."""
+
+        with self._history_lock:
+            self._rerender_transcript_locked()
+
+    def _rerender_transcript_locked(self) -> None:
+        """Rebuild visible entries while the history lock is held."""
+
+        log = self._log()
+        log.clear()
+        for entry in self._transcript_entries:
+            log.write(entry)
 
     def _clear_transcript(self) -> None:
         """Clear both the visible transcript and its plain-text mirror."""
@@ -1260,6 +1413,8 @@ class AiixApp(App[None], inherit_bindings=False):
         with self._history_lock:
             self._log().clear()
             self._history_entries.clear()
+            self._transcript_entries.clear()
+            self._transcript_entry_indices.clear()
 
     def _conversation_history(self) -> str:
         """Return a thread-safe snapshot of the conversation panel's plain text."""
