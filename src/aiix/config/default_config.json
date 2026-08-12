@@ -13,7 +13,15 @@
     },
     "models": {
       "gpt-4.1-mini": {
-        "adapter_type": "openai",
+        "adapter_type": "openai_chat_completion",
+        "credential_name": "openai_api_key"
+      },
+      "gpt-5.6-luna": {
+        "adapter_type": "openai_response",
+        "credential_name": "openai_api_key"
+      },
+      "gpt-5.6-sol": {
+        "adapter_type": "openai_response",
         "credential_name": "openai_api_key"
       },
       "claude-sonnet-4-6": {

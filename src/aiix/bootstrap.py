@@ -22,7 +22,12 @@ from aiix.runtime.anthropic_gateway import AnthropicModelGateway
 from aiix.runtime.delegate_tool import build_delegate_tool
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.mock_gateway import MockModelGateway
-from aiix.runtime.model_gateway import ModelGateway, OpenAIModelGateway, RoutingModelGateway
+from aiix.runtime.model_gateway import (
+    ModelGateway,
+    OpenAIChatCompletionModelGateway,
+    OpenAIResponseModelGateway,
+    RoutingModelGateway,
+)
 from aiix.runtime.subagent import SubagentService
 from aiix.runtime.tool_gateway import ToolGateway
 from aiix.runtime.tool_policy import ShellCommandPolicy
@@ -161,7 +166,10 @@ def build_application(
     elif os.getenv("AIIX_MODEL_BACKEND") == "mock":
         resolved_model_gateway = MockModelGateway()
     else:
-        openai_gateway = OpenAIModelGateway(secret_store=secret_store)
+        openai_chat_completion_gateway = OpenAIChatCompletionModelGateway(
+            secret_store=secret_store
+        )
+        openai_response_gateway = OpenAIResponseModelGateway(secret_store=secret_store)
         anthropic_gateway = AnthropicModelGateway(secret_store=secret_store)
         default_model = str(
             (agent_defaults or bundled_core.get("agent", {})).get("model", "gpt-4.1-mini")
@@ -169,7 +177,11 @@ def build_application(
         resolved_model_gateway = RoutingModelGateway(
             catalog=model_catalog,
             adapters={
-                "openai": openai_gateway,
+                "openai_chat_completion": openai_chat_completion_gateway,
+                "openai_response": openai_response_gateway,
+                # Existing workspace files used this adapter name before the API
+                # split. Keep it as a Chat Completions compatibility alias.
+                "openai": openai_chat_completion_gateway,
                 "anthropic": anthropic_gateway,
             },
             default_model=default_model,

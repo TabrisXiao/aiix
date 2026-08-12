@@ -18,6 +18,8 @@ from textual.widgets import RichLog, Static
 
 from aiix_tui import __version__
 from aiix_tui.app import (
+    AIIX_THEME,
+    HIDE_TERMINAL_CURSOR,
     AiixApp,
     ConfirmationScreen,
     SessionOptionList,
@@ -126,7 +128,7 @@ def _seed_session(
                 "agent_type": "main",
                 "workspace": str(workspace),
                 "model": "gpt-4.1-mini",
-                "adapter_type": "openai",
+                "adapter_type": "openai_chat_completion",
                 "credential_name": "openai_api_key",
                 "appended_message": None,
                 "parent_agent_id": None,
@@ -161,7 +163,7 @@ async def _run() -> None:
             app = AiixApp()
             async with app.run_test() as pilot:
                 assert app.theme == "aiix"
-                assert app.get_css_variables()["panel"] == "#242F38"
+                assert app.get_css_variables()["panel"] == AIIX_THEME.panel
                 header = app.query_one("#app-header")
                 transcript = app.query_one("#transcript", RichLog)
                 composer_row = app.query_one("#composer-row")
@@ -181,8 +183,82 @@ async def _run() -> None:
                 assert app._connected, _transcript(app)
                 assert _transcript(app) == ""
 
+                app._assistant(  # noqa: SLF001
+                    "A long assistant message should wrap beneath its prefix "
+                    "instead of returning to column zero.\n"
+                    "An explicit newline should use the same hanging indent."
+                )
+                await pilot.resize_terminal(42, 30)
+                assistant_lines = [
+                    line.text.rstrip()
+                    for line in transcript.lines
+                    if line.text.strip()
+                ]
+                assert assistant_lines[0].startswith("aiix> ")
+                assert len(assistant_lines) >= 3
+                assert all(line.startswith(" " * len("aiix> ")) for line in assistant_lines[1:])
+                await pilot.resize_terminal(100, 30)
+                app._clear_transcript()  # noqa: SLF001
+
                 composer = app.query_one("#composer")
                 assert not composer.cursor_blink
+                driver = app._driver  # noqa: SLF001
+                with patch.object(driver, "write", wraps=driver.write) as driver_write:
+                    await pilot.resize_terminal(100, 30)
+                    assert any(
+                        call.args and HIDE_TERMINAL_CURSOR in call.args[0]
+                        for call in driver_write.call_args_list
+                    )
+
+                first_shell = {
+                    "tool_call_id": "tool_live_shell_first",
+                    "tool_name": "shell_command",
+                    "arguments": {"command": "echo first"},
+                }
+                second_shell = {
+                    "tool_call_id": "tool_live_shell_second",
+                    "tool_name": "shell_command",
+                    "arguments": {"command": "echo second"},
+                }
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.call_requested", "data": first_shell}
+                )
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.call_requested", "data": second_shell}
+                )
+                running_history = app._conversation_history()  # noqa: SLF001
+                assert "terminal> echo first" in running_history
+                assert "terminal> echo second" in running_history
+                assert running_history.count("Running ...") == 2
+                running_lines = [
+                    line for line in transcript.lines if "Running ..." in line.text
+                ]
+                assert len(running_lines) == 2
+                assert all(
+                    any(
+                        "bright_cyan" in str(segment.style)
+                        for segment in line
+                    )
+                    for line in running_lines
+                )
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.completed", "data": first_shell}
+                )
+                partial_history = app._conversation_history()  # noqa: SLF001
+                assert partial_history.count("Success") == 1
+                assert partial_history.count("Running ...") == 1
+                failed_shell = dict(second_shell, error="Unknown tool failure.")
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.failed", "data": failed_shell}
+                )
+                failed_history = app._conversation_history()  # noqa: SLF001
+                assert "Running ..." not in failed_history
+                assert failed_history.count("Success") == 1
+                assert failed_history.count("Failed: Unknown tool failure.") == 1
+                assert failed_history.index("echo first") < failed_history.index("Success")
+                assert failed_history.index("Success") < failed_history.index("echo second")
+                assert failed_history.index("echo second") < failed_history.index("Failed:")
+                app._clear_transcript()  # noqa: SLF001
                 composer.value = "copy from input"
                 composer.action_select_all()
                 with patch("aiix_tui.app.write_os_clipboard") as write_clipboard:
@@ -294,9 +370,9 @@ async def _run() -> None:
 
                 await _submit(app, pilot, "/model")
                 await _wait_for(app, pilot, "Enter a model number to select it.")
-                await _submit(app, pilot, "2")
+                await _submit(app, pilot, "4")
                 await _wait_for(app, pilot, "Model selected: claude-sonnet-4-6")
-                assert "you> 2" not in _transcript(app)
+                assert "you> 4" not in _transcript(app)
 
                 await _submit(app, pilot, "!python --version")
                 await _wait_for(app, pilot, "[exit 0]")
@@ -335,7 +411,7 @@ async def _run() -> None:
                 await _wait_for(app, pilot, "Mock reply: hello from tui")
 
                 await _submit(app, pilot, "what's my python version?")
-                await _wait_for(app, pilot, "run> shell: python --version")
+                await _wait_for(app, pilot, "terminal> python --version")
                 await _wait_for(app, pilot, "Your Python version is")
                 assert "run> stdout:" not in _transcript(app)
 
@@ -354,7 +430,7 @@ async def _run() -> None:
                 assert interrupt_app._connected, _transcript(interrupt_app)
 
                 await _submit(interrupt_app, pilot, "run mock stream tool")
-                await _wait_for(interrupt_app, pilot, "run> shell:")
+                await _wait_for(interrupt_app, pilot, "terminal>")
                 assert interrupt_app._client.has_active_work(), _transcript(
                     interrupt_app
                 )
@@ -480,7 +556,7 @@ async def _run() -> None:
                         "agent_type": "coding_engineer",
                         "workspace": str(command_workspace),
                         "model": "gpt-4.1-mini",
-                        "adapter_type": "openai",
+                        "adapter_type": "openai_chat_completion",
                         "credential_name": "openai_api_key",
                         "appended_message": None,
                         "parent_agent_id": "agent_main",
@@ -601,14 +677,15 @@ async def _run() -> None:
                     in replayed
                 )
                 assert "run> delegating to coding_engineer..." in replayed
-                assert "run>   shell: echo saved (running)" in replayed
-                assert "run>   shell finished (exit 0)" in replayed
+                assert "terminal> echo saved" in replayed
+                assert "Success" in replayed
+                assert "Running ..." not in replayed
                 assert "run>   apply patch failed: saved failure" in replayed
                 assert "run> coding_engineer done" in replayed
                 assert replayed.index("delegating to coding_engineer") < replayed.index(
-                    "shell: echo saved"
+                    "terminal> echo saved"
                 )
-                assert replayed.index("shell finished") < replayed.index(
+                assert replayed.index("Success") < replayed.index(
                     "coding_engineer done"
                 )
                 replay_log = command_app.query_one("#transcript", RichLog)
@@ -623,7 +700,7 @@ async def _run() -> None:
                     )
 
                 assert line_has_style("delegating to coding_engineer", "cyan")
-                assert line_has_style("shell finished", "green")
+                assert line_has_style("Success", "green")
                 assert line_has_style("apply patch failed", "red")
 
         with tempfile.TemporaryDirectory() as interrupted_workspace_text:

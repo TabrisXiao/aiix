@@ -16,8 +16,28 @@ from aiix.orchestration.event_contract import (
     SessionConfigUpdate,
     Source,
 )
+from aiix.runtime.usage_cost_plugin import OpenAIUsageCostPlugin
 from aiix_interface import EventBus, GatewayClient, InterfaceConfig, InterfaceProtocol
 from aiix_interface.secrets import InMemorySecretStore
+
+
+def _wait_for_backend_model(bus, orchestrator, session_id: str, expected: str) -> None:
+    """Wait until one asynchronous model update is durably applied."""
+
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        item = bus.poll_output(timeout=0.05)
+        if (
+            isinstance(item, Event)
+            and item.type is EventType.SESSION_UPDATED
+            and item.session_id == session_id
+        ):
+            current = orchestrator.context.session_service.get_session_config(
+                session_id
+            )["model"]
+            if current == expected:
+                return
+    raise AssertionError(f"orchestrator did not apply model update '{expected}'")
 
 
 def main() -> int:
@@ -45,7 +65,7 @@ def main() -> int:
                             },
                             "models": {
                                 "gpt-4.1-mini": {
-                                    "adapter_type": "openai",
+                                    "adapter_type": "openai_chat_completion",
                                     "credential_name": "openai_api_key",
                                 },
                                 "gpt-4.4": {
@@ -78,6 +98,8 @@ def main() -> int:
             assert listed.status["ok"] is True
             assert listed.data["models"] == [
                 "gpt-4.1-mini",
+                "gpt-5.6-luna",
+                "gpt-5.6-sol",
                 "claude-sonnet-4-6",
                 "gpt-4.4",
             ]
@@ -85,9 +107,39 @@ def main() -> int:
 
             selected = protocol.handle_input("2")
             assert selected.status["ok"] is True
+            assert selected.data["model"] == "gpt-5.6-luna"
+            assert selected.data["adapter_type"] == "openai_response"
+            assert selected.data["credential_name"] == "openai_api_key"
+            _wait_for_backend_model(
+                bus,
+                orchestrator,
+                client.session_id,
+                "gpt-5.6-luna",
+            )
+
+            selected = protocol.handle_input("/model gpt-5.6-sol")
+            assert selected.status["ok"] is True
+            assert selected.data["model"] == "gpt-5.6-sol"
+            assert selected.data["adapter_type"] == "openai_response"
+            assert selected.data["credential_name"] == "openai_api_key"
+            _wait_for_backend_model(
+                bus,
+                orchestrator,
+                client.session_id,
+                "gpt-5.6-sol",
+            )
+
+            selected = protocol.handle_input("/model claude-sonnet-4-6")
+            assert selected.status["ok"] is True
             assert selected.data["model"] == "claude-sonnet-4-6"
             assert selected.data["adapter_type"] == "anthropic"
             assert selected.data["credential_name"] == "claude_api_key"
+            _wait_for_backend_model(
+                bus,
+                orchestrator,
+                client.session_id,
+                "claude-sonnet-4-6",
+            )
             saved_config = json.loads(
                 workspace.joinpath("config.json").read_text(encoding="utf-8")
             )
@@ -97,14 +149,6 @@ def main() -> int:
             assert reloaded.current_model == "claude-sonnet-4-6"
             assert reloaded.credential_name == "claude_api_key"
 
-            deadline = time.monotonic() + 2
-            update_seen = False
-            while time.monotonic() < deadline:
-                item = bus.poll_output(timeout=0.05)
-                if isinstance(item, Event) and item.type is EventType.SESSION_UPDATED:
-                    update_seen = True
-                    break
-            assert update_seen, "orchestrator did not confirm the model update"
             assert (
                 orchestrator.context.session_service.get_session_config(client.session_id)["model"]
                 == "claude-sonnet-4-6"
@@ -135,6 +179,30 @@ def main() -> int:
 
             units = orchestrator.context.unit_statuses()
             assert all(status["status"] == "Good" for status in units.values())
+
+            luna_usage = OpenAIUsageCostPlugin().build_usage_snapshot(
+                "gpt-5.6-luna",
+                {
+                    "prompt_tokens": 1_000_000,
+                    "completion_tokens": 100_000,
+                    "total_tokens": 1_100_000,
+                    "prompt_tokens_details": {"cached_tokens": 200_000},
+                },
+            )
+            assert luna_usage is not None
+            assert abs(luna_usage.estimated_cost_usd - 0.284) < 1e-12
+
+            sol_usage = OpenAIUsageCostPlugin().build_usage_snapshot(
+                "gpt-5.6-sol",
+                {
+                    "input_tokens": 1_000_000,
+                    "output_tokens": 100_000,
+                    "total_tokens": 1_100_000,
+                    "input_tokens_details": {"cached_tokens": 200_000},
+                },
+            )
+            assert sol_usage is not None
+            assert abs(sol_usage.estimated_cost_usd - 7.1) < 1e-12
 
             bus.close_input()
             thread.join(timeout=3)
