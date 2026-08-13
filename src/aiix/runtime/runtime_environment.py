@@ -23,6 +23,7 @@ def collect_runtime_environment_info() -> dict[str, object]:
         "platform": platform.platform() or "unknown",
         "machine": platform.machine() or "unknown",
         "shell": detect_shell_hint(),
+        "shell_stdin": "disabled (non-interactive)",
         "python_version": platform.python_version(),
         "python_executable": sys.executable,
         "current_working_directory": str(Path.cwd()),
@@ -61,6 +62,7 @@ def format_runtime_environment_heads_up(info: dict[str, object] | None = None) -
         "platform",
         "machine",
         "shell",
+        "shell_stdin",
         "python_version",
         "python_executable",
         "current_working_directory",
@@ -73,4 +75,3 @@ def format_runtime_environment_heads_up(info: dict[str, object] | None = None) -
         if value is not None:
             lines.append(f"- {key}: {value}")
     return "\n".join(lines)
-

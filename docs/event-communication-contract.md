@@ -44,7 +44,7 @@ The frontend is responsible for:
 - translating user intent into typed requests, either with `aiix_interface` or a
   frontend-specific contract adapter
 - rendering backend signals, events, and stream output
-- later, sending tool confirmation responses when confirmation is implemented
+- sending tool confirmation responses for confirmation-required calls
 
 Internal producers and consumers also use the contract:
 
@@ -65,11 +65,12 @@ The orchestrator keeps consuming events at all times. It does **not** stop readi
 the bus while a run is in progress. This has three consequences producers and
 frontends can rely on:
 
-- **Busy sessions.** A session runs at most one turn at a time. If a frontend
-  sends a second `request.run.message` for a session whose run is still active,
-  the orchestrator replies with `signal.busy` (see §7.2.1) instead of
-  `signal.accepted`.
-  The first run keeps going, untouched.
+- **Session-lifetime agent runtime.** A session has one persistent main-agent
+  runtime. If a frontend sends another `request.run.message` while it is active,
+  the orchestrator replies with `signal.accepted`, queues the content as an
+  instruction, and emits `signal.agent.instruction` (`queued`, followed by
+  `applied` or `rejected`). The active turn remains the sole producer of its final
+  `info.run.response`.
 - **Interrupts land mid-run.** `request.run.stop` is sent on the **emergency
   plane** (§7.2.2) and is serviced ahead of any queued input while the run is still
   executing. The active run unwinds cooperatively — and any live shell subprocess
@@ -108,7 +109,7 @@ act:
 The confirmation ID is an opaque, one-time handle for the exact deferred local
 command. It is needed so asynchronous frontends cannot approve the wrong pending
 operation. It never contains secret values. This ID is not a backend `request_id`
-or `tool_call_id`, and must not be sent through `request.tool.confirm`.
+or a tool signature, and must not be sent through `request.tool.confirm`.
 
 ## 3. EventBus Conduit
 
@@ -164,7 +165,7 @@ class Event:
     payload: Payload = Empty()
     request_id: str | None = None
     session_id: str | None = None
-    run_id: str | None = None
+    turn_signature: str | None = None
 ```
 
 Required fields:
@@ -177,7 +178,7 @@ Optional correlation fields:
 
 - `request_id`
 - `session_id`
-- `run_id`
+- `turn_signature`
 
 `schema_version`, wire-message `id`, `timestamp`, `direction`, and stream
 `sequence` are deliberately absent. They are transport concerns that a future
@@ -220,18 +221,18 @@ lifecycle.
 
 Rules:
 
-- one frontend action or internal runtime request creates one new `request_id`
+- one frontend action creates one new `request_id`
 - all resulting events reuse that `request_id`
 - session-scoped work also carries `session_id`
-- run-scoped work also carries `run_id`
-- `ToolExec.exec_id` additionally correlates the runtime's blocking internal tool
-  request with its execution result
+- turn-scoped work also carries the caller-owned `turn_signature`
+- an internal runtime request is routed by `(source_runtime_id, signature)`; its
+  inherited `request_id` is only for projecting observable events to the frontend
 - do not assume a simple request/reply pair; one request may produce many events
 
 For routing and rendering, the safest key order is:
 
 1. `request_id`
-2. `run_id`
+2. `turn_signature`
 3. `session_id`
 
 ## 6. Inbound Request Catalog
@@ -372,8 +373,8 @@ Expected orchestrator flow:
 The catalog is ordered by `updated_at`, newest first. Each summary contains
 `session_id`, `title`, `status`, `updated_at`, visible `message_count`, and a
 short latest-message `preview`. Frontends may also use `assistant_count` and
-`latest_message_role` together with `last_run_status` to distinguish sessions
-whose run ended before an assistant reply was saved. It never contains
+`latest_message_role` together with `last_turn_status` to distinguish sessions
+whose turn ended before an assistant reply was saved. It never contains
 system-message content, credentials, or full conversation history.
 
 ### 6.2.3 `request.session.resume`
@@ -403,7 +404,8 @@ Expected orchestrator flow:
 
 Purpose:
 
-- send a user message into a session and start one run
+- send a user message into a session; start a turn when the agent is idle or queue
+  an instruction when it is active
 
 Input:
 
@@ -432,6 +434,14 @@ Expected orchestrator flow:
 - zero or more `signal.agent.inference`
 - zero or more tool and `stream.chunk` events
 - `info.run.response`
+
+When the agent is already active, the request instead completes through:
+
+- `signal.accepted`
+- `signal.agent.instruction` with `queued`
+- `signal.agent.instruction` with `applied` or `rejected`
+
+The instruction request does not receive its own `info.run.response`.
 
 ### 6.4 `request.session.stop`
 
@@ -476,15 +486,20 @@ Expected orchestrator flow:
 
 ### 6.6 `request.tool.confirm`
 
-Status:
+Purpose:
 
-- designed, but not implemented yet in the current backend
+- resolve one confirmation-required tool call paused by the backend
 
-Current backend behavior:
+Input data contains `signature`, `decision` (`approve` or `reject`), and an
+optional `message`. The request must carry the owning `session_id`. A valid reply
+receives `signal.accepted`; unknown, already-resolved, and invalid replies receive
+`signal.error` with `UNKNOWN_TOOL_CONFIRMATION`, `STALE_TOOL_CONFIRMATION`, or
+`INVALID_DECISION` respectively.
 
-- returns `signal.error` with code `NOT_IMPLEMENTED`
-
-Frontends should not depend on this flow yet.
+The broker persists the interaction before `signal.tool.call_requested` is
+exposed. The run emits `signal.run.status(waiting_instruction)` while its worker
+waits and returns to `running` after a reply. Cancellation rejects and wakes the
+waiter. Frontend-local command confirmation IDs are unrelated to this signature.
 
 ### 6.7 `request.secret.set`
 
@@ -550,12 +565,12 @@ Status:
 - internal orchestration↔runtime contract, **not** part of the external
   frontend-facing surface
 
-The runtime does not execute side-effecting tools itself. When the model calls a
-tool, the runtime raises a `request.tool.exec` onto the IO **input plane** with
-`source: "agent_runtime"` and blocks for the result; the orchestrator runs the tool
-on an executor thread, streams its stdout/stderr on the output plane, and returns
-the result to the waiting run. This inversion is what lets the orchestrator hold the
-kill handle for a running shell command (§7.2.2).
+The agent runtime does not execute side-effecting tools itself. When the model
+calls a tool, it raises a signed `request.tool.exec` onto the IO **input plane**
+with `source: "agent_runtime"` and waits for the result. The orchestrator routes
+the request to the session's persistent Standby Tool Runtime. That runtime owns
+and supervises the transient operation worker, streams stdout/stderr on the output
+plane, and returns the result under the same signature.
 
 A frontend never produces this message. It normally does not consume it either,
 although a development trace may echo the request onto the output plane when
@@ -564,9 +579,54 @@ the same event contract.
 
 Data:
 
-- `exec_id` — correlates the exec request with its result
-- `tool_call_id`, `tool_name`, `arguments`
+- `signature` — the caller-generated signature correlating request and result
+- `source_runtime_id` — the persistent runtime that generated the signature
+- `tool_name`, `arguments`
 - `stream_id` — the stdout/stderr stream this exec will produce
+
+Shell execution remains inside this signed tool flow. `shell_command` defaults to
+`mode: "foreground"`, where its child Job Runtime keeps this request open and
+streams chunks until the supervisor writes one terminal result. With
+`mode: "job"`, the tool result returns immediately with a `runtime_job_*` ID.
+Later signed calls to `shell_job_status`, `shell_job_wait`, `shell_job_read`, or
+`shell_job_cancel` operate on that ID. These are model/core tool calls, not new
+frontend event types. Full output is retained under the workspace `temp/jobs`
+spool until the configured terminal-artifact retention policy prunes it; tool
+results contain bounded tails or explicitly paged content.
+
+### 6.10 `request.runtime.*` (frontend runtime control)
+
+The shared CLI/TUI runtime command family maps to typed, non-blocking frontend
+requests:
+
+- `request.runtime.list` with `Empty`
+- `request.runtime.status` with `RuntimeStatusRequest(runtime_id)`
+- `request.runtime.cancel` with
+  `RuntimeCancelRequest(runtime_id, reason, terminate)`
+- `request.runtime.instruction` with
+  `RuntimeInstructionRequest(runtime_id, content)`
+- `request.runtime.subscribe` with
+  `RuntimeSubscribeRequest(runtime_id, enabled)`; a missing `runtime_id` means the
+  whole active session
+
+All targets are resolved through `RuntimeRouter`, which rejects unknown and
+cross-session identities. Status can resolve either a live wrapper snapshot or a
+durable terminal `RuntimeRecord`. Runtime cancel uses the emergency plane; the
+frontend command defaults `terminate` to false so current work is cancelled while
+session-lifetime agent/tool hosts remain available. Frontend instructions are
+supported only by the main Agent Runtime and are applied at its safe checkpoints.
+
+Successful requests preserve the standard first-reply rule:
+
+- list: `signal.accepted`, then `info.runtime.catalog`
+- status: `signal.accepted`, then `info.runtime.status`
+- cancel: `signal.accepted`, then `signal.runtime.control`
+- instruction: `signal.accepted`, then `signal.runtime.control` = `queued`, later
+  `applied` or `rejected`
+- subscribe: `signal.accepted`, then `signal.runtime.subscription`
+
+Invalid payloads, unknown sessions/runtimes, unsupported instruction targets, and
+cross-session requests receive only `signal.error` as their first reply.
 
 ## 7. Outbound Event Catalog
 
@@ -619,24 +679,24 @@ Frontend behavior:
 
 Meaning:
 
-- the target session already has an active run, so the new `request.run.message`
-  was not started
+- the requested operation cannot be admitted, for example because a direct core
+  tool call currently owns an incompatible session operation
 
 This is a first-reply signal, alongside `signal.accepted` and `signal.error`. The
-backend returns exactly one of the three for a `request.run.message`.
+backend returns exactly one first reply for every request. An active agent no
+longer produces `signal.busy`; it accepts the message as an instruction.
 
 Data:
 
 - `request_type`
 - `status` — `busy`
 - `summary`
-- optional `active_run_id` — the run that is currently holding the session
+- optional `active_signature` — the signed turn currently holding the session
 
 Frontend behavior:
 
-- do not treat this as an error; the previous run is still healthy and streaming
-- surface a brief "still working…" hint and keep the user's text so they can
-  resend once the active run finishes, or send `request.run.stop` to interrupt it
+- do not treat this as a backend failure
+- keep the rejected operation available for retry
 
 Example:
 
@@ -645,10 +705,10 @@ Example:
   "type": "signal.busy",
   "session_id": "sess_123",
   "data": {
-    "request_type": "request.run.message",
+    "request_type": "request.core.tool_call.shell_command",
     "status": "busy",
-    "summary": "The session is busy with an active run.",
-    "active_run_id": "run_123"
+    "summary": "The session has an incompatible active operation.",
+    "active_signature": "req_turn_123"
   }
 }
 ```
@@ -726,19 +786,16 @@ Meaning:
 
 Data:
 
-- `agent_id`
+- `runtime_id`
 - `status`
 
 Current values used by prototype:
 
 - `running`
 - `waiting`
+- `waiting_instruction`
 - `completed`
 - `interrupted`
-
-Planned later:
-
-- `waiting_instruction`
 
 Frontend guidance:
 
@@ -754,7 +811,7 @@ Current prototype use:
 
 - first-turn triage updates the session title
 - first-turn triage sets the session agent category and instruction chain
-- completed or failed runs may update session-owned conversation status metadata
+- completed or failed turns may update agent-owned conversation status metadata
 
 Data:
 
@@ -778,15 +835,15 @@ Current `conversation_status` fields:
 - `total_output_tokens`
 - `total_tokens`
 - `estimated_cost_usd`
-- `last_run_id`
-- `last_run_status`
-- `last_run_model_calls`
-- `last_run_tool_calls`
-- `last_run_input_tokens`
-- `last_run_cached_input_tokens`
-- `last_run_output_tokens`
-- `last_run_total_tokens`
-- `last_run_estimated_cost_usd`
+- `last_turn_signature`
+- `last_turn_status`
+- `last_turn_model_calls`
+- `last_turn_tool_calls`
+- `last_turn_input_tokens`
+- `last_turn_cached_input_tokens`
+- `last_turn_output_tokens`
+- `last_turn_total_tokens`
+- `last_turn_estimated_cost_usd`
 - `updated_at`
 
 Frontend guidance:
@@ -821,15 +878,15 @@ Example:
         "total_output_tokens": 13,
         "total_tokens": 39,
         "estimated_cost_usd": 0.0000312,
-        "last_run_id": "run_123",
-        "last_run_status": "completed",
-        "last_run_model_calls": 2,
-        "last_run_tool_calls": 1,
-        "last_run_input_tokens": 26,
-        "last_run_cached_input_tokens": 0,
-        "last_run_output_tokens": 13,
-        "last_run_total_tokens": 39,
-        "last_run_estimated_cost_usd": 0.0000312,
+        "last_turn_signature": "req_turn_123",
+        "last_turn_status": "completed",
+        "last_turn_model_calls": 2,
+        "last_turn_tool_calls": 1,
+        "last_turn_input_tokens": 26,
+        "last_turn_cached_input_tokens": 0,
+        "last_turn_output_tokens": 13,
+        "last_turn_total_tokens": 39,
+        "last_turn_estimated_cost_usd": 0.0000312,
         "updated_at": "2026-07-13T23:08:51.878130Z"
       }
     }
@@ -847,7 +904,7 @@ Data:
 
 - `sessions` — an ordered array of summary objects with `session_id`, `title`,
   `status`, `updated_at`, `message_count`, `assistant_count`,
-  `latest_message_role`, `last_run_status`, and `preview`
+  `latest_message_role`, `last_turn_status`, and `preview`
 
 ### 7.5.3 `info.session.resumed`
 
@@ -860,13 +917,15 @@ Data:
 - `title`
 - `status`
 - `updated_at`
-- `main_agent_id`
+- `main_runtime_id`
 - `agents` — complete ID-keyed durable agent records
 - `session_config`
 - `session_metadata`
 - `messages` — ordered visible `user` and `assistant` messages
-- `runs` — ordered durable run records, used to reconstruct terminal outcomes
-  such as `interrupted` and `failed`
+
+Terminal outcome rendering is reconstructed from each agent's transcript and
+compact `metadata.conversation_status` summary. Active lifecycle is never loaded
+from the session payload; it belongs to the live RuntimeObject.
 
 Backend-only system messages remain stored and continue to participate in model
 context, but are intentionally omitted from this frontend history payload.
@@ -903,7 +962,7 @@ Meaning:
 
 Data:
 
-- `agent_id`
+- `runtime_id`
 - `phase`
 - optional `outcome`
 
@@ -914,6 +973,41 @@ Current values used by CLI formatting:
 
 This is mainly useful for progress display or debugging.
 
+### 7.7.1 `signal.agent.instruction`
+
+Meaning:
+
+- reports the lifecycle of a user message accepted as an instruction while the
+  session-lifetime agent runtime is already active
+
+Data:
+
+- `runtime_id` — the target main-agent runtime
+- `status` — `queued`, `applied`, or `rejected`
+
+`queued` is progress. `applied` and `rejected` are terminal for that instruction's
+frontend `request_id`. The active turn keeps its original request correlation and
+eventually emits its own `info.run.response`.
+
+### 7.7.2 `info.agent.message`
+
+Meaning:
+
+- carries nonempty assistant content returned in the same inference response as
+  one or more tool calls
+
+Data:
+
+- `runtime_id`
+- `info_id` — the persisted assistant-message identity
+- `content`
+
+The runtime emits this event exactly once for the assistant message and before
+any associated `signal.tool.call_requested` or `signal.tool.started` event. It is
+not terminal for the turn; the later `info.run.response` remains the final answer.
+Frontends render main-agent content as an assistant message and may render
+subagent content as nested progress.
+
 ### 7.8 `signal.tool.call_requested`
 
 Meaning:
@@ -922,12 +1016,11 @@ Meaning:
 
 Data:
 
-- `agent_id`
-- `tool_call_id`
+- `runtime_id`
+- `signature`
 - `tool_name`
 - `arguments`
 - `requires_confirmation`
-- optional `agent_message`
 - optional `confirmation_options`
 
 Frontend guidance:
@@ -945,8 +1038,8 @@ Meaning:
 
 Data:
 
-- `agent_id`
-- `tool_call_id`
+- `runtime_id`
+- `signature`
 - `tool_name`
 - optional `stream_id`
 
@@ -958,10 +1051,11 @@ Meaning:
 
 Data:
 
-- `agent_id`
-- `tool_call_id`
+- `runtime_id`
+- `signature`
 - `tool_name`
 - `return_code`
+- optional `result_status` copied from a structured tool result's `status` field
 - optional `stream_id`
 
 ### 7.11 `signal.tool.failed`
@@ -972,8 +1066,8 @@ Meaning:
 
 Data:
 
-- `agent_id`
-- `tool_call_id`
+- `runtime_id`
+- `signature`
 - `tool_name`
 - `error`
 - optional `stream_id`
@@ -984,49 +1078,76 @@ Meaning:
 
 - the main agent delegated work to a nested agent with an isolated transcript
 
-The delegated agent uses the parent's `session_id` and has its own `agent_id`.
-Normal run, inference, tool, and stream payloads carry `agent_id`; bracket events
-have `source: "subagent"`.
+The delegated agent uses the parent's `session_id` and has its own `runtime_id`.
+Normal run, inference, tool, and stream payloads carry `runtime_id`; bracket events
+have `source: "subagent"`. The same one-shot `subagent_runtime_id` keys its agent
+record and lifecycle record; the terminal lifecycle record remains after the live
+runtime wrapper is removed.
 
 Data (started):
 
 - `subagent_type`
-- `subagent_agent_id`
+- `subagent_runtime_id`
 - optional `task_name`
-- `parent_run_id`
-- `parent_tool_call_id`
+- `parent_turn_signature`
+- `parent_tool_signature`
 - optional `task`
 
 Data (completed):
 
-- `subagent_type`, `subagent_agent_id`, `parent_run_id`, `parent_tool_call_id`
+- `subagent_type`, `subagent_runtime_id`, `parent_turn_signature`,
+  `parent_tool_signature`
 - `tool_calls`
 - `reference_count`
 - `confidence`
 
 Data (failed):
 
-- `subagent_type`, `subagent_agent_id`, `parent_run_id`, `parent_tool_call_id`
+- `subagent_type`, `subagent_runtime_id`, `parent_turn_signature`,
+  `parent_tool_signature`
 - `error`
 
 Frontend guidance:
 
-- group and indent events whose payload `agent_id` matches the bracket's `subagent_agent_id`, under the delegating `parent_tool_call_id`
+- group and indent events whose payload `runtime_id` matches the bracket's `subagent_runtime_id`, under the delegating `parent_tool_signature`
 - treat subagent activity as nested tool/progress display, never as assistant chat text
 - the subagent's critical steps and result reach the user only through the major agent's final `info.run.response`; intermediate subagent tool output is informational
+
+### 7.13 Runtime status, control, and observer events
+
+`info.runtime.catalog` contains a typed tuple of `RuntimeState` values for the
+active session. `info.runtime.status` contains one `RuntimeState`. Each state has:
+
+- `runtime_id`, `runtime_kind`, `session_id`
+- `parent_runtime_id` and `signature` when applicable
+- `status`, `created_at`, and `updated_at`
+- live-only `worker_alive`, `active_operations`, `pending_instructions`, and
+  `pending_requests` (durable-only records report no live worker and zero counts)
+
+`signal.runtime.control` reports `action`, `runtime_id`, lifecycle/control
+`status`, whether the action was `accepted`, and a short message. Agent
+instruction controls emit `queued` and later
+`applied` or `rejected` with the same request correlation.
+
+`signal.runtime.subscription` confirms whether one runtime or the whole session
+is now watched. Once enabled, subsequent live changes are projected as
+`signal.runtime.updated` containing a `RuntimeState`. These observer events have
+`session_id` but no `request_id`: they are continuing notifications, not replies
+to the subscription request. Watching is in-memory and opt-in; it is cleared by
+frontend/orchestrator shutdown and does not change runtime persistence.
 
 ## 8. Stream Events
 
 Tool stdout/stderr are `EventType.STREAM_CHUNK` events on the output plane. Their
 typed `StreamChunk` payload contains:
 
-- `agent_id`
+- `runtime_id`
 - `stream_id`
-- `tool_call_id`
+- `signature`
 - `channel`
 - `content`
 
-Envelope correlation supplies `request_id`, `session_id`, and `run_id`. Current
+Envelope correlation supplies `request_id`, `session_id`, and `turn_signature`. Current
 `channel` values are:
 
 - `stdout`
@@ -1038,7 +1159,7 @@ semantics require reordering.
 
 Frontend guidance:
 
-- correlate stream chunks by envelope `request_id` and payload `tool_call_id`
+- correlate stream chunks by envelope `request_id` and payload `signature`
 - render stream output separately from assistant chat bubbles
 - do not treat stream chunks as assistant text
 
@@ -1049,7 +1170,7 @@ Recommended rendering:
 
 ## 9. Request Lifecycle
 
-For each frontend action or internal runtime request:
+For each frontend action:
 
 1. create a new `request_id`
 2. submit one typed `request.*` event to the appropriate inbound plane
@@ -1058,16 +1179,17 @@ For each frontend action or internal runtime request:
    events
 5. complete the operation when its terminal event or internal completion arrives
 
-`request.tool.exec` is the internal exception: its `exec_id` resolves the
-runtime's pending waiter, while observable tool lifecycle and stream events remain
-correlated by the parent `request_id`.
+For `request.tool.exec`, the source runtime plans and awaits a transient request
+under its caller-generated `signature`. The orchestrator routes the result back to
+that runtime's `RuntimeRequestController`; observable tool lifecycle and stream
+events remain correlated by the parent frontend `request_id`.
 
 For a frontend `request.run.message`, the terminal condition today is:
 
 - receipt of `info.run.response` (with `mode` `final` or `interrupted`)
+- or receipt of terminal `signal.agent.instruction` (`applied` or `rejected`)
 - or receipt of `signal.error`
-- or receipt of `signal.busy` (the run never started; nothing else will follow
-  for this `request_id`)
+- or receipt of `signal.busy` for an incompatible non-agent operation
 
 ## 10. Typical Frontend Chat Flow
 
@@ -1150,7 +1272,7 @@ Recommended behaviors:
 - render stream output in a tool log or expandable inspector
 - ignore unknown message types safely and log them for inspection
 
-## 13. Compatibility Notes
+## 13. Contract Evolution Rules
 
 This contract is still prototype-level. Consumers should assume the following may
 evolve:
@@ -1167,26 +1289,24 @@ The safest integration approach is:
 - keep enum/payload dispatch exhaustive in trusted in-process code
 - make wire bridges forward-compatible with unknown serialized event types or
   payload fields
-- route by `request_id`, `session_id`, and `run_id`
+- route by `request_id`, `session_id`, and `turn_signature`
 - keep transport parsing separate from rendering logic
 
 ## 14. Current Gaps
 
-These parts are planned but not complete yet:
-
-- interactive `request.tool.confirm`
-- real `waiting_instruction` pause/resume behavior
-- richer recovery and resume payloads
-- broader multi-client coordination rules
+The remaining contract-level product extensions are broader authenticated
+multi-client coordination and a future out-of-process wire adapter. Interactive
+tool confirmation, `waiting_instruction`, and minimal recovery milestones are
+implemented.
 
 Now available (previously listed as gaps):
 
 - mid-run `request.run.stop`: the backend loop is concurrent, so a run can be
   interrupted while it is still executing (see §2.1)
-- `signal.busy` for a second concurrent run on the same session (see §7.2.1)
+- second-message instruction routing for an active Agent Runtime
 
-Frontends can still wire the prototype now by treating tool confirmation as
-unsupported and using the implemented request flows only.
+Frontends resolve `signal.tool.call_requested` entries whose
+`requires_confirmation` flag is true through `request.tool.confirm`.
 
 ## 15. Minimal Direct-Adapter Wiring Checklist
 
@@ -1207,7 +1327,11 @@ in §2.2.
 - treat `info.run.response` as the final assistant message for a turn
 - render tool lifecycle and stream output separately from assistant chat
 - handle `signal.error` as a request-scoped failure
-- handle `signal.busy` as a soft "session still working" reply, not a failure
+- handle `signal.busy` as a soft admission rejection for an incompatible
+  operation, not a backend failure
+- treat terminal `signal.agent.instruction` as completion of a message accepted
+  while the Agent Runtime was already active
 - keep the composer live during a run; `request.run.stop` can interrupt it and
   independent requests (status, secrets) are answered in parallel
-- ignore `request.tool.confirm` for now unless backend support is added
+- answer confirmation-required tool calls by signature; never reuse a
+  frontend-local continuation ID

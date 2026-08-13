@@ -15,6 +15,8 @@ such as `quit`, `clear`, or `confirm`.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -24,6 +26,7 @@ from typing import Any
 from aiix.domain.protocol import new_message_id
 from aiix.orchestration.event_bus import RenderNotice
 from aiix.orchestration.event_contract import (
+    AgentMessage,
     Event,
     EventType,
     RunResponse,
@@ -206,13 +209,42 @@ def _agent_tool_call_count(agent: dict[str, Any]) -> int:
     )
 
 
-def _subagent_parent_tool_calls(
+def _agent_has_final_response(agent: dict[str, Any]) -> bool:
+    """Return whether a persisted delegated transcript reached a final answer."""
+
+    messages = agent.get("messages")
+    if not isinstance(messages, list):
+        return False
+    return any(
+        isinstance(message, dict)
+        and message.get("role") == "assistant"
+        and not message.get("tool_calls")
+        for message in messages
+    )
+
+
+def _agent_turn_status(agent: dict[str, Any]) -> str | None:
+    """Return the durable summary outcome for an agent's latest turn."""
+
+    metadata = agent.get("metadata")
+    conversation = (
+        metadata.get("conversation_status") if isinstance(metadata, dict) else None
+    )
+    status = (
+        conversation.get("last_turn_status")
+        if isinstance(conversation, dict)
+        else None
+    )
+    return str(status) if isinstance(status, str) and status else None
+
+
+def _subagent_parent_tool_signatures(
     agents: dict[str, Any],
 ) -> dict[str, str]:
-    """Map spawned agents to the persisted call or command that created them."""
+    """Map spawned agents to the persisted tool signature that created them."""
 
     parent_calls: dict[str, str] = {}
-    for agent_id, raw_agent in agents.items():
+    for runtime_id, raw_agent in agents.items():
         if not isinstance(raw_agent, dict):
             continue
         metadata = raw_agent.get("metadata")
@@ -220,7 +252,7 @@ def _subagent_parent_tool_calls(
         if isinstance(created_by, dict):
             command_call_id = created_by.get("command_call_id")
             if isinstance(command_call_id, str) and command_call_id:
-                parent_calls[str(agent_id)] = command_call_id
+                parent_calls[str(runtime_id)] = command_call_id
 
     for raw_agent in agents.values():
         if not isinstance(raw_agent, dict):
@@ -233,7 +265,7 @@ def _subagent_parent_tool_calls(
                 continue
             result = _stored_tool_result(message.get("content"))
             output = result.get("output")
-            child_id = output.get("agent_id") if isinstance(output, dict) else None
+            child_id = output.get("runtime_id") if isinstance(output, dict) else None
             if not isinstance(child_id, str) or not child_id:
                 continue
             raw_sys = message.get("sys")
@@ -419,30 +451,29 @@ class InterfaceProtocol:
             sequence,
             session_id,
         )
-
-        runs = restored.get("runs")
-        if isinstance(runs, list):
-            for run in runs:
-                if not isinstance(run, dict):
-                    continue
-                status = str(run.get("status") or "")
-                timestamp = str(
-                    run.get("finished_at") or run.get("started_at") or ""
-                )
-                if status == "interrupted":
-                    item = Event(
-                        type=EventType.RUN_RESPONSE,
-                        source=Source.ORCHESTRATOR,
-                        payload=RunResponse(content="", mode="interrupted"),
-                        session_id=session_id,
-                        run_id=str(run.get("run_id") or "") or None,
+        agents = restored.get("agents")
+        main_runtime_id = str(restored.get("main_runtime_id") or "")
+        main_agent = agents.get(main_runtime_id) if isinstance(agents, dict) else None
+        if isinstance(main_agent, dict):
+            status = _agent_turn_status(main_agent)
+            timestamp = str(main_agent.get("updated_at") or "")
+            if status == "interrupted":
+                timeline.append(
+                    (
+                        timestamp,
+                        sequence,
+                        Event(
+                            type=EventType.RUN_RESPONSE,
+                            source=Source.ORCHESTRATOR,
+                            payload=RunResponse(content="", mode="interrupted"),
+                            session_id=session_id,
+                        ),
                     )
-                elif status == "failed":
-                    item = RenderNotice(kind="system", payload="run failed")
-                else:
-                    continue
-                timeline.append((timestamp, sequence, item))
-                sequence += 1
+                )
+            elif status == "failed":
+                timeline.append(
+                    (timestamp, sequence, RenderNotice(kind="system", payload="run failed"))
+                )
 
         return [item for _timestamp, _sequence, item in sorted(timeline)]
 
@@ -458,29 +489,22 @@ class InterfaceProtocol:
         agents = restored.get("agents")
         if not isinstance(agents, dict):
             return sequence
-        main_agent_id = str(restored.get("main_agent_id") or "")
-        parent_tool_calls = _subagent_parent_tool_calls(agents)
+        main_runtime_id = str(restored.get("main_runtime_id") or "")
+        parent_tool_signatures = _subagent_parent_tool_signatures(agents)
 
-        for agent_id, raw_agent in agents.items():
+        for runtime_id, raw_agent in agents.items():
             if not isinstance(raw_agent, dict):
                 continue
-            resolved_agent_id = str(agent_id)
-            raw_runs = raw_agent.get("runs")
-            runs = (
-                [run for run in raw_runs if isinstance(run, dict)]
-                if isinstance(raw_runs, list)
-                else []
-            )
-            run = runs[-1] if runs else {}
-            run_id = str(run.get("run_id") or "") or None
+            resolved_runtime_id = str(runtime_id)
+            turn_signature = None
             source = (
                 Source.AGENT_RUNTIME
-                if resolved_agent_id == main_agent_id
+                if resolved_runtime_id == main_runtime_id
                 else Source.SUBAGENT
             )
 
-            if resolved_agent_id != main_agent_id:
-                parent_tool_call_id = parent_tool_calls.get(resolved_agent_id, "")
+            if resolved_runtime_id != main_runtime_id:
+                parent_tool_signature = parent_tool_signatures.get(resolved_runtime_id, "")
                 task = _first_agent_user_message(raw_agent)
                 timeline.append(
                     (
@@ -493,9 +517,9 @@ class InterfaceProtocol:
                                 subagent_type=str(
                                     raw_agent.get("agent_type") or "subagent"
                                 ),
-                                subagent_agent_id=resolved_agent_id,
-                                parent_run_id="",
-                                parent_tool_call_id=parent_tool_call_id,
+                                subagent_runtime_id=resolved_runtime_id,
+                                parent_turn_signature="",
+                                parent_tool_signature=parent_tool_signature,
                                 task_name=(
                                     str(raw_agent["task_name"])
                                     if raw_agent.get("task_name") is not None
@@ -504,7 +528,7 @@ class InterfaceProtocol:
                                 task=task,
                             ),
                             session_id=session_id,
-                            run_id=run_id,
+                            turn_signature=turn_signature,
                         ),
                     )
                 )
@@ -518,11 +542,41 @@ class InterfaceProtocol:
                     created_at = str(message.get("created_at") or "")
                     tool_calls = message.get("tool_calls")
                     if isinstance(tool_calls, list):
+                        message_content = str(message.get("content") or "")
+                        if (
+                            str(message.get("role") or "") == "assistant"
+                            and message_content
+                            and tool_calls
+                        ):
+                            raw_message_sys = message.get("sys")
+                            info_id = (
+                                str(raw_message_sys.get("info_id") or "")
+                                if isinstance(raw_message_sys, dict)
+                                else ""
+                            )
+                            timeline.append(
+                                (
+                                    created_at,
+                                    sequence,
+                                    Event(
+                                        type=EventType.AGENT_MESSAGE,
+                                        source=source,
+                                        payload=AgentMessage(
+                                            info_id=info_id,
+                                            content=message_content,
+                                            runtime_id=resolved_runtime_id,
+                                        ),
+                                        session_id=session_id,
+                                        turn_signature=turn_signature,
+                                    ),
+                                )
+                            )
+                            sequence += 1
                         for tool_call in tool_calls:
                             if not isinstance(tool_call, dict):
                                 continue
                             raw_sys = tool_call.get("sys")
-                            tool_call_id = (
+                            tool_signature = (
                                 str(raw_sys.get("info_id") or "")
                                 if isinstance(raw_sys, dict)
                                 else ""
@@ -536,7 +590,7 @@ class InterfaceProtocol:
                                         type=EventType.TOOL_CALL_REQUESTED,
                                         source=source,
                                         payload=ToolCallRequested(
-                                            tool_call_id=tool_call_id,
+                                            signature=tool_signature,
                                             tool_name=str(
                                                 tool_call.get("name") or "tool"
                                             ),
@@ -545,14 +599,10 @@ class InterfaceProtocol:
                                                 if isinstance(arguments, dict)
                                                 else {}
                                             ),
-                                            agent_message=(
-                                                str(message.get("content") or "")
-                                                or None
-                                            ),
-                                            agent_id=resolved_agent_id,
+                                            runtime_id=resolved_runtime_id,
                                         ),
                                         session_id=session_id,
-                                        run_id=run_id,
+                                        turn_signature=turn_signature,
                                     ),
                                 )
                             )
@@ -561,7 +611,7 @@ class InterfaceProtocol:
                         continue
                     result = _stored_tool_result(message.get("content"))
                     raw_sys = message.get("sys")
-                    tool_call_id = (
+                    tool_signature = (
                         str(raw_sys.get("parent_id") or "")
                         if isinstance(raw_sys, dict)
                         else ""
@@ -570,24 +620,30 @@ class InterfaceProtocol:
                     if bool(result.get("success")):
                         event_type = EventType.TOOL_COMPLETED
                         payload = ToolCompleted(
-                            tool_call_id=tool_call_id,
+                            signature=tool_signature,
                             tool_name=tool_name,
                             return_code=(
                                 int(result["return_code"])
                                 if isinstance(result.get("return_code"), int)
                                 else None
                             ),
-                            agent_id=resolved_agent_id,
+                            result_status=(
+                                str(result["output"]["status"])
+                                if isinstance(result.get("output"), dict)
+                                and isinstance(result["output"].get("status"), str)
+                                else None
+                            ),
+                            runtime_id=resolved_runtime_id,
                         )
                     else:
                         event_type = EventType.TOOL_FAILED
                         payload = ToolFailed(
-                            tool_call_id=tool_call_id,
+                            signature=tool_signature,
                             tool_name=tool_name,
                             error=str(
                                 result.get("error") or "Unknown tool failure."
                             ),
-                            agent_id=resolved_agent_id,
+                            runtime_id=resolved_runtime_id,
                         )
                     timeline.append(
                         (
@@ -598,40 +654,39 @@ class InterfaceProtocol:
                                 source=source,
                                 payload=payload,
                                 session_id=session_id,
-                                run_id=run_id,
+                                turn_signature=turn_signature,
                             ),
                         )
                     )
                     sequence += 1
 
-            if resolved_agent_id == main_agent_id:
+            if resolved_runtime_id == main_runtime_id:
                 continue
-            status = str(run.get("status") or "")
             finished_at = str(
-                run.get("finished_at")
-                or raw_agent.get("updated_at")
-                or raw_agent.get("created_at")
-                or ""
+                raw_agent.get("updated_at") or raw_agent.get("created_at") or ""
             )
             subagent_type = str(raw_agent.get("agent_type") or "subagent")
-            parent_tool_call_id = parent_tool_calls.get(resolved_agent_id, "")
-            if status == "completed":
+            parent_tool_signature = parent_tool_signatures.get(resolved_runtime_id, "")
+            status = _agent_turn_status(raw_agent)
+            if status == "completed" or (
+                status is None and _agent_has_final_response(raw_agent)
+            ):
                 event_type = EventType.SUBAGENT_COMPLETED
                 payload = SubagentCompleted(
                     subagent_type=subagent_type,
-                    subagent_agent_id=resolved_agent_id,
-                    parent_run_id="",
-                    parent_tool_call_id=parent_tool_call_id,
+                    subagent_runtime_id=resolved_runtime_id,
+                    parent_turn_signature="",
+                    parent_tool_signature=parent_tool_signature,
                     tool_calls=_agent_tool_call_count(raw_agent),
                 )
             else:
                 event_type = EventType.SUBAGENT_FAILED
                 payload = SubagentFailed(
                     subagent_type=subagent_type,
-                    subagent_agent_id=resolved_agent_id,
-                    parent_run_id="",
-                    parent_tool_call_id=parent_tool_call_id,
-                    error=f"Persisted subagent run status: {status or 'unknown'}.",
+                    subagent_runtime_id=resolved_runtime_id,
+                    parent_turn_signature="",
+                    parent_tool_signature=parent_tool_signature,
+                    error="Persisted subagent did not produce a final response.",
                 )
             timeline.append(
                 (
@@ -642,7 +697,7 @@ class InterfaceProtocol:
                         source=Source.SUBAGENT,
                         payload=payload,
                         session_id=session_id,
-                        run_id=run_id,
+                        turn_signature=turn_signature,
                     ),
                 )
             )
@@ -704,6 +759,41 @@ class InterfaceProtocol:
         """Forward an interrupt through the typed backend event contract."""
 
         self._client.interrupt_run()
+
+    def confirm_tool(
+        self,
+        signature: str,
+        decision: str,
+        message: str | None = None,
+    ) -> str:
+        """Forward a backend tool-confirmation decision."""
+
+        return self._client.confirm_tool(signature, decision, message)
+
+    def list_runtimes(self) -> str:
+        """Request the active session's runtime catalog."""
+
+        return self._client.list_runtimes()
+
+    def runtime_status(self, runtime_id: str) -> str:
+        """Request one live or durable runtime status."""
+
+        return self._client.runtime_status(runtime_id)
+
+    def cancel_runtime(self, runtime_id: str) -> str:
+        """Cancel current work on one runtime without closing a persistent host."""
+
+        return self._client.cancel_runtime(runtime_id)
+
+    def instruct_runtime(self, runtime_id: str, content: str) -> str:
+        """Send one instruction to a runtime safe-checkpoint mailbox."""
+
+        return self._client.instruct_runtime(runtime_id, content)
+
+    def subscribe_runtime(self, runtime_id: str | None, *, enabled: bool) -> str:
+        """Change runtime lifecycle projection subscriptions."""
+
+        return self._client.subscribe_runtime(runtime_id, enabled=enabled)
 
     def has_stored_api_key(self) -> bool:
         """Return whether the selected model has a persisted credential."""
@@ -843,6 +933,84 @@ class InterfaceProtocol:
             return resolved_destination
         except (OSError, RuntimeError, ValueError) as exc:
             raise InterfaceError(f"Could not dump conversation history: {exc}") from exc
+
+    def set_history_provider(self, provider: HistoryProvider | None) -> None:
+        """Attach or replace the frontend's thread-safe history snapshot source."""
+
+        self._history_provider = provider
+
+    def dump_debug_bundle(self, destination: Path | None = None) -> dict[str, Any]:
+        """Snapshot the active session, config, and visible chat into one folder."""
+
+        if not self.session_id:
+            raise InterfaceError("No active session exists.")
+        if self._history_provider is None:
+            raise InterfaceError(
+                "Conversation history dumping is unavailable for this frontend."
+            )
+
+        session_path = self.config.sessions_dir / f"{self.session_id}.json"
+        config_path = self.config.config_path
+        try:
+            session_bytes = session_path.read_bytes()
+            config_bytes = config_path.read_bytes()
+            session_payload = json.loads(session_bytes.decode("utf-8"))
+            if not isinstance(session_payload, dict):
+                raise ValueError("the session JSON root is not an object")
+            history = self._history_provider()
+            history_bytes = (
+                history + ("\n" if history and not history.endswith("\n") else "")
+            ).encode("utf-8")
+
+            if destination is None:
+                destination = Path.cwd() / self.session_id
+            resolved_destination = destination.expanduser().resolve()
+            if resolved_destination.exists() and not resolved_destination.is_dir():
+                raise ValueError(
+                    f"debug bundle destination is not a folder: {resolved_destination}"
+                )
+            resolved_destination.mkdir(parents=True, exist_ok=True)
+
+            outputs = {
+                "session": resolved_destination / session_path.name,
+                "config": resolved_destination / config_path.name,
+                "history": resolved_destination / "chat.txt",
+            }
+            self._write_snapshot(outputs["session"], session_bytes)
+            self._write_snapshot(outputs["config"], config_bytes)
+            self._write_snapshot(outputs["history"], history_bytes)
+            return {
+                "path": str(resolved_destination),
+                "session_id": self.session_id,
+                "files": {name: str(path) for name, path in outputs.items()},
+            }
+        except (OSError, UnicodeError, json.JSONDecodeError, RuntimeError, ValueError) as exc:
+            raise InterfaceError(f"Could not create debug bundle: {exc}") from exc
+
+    @staticmethod
+    def _write_snapshot(destination: Path, content: bytes) -> None:
+        """Atomically replace one file inside a debug bundle."""
+
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=destination.parent,
+                prefix=f".{destination.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary:
+                temporary.write(content)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+                temporary_path = Path(temporary.name)
+            os.replace(temporary_path, destination)
+        finally:
+            if temporary_path is not None and temporary_path.exists():
+                try:
+                    temporary_path.unlink()
+                except OSError:
+                    pass
 
     def _emit_response(self, response: InterfaceResponse) -> None:
         """Emit one frontend-local response on the shared output plane."""

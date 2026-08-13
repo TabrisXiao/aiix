@@ -1,10 +1,10 @@
-"""Test the gateway client + orchestrator: busy reply and mid-run interrupt.
+"""Test the gateway client + orchestrator: instruction and mid-run interrupt.
 
 Drives `GatewayClient` against the in-process `Orchestrator`, with the shell tool
 made slow (a 4s sleep), so the run stays active long enough to observe, by draining
 the IO output plane:
 
-- `signal.busy` when a second message is sent during an active run
+- an instruction lifecycle when a second message is sent during an active run
 - an interrupted run when `interrupt_run()` (emergency plane) lands mid-run and the
   live shell subprocess is killed by the shared cancellation token
 """
@@ -47,6 +47,19 @@ def _wait_until(predicate, timeout: float = 10.0) -> bool:
     return False
 
 
+def _has_request(app, request_id: str, event_type: EventType, **payload_match) -> bool:
+    with app._lock:  # noqa: SLF001 - test reads the collected events directly
+        return any(
+            event.request_id == request_id
+            and event.type is event_type
+            and all(
+                getattr(event.payload, key, None) == value
+                for key, value in payload_match.items()
+            )
+            for event in app.events
+        )
+
+
 def main() -> int:
     # Hold the run open inside the shell tool so the driver can act mid-run.
     os.environ["AIIX_MOCK_STREAM_COMMAND"] = (
@@ -68,18 +81,47 @@ def main() -> int:
                 lambda: _has(app, EventType.TOOL_STARTED)
             ), "run never started its (long-running) tool"
 
-            # A second message while busy must come back as signal.busy.
-            client.send_message("second message while busy")
-            assert _wait_until(lambda: _has(app, EventType.BUSY)), (
-                "expected signal.busy for the second message"
+            session = app.context.session_service.get_session(client.session_id)
+            runtime_instruction_id = client.instruct_runtime(
+                session.main_runtime_id,
+                "generic runtime instruction",
             )
-            print("busy reply: ok")
+            assert _wait_until(
+                lambda: _has_request(
+                    app,
+                    runtime_instruction_id,
+                    EventType.RUNTIME_CONTROL,
+                    action="instruction",
+                    status="queued",
+                )
+            ), "generic runtime instruction was not queued"
+
+            # A second message is queued as an instruction on the active runtime.
+            client.send_message("second message while busy")
+            assert _wait_until(
+                lambda: _has(app, EventType.AGENT_INSTRUCTION, status="queued")
+            ), (
+                "expected a queued instruction for the second message"
+            )
+            print("instruction queued: ok")
 
             # Interrupt the active run mid-flight; the shell subprocess is killed.
             client.interrupt_run()
             assert _wait_until(
                 lambda: _has(app, EventType.RUN_RESPONSE, mode="interrupted"), timeout=10.0
             ), "interrupt_run did not interrupt the active run"
+            assert _wait_until(
+                lambda: _has(app, EventType.AGENT_INSTRUCTION, status="rejected")
+            ), "interrupt did not reject the queued instruction"
+            assert _wait_until(
+                lambda: _has_request(
+                    app,
+                    runtime_instruction_id,
+                    EventType.RUNTIME_CONTROL,
+                    action="instruction",
+                    status="rejected",
+                )
+            ), "interrupt did not close the generic runtime instruction lifecycle"
             print("interrupt + shell kill: ok")
 
             assert not _has(app, EventType.RUN_RESPONSE, content="Mock stream tool finished."), (

@@ -52,13 +52,13 @@ def _conversation() -> list[ModelMessage]:
         ),
         ModelMessage(
             role="tool",
-            tool_call_id="tool_1",
+            tool_signature="tool_1",
             name="lookup",
             content='{"success": true, "output": "first"}',
         ),
         ModelMessage(
             role="tool",
-            tool_call_id="tool_2",
+            tool_signature="tool_2",
             name="lookup",
             content='{"success": false, "error": "not found"}',
         ),
@@ -102,7 +102,7 @@ def _test_canonical_schema_is_json_serializable() -> None:
     context = CanonicalInferenceContext(
         origin=InferenceOrigin(
             session_id="sess_serialization",
-            agent_id="agent_coding",
+            runtime_id="agent_coding",
             agent_type="coding_engineer",
             workspace="C:\\workspace",
         ),

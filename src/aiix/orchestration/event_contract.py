@@ -51,6 +51,11 @@ class EventType(Enum):
     SECRET_SET = "request.secret.set"
     SECRET_STATUS_REQUEST = "request.secret.status"
     TOOL_CONFIRM = "request.tool.confirm"
+    RUNTIME_LIST = "request.runtime.list"
+    RUNTIME_STATUS_REQUEST = "request.runtime.status"
+    RUNTIME_CANCEL = "request.runtime.cancel"
+    RUNTIME_INSTRUCTION = "request.runtime.instruction"
+    RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
     # -- inbound (source: AGENT_RUNTIME) --
     TOOL_EXEC = "request.tool.exec"
 
@@ -66,6 +71,7 @@ class EventType(Enum):
     SESSION_UPDATED = "signal.session.updated"
     RUN_STATUS = "signal.run.status"
     AGENT_INFERENCE = "signal.agent.inference"
+    AGENT_INSTRUCTION = "signal.agent.instruction"
     TOOL_CALL_REQUESTED = "signal.tool.call_requested"
     TOOL_STARTED = "signal.tool.started"
     TOOL_COMPLETED = "signal.tool.completed"
@@ -73,11 +79,17 @@ class EventType(Enum):
     SUBAGENT_STARTED = "signal.subagent.started"
     SUBAGENT_COMPLETED = "signal.subagent.completed"
     SUBAGENT_FAILED = "signal.subagent.failed"
+    RUNTIME_CONTROL = "signal.runtime.control"
+    RUNTIME_SUBSCRIPTION = "signal.runtime.subscription"
+    RUNTIME_UPDATED = "signal.runtime.updated"
 
     # -- outbound info: content the client consumes as the result --
     SESSION_CATALOG = "info.session.catalog"
     SESSION_RESUMED = "info.session.resumed"
     RUN_RESPONSE = "info.run.response"
+    RUNTIME_CATALOG = "info.runtime.catalog"
+    RUNTIME_STATUS = "info.runtime.status"
+    AGENT_MESSAGE = "info.agent.message"
 
     # -- stream plane --
     STREAM_CHUNK = "stream.chunk"
@@ -86,7 +98,7 @@ class EventType(Enum):
     def is_emergency(self) -> bool:
         """Return whether this type must ride the bus's emergency plane."""
 
-        return self is EventType.RUN_STOP
+        return self in {EventType.RUN_STOP, EventType.RUNTIME_CANCEL}
 
 
 class Payload:
@@ -176,9 +188,41 @@ class SecretStatusRequest(Payload):
 class ToolConfirm(Payload):
     """Answer a confirmation-required tool call."""
 
-    tool_call_id: str
+    signature: str
     decision: str
     message: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class RuntimeStatusRequest(Payload):
+    """Request the current live or durable state of one session runtime."""
+
+    runtime_id: str
+
+
+@dataclass(slots=True, frozen=True)
+class RuntimeCancelRequest(Payload):
+    """Cancel current work or terminate one runtime through the runtime router."""
+
+    runtime_id: str
+    reason: str = "frontend requested runtime cancellation"
+    terminate: bool = False
+
+
+@dataclass(slots=True, frozen=True)
+class RuntimeInstructionRequest(Payload):
+    """Send one instruction to an active runtime's safe-checkpoint mailbox."""
+
+    runtime_id: str
+    content: str
+
+
+@dataclass(slots=True, frozen=True)
+class RuntimeSubscribeRequest(Payload):
+    """Enable or disable lifecycle updates for one runtime or the whole session."""
+
+    runtime_id: str | None = None
+    enabled: bool = True
 
 
 @dataclass(slots=True, frozen=True)
@@ -188,13 +232,13 @@ class ToolExec(Payload):
     `arguments` stays an open dict because each tool defines its own schema.
     """
 
-    exec_id: str
-    tool_call_id: str
+    signature: str
     tool_name: str
+    source_runtime_id: str
     arguments: dict[str, Any] = field(default_factory=dict)
-    agent_id: str = ""
     workspace: str = ""
     stream_id: str | None = None
+    command_call_id: str | None = None
 
 
 # -- Outbound signal payloads -------------------------------------------------
@@ -215,7 +259,7 @@ class Busy(Payload):
 
     request_type: str
     summary: str = "The session is busy with an active run."
-    active_run_id: str | None = None
+    active_signature: str | None = None
     status: str = "busy"
 
 
@@ -272,7 +316,7 @@ class RunStatus(Payload):
     """Run lifecycle indicator (`running`, `waiting`, `interrupted`, `completed`)."""
 
     status: str
-    agent_id: str = ""
+    runtime_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -281,52 +325,69 @@ class AgentInference(Payload):
 
     phase: str
     outcome: str | None = None
-    agent_id: str = ""
+    runtime_id: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class AgentMessage(Payload):
+    """Assistant content emitted before its associated tool calls begin."""
+
+    info_id: str
+    content: str
+    runtime_id: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class AgentInstruction(Payload):
+    """A concurrent user instruction was queued, applied, or rejected."""
+
+    status: str
+    runtime_id: str
 
 
 @dataclass(slots=True, frozen=True)
 class ToolCallRequested(Payload):
     """The model asked for a tool call."""
 
-    tool_call_id: str
+    signature: str
     tool_name: str
     arguments: dict[str, Any] = field(default_factory=dict)
     requires_confirmation: bool = False
-    agent_message: str | None = None
     confirmation_options: tuple[str, ...] = ()
-    agent_id: str = ""
+    runtime_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
 class ToolStarted(Payload):
     """Tool execution began."""
 
-    tool_call_id: str
+    signature: str
     tool_name: str
     stream_id: str | None = None
-    agent_id: str = ""
+    runtime_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
 class ToolCompleted(Payload):
     """Tool execution finished."""
 
-    tool_call_id: str
+    signature: str
     tool_name: str
     return_code: int | None = None
+    result_status: str | None = None
     stream_id: str | None = None
-    agent_id: str = ""
+    runtime_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
 class ToolFailed(Payload):
     """Tool execution failed."""
 
-    tool_call_id: str
+    signature: str
     tool_name: str
     error: str
     stream_id: str | None = None
-    agent_id: str = ""
+    runtime_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -334,9 +395,9 @@ class SubagentStarted(Payload):
     """A delegated agent began inside the parent session."""
 
     subagent_type: str
-    subagent_agent_id: str
-    parent_run_id: str
-    parent_tool_call_id: str
+    subagent_runtime_id: str
+    parent_turn_signature: str
+    parent_tool_signature: str
     task_name: str | None = None
     task: str | None = None
 
@@ -346,9 +407,9 @@ class SubagentCompleted(Payload):
     """A delegated subagent run finished."""
 
     subagent_type: str
-    subagent_agent_id: str
-    parent_run_id: str
-    parent_tool_call_id: str
+    subagent_runtime_id: str
+    parent_turn_signature: str
+    parent_tool_signature: str
     tool_calls: int = 0
     reference_count: int = 0
     confidence: float = 0.0
@@ -359,10 +420,54 @@ class SubagentFailed(Payload):
     """A delegated subagent run failed."""
 
     subagent_type: str
-    subagent_agent_id: str
-    parent_run_id: str
-    parent_tool_call_id: str
+    subagent_runtime_id: str
+    parent_turn_signature: str
+    parent_tool_signature: str
     error: str
+
+
+@dataclass(slots=True, frozen=True)
+class RuntimeState:
+    """Typed frontend projection of one live snapshot or durable record."""
+
+    runtime_id: str
+    runtime_kind: str
+    session_id: str
+    parent_runtime_id: str | None
+    signature: str | None
+    status: str
+    created_at: str
+    updated_at: str
+    worker_alive: bool | None = None
+    active_operations: int = 0
+    pending_instructions: int = 0
+    pending_requests: int = 0
+
+
+@dataclass(slots=True, frozen=True)
+class RuntimeControl(Payload):
+    """Confirm one frontend runtime control after the internal router accepts it."""
+
+    action: str
+    runtime_id: str
+    status: str
+    accepted: bool = True
+    message: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class RuntimeSubscription(Payload):
+    """Confirm an opt-in runtime lifecycle subscription change."""
+
+    runtime_id: str | None
+    enabled: bool
+
+
+@dataclass(slots=True, frozen=True)
+class RuntimeUpdated(Payload):
+    """Project an observed lifecycle update for a subscribed runtime."""
+
+    runtime: RuntimeState
 
 
 # -- Outbound info payloads ---------------------------------------------------
@@ -376,19 +481,32 @@ class SessionCatalog(Payload):
 
 
 @dataclass(slots=True, frozen=True)
+class RuntimeCatalog(Payload):
+    """Return the complete durable/live runtime tree for one session."""
+
+    runtimes: tuple[RuntimeState, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class RuntimeStatus(Payload):
+    """Return one live or durable runtime state."""
+
+    runtime: RuntimeState
+
+
+@dataclass(slots=True, frozen=True)
 class SessionResumed(Payload):
     """The durable state needed for a frontend to resume one conversation."""
 
     title: str
     status: str
     updated_at: str
-    main_agent_id: str = ""
+    main_runtime_id: str = ""
     agents: dict[str, dict[str, Any]] = field(default_factory=dict)
     session_config: dict[str, Any] = field(default_factory=dict)
     session_metadata: dict[str, Any] = field(default_factory=dict)
     command_tool_calls: tuple[dict[str, Any], ...] = ()
     messages: tuple[dict[str, str], ...] = ()
-    runs: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -406,16 +524,16 @@ class RunResponse(Payload):
 class StreamChunk(Payload):
     """One tool stdout/stderr chunk — the highest-volume payload.
 
-    Correlation (`request_id`/`session_id`/`run_id`) lives on the envelope, so no
+    Correlation (`request_id`/`session_id`/`turn_signature`) lives on the envelope, so no
     per-chunk headers dict is built. In-process, chunk order is preserved by the
     single-consumer output queue; a wire bridge would re-add a `seq` header (§7).
     """
 
     stream_id: str
-    tool_call_id: str
+    signature: str
     channel: str
     content: str
-    agent_id: str = ""
+    runtime_id: str = ""
 
 
 # -- The envelope -------------------------------------------------------------
@@ -430,7 +548,7 @@ class Event:
     payload: Payload = Empty()
     request_id: str | None = None
     session_id: str | None = None
-    run_id: str | None = None
+    turn_signature: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a minimal serializable view for tracing, `--raw`, or a wire bridge.
@@ -449,18 +567,36 @@ class Event:
             payload["request_id"] = self.request_id
         if self.session_id is not None:
             payload["session_id"] = self.session_id
-        if self.run_id is not None:
-            payload["run_id"] = self.run_id
+        if self.turn_signature is not None:
+            payload["turn_signature"] = self.turn_signature
         return payload
 
 
 def payload_to_dict(payload: Payload) -> dict[str, Any]:
-    """Return a shallow dict view of one payload's fields (display/serialization)."""
+    """Return a recursively serializable view of one typed payload."""
 
     if not is_dataclass(payload):
         return {}
     return {
-        item.name: getattr(payload, item.name)
+        item.name: _payload_value(getattr(payload, item.name))
         for item in dataclass_fields(payload)
         if getattr(payload, item.name) is not None
     }
+
+
+def _payload_value(value: Any) -> Any:
+    """Serialize nested typed value objects without weakening the bus contract."""
+
+    if is_dataclass(value):
+        return {
+            item.name: _payload_value(getattr(value, item.name))
+            for item in dataclass_fields(value)
+            if getattr(value, item.name) is not None
+        }
+    if isinstance(value, tuple):
+        return tuple(_payload_value(item) for item in value)
+    if isinstance(value, list):
+        return [_payload_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _payload_value(item) for key, item in value.items()}
+    return value

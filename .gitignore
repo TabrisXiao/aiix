@@ -9,3 +9,5 @@ data/
 /*.md
 !/README.md
 !/AGENTS.md
+!/thoughts.md
+!/refactor.md

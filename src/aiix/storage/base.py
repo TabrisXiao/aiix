@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from aiix.domain.models import MemoryRecord, SessionRecord, UserProfile
+from aiix.domain.models import MemoryRecord, RuntimeRecord, SessionRecord, UserProfile
 from aiix.unit import UnitStatus
 
 
@@ -47,6 +47,28 @@ class MemoryRepository(Protocol):
         """Return stored memory records for one logical scope."""
 
 
+class RuntimeRepository(Protocol):
+    """Persist lifecycle-only runtime records."""
+
+    def save(self, runtime: RuntimeRecord) -> None:
+        """Create or replace one runtime lifecycle record."""
+
+    def load(self, runtime_id: str) -> RuntimeRecord | None:
+        """Load one runtime lifecycle record if it exists."""
+
+    def list_by_session(self, session_id: str) -> list[RuntimeRecord]:
+        """Return every runtime lifecycle record for one session."""
+
+    def list_active(self) -> list[RuntimeRecord]:
+        """Return runtime records whose lifecycle state is nonterminal."""
+
+    def list_all(self) -> list[RuntimeRecord]:
+        """Return every valid runtime lifecycle record."""
+
+    def delete_terminal(self, runtime_id: str) -> bool:
+        """Delete one record only when it is still terminal."""
+
+
 class StorageProvider(Protocol):
     """Group together the repositories used by the application."""
 
@@ -67,8 +89,7 @@ class StorageProvider(Protocol):
         """Return the configured session repository.
 
         Sessions are self-contained: each record carries its agents and their
-        message/run histories, so there are no separate agent, message, or run
-        repositories.
+        message histories, so there are no separate agent or message repositories.
         """
 
     @property
@@ -78,3 +99,7 @@ class StorageProvider(Protocol):
     @property
     def memories(self) -> MemoryRepository:
         """Return the configured memory repository."""
+
+    @property
+    def runtimes(self) -> RuntimeRepository:
+        """Return the lifecycle-only runtime repository."""

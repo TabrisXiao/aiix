@@ -4,7 +4,7 @@ This drives the orchestrator directly through its `EventBus` (no transport) with
 gateway that blocks inside the model call, so the three concurrency behaviors can be
 observed deterministically instead of racing on timing:
 
-1. busy       - a second RUN_MESSAGE for a busy session gets a BUSY signal.
+1. instruction - a second RUN_MESSAGE is queued on the active agent runtime.
 2. parallel   - a status check is answered while a run is still active.
 3. interrupt  - RUN_STOP (emergency plane) unwinds the active run to `interrupted`.
 """
@@ -32,12 +32,14 @@ from aiix.orchestration.event_contract import (  # noqa: E402
     WorkspaceInit,
 )
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
+from aiix.runtime.runtime_modules import AgentRuntimeModule  # noqa: E402
 
 
 class BlockingGateway(MockModelGateway):
     """Mock gateway that blocks the model call until explicitly released."""
 
     def __init__(self) -> None:
+        super().__init__()
         self._entered = threading.Event()
         self._release = threading.Event()
 
@@ -125,12 +127,41 @@ class Collector:
                 for event in self.control
             )
 
+    def wait_for_instruction_status(
+        self,
+        status: str,
+        timeout: float = 5.0,
+    ) -> bool:
+        """Wait for one agent-instruction lifecycle state."""
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self._lock:
+                if any(
+                    event.type is EventType.AGENT_INSTRUCTION
+                    and getattr(event.payload, "status", None) == status
+                    for event in self.control
+                ):
+                    return True
+            time.sleep(0.01)
+        return False
+
     def find_session_id(self) -> str:
         with self._lock:
             for event in self.control:
                 if event.type is EventType.ACCEPTED and event.session_id:
                     return event.session_id
         raise AssertionError("no accepted session id observed")
+
+    def request_types(self, request_id: str | None) -> list[EventType]:
+        """Return output types for one request in observed order."""
+
+        with self._lock:
+            return [
+                event.type
+                for event in self.control
+                if event.request_id == request_id
+            ]
 
     def stop(self) -> None:
         self._stop.set()
@@ -159,15 +190,33 @@ def main() -> int:
             )
             assert collector.wait_for_type(EventType.SESSION_STATUS), "session was not created"
             session_id = collector.find_session_id()
+            context = orchestrator.context
+            assert context is not None and not hasattr(context, "runtime")
+            session = context.session_service.get_session(session_id)
+            main_runtime = context.runtime_registry.get(session.main_runtime_id)
+            assert main_runtime is not None
+            assert isinstance(main_runtime.module, AgentRuntimeModule)
+            assert main_runtime.module.engine is not None
 
             _send(bus, EventType.RUN_MESSAGE, RunMessage(content="hello"), session_id)
             assert gateway.wait_until_in_model_call(), "run worker never reached the model call"
             assert collector.wait_for_type(EventType.AGENT_INFERENCE), "run never started inference"
 
-            # 1. Busy: a second run message for the same session is refused.
-            _send(bus, EventType.RUN_MESSAGE, RunMessage(content="again"), session_id)
-            assert collector.wait_for_type(EventType.BUSY), "expected a busy signal"
-            print("busy signal: ok")
+            # 1. Instruction: a second message is queued on the active runtime.
+            instruction_request = _send(
+                bus,
+                EventType.RUN_MESSAGE,
+                RunMessage(content="again"),
+                session_id,
+            )
+            assert collector.wait_for_instruction_status("queued"), (
+                "expected the second message to be queued as an instruction"
+            )
+            instruction_types = collector.request_types(instruction_request.request_id)
+            assert instruction_types.index(EventType.ACCEPTED) < instruction_types.index(
+                EventType.AGENT_INSTRUCTION
+            ), "instruction lifecycle was emitted before its accepted handshake"
+            print("instruction queue: ok")
 
             # 2. Parallel: a status check is answered while the run is active.
             _send(bus, EventType.STATUS_CHECK, Empty())
@@ -190,6 +239,9 @@ def main() -> int:
                     break
                 time.sleep(0.01)
             assert interrupted, "run.stop did not interrupt the active run"
+            assert collector.wait_for_instruction_status("rejected"), (
+                "queued instruction was not rejected with the interrupted turn"
+            )
             print("interrupt: ok")
 
             print("concurrency smoke test passed")

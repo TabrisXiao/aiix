@@ -113,13 +113,13 @@ there is no separate activity panel.
 
 Transcript prefixes use hanging indentation. Automatically wrapped text and
 explicit newlines align beneath the content after `aiix> `, `you> `, `sys> `,
-`run> `, `error: `, and `terminal> ` rather than returning to column zero. The
+`run> `, `runtime> `, `error: `, and `terminal> ` rather than returning to column zero. The
 entries are reflowed with the same alignment when the terminal is resized.
 
 Shell execution uses a `terminal> <command>` transcript entry followed by one
 aligned live status line. The status is highlighted as `Running ...` while the
 process is active and is replaced in place by `Success` or `Failed: <error>` when
-the terminal result arrives. Lifecycle updates for the same `tool_call_id` never
+the terminal result arrives. Lifecycle updates for the same tool `signature` never
 accumulate as duplicate running, completed, and failed lines.
 
 When `cli.setup.suppress_tool_output` is `true` (the default), raw tool stdout and
@@ -182,7 +182,15 @@ The current shared command set includes:
 /status
 /stop
 /model [number-or-name]
+/runtime.list
+/runtime.status <runtime_id>
+/runtime.cancel <runtime_id>
+/runtime.instruction <runtime_id> <message>
+/runtime.watch [runtime_id|all]
+/runtime.unwatch [runtime_id|all]
 /debug.context.dump [file_path]
+/debug.history.dump [file_path]
+/debug.dump [folder_path]
 /secret
 /secret.list
 /secret.set <item_name> <value>
@@ -246,7 +254,7 @@ Malformed confirmation metadata is rejected through the same resolution API.
 Escape and the focused **No** button both reject the operation.
 
 Frontend-local command confirmation is separate from backend tool confirmation.
-Its ID must never be sent as a `request.tool.confirm` or `tool_call_id`.
+Its ID must never be sent as a `request.tool.confirm` signature.
 
 ## Rendering and interaction
 
@@ -261,6 +269,8 @@ The wrapper renders:
 - `info.run.response` in the transcript;
 - run/inference state in the status line;
 - tool, subagent, and stream events as compact `run>` lines in the transcript;
+- runtime query/control results and opt-in lifecycle updates as aligned
+  `runtime>` entries;
 - session title/category and usage metadata in header/status chrome;
 - command and terminal results in the transcript;
 - direct `/core.tool_call.*` input as a `you>` line before its result;
@@ -271,10 +281,16 @@ text. With no path it writes `chat.txt` in the current directory. The dump uses
 an internal thread-safe mirror of transcript writes, preserving logical lines
 without terminal-width wrapping or Rich styling.
 
-The Composer remains live during a run. A second conversation request receives
-the backend's normal busy response. `/stop` and `Escape` route through the shared
-stop command, which puts `request.run.stop` on the emergency plane. When no run
-is active, two quick Escape presses clear the composer.
+`/debug.dump [folder_path]` exports the active session JSON, workspace
+`config.json`, and the same transcript snapshot as `chat.txt` into one folder.
+With no path, the folder is created in the current directory using the session ID
+as its folder name.
+
+The Composer remains live during a run. A second conversation request becomes an
+instruction for the active Agent Runtime and is applied at its next safe
+checkpoint. `/stop` and `Escape` route through the shared stop command, which
+puts `request.run.stop` on the emergency plane. When no run is active, two quick
+Escape presses clear the composer.
 
 ## Source layout
 
