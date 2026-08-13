@@ -63,6 +63,9 @@ def build_delegate_tool(
             },
             "required": ["subagent_type", "task_name", "task"],
         },
+        # Delegation must not hold the standby tool's exclusive operation lock:
+        # the subagent may issue nested shell/apply_patch operations.
+        concurrency_class="coordination",
     )
 
     def handler(payload: dict[str, object], context: ToolExecutionContext) -> ToolResult:
@@ -104,17 +107,18 @@ def build_delegate_tool(
             session_config=context.session_config,
             event_sink=context.event_sink,
             parent_session_id=context.session_id or "",
-            parent_agent_id=context.agent_id or "",
-            parent_run_id=context.run_id or "",
-            parent_tool_call_id=context.tool_call_id,
+            source_runtime_id=context.source_runtime_id or "",
+            parent_turn_signature=context.turn_signature or "",
+            parent_tool_signature=context.signature,
             cancellation=context.cancellation,
             request_id=context.request_id,
             origin_command_call_id=context.command_call_id,
+            parent_runtime_id=context.source_runtime_id,
         )
-        agent_id = result.agent_id
+        runtime_id = result.runtime_id
         delegation_record = (
             f"delegate the {resolved_task_name} to the subagent "
-            f"(agent_id: {agent_id or 'unavailable'})"
+            f"(runtime_id: {runtime_id or 'unavailable'})"
         )
         task_result = result.result if result.success else (result.error or "")
         return ToolResult(
@@ -123,7 +127,7 @@ def build_delegate_tool(
             output={
                 "subagent_type": result.subagent_type,
                 "task_name": resolved_task_name,
-                "agent_id": agent_id,
+                "runtime_id": result.runtime_id,
                 "delegation_record": delegation_record,
                 "critical_steps": result.critical_steps,
                 "result": task_result,

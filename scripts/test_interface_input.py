@@ -63,8 +63,9 @@ def main() -> int:
         app.start()
         try:
             active_session = app.context.session_service.get_session(client.session_id)
+            main_runtime_id = active_session.main_runtime_id
             assert Path(
-                active_session.agents[active_session.main_agent_id].workspace
+                active_session.agents[active_session.main_runtime_id].workspace
             ).resolve() == Path.cwd().resolve()
 
             # Debug context dumping includes one canonical context per agent and
@@ -72,7 +73,7 @@ def main() -> int:
             nested_agent = app.context.session_service.create_agent(
                 client.session_id,
                 agent_type="coding_engineer",
-                parent_agent_id="agent_main",
+                parent_runtime_id=main_runtime_id,
                 task_name="debug dump coverage",
                 agent_config={
                     "agent_category": "coding_engineer",
@@ -92,9 +93,9 @@ def main() -> int:
             dumped = json.loads(default_dump_path.read_text(encoding="utf-8"))
             assert isinstance(dumped, list) and len(dumped) == 2
             contexts_by_agent = {
-                context["origin"]["agent_id"]: context for context in dumped
+                context["origin"]["runtime_id"]: context for context in dumped
             }
-            assert set(contexts_by_agent) == {"agent_main", nested_agent.agent_id}
+            assert set(contexts_by_agent) == {main_runtime_id, nested_agent.runtime_id}
             for canonical in contexts_by_agent.values():
                 assert canonical["origin"]["session_id"] == client.session_id
                 assert "instructions" in canonical
@@ -104,12 +105,26 @@ def main() -> int:
                 assert all("sys" in message for message in canonical["messages"])
             assert {
                 tool["name"]
-                for tool in contexts_by_agent["agent_main"]["tools"]
-            } == {"call_subagent", "shell_command"}
+                for tool in contexts_by_agent[main_runtime_id]["tools"]
+            } == {
+                "call_subagent",
+                "shell_command",
+                "shell_job_cancel",
+                "shell_job_read",
+                "shell_job_status",
+                "shell_job_wait",
+            }
             assert {
                 tool["name"]
-                for tool in contexts_by_agent[nested_agent.agent_id]["tools"]
-            } == {"apply_patch", "shell_command"}
+                for tool in contexts_by_agent[nested_agent.runtime_id]["tools"]
+            } == {
+                "apply_patch",
+                "shell_command",
+                "shell_job_cancel",
+                "shell_job_read",
+                "shell_job_status",
+                "shell_job_wait",
+            }
 
             explicit_dump_path = Path(temp_dir) / "context dumps" / "current.json"
             explicit_dump = protocol.handle_input(
@@ -148,11 +163,46 @@ def main() -> int:
             assert explicit_history_path.read_text(encoding="utf-8") == (
                 "you> first line\naiix> second line\n"
             )
+
+            explicit_bundle_path = Path(temp_dir) / "debug bundles" / "current"
+            explicit_bundle = history_protocol.handle_input(
+                f'/debug.dump "{explicit_bundle_path}"'
+            )
+            assert explicit_bundle.status["code"] == "DEBUG_DUMPED"
+            assert Path(explicit_bundle.data["path"]) == explicit_bundle_path
+            explicit_files = {
+                name: Path(path)
+                for name, path in explicit_bundle.data["files"].items()
+            }
+            assert explicit_files["session"].name == f"{client.session_id}.json"
+            assert explicit_files["config"].name == "config.json"
+            assert explicit_files["history"].name == "chat.txt"
+            assert json.loads(explicit_files["session"].read_text(encoding="utf-8"))[
+                "session_id"
+            ] == client.session_id
+            assert json.loads(explicit_files["config"].read_text(encoding="utf-8"))
+            assert explicit_files["history"].read_text(encoding="utf-8") == (
+                "you> first line\naiix> second line\n"
+            )
+
+            original_cwd = Path.cwd()
+            os.chdir(temp_dir)
+            try:
+                default_bundle = history_protocol.handle_input("/debug.dump")
+            finally:
+                os.chdir(original_cwd)
+            default_bundle_path = Path(temp_dir) / client.session_id
+            assert default_bundle.status["code"] == "DEBUG_DUMPED"
+            assert Path(default_bundle.data["path"]) == default_bundle_path
+            assert (default_bundle_path / f"{client.session_id}.json").is_file()
+            assert (default_bundle_path / "config.json").is_file()
+            assert (default_bundle_path / "chat.txt").is_file()
             assert (
                 protocol.handle_input("/debug.history.dump").status["code"]
                 == "COMMAND_FAILED"
             )
-            print("debug history dump command: ok")
+            assert protocol.handle_input("/debug.dump").status["code"] == "COMMAND_FAILED"
+            print("debug history + bundle dump commands: ok")
 
             # Dynamic core tool commands expose the complete execution registry.
             session_path = app.context.storage.layout.session_path(client.session_id)
@@ -163,6 +213,10 @@ def main() -> int:
                 "apply_patch",
                 "call_subagent",
                 "shell_command",
+                "shell_job_cancel",
+                "shell_job_read",
+                "shell_job_status",
+                "shell_job_wait",
             ]
             assert listed_tools.data["tools"][2]["positional_arguments"] == [
                 {"name": "command", "required": True, "type": "string"},
@@ -170,6 +224,12 @@ def main() -> int:
                     "name": "working_directory",
                     "required": False,
                     "type": "string",
+                },
+                {"name": "mode", "required": False, "type": "string"},
+                {
+                    "name": "max_runtime_seconds",
+                    "required": False,
+                    "type": "number",
                 },
             ]
             assert session_path.read_bytes() == before_discovery
@@ -193,15 +253,14 @@ def main() -> int:
                 client.session_id
             )
             main_before_tools = session_before_tools.agents[
-                session_before_tools.main_agent_id
+                session_before_tools.main_runtime_id
             ]
             main_message_count = len(main_before_tools.messages)
-            main_run_count = len(main_before_tools.runs)
-            initial_agent_ids = set(session_before_tools.agents)
+            initial_runtime_ids = set(session_before_tools.agents)
 
             app.context.session_service.update_agent_config(
                 client.session_id,
-                main_before_tools.agent_id,
+                main_before_tools.runtime_id,
                 properties={"workspace": temp_dir},
             )
             patch_call = protocol.handle_input(
@@ -234,33 +293,33 @@ def main() -> int:
                 '"Inspect direct command persistence."'
             )
             assert delegated_call.status["code"] == "TOOL_CALL_COMPLETED"
-            assert len(delegated_call.data["spawned_agent_ids"]) == 1
-            direct_subagent_id = delegated_call.data["spawned_agent_ids"][0]
+            assert len(delegated_call.data["spawned_runtime_ids"]) == 1
+            direct_subagent_runtime_id = delegated_call.data["spawned_runtime_ids"][0]
 
             session_after_tools = app.context.session_service.get_session(
                 client.session_id
             )
             main_after_tools = session_after_tools.agents[
-                session_after_tools.main_agent_id
+                session_after_tools.main_runtime_id
             ]
             assert len(main_after_tools.messages) == main_message_count
-            assert len(main_after_tools.runs) == main_run_count
             assert len(session_after_tools.command_tool_calls) == 4
             assert [
                 record.status for record in session_after_tools.command_tool_calls
             ] == ["completed", "completed", "failed", "completed"]
-            assert set(session_after_tools.agents) == initial_agent_ids | {
-                direct_subagent_id
+            assert set(session_after_tools.agents) == initial_runtime_ids | {
+                direct_subagent_runtime_id
             }
-            direct_subagent = session_after_tools.agents[direct_subagent_id]
-            assert direct_subagent.messages and direct_subagent.runs
+            direct_subagent = session_after_tools.agents[direct_subagent_runtime_id]
+            assert direct_subagent.messages
+            assert "runs" not in direct_subagent.to_dict()
             assert direct_subagent.workspace == main_after_tools.workspace
             assert direct_subagent.metadata["created_by"] == {
                 "kind": "command_tool_call",
                 "command_call_id": delegated_call.data["command_call_id"],
             }
-            assert session_after_tools.command_tool_calls[-1].spawned_agent_ids == [
-                direct_subagent_id
+            assert session_after_tools.command_tool_calls[-1].spawned_runtime_ids == [
+                direct_subagent_runtime_id
             ]
 
             after_tools_dump_path = Path(temp_dir) / "context-after-tools.json"
@@ -272,12 +331,12 @@ def main() -> int:
                 after_tools_dump_path.read_text(encoding="utf-8")
             )
             after_contexts_by_agent = {
-                context["origin"]["agent_id"]: context for context in after_contexts
+                context["origin"]["runtime_id"]: context for context in after_contexts
             }
-            assert direct_subagent_id in after_contexts_by_agent
+            assert direct_subagent_runtime_id in after_contexts_by_agent
             assert (
-                after_contexts_by_agent["agent_main"]["messages"]
-                == contexts_by_agent["agent_main"]["messages"]
+                after_contexts_by_agent[main_runtime_id]["messages"]
+                == contexts_by_agent[main_runtime_id]["messages"]
             )
             assert "command_tool_calls" not in json.dumps(after_contexts)
 
@@ -328,7 +387,7 @@ def main() -> int:
                 source=Source.ORCHESTRATOR,
                 payload=StreamChunk(
                     stream_id="stream_test",
-                    tool_call_id="tool_test",
+                    signature="sig_tool_test",
                     channel="stdout",
                     content="hidden output",
                 ),
@@ -337,7 +396,7 @@ def main() -> int:
                 type=EventType.TOOL_STARTED,
                 source=Source.ORCHESTRATOR,
                 payload=ToolStarted(
-                    tool_call_id="tool_test",
+                    signature="sig_tool_test",
                     tool_name="shell_command",
                 ),
             )
@@ -345,6 +404,9 @@ def main() -> int:
             assert config.tool_call_policy == "auto"
             assert contract_protocol.filter_output_item(stream_event) is None
             assert contract_protocol.filter_output_item(started_event) is started_event
+            serialized_started = started_event.to_dict()
+            assert serialized_started["data"]["signature"] == "sig_tool_test"
+            assert "tool_call_id" not in serialized_started["data"]
             config.suppress_tool_output = False
             assert contract_protocol.filter_output_item(stream_event) is stream_event
             config.suppress_tool_output = True
@@ -571,32 +633,6 @@ def main() -> int:
             assert keyed_config.credential_name == "claude_api_key"
             assert keyed_config.use_credential_store is False
             print("keyed secrets model lookup: ok")
-
-            # Existing workspaces that still use the former list shape remain
-            # readable during the config migration.
-            legacy_path = Path(temp_dir) / "legacy-config.json"
-            legacy_path.write_text(
-                json.dumps(
-                    {
-                        "secrets": [
-                            {
-                                "type": "PAT",
-                                "name": "openai_api_key",
-                                "use_credential_store": False,
-                            }
-                        ]
-                    }
-                ),
-                encoding="utf-8",
-            )
-            legacy_config = InterfaceConfig.load(
-                workspace=Path(temp_dir),
-                config_path=legacy_path,
-            )
-            assert legacy_config.credential_name == "openai_api_key"
-            assert legacy_config.use_credential_store is False
-            assert set(legacy_config.secrets) == {"openai_api_key"}
-            print("legacy secrets list compatibility: ok")
 
             client.drain(timeout=10.0)
             print("interface input test passed")

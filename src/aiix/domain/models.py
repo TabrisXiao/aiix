@@ -7,8 +7,71 @@ from typing import Any
 
 from aiix.domain.inference import InformationMetadata
 
-MAIN_AGENT_ID = "agent_main"
-SESSION_SCHEMA_VERSION = 4
+SESSION_SCHEMA_VERSION = 7
+RUNTIME_KINDS = {"agent", "standby_tool", "subagent", "job"}
+RUNTIME_STATUSES = {
+    "created",
+    "starting",
+    "idle",
+    "running",
+    "waiting",
+    "blocked",
+    "cancelling",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "lost",
+}
+
+
+@dataclass(slots=True)
+class RuntimeRecord:
+    """Persist the minimal lifecycle identity of one runtime object."""
+
+    runtime_id: str
+    runtime_kind: str
+    session_id: str
+    parent_runtime_id: str | None
+    signature: str | None
+    status: str
+    created_at: str
+    updated_at: str
+
+    def __post_init__(self) -> None:
+        """Reject unsupported kinds and lifecycle states at the domain boundary."""
+
+        if self.runtime_kind not in RUNTIME_KINDS:
+            raise ValueError(f"Unsupported runtime kind: {self.runtime_kind}")
+        if self.status not in RUNTIME_STATUSES:
+            raise ValueError(f"Unsupported runtime status: {self.status}")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert the lifecycle record into a serializable dictionary."""
+
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "RuntimeRecord":
+        """Build a lifecycle record from stored JSON."""
+
+        return cls(
+            runtime_id=str(payload["runtime_id"]),
+            runtime_kind=str(payload["runtime_kind"]),
+            session_id=str(payload["session_id"]),
+            parent_runtime_id=(
+                str(payload["parent_runtime_id"])
+                if payload.get("parent_runtime_id") is not None
+                else None
+            ),
+            signature=(
+                str(payload["signature"])
+                if payload.get("signature") is not None
+                else None
+            ),
+            status=str(payload["status"]),
+            created_at=str(payload["created_at"]),
+            updated_at=str(payload["updated_at"]),
+        )
 
 
 @dataclass(slots=True)
@@ -16,14 +79,14 @@ class CommandToolCallRecord:
     """Persist one interface-originated direct tool call in its session."""
 
     command_call_id: str
-    agent_id: str
+    source_runtime_id: str
     tool_name: str
     arguments: dict[str, Any]
     status: str
     requested_at: str
     completed_at: str | None = None
     result: dict[str, Any] | None = None
-    spawned_agent_ids: list[str] = field(default_factory=list)
+    spawned_runtime_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert the record into a plain serializable dictionary."""
@@ -40,12 +103,12 @@ class CommandToolCallRecord:
         raw_result = payload.get("result")
         if raw_result is not None and not isinstance(raw_result, dict):
             raise ValueError("Command tool-call result must be an object or null.")
-        raw_spawned = payload.get("spawned_agent_ids", []) or []
+        raw_spawned = payload.get("spawned_runtime_ids", []) or []
         if not isinstance(raw_spawned, list):
-            raise ValueError("spawned_agent_ids must be an array.")
+            raise ValueError("spawned_runtime_ids must be an array.")
         return cls(
             command_call_id=str(payload["command_call_id"]),
-            agent_id=str(payload["agent_id"]),
+            source_runtime_id=str(payload["source_runtime_id"]),
             tool_name=str(payload["tool_name"]),
             arguments=dict(payload.get("arguments", {})),
             status=status,
@@ -56,7 +119,7 @@ class CommandToolCallRecord:
                 else None
             ),
             result=dict(raw_result) if isinstance(raw_result, dict) else None,
-            spawned_agent_ids=[str(agent_id) for agent_id in raw_spawned],
+            spawned_runtime_ids=[str(runtime_id) for runtime_id in raw_spawned],
         )
 
 
@@ -64,7 +127,7 @@ class CommandToolCallRecord:
 class AgentRecord:
     """Represent one independently configured agent inside a session."""
 
-    agent_id: str
+    runtime_id: str
     agent_type: str
     workspace: str
     model: str
@@ -73,12 +136,11 @@ class AgentRecord:
     created_at: str
     updated_at: str
     appended_message: str | None = None
-    parent_agent_id: str | None = None
+    parent_runtime_id: str | None = None
     task_name: str | None = None
     config: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     messages: list["MessageRecord"] = field(default_factory=list)
-    runs: list["RunRecord"] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert the record into a plain serializable dictionary."""
@@ -90,7 +152,7 @@ class AgentRecord:
         """Build an agent record from stored JSON data."""
 
         return cls(
-            agent_id=str(payload["agent_id"]),
+            runtime_id=str(payload["runtime_id"]),
             agent_type=str(payload["agent_type"]),
             workspace=str(payload["workspace"]),
             model=str(payload["model"]),
@@ -103,9 +165,9 @@ class AgentRecord:
                 if payload.get("appended_message") is not None
                 else None
             ),
-            parent_agent_id=(
-                str(payload["parent_agent_id"])
-                if payload.get("parent_agent_id") is not None
+            parent_runtime_id=(
+                str(payload["parent_runtime_id"])
+                if payload.get("parent_runtime_id") is not None
                 else None
             ),
             task_name=(
@@ -119,7 +181,6 @@ class AgentRecord:
                 MessageRecord.from_dict(item)
                 for item in payload.get("messages", []) or []
             ],
-            runs=[RunRecord.from_dict(item) for item in payload.get("runs", []) or []],
         )
 
 
@@ -128,7 +189,7 @@ class SessionRecord:
     """Represent one backend session/topic.
 
     A session owns multiple independently configured agents. Each agent contains
-    its own transcript and run history, while the session owns only shared
+    its own transcript, while the session owns only shared
     conversation metadata and lifecycle state.
     """
 
@@ -136,7 +197,9 @@ class SessionRecord:
     title: str
     status: str
     updated_at: str
-    main_agent_id: str = MAIN_AGENT_ID
+    main_runtime_id: str
+    tool_runtime_id: str
+    runtime_ids: list[str] = field(default_factory=list)
     agents: dict[str, AgentRecord] = field(default_factory=dict)
     command_tool_calls: list[CommandToolCallRecord] = field(default_factory=list)
     session_metadata: dict[str, Any] = field(default_factory=dict)
@@ -158,43 +221,44 @@ class SessionRecord:
                 f"Unsupported session schema version: {schema_version}; "
                 f"expected {SESSION_SCHEMA_VERSION}."
             )
-        main_agent_id = str(payload["main_agent_id"])
+        main_runtime_id = str(payload["main_runtime_id"])
+        tool_runtime_id = str(payload["tool_runtime_id"])
         raw_agents = payload.get("agents")
         if not isinstance(raw_agents, dict) or not raw_agents:
             raise ValueError("Session agents must be a non-empty object.")
         if any(not isinstance(item, dict) for item in raw_agents.values()):
             raise ValueError("Every session agent must be an object.")
         agents = {
-            str(agent_id): AgentRecord.from_dict(item)
-            for agent_id, item in raw_agents.items()
+            str(runtime_id): AgentRecord.from_dict(item)
+            for runtime_id, item in raw_agents.items()
         }
-        if main_agent_id not in agents:
-            raise ValueError(f"Session main agent does not exist: {main_agent_id}")
-        if any(key != agent.agent_id for key, agent in agents.items()):
-            raise ValueError("Session agent keys must match their agent_id fields.")
-        if agents[main_agent_id].parent_agent_id is not None:
-            raise ValueError("The main agent cannot have a parent_agent_id.")
+        if main_runtime_id not in agents:
+            raise ValueError(f"Session main runtime does not own an agent: {main_runtime_id}")
+        if any(key != agent.runtime_id for key, agent in agents.items()):
+            raise ValueError("Session agent keys must match their runtime_id fields.")
+        if agents[main_runtime_id].parent_runtime_id is not None:
+            raise ValueError("The main agent cannot have a parent_runtime_id.")
         missing_parents = {
-            agent.parent_agent_id
+            agent.parent_runtime_id
             for agent in agents.values()
-            if agent.parent_agent_id is not None
-            and agent.parent_agent_id not in agents
+            if agent.parent_runtime_id is not None
+            and agent.parent_runtime_id not in agents
         }
         if missing_parents:
             raise ValueError(
                 "Session agents reference missing parents: "
                 + ", ".join(sorted(missing_parents))
             )
-        for agent_id in agents:
+        for runtime_id in agents:
             seen: set[str] = set()
-            current_id: str | None = agent_id
+            current_id: str | None = runtime_id
             while current_id is not None:
                 if current_id in seen:
                     raise ValueError(
                         f"Session agent parent cycle detected at: {current_id}"
                     )
                 seen.add(current_id)
-                current_id = agents[current_id].parent_agent_id
+                current_id = agents[current_id].parent_runtime_id
         information_ids = [
             message.sys.info_id
             for agent in agents.values()
@@ -221,53 +285,44 @@ class SessionRecord:
         command_call_ids = [call.command_call_id for call in command_tool_calls]
         if len(command_call_ids) != len(set(command_call_ids)):
             raise ValueError("Session command tool-call IDs must be unique.")
-        if any(call.agent_id not in agents for call in command_tool_calls):
-            raise ValueError("Command tool calls must reference existing agents.")
+        if any(call.source_runtime_id not in agents for call in command_tool_calls):
+            raise ValueError("Command tool calls must reference existing agent runtimes.")
         if any(
-            spawned_agent_id not in agents
+            spawned_runtime_id not in agents
             for call in command_tool_calls
-            for spawned_agent_id in call.spawned_agent_ids
+            for spawned_runtime_id in call.spawned_runtime_ids
         ):
-            raise ValueError("Command tool calls reference missing spawned agents.")
+            raise ValueError("Command tool calls reference missing spawned runtimes.")
+        raw_runtime_ids = payload.get("runtime_ids", []) or []
+        if not isinstance(raw_runtime_ids, list):
+            raise ValueError("Session runtime_ids must be an array.")
+        runtime_ids = [str(runtime_id) for runtime_id in raw_runtime_ids]
+        if len(runtime_ids) != len(set(runtime_ids)):
+            raise ValueError("Session runtime IDs must be unique.")
+        for runtime_id in (main_runtime_id, tool_runtime_id):
+            if runtime_id not in runtime_ids:
+                runtime_ids.append(runtime_id)
+        missing_runtime_refs = set(agents) - set(runtime_ids)
+        if missing_runtime_refs:
+            raise ValueError(
+                "Session agents are missing runtime references: "
+                + ", ".join(sorted(missing_runtime_refs))
+            )
+
         return cls(
             session_id=str(payload["session_id"]),
             title=str(payload["title"]),
             status=str(payload["status"]),
             updated_at=str(payload["updated_at"]),
-            main_agent_id=main_agent_id,
+            main_runtime_id=main_runtime_id,
+            tool_runtime_id=tool_runtime_id,
+            runtime_ids=runtime_ids,
             agents=agents,
             command_tool_calls=command_tool_calls,
             session_metadata=dict(payload.get("session_metadata", {})),
             recovery_payload=dict(payload.get("recovery_payload", {})),
-            schema_version=schema_version,
+            schema_version=SESSION_SCHEMA_VERSION,
         )
-
-
-@dataclass(slots=True)
-class RunRecord:
-    """Represent one run inside a session."""
-
-    run_id: str
-    status: str
-    started_at: str
-    finished_at: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert the record into a plain serializable dictionary."""
-
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "RunRecord":
-        """Build a run record from stored JSON data."""
-
-        return cls(
-            run_id=str(payload["run_id"]),
-            status=str(payload["status"]),
-            started_at=str(payload["started_at"]),
-            finished_at=payload.get("finished_at"),
-        )
-
 
 @dataclass(slots=True)
 class MessageRecord:

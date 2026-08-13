@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Callable, Protocol
 from uuid import uuid4
 
 from aiix.domain.inference import (
@@ -14,15 +15,16 @@ from aiix.domain.inference import (
     InferenceOrigin,
     InferenceTarget,
 )
-from aiix.orchestration.run_service import RunService
 from aiix.orchestration.session_service import SessionService
-from aiix.domain.protocol import utc_now_iso
+from aiix.domain.protocol import new_message_id, utc_now_iso
 from aiix.domain.models import MessageRecord
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.cancellation import CancellationToken, RunCancelled
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.model_gateway import ModelGateway, RequestedToolCall
-from aiix.runtime.tool_gateway import LocalToolGateway, ToolExecRequest, ToolGateway
+from aiix.runtime.runtime_object import RuntimeInstruction
+from aiix.runtime.runtime_request import RuntimeRequestController
+from aiix.runtime.tool_gateway import ToolExecRequest, ToolGateway
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
 from aiix.runtime.tool_registry import ToolDefinition, ToolRegistry, ToolResult
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
@@ -33,9 +35,9 @@ from aiix.unit import AiixUnit
 class AgentRunResult:
     """Summarize the result of one agent runtime loop."""
 
-    run_id: str
+    turn_signature: str
     session_id: str
-    agent_id: str
+    runtime_id: str
     response_text: str
     tool_call_count: int
     status: str
@@ -46,13 +48,12 @@ class AgentRunResult:
 class ToolCallRequest:
     """Describe one tool call before execution starts."""
 
-    run_id: str
+    turn_signature: str
     session_id: str
-    agent_id: str
-    tool_call_id: str
+    runtime_id: str
+    signature: str
     tool_name: str
     arguments: dict[str, object] = field(default_factory=dict)
-    agent_message: str | None = None
     requires_confirmation: bool = False
     confirmation_options: list[str] = field(default_factory=list)
     stream_id: str | None = None
@@ -70,19 +71,29 @@ class RuntimeEventSink(Protocol):
     """Define the events the runtime may emit while handling one run."""
 
     def on_run_status(
-        self, session_id: str, agent_id: str, run_id: str, status: str
+        self, session_id: str, runtime_id: str, turn_signature: str, status: str
     ) -> None:
         """Receive one run status transition."""
 
     def on_agent_inference(
         self,
         session_id: str,
-        agent_id: str,
-        run_id: str,
+        runtime_id: str,
+        turn_signature: str,
         phase: str,
         outcome: str | None = None,
     ) -> None:
         """Receive one agent inference lifecycle event."""
+
+    def on_agent_message(
+        self,
+        session_id: str,
+        runtime_id: str,
+        turn_signature: str,
+        info_id: str,
+        content: str,
+    ) -> None:
+        """Receive assistant content that precedes a tool request."""
 
     def on_tool_call_requested(self, request: ToolCallRequest) -> None:
         """Receive a tool call before execution starts."""
@@ -122,15 +133,15 @@ class SubagentEventInfo:
     """Describe one delegated subagent run for observability events.
 
     The delegated agent reuses `AgentRuntime` inside the parent session. Its
-    normal lifecycle events carry `subagent_agent_id`; these bracket events tie
+    normal lifecycle events carry `subagent_runtime_id`; these bracket events tie
     that nested run back to the delegating tool call.
     """
 
     parent_session_id: str
-    parent_run_id: str
-    parent_tool_call_id: str
-    subagent_agent_id: str
+    parent_turn_signature: str
+    parent_tool_signature: str
     subagent_type: str
+    subagent_runtime_id: str
     task_name: str | None = None
     task: str | None = None
     tool_calls: int = 0
@@ -143,30 +154,42 @@ class NullRuntimeEventSink:
     """Provide a no-op runtime event sink for callers that do not need events."""
 
     def on_run_status(
-        self, session_id: str, agent_id: str, run_id: str, status: str
+        self, session_id: str, runtime_id: str, turn_signature: str, status: str
     ) -> None:
         """Ignore a run status change."""
 
         _ = session_id
-        _ = agent_id
-        _ = run_id
+        _ = runtime_id
+        _ = turn_signature
         _ = status
 
     def on_agent_inference(
         self,
         session_id: str,
-        agent_id: str,
-        run_id: str,
+        runtime_id: str,
+        turn_signature: str,
         phase: str,
         outcome: str | None = None,
     ) -> None:
         """Ignore an agent inference event."""
 
         _ = session_id
-        _ = agent_id
-        _ = run_id
+        _ = runtime_id
+        _ = turn_signature
         _ = phase
         _ = outcome
+
+    def on_agent_message(
+        self,
+        session_id: str,
+        runtime_id: str,
+        turn_signature: str,
+        info_id: str,
+        content: str,
+    ) -> None:
+        """Ignore assistant content emitted before a tool request."""
+
+        _ = (session_id, runtime_id, turn_signature, info_id, content)
 
     def on_tool_call_requested(self, request: ToolCallRequest) -> None:
         """Ignore a tool call request."""
@@ -233,30 +256,27 @@ class AgentRuntime(AiixUnit):
     def __init__(
         self,
         session_service: SessionService,
-        run_service: RunService,
         model_gateway: ModelGateway,
         tool_registry: ToolRegistry,
+        tool_gateway: ToolGateway,
         context_engineer: AgenticContextEngineer | None = None,
         memory_service: SimpleMemoryService | None = None,
         tool_call_policy: ToolCallPolicy | None = None,
-        tool_gateway: ToolGateway | None = None,
         system_prompt: str | None = None,
         max_iterations: int = 8,
+        runtime_notification_ingestor: Callable[[str, str], list[MessageRecord]] | None = None,
     ) -> None:
         """Store the runtime dependencies needed for one loop execution.
 
         `tool_registry` supplies the tool *definitions* advertised to the model.
-        Tool *execution* goes through `tool_gateway`; when none is given it
-        defaults to a `LocalToolGateway` over the same registry, so a runtime built
-        without an orchestrator still executes tools directly (tests, scripts).
+        Tool *execution* always goes through the required `tool_gateway`.
         """
 
         super().__init__()
         self._session_service = session_service
-        self._run_service = run_service
         self._model_gateway = model_gateway
         self._tool_registry = tool_registry
-        self._tool_gateway = tool_gateway or LocalToolGateway(tool_registry)
+        self._tool_gateway = tool_gateway
         self._memory_service = memory_service
         self._context_engineer = context_engineer or AgenticContextEngineer(
             memory_service=memory_service,
@@ -264,6 +284,7 @@ class AgentRuntime(AiixUnit):
         self._tool_call_policy = tool_call_policy or AllowAllToolCallPolicy()
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
+        self._runtime_notification_ingestor = runtime_notification_ingestor
         self.start()
 
     def list_tool_definitions(self) -> list[ToolDefinition]:
@@ -275,10 +296,15 @@ class AgentRuntime(AiixUnit):
         self,
         session_id: str,
         user_message: str,
-        agent_id: str | None = None,
         event_sink: RuntimeEventSink | None = None,
         cancellation: CancellationToken | None = None,
         request_id: str | None = None,
+        runtime_id: str | None = None,
+        turn_signature: str | None = None,
+        instruction_source: Callable[[], tuple[RuntimeInstruction, ...]] | None = None,
+        instruction_applied: Callable[[RuntimeInstruction], None] | None = None,
+        instruction_rejected: Callable[[RuntimeInstruction], None] | None = None,
+        request_controller: RuntimeRequestController | None = None,
     ) -> AgentRunResult:
         """Run the iterative model/tool loop for one user message.
 
@@ -294,10 +320,14 @@ class AgentRuntime(AiixUnit):
 
         if self.check_status().status.value != "Good":
             raise RuntimeError("Agent runtime is not started.")
+        if not runtime_id:
+            raise ValueError("Agent turns require an orchestrator-assigned runtime_id.")
+        if not turn_signature:
+            raise ValueError("Agent turns require a caller-generated turn signature.")
         active_event_sink = event_sink or NullRuntimeEventSink()
         session = self._session_service.get_session(session_id)
-        active_agent = self._session_service.get_agent(session_id, agent_id)
-        resolved_agent_id = active_agent.agent_id
+        active_agent = self._session_service.get_agent(session_id, runtime_id)
+        resolved_runtime_id = active_agent.runtime_id
         session_config = dict(active_agent.config)
         session_config.update(
             {
@@ -306,10 +336,9 @@ class AgentRuntime(AiixUnit):
                 "credential_name": active_agent.credential_name,
             }
         )
-        run = self._run_service.start_run(session_id, agent_id=resolved_agent_id)
         user_record = self._session_service.save_message(
             session_id=session_id,
-            agent_id=resolved_agent_id,
+            runtime_id=resolved_runtime_id,
             role="user",
             content=user_message,
         )
@@ -318,12 +347,13 @@ class AgentRuntime(AiixUnit):
                 session_id=session_id,
                 content=user_message,
             )
-        self._run_service.update_run_status(run.run_id, "running")
         active_event_sink.on_run_status(
-            session_id, resolved_agent_id, run.run_id, "running"
+            session_id, resolved_runtime_id, turn_signature, "running"
         )
 
-        conversation = self._build_conversation(session_id, resolved_agent_id)
+        if self._runtime_notification_ingestor is not None:
+            self._runtime_notification_ingestor(session_id, resolved_runtime_id)
+        conversation = self._build_conversation(session_id, resolved_runtime_id)
         if active_agent.appended_message:
             conversation.append(
                 CanonicalMessage(
@@ -339,16 +369,66 @@ class AgentRuntime(AiixUnit):
         max_iterations = int(session_config.get("max_iterations", self._max_iterations))
         usage_snapshots: list[UsageSnapshot] = []
 
+        def apply_pending_instructions() -> bool:
+            """Persist queued instructions at a model-loop safe checkpoint."""
+
+            if instruction_source is None:
+                return False
+            applied = False
+            for instruction in instruction_source():
+                raw_payload = instruction.payload
+                content = (
+                    raw_payload.get("content")
+                    if isinstance(raw_payload, dict)
+                    else None
+                )
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                record = self._session_service.save_message(
+                    session_id=session_id,
+                    runtime_id=resolved_runtime_id,
+                    role="user",
+                    content=content.strip(),
+                    parent_id=(conversation[-1].sys.info_id if conversation else None),
+                )
+                conversation.append(self._message_record_to_model_message(record))
+                if self._memory_service is not None and bool(
+                    session_config.get("enable_session_memory", True)
+                ):
+                    self._memory_service.capture_session_memory_from_user_message(
+                        session_id=session_id,
+                        content=content.strip(),
+                    )
+                if instruction_applied is not None:
+                    instruction_applied(instruction)
+                applied = True
+            return applied
+
+        def apply_runtime_notifications() -> bool:
+            """Append newly completed detached work at a safe checkpoint."""
+
+            if self._runtime_notification_ingestor is None:
+                return False
+            records = self._runtime_notification_ingestor(
+                session_id, resolved_runtime_id
+            )
+            conversation.extend(
+                self._message_record_to_model_message(record) for record in records
+            )
+            return bool(records)
+
         try:
             for _ in range(max_iterations):
                 self._raise_if_cancelled(cancellation)
+                apply_runtime_notifications()
+                apply_pending_instructions()
                 canonical_context = self._context_engineer.prepare_context(
                     origin=InferenceOrigin(
                         session_id=session_id,
-                        agent_id=resolved_agent_id,
+                        runtime_id=resolved_runtime_id,
                         agent_type=active_agent.agent_type,
                         workspace=active_agent.workspace,
-                        parent_agent_id=active_agent.parent_agent_id,
+                        parent_runtime_id=active_agent.parent_runtime_id,
                     ),
                     target=InferenceTarget(
                         model=active_agent.model,
@@ -361,7 +441,7 @@ class AgentRuntime(AiixUnit):
                     fallback_system_prompt=self._system_prompt,
                 )
                 active_event_sink.on_agent_inference(
-                    session_id, resolved_agent_id, run.run_id, "start"
+                    session_id, resolved_runtime_id, turn_signature, "start"
                 )
                 model_response = self._model_gateway.complete_context(canonical_context)
                 if model_response.usage is not None:
@@ -369,8 +449,8 @@ class AgentRuntime(AiixUnit):
                 inference_outcome = "tool_call" if model_response.tool_calls else "response"
                 active_event_sink.on_agent_inference(
                     session_id,
-                    resolved_agent_id,
-                    run.run_id,
+                    resolved_runtime_id,
+                    turn_signature,
                     "done",
                     outcome=inference_outcome,
                 )
@@ -379,34 +459,39 @@ class AgentRuntime(AiixUnit):
                 # was in flight, before committing to either finalizing or tools.
                 self._raise_if_cancelled(cancellation)
 
+                # A message accepted while inference was in flight must influence
+                # the next decision. Discard this stale response rather than
+                # committing actions produced from context that omitted it.
+                if apply_pending_instructions():
+                    continue
+
                 if not model_response.tool_calls:
                     assistant_text = model_response.content or ""
                     self._session_service.save_message(
                         session_id=session_id,
-                        agent_id=resolved_agent_id,
+                        runtime_id=resolved_runtime_id,
                         role="assistant",
                         content=assistant_text,
                         parent_id=(
                             conversation[-1].sys.info_id if conversation else None
                         ),
                     )
-                    self._run_service.complete_run(run.run_id)
                     active_event_sink.on_run_status(
-                        session_id, resolved_agent_id, run.run_id, "completed"
+                        session_id, resolved_runtime_id, turn_signature, "completed"
                     )
                     updated_metadata = self._update_conversation_status(
                         session_id=session_id,
-                        agent_id=resolved_agent_id,
-                        run_id=run.run_id,
+                        runtime_id=resolved_runtime_id,
+                        turn_signature=turn_signature,
                         run_status="completed",
                         session_config=session_config,
                         usage_snapshots=usage_snapshots,
                         tool_call_count=tool_call_count,
                     )
                     return AgentRunResult(
-                        run_id=run.run_id,
+                        turn_signature=turn_signature,
                         session_id=session_id,
-                        agent_id=resolved_agent_id,
+                        runtime_id=resolved_runtime_id,
                         response_text=assistant_text,
                         tool_call_count=tool_call_count,
                         status="completed",
@@ -414,15 +499,18 @@ class AgentRuntime(AiixUnit):
                     )
 
                 self._raise_if_cancelled(cancellation)
-                self._run_service.update_run_status(run.run_id, "waiting")
                 active_event_sink.on_run_status(
-                    session_id, resolved_agent_id, run.run_id, "waiting"
+                    session_id, resolved_runtime_id, turn_signature, "waiting"
                 )
                 normalized_tool_calls = [
                     RequestedToolCall(
-                        id=f"info_{uuid4().hex[:12]}",
+                        id=new_message_id("sig_tool"),
                         name=tool_call.name,
-                        arguments=dict(tool_call.arguments),
+                        arguments=self._tool_registry.resolve_arguments(
+                            tool_call.name,
+                            dict(tool_call.arguments),
+                            workspace=active_agent.workspace,
+                        ),
                     )
                     for tool_call in model_response.tool_calls
                 ]
@@ -449,6 +537,14 @@ class AgentRuntime(AiixUnit):
                     ),
                 )
                 conversation.append(assistant_tool_message)
+                if assistant_tool_message.content:
+                    active_event_sink.on_agent_message(
+                        session_id,
+                        resolved_runtime_id,
+                        turn_signature,
+                        assistant_info_id,
+                        assistant_tool_message.content,
+                    )
                 persisted_tool_turn: list[dict[str, object]] = [
                     {
                         "role": assistant_tool_message.role,
@@ -465,21 +561,74 @@ class AgentRuntime(AiixUnit):
                     }
                 ]
 
-                for tool_call in normalized_tool_calls:
-                    self._raise_if_cancelled(cancellation)
-                    tool_call_count += 1
-                    tool_result = self._execute_tool_call(
-                        session_id=session_id,
-                        agent_id=resolved_agent_id,
-                        workspace=active_agent.workspace,
-                        run_id=run.run_id,
-                        model_response_content=model_response.content or "",
-                        tool_call=tool_call,
-                        event_sink=active_event_sink,
-                        session_config=session_config,
-                        cancellation=cancellation,
-                        request_id=request_id,
+                # Tool calls in one provider response have no dependency metadata,
+                # so they are independent signed operations. Dispatch them
+                # together and wait for all; the Standby Tool Runtime applies each
+                # tool's exclusive-by-default concurrency class.
+                tool_call_count += len(normalized_tool_calls)
+                request_graph = request_controller or RuntimeRequestController()
+                signatures = tuple(tool_call.id for tool_call in normalized_tool_calls)
+                request_graph.plan_independent_group(
+                    tuple(
+                        (tool_call.id, tool_call)
+                        for tool_call in normalized_tool_calls
                     )
+                )
+                ready_calls = {
+                    request.signature: request.payload
+                    for request in request_graph.ready()
+                    if request.signature in signatures
+                }
+                if set(ready_calls) != set(signatures):
+                    raise RuntimeError("Independent tool request group was not ready.")
+                try:
+                    with ThreadPoolExecutor(
+                        max_workers=max(1, len(normalized_tool_calls)),
+                        thread_name_prefix="aiix-tool-request",
+                    ) as executor:
+                        futures = {
+                            tool_call.id: executor.submit(
+                                self._execute_tool_call,
+                                session_id=session_id,
+                                runtime_id=resolved_runtime_id,
+                                workspace=active_agent.workspace,
+                                turn_signature=turn_signature,
+                                tool_call=tool_call,
+                                event_sink=active_event_sink,
+                                session_config=session_config,
+                                cancellation=cancellation,
+                                request_id=request_id,
+                                source_runtime_id=runtime_id,
+                            )
+                            for tool_call in ready_calls.values()
+                        }
+                        tool_results = []
+                        for signature in signatures:
+                            tool_result = futures[signature].result()
+                            request_state = request_graph.get(signature)
+                            if request_state.status not in {
+                                "succeeded",
+                                "failed",
+                                "cancelled",
+                            }:
+                                request_graph.complete(
+                                    signature,
+                                    tool_result,
+                                    success=tool_result.success,
+                                )
+                            tool_results.append(tool_result)
+                finally:
+                    for signature in signatures:
+                        request = request_graph.get(signature)
+                        if request.status not in {"succeeded", "failed", "cancelled"}:
+                            request_graph.cancel(signature)
+                    request_graph.forget(signatures)
+
+                for tool_call, tool_result in zip(
+                    normalized_tool_calls,
+                    tool_results,
+                    strict=True,
+                ):
                     serialized_tool_result = json.dumps(
                         tool_result.to_dict(),
                         ensure_ascii=True,
@@ -507,49 +656,52 @@ class AgentRuntime(AiixUnit):
                 self._session_service.save_messages(
                     session_id=session_id,
                     messages=persisted_tool_turn,
-                    agent_id=resolved_agent_id,
+                    runtime_id=resolved_runtime_id,
                 )
 
-                self._run_service.update_run_status(run.run_id, "running")
                 active_event_sink.on_run_status(
-                    session_id, resolved_agent_id, run.run_id, "running"
+                    session_id, resolved_runtime_id, turn_signature, "running"
                 )
 
             raise RuntimeError(
                 f"Agent runtime exceeded the maximum iteration count of {max_iterations}."
             )
         except RunCancelled:
-            self._run_service.interrupt_run(run.run_id)
+            if instruction_source is not None and instruction_rejected is not None:
+                for instruction in instruction_source():
+                    instruction_rejected(instruction)
             active_event_sink.on_run_status(
-                session_id, resolved_agent_id, run.run_id, "interrupted"
+                session_id, resolved_runtime_id, turn_signature, "interrupted"
             )
             updated_metadata = self._update_conversation_status(
                 session_id=session_id,
-                agent_id=resolved_agent_id,
-                run_id=run.run_id,
+                runtime_id=resolved_runtime_id,
+                turn_signature=turn_signature,
                 run_status="interrupted",
                 session_config=session_config,
                 usage_snapshots=usage_snapshots,
                 tool_call_count=tool_call_count,
             )
             return AgentRunResult(
-                run_id=run.run_id,
+                turn_signature=turn_signature,
                 session_id=session_id,
-                agent_id=resolved_agent_id,
+                runtime_id=resolved_runtime_id,
                 response_text="",
                 tool_call_count=tool_call_count,
                 status="interrupted",
                 session_metadata=updated_metadata,
             )
         except Exception:
-            self._run_service.fail_run(run.run_id)
+            if instruction_source is not None and instruction_rejected is not None:
+                for instruction in instruction_source():
+                    instruction_rejected(instruction)
             active_event_sink.on_run_status(
-                session_id, resolved_agent_id, run.run_id, "failed"
+                session_id, resolved_runtime_id, turn_signature, "failed"
             )
             self._update_conversation_status(
                 session_id=session_id,
-                agent_id=resolved_agent_id,
-                run_id=run.run_id,
+                runtime_id=resolved_runtime_id,
+                turn_signature=turn_signature,
                 run_status="failed",
                 session_config=session_config,
                 usage_snapshots=usage_snapshots,
@@ -567,11 +719,11 @@ class AgentRuntime(AiixUnit):
     def _build_conversation(
         self,
         session_id: str,
-        agent_id: str,
+        runtime_id: str,
     ) -> list[CanonicalMessage]:
         """Build model-facing conversation messages for one session agent."""
 
-        messages = self._session_service.list_messages(session_id, agent_id)
+        messages = self._session_service.list_messages(session_id, runtime_id)
         return [self._message_record_to_model_message(message) for message in messages]
 
     def _message_record_to_model_message(self, message: MessageRecord) -> CanonicalMessage:
@@ -622,22 +774,22 @@ class AgentRuntime(AiixUnit):
     def _execute_tool_call(
         self,
         session_id: str,
-        agent_id: str,
+        runtime_id: str,
         workspace: str,
-        run_id: str,
-        model_response_content: str,
+        turn_signature: str,
         tool_call: RequestedToolCall,
         event_sink: RuntimeEventSink,
         session_config: dict[str, object] | None = None,
         cancellation: CancellationToken | None = None,
         request_id: str | None = None,
+        source_runtime_id: str | None = None,
     ) -> ToolResult:
         """Request execution of one tool through the gateway and normalize failures.
 
         Under inversion the runtime does not run the tool itself: it emits the
         lifecycle events, then hands the call to `self._tool_gateway`, which routes
-        it to the orchestration layer (or runs it locally when standalone). The
-        wrapper still guarantees the runtime can continue even if execution raises.
+        it to the orchestration layer. The wrapper still guarantees the runtime can
+        continue even if execution raises.
         """
 
         tool_name = tool_call.name
@@ -652,13 +804,12 @@ class AgentRuntime(AiixUnit):
         if policy_decision.requires_confirmation and not confirmation_options:
             confirmation_options = ["approve", "reject"]
         request = ToolCallRequest(
-            run_id=run_id,
+            turn_signature=turn_signature,
             session_id=session_id,
-            agent_id=agent_id,
-            tool_call_id=tool_call.id,
+            runtime_id=runtime_id,
+            signature=tool_call.id,
             tool_name=tool_name,
             arguments=payload,
-            agent_message=model_response_content or None,
             requires_confirmation=policy_decision.requires_confirmation,
             confirmation_options=confirmation_options,
             stream_id=f"stream_{tool_call.id}",
@@ -666,7 +817,6 @@ class AgentRuntime(AiixUnit):
         event_sink.on_tool_call_requested(request)
 
         if policy_decision.requires_confirmation:
-            self._run_service.update_run_status(run_id, "waiting_instruction")
             decision = event_sink.await_tool_confirmation(request)
             if not decision.approved:
                 rejected_result = ToolResult(
@@ -679,15 +829,15 @@ class AgentRuntime(AiixUnit):
 
         event_sink.on_tool_started(request)
         exec_request = ToolExecRequest(
-            tool_call_id=tool_call.id,
             tool_name=tool_name,
+            signature=tool_call.id,
             arguments=payload,
             session_id=session_id,
-            agent_id=agent_id,
-            run_id=run_id,
+            turn_signature=turn_signature,
             workspace=workspace,
             stream_id=request.stream_id,
             request_id=request_id,
+            source_runtime_id=source_runtime_id,
         )
         try:
             tool_result = self._tool_gateway.execute(
@@ -713,8 +863,8 @@ class AgentRuntime(AiixUnit):
     def _update_conversation_status(
         self,
         session_id: str,
-        agent_id: str,
-        run_id: str,
+        runtime_id: str,
+        turn_signature: str,
         run_status: str,
         session_config: dict[str, object],
         usage_snapshots: list[UsageSnapshot],
@@ -722,11 +872,11 @@ class AgentRuntime(AiixUnit):
     ):
         """Persist the latest conversation cost/status summary on the session.
 
-        This keeps the session metadata ready for UI inspection without forcing
-        the UI to reconstruct usage totals from raw run history.
+        This keeps agent metadata ready for UI inspection without making durable
+        session records a second operational lifecycle authority.
         """
 
-        agent = self._session_service.get_agent(session_id, agent_id)
+        agent = self._session_service.get_agent(session_id, runtime_id)
         existing_metadata = dict(agent.metadata)
         existing_status = existing_metadata.get("conversation_status", {})
         if not isinstance(existing_status, dict):
@@ -764,20 +914,20 @@ class AgentRuntime(AiixUnit):
             "total_output_tokens": previous_output_tokens + run_output_tokens,
             "total_tokens": previous_total_tokens + run_total_tokens,
             "estimated_cost_usd": round(previous_estimated_cost + run_estimated_cost_usd, 8),
-            "last_run_id": run_id,
-            "last_run_status": run_status,
-            "last_run_model_calls": run_model_call_count,
-            "last_run_tool_calls": tool_call_count,
-            "last_run_input_tokens": run_input_tokens,
-            "last_run_cached_input_tokens": run_cached_input_tokens,
-            "last_run_output_tokens": run_output_tokens,
-            "last_run_total_tokens": run_total_tokens,
-            "last_run_estimated_cost_usd": round(run_estimated_cost_usd, 8),
+            "last_turn_signature": turn_signature,
+            "last_turn_status": run_status,
+            "last_turn_model_calls": run_model_call_count,
+            "last_turn_tool_calls": tool_call_count,
+            "last_turn_input_tokens": run_input_tokens,
+            "last_turn_cached_input_tokens": run_cached_input_tokens,
+            "last_turn_output_tokens": run_output_tokens,
+            "last_turn_total_tokens": run_total_tokens,
+            "last_turn_estimated_cost_usd": round(run_estimated_cost_usd, 8),
             "updated_at": utc_now_iso(),
         }
         updated_agent = self._session_service.update_agent_metadata(
             session_id=session_id,
-            agent_id=agent_id,
+            runtime_id=runtime_id,
             metadata=existing_metadata,
             merge=False,
         )

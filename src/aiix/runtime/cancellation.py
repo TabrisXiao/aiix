@@ -16,6 +16,7 @@ mid-write.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 
 
 class CancellationToken:
@@ -30,11 +31,43 @@ class CancellationToken:
         """Create a token in the not-cancelled state."""
 
         self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._callbacks: set[Callable[[], None]] = set()
 
     def cancel(self) -> None:
         """Request cancellation of the associated run."""
 
-        self._event.set()
+        with self._lock:
+            if self._event.is_set():
+                return
+            self._event.set()
+            callbacks = tuple(self._callbacks)
+            self._callbacks.clear()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def add_callback(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Invoke `callback` synchronously on cancellation and return a remover."""
+
+        with self._lock:
+            if self._event.is_set():
+                run_now = True
+            else:
+                self._callbacks.add(callback)
+                run_now = False
+        if run_now:
+            callback()
+
+        def remove() -> None:
+            """Detach the callback when the dependent operation finishes first."""
+
+            with self._lock:
+                self._callbacks.discard(callback)
+
+        return remove
 
     def is_cancelled(self) -> bool:
         """Return whether cancellation has been requested."""

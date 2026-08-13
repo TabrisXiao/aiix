@@ -33,7 +33,7 @@ class ModelMessage:
 
     role: str
     content: str
-    tool_call_id: str | None = None
+    tool_signature: str | None = None
     name: str | None = None
     tool_calls: list[RequestedToolCall] = field(default_factory=list)
 
@@ -57,7 +57,7 @@ def canonical_gateway_inputs(
         ModelMessage(
             role=message.role,
             content=message.content,
-            tool_call_id=(
+            tool_signature=(
                 message.sys.parent_id if message.role == "tool" else None
             ),
             name=message.name,
@@ -469,8 +469,8 @@ class OpenAIChatCompletionModelGateway(_OpenAIModelGatewayBase):
         payload_messages: list[dict[str, Any]] = []
         for message in messages:
             payload: dict[str, Any] = {"role": message.role, "content": message.content}
-            if message.tool_call_id is not None:
-                payload["tool_call_id"] = message.tool_call_id
+            if message.tool_signature is not None:
+                payload["tool_call_id"] = message.tool_signature
             if message.name is not None:
                 payload["name"] = message.name
             if message.tool_calls:
@@ -572,7 +572,7 @@ class OpenAIResponseModelGateway(_OpenAIModelGatewayBase):
         )
         continuation_key = (
             context.origin.session_id,
-            context.origin.agent_id,
+            context.origin.runtime_id,
         )
         with self._continuation_lock:
             continuation = self._continuations.get(continuation_key)
@@ -730,14 +730,14 @@ class OpenAIResponseModelGateway(_OpenAIModelGatewayBase):
         input_items: list[dict[str, Any]] = []
         for message in messages:
             if message.role == "tool":
-                if not message.tool_call_id:
+                if not message.tool_signature:
                     raise ModelConfigurationError(
-                        "Responses tool-result messages require a tool_call_id."
+                        "Responses tool-result messages require a tool signature."
                     )
                 input_items.append(
                     {
                         "type": "function_call_output",
-                        "call_id": message.tool_call_id,
+                        "call_id": message.tool_signature,
                         "output": message.content,
                     }
                 )
@@ -817,7 +817,3 @@ class OpenAIResponseModelGateway(_OpenAIModelGatewayBase):
 
         with self._continuation_lock:
             self._continuations.clear()
-
-
-# Backward-compatible Python import for callers that used the former class name.
-OpenAIModelGateway = OpenAIChatCompletionModelGateway

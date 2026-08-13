@@ -35,7 +35,7 @@ from textual.widgets import Button, Label, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
 from aiix.bootstrap import build_orchestrator
-from aiix.orchestration.event_contract import Event, EventType
+from aiix.orchestration.event_contract import Event, EventType, Source
 from aiix_tui import __version__
 from aiix_interface import (
     EventBus,
@@ -255,14 +255,9 @@ class Composer(TextArea):
         self._history_index: int | None = None
         self._history_draft = ""
 
-    @property
-    def value(self) -> str:
-        """Compatibility alias for the editor text."""
+    def replace_text(self, text: str) -> None:
+        """Replace the editor contents and move the caret to the end."""
 
-        return self.text
-
-    @value.setter
-    def value(self, text: str) -> None:
         self.load_text(text)
         lines = text.splitlines() or [""]
         self.move_cursor((len(lines) - 1, len(lines[-1])))
@@ -298,7 +293,7 @@ class Composer(TextArea):
             return
         now = time.monotonic()
         if now - self._last_escape_time <= DOUBLE_ESCAPE_SECONDS:
-            self.value = ""
+            self.replace_text("")
             self._last_escape_time = 0.0
         else:
             self._last_escape_time = now
@@ -323,7 +318,7 @@ class Composer(TextArea):
             self._history_index = len(self._submitted_history) - 1
         elif self._history_index > 0:
             self._history_index -= 1
-        self.value = self._submitted_history[self._history_index]
+        self.replace_text(self._submitted_history[self._history_index])
 
     def watch_virtual_size(self, size: Size) -> None:
         """Request between one and four visible lines as wrapping changes."""
@@ -726,7 +721,7 @@ class AiixApp(App[None], inherit_bindings=False):
         if not content:
             return
         event.composer.remember(content)
-        event.composer.value = ""
+        event.composer.replace_text("")
 
         parsed = self._protocol.parse_input(content)
         is_chat = (
@@ -845,6 +840,18 @@ class AiixApp(App[None], inherit_bindings=False):
             response = self._protocol.resolve_confirmation(confirmation_id, accepted)
         self.call_from_thread(self._handle_directive, response)
 
+    @work(thread=True, group="tool-confirmation")
+    def _resolve_tool_confirmation(self, signature: str, accepted: bool) -> None:
+        """Send a modal tool decision through the backend event contract."""
+
+        try:
+            self._client.confirm_tool(
+                signature,
+                "approve" if accepted else "reject",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.call_from_thread(self._error, f"tool confirmation failed: {exc}")
+
     def on_unmount(self) -> None:
         """Stop the shared session and wake the orchestrator/output workers."""
 
@@ -910,6 +917,14 @@ class AiixApp(App[None], inherit_bindings=False):
             if not self._client.has_active_work():
                 self._end_run()
             return
+        if event.type is EventType.AGENT_MESSAGE:
+            content = str(getattr(event.payload, "content", "") or "")
+            if content:
+                if event.source is Source.SUBAGENT:
+                    self._progress(f"subagent: {content}", style="cyan")
+                else:
+                    self._assistant(content)
+            return
         if event.type is EventType.BUSY:
             self._system("the previous message is still running; use /stop to interrupt it")
             return
@@ -962,7 +977,7 @@ class AiixApp(App[None], inherit_bindings=False):
         """Honor an explicit frontend action from the protocol result."""
 
         composer = self.query_one("#composer", Composer)
-        self._refresh_assistant_hint(composer.value)
+        self._refresh_assistant_hint(composer.text)
         if response.directive == "quit":
             self.exit()
             return
@@ -1007,19 +1022,84 @@ class AiixApp(App[None], inherit_bindings=False):
         if message_type == "signal.session.updated":
             self._apply_session_update(data)
             return
+        if message_type == "info.runtime.catalog":
+            runtimes = data.get("runtimes")
+            items = runtimes if isinstance(runtimes, (list, tuple)) else ()
+            if not items:
+                self._runtime_message("no runtimes found")
+                return
+            self._runtime_message(f"{len(items)} runtime(s):")
+            for state in items:
+                if isinstance(state, dict):
+                    self._runtime_message(self._format_runtime_state(state))
+            return
+        if message_type == "info.runtime.status":
+            state = data.get("runtime")
+            if isinstance(state, dict):
+                self._runtime_message(self._format_runtime_state(state))
+            return
+        if message_type == "signal.runtime.control":
+            action = str(data.get("action") or "control")
+            runtime_id = str(data.get("runtime_id") or "runtime")
+            status = str(data.get("status") or "unknown")
+            accepted = bool(data.get("accepted", True))
+            detail = str(data.get("message") or "")
+            suffix = f" {detail}" if detail else ""
+            outcome = action if accepted else f"{action} rejected"
+            self._runtime_message(
+                f"{outcome} {runtime_id}: {status}.{suffix}".rstrip()
+            )
+            return
+        if message_type == "signal.runtime.subscription":
+            runtime_id = str(data.get("runtime_id") or "all")
+            action = "watching" if bool(data.get("enabled")) else "stopped watching"
+            self._runtime_message(f"{action} {runtime_id}")
+            return
+        if message_type == "signal.runtime.updated":
+            state = data.get("runtime")
+            if isinstance(state, dict):
+                self._runtime_message("updated " + self._format_runtime_state(state))
+            return
         if message_type == "signal.tool.call_requested":
             label, detail = self._describe_tool(data)
+            tool_name = str(data.get("tool_name") or "")
             description = f"{label}: {detail}".rstrip(": ")
+            requires_confirmation = bool(data.get("requires_confirmation"))
             if label == "shell":
                 self._write_prefixed_transcript(
                     TERMINAL_PREFIX,
                     detail,
                     prefix_style="bold cyan",
                 )
-                self._set_shell_status(data, "Running ...", style="bold bright_cyan")
+                self._set_shell_status(
+                    data,
+                    "Waiting for approval ..." if requires_confirmation else "Running ...",
+                    style="bold yellow" if requires_confirmation else "bold bright_cyan",
+                )
             else:
-                self._progress(f"{description} (running)", style="cyan")
-            self._set_run_state(f"running {label}...")
+                state = (
+                    "waiting for approval"
+                    if requires_confirmation
+                    else "checking"
+                    if tool_name == "shell_job_status"
+                    else "waiting"
+                    if tool_name == "shell_job_wait"
+                    else "running"
+                )
+                self._progress(f"{description} ({state})", style="yellow" if requires_confirmation else "cyan")
+            if requires_confirmation:
+                signature = str(data.get("signature") or "")
+                prompt = f"Allow {description or label}?"
+                self._set_run_state(f"waiting to approve {label}...")
+                self.push_screen(
+                    ConfirmationScreen(prompt),
+                    lambda accepted: self._resolve_tool_confirmation(
+                        signature,
+                        bool(accepted),
+                    ),
+                )
+            else:
+                self._set_run_state(f"running {label}...")
             return
         if message_type == "signal.tool.started":
             label, _ = self._describe_tool(data)
@@ -1027,8 +1107,20 @@ class AiixApp(App[None], inherit_bindings=False):
             return
         if message_type == "signal.tool.completed":
             label, _ = self._describe_tool(data)
+            tool_name = str(data.get("tool_name") or "")
             if label == "shell":
                 self._set_shell_status(data, "Success", style="bold green")
+                return
+            if tool_name in {"shell_job_status", "shell_job_wait"}:
+                result_status = str(data.get("result_status") or "unknown")
+                style = (
+                    "green"
+                    if result_status == "succeeded"
+                    else "red"
+                    if result_status in {"failed", "cancelled", "lost"}
+                    else "cyan"
+                )
+                self._progress(f"{label}: {result_status}", style=style)
                 return
             return_code = data.get("return_code")
             suffix = f" (exit {return_code})" if return_code is not None else ""
@@ -1066,6 +1158,30 @@ class AiixApp(App[None], inherit_bindings=False):
         for line in text.splitlines():
             if line:
                 self._progress(f"{channel}: {line}", style="dim")
+
+    def _runtime_message(self, text: str) -> None:
+        """Render runtime control output with the shared aligned transcript writer."""
+
+        self._write_prefixed_transcript(
+            "runtime> ",
+            text,
+            prefix_style="bold magenta",
+        )
+
+    @staticmethod
+    def _format_runtime_state(state: dict[str, Any]) -> str:
+        """Render one serialized runtime state as a compact stable line."""
+
+        runtime_id = str(state.get("runtime_id") or "runtime")
+        runtime_kind = str(state.get("runtime_kind") or "unknown")
+        status = str(state.get("status") or "unknown")
+        operations = int(state.get("active_operations") or 0)
+        parent = state.get("parent_runtime_id")
+        parent_text = f" parent={parent}" if parent else ""
+        return (
+            f"{runtime_id} [{runtime_kind}] {status} ops={operations}"
+            f"{parent_text}"
+        )
 
     def _apply_session_update(self, data: dict[str, Any]) -> None:
         """Apply backend session metadata to the header and status."""
@@ -1188,7 +1304,7 @@ class AiixApp(App[None], inherit_bindings=False):
         self._run_state = text
         self._refresh_status()
         composer = self.query_one("#composer", Composer)
-        self._refresh_assistant_hint(composer.value)
+        self._refresh_assistant_hint(composer.text)
 
     def _refresh_status(self) -> None:
         """Rebuild the status line from model, run state, tokens, and cost."""
@@ -1272,8 +1388,8 @@ class AiixApp(App[None], inherit_bindings=False):
     def _tool_status_entry_id(data: dict[str, Any]) -> str | None:
         """Return the stable transcript entry ID for one tool lifecycle."""
 
-        tool_call_id = str(data.get("tool_call_id") or "").strip()
-        return f"tool-status:{tool_call_id}" if tool_call_id else None
+        signature = str(data.get("signature") or "").strip()
+        return f"tool-status:{signature}" if signature else None
 
     def _set_shell_status(
         self,

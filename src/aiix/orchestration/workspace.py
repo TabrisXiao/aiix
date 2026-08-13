@@ -11,7 +11,7 @@ owns at runtime inside the given path::
     <workspace>/
       config.json   # written by the frontend before init; the backend only reads it
       temp/         # temp files / scratch scripts
-      sessions/     # one self-contained file per session (agents, context, runs)
+      sessions/     # one self-contained file per session (agents and context)
       profiles/     # cross-session user profile records
       memories/     # cross-session memory records
 

@@ -1,0 +1,156 @@
+"""Verify frontend runtime controls, correlation, authorization, and watching."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+from io import StringIO
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from aiix.orchestration.event_contract import EventType, RuntimeCatalog  # noqa: E402
+from aiix_interface import InterfaceConfig  # noqa: E402
+from aiix_cli.renderer import CliRenderer  # noqa: E402
+from inproc_harness import InProcApp  # noqa: E402
+
+
+def _events_for(app: InProcApp, request_id: str):
+    with app._lock:  # noqa: SLF001 - test harness snapshot
+        return [event for event in app.events if event.request_id == request_id]
+
+
+def _wait_request(app: InProcApp, request_id: str, event_type: EventType) -> bool:
+    return app.wait_for(
+        lambda event: event.request_id == request_id and event.type is event_type
+    )
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        os.environ["AIIX_HOME"] = temp_dir
+        os.environ.pop("OPENAI_API_KEY", None)
+        os.environ.pop("ANTHROPIC_API_KEY", None)
+        app = InProcApp(InterfaceConfig.load())
+        session_id = app.start()
+        job_id: str | None = None
+        try:
+            session = app.context.session_service.get_session(session_id)
+
+            listed = app.protocol.handle_input("/runtime.list")
+            assert listed.status["code"] == "RUNTIME_REQUESTED"
+            list_request = str(listed.data["request_id"])
+            assert _wait_request(app, list_request, EventType.RUNTIME_CATALOG)
+            list_replies = _events_for(app, list_request)
+            assert [event.type for event in list_replies] == [
+                EventType.ACCEPTED,
+                EventType.RUNTIME_CATALOG,
+            ]
+            catalog = list_replies[-1].payload
+            assert isinstance(catalog, RuntimeCatalog)
+            runtime_ids = {state.runtime_id for state in catalog.runtimes}
+            assert {session.main_runtime_id, session.tool_runtime_id} <= runtime_ids
+            serialized = list_replies[-1].to_dict()["data"]["runtimes"]
+            assert isinstance(serialized[0], dict)
+            cli_output = StringIO()
+            cli_renderer = CliRenderer(output_stream=cli_output, simple=True)
+            cli_renderer.set_interactive(True)
+            cli_renderer.render_item(list_replies[-1])
+            assert "runtime> 2 runtime(s):" in cli_output.getvalue()
+            assert "[agent] idle" in cli_output.getvalue()
+
+            status = app.protocol.handle_input(
+                f"/runtime.status {session.main_runtime_id}"
+            )
+            status_request = str(status.data["request_id"])
+            assert _wait_request(app, status_request, EventType.RUNTIME_STATUS)
+            status_replies = _events_for(app, status_request)
+            assert [event.type for event in status_replies] == [
+                EventType.ACCEPTED,
+                EventType.RUNTIME_STATUS,
+            ]
+            state = status_replies[-1].payload.runtime
+            assert state.runtime_id == session.main_runtime_id
+            assert state.runtime_kind == "agent"
+            assert state.session_id == session_id
+
+            foreign = app.context.session_service.create_session("foreign runtime")
+            app.orchestrator._ensure_session_runtimes(foreign.session_id)  # noqa: SLF001
+            denied = app.protocol.handle_input(
+                f"/runtime.status {foreign.main_runtime_id}"
+            )
+            denied_request = str(denied.data["request_id"])
+            assert _wait_request(app, denied_request, EventType.ERROR)
+            denied_replies = _events_for(app, denied_request)
+            assert [event.type for event in denied_replies] == [EventType.ERROR]
+            assert "Cross-session" in str(denied_replies[0].payload.message)
+
+            instruction = app.protocol.handle_input(
+                f"/runtime.instruction {session.main_runtime_id} keep going"
+            )
+            instruction_request = str(instruction.data["request_id"])
+            assert _wait_request(app, instruction_request, EventType.ERROR)
+            instruction_replies = _events_for(app, instruction_request)
+            assert [event.type for event in instruction_replies] == [EventType.ERROR]
+            assert "not accepting instructions" in str(
+                instruction_replies[0].payload.message
+            )
+
+            watch = app.protocol.handle_input("/runtime.watch all")
+            watch_request = str(watch.data["request_id"])
+            assert _wait_request(app, watch_request, EventType.RUNTIME_SUBSCRIPTION)
+
+            command = (
+                f'"{sys.executable}" -c "import time; '
+                "print('FRONTEND_JOB', flush=True); time.sleep(30)\""
+            )
+            started = app.client.call_tool(
+                "shell_command",
+                {"command": command, "mode": "job"},
+            )
+            job_id = str(started["result"]["output"]["job_id"])
+            assert app.wait_for(
+                lambda event: event.type is EventType.RUNTIME_UPDATED
+                and event.payload.runtime.runtime_id == job_id
+                and event.payload.runtime.status == "running"
+            )
+
+            cancelled = app.protocol.handle_input(f"/runtime.cancel {job_id}")
+            cancel_request = str(cancelled.data["request_id"])
+            assert _wait_request(app, cancel_request, EventType.RUNTIME_CONTROL)
+            cancel_replies = _events_for(app, cancel_request)
+            assert [event.type for event in cancel_replies] == [
+                EventType.ACCEPTED,
+                EventType.RUNTIME_CONTROL,
+            ]
+            assert cancel_replies[-1].payload.action == "cancel"
+            assert app.wait_for(
+                lambda event: event.type is EventType.RUNTIME_UPDATED
+                and event.payload.runtime.runtime_id == job_id
+                and event.payload.runtime.status == "cancelled"
+            )
+
+            unwatch = app.protocol.handle_input("/runtime.unwatch all")
+            unwatch_request = str(unwatch.data["request_id"])
+            assert _wait_request(
+                app,
+                unwatch_request,
+                EventType.RUNTIME_SUBSCRIPTION,
+            )
+            print("frontend runtime controls + subscriptions passed")
+        finally:
+            if job_id is not None:
+                try:
+                    app.client.call_tool("shell_job_cancel", {"job_id": job_id})
+                except Exception:  # noqa: BLE001
+                    pass
+            app.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -16,15 +16,25 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from aiix.bootstrap import build_application  # noqa: E402
+from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix.domain.models import MessageRecord  # noqa: E402
-from aiix.runtime.agent import NullRuntimeEventSink, SubagentEventInfo  # noqa: E402
+from aiix.domain.protocol import new_message_id  # noqa: E402
+from aiix.orchestration.event_contract import (  # noqa: E402
+    Event,
+    EventType,
+    RunMessage,
+    SessionCreate,
+    Source,
+    WorkspaceInit,
+)
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.model_gateway import canonical_gateway_inputs  # noqa: E402
 
@@ -34,6 +44,58 @@ CHURN_MARKER = "SUBAGENT_SCAN"
 SUMMARY_MARKER = "ShellCommandPolicy"
 CRITICAL_STEP_MARKER = "Hypothesis:"
 TASK_NAME = "inspect shell command policy"
+
+
+def _start_orchestrated_application(workspace: Path, gateway):
+    """Initialize the production runtime route for this context test."""
+
+    orchestrator, bus = build_orchestrator(model_gateway=gateway)
+    loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
+    loop.start()
+    request_id = new_message_id("req")
+    bus.submit(
+        Event(
+            type=EventType.WORKSPACE_INIT,
+            source=Source.FRONTEND,
+            payload=WorkspaceInit(path=str(workspace)),
+            request_id=request_id,
+        )
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        event = bus.poll_output(timeout=0.1)
+        if isinstance(event, Event) and event.type is EventType.WORKSPACE_STATUS:
+            if orchestrator.context is None:
+                raise RuntimeError("Workspace initialization returned no context.")
+            return orchestrator.context, bus, loop
+    raise RuntimeError("Timed out initializing the orchestrated application.")
+
+
+def _create_orchestrated_session(app, bus):
+    """Create a session through the contract so its runtimes are registered."""
+
+    request_id = new_message_id("req")
+    bus.submit(
+        Event(
+            type=EventType.SESSION_CREATE,
+            source=Source.FRONTEND,
+            payload=SessionCreate(
+                session_config={"agent_category": "general_assistant"}
+            ),
+            request_id=request_id,
+        )
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        event = bus.poll_output(timeout=0.1)
+        if (
+            isinstance(event, Event)
+            and event.request_id == request_id
+            and event.type is EventType.ACCEPTED
+            and event.session_id
+        ):
+            return app.session_service.get_session(event.session_id)
+    raise RuntimeError("Timed out creating the orchestrated session.")
 
 
 @dataclass
@@ -106,43 +168,29 @@ class RecordingModelGateway:
         )
 
 
-class ConsoleEventSink(NullRuntimeEventSink):
-    """Print a concise trace of runtime activity, including subagent brackets.
+def _run_orchestrated_turn(bus, session_id: str, content: str) -> str:
+    """Submit one turn through its session RuntimeObject and return final text."""
 
-    Subagent inner events are recognized by their agent id, which the start
-    bracket announces. This mirrors how a UI groups nested activity in one session.
-    """
-
-    def __init__(self) -> None:
-        self._subagent_agents: set[str] = set()
-
-    @property
-    def subagent_agent_ids(self) -> set[str]:
-        """Return nested agent ids announced by subagent start events."""
-
-        return set(self._subagent_agents)
-
-    def _marker(self, agent_id: str) -> str:
-        return "  sub|" if agent_id in self._subagent_agents else "major|"
-
-    def on_tool_call_requested(self, request) -> None:
-        print(f"{self._marker(request.agent_id)} tool requested: "
-              f"{request.tool_name} {request.arguments}")
-
-    def on_tool_completed(self, request, result) -> None:
-        print(f"{self._marker(request.agent_id)} tool completed: "
-              f"{request.tool_name} (rc={result.return_code})")
-
-    def on_subagent_started(self, info: SubagentEventInfo) -> None:
-        self._subagent_agents.add(info.subagent_agent_id)
-        print(f"major| >>> subagent started: {info.subagent_type} ({info.subagent_agent_id})")
-
-    def on_subagent_completed(self, info: SubagentEventInfo) -> None:
-        print(
-            f"major| <<< subagent completed: {info.subagent_type} "
-            f"(tool_calls={info.tool_calls}, refs={info.reference_count}, "
-            f"confidence={info.confidence})"
+    request_id = new_message_id("req")
+    bus.submit(
+        Event(
+            type=EventType.RUN_MESSAGE,
+            source=Source.FRONTEND,
+            payload=RunMessage(content=content),
+            request_id=request_id,
+            session_id=session_id,
         )
+    )
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        event = bus.poll_output(timeout=0.1)
+        if (
+            isinstance(event, Event)
+            and event.request_id == request_id
+            and event.type is EventType.RUN_RESPONSE
+        ):
+            return str(event.payload.content)
+    raise RuntimeError("Timed out waiting for the orchestrated agent response.")
 
 
 def _print_context(title: str, call: RecordedCall) -> None:
@@ -167,7 +215,7 @@ def main() -> int:
         {
             "sys": {"info_id": "info_test", "parent_id": None},
             "role": "assistant",
-            "content": "Legacy final answer.",
+            "content": "Stored final answer.",
             "created_at": "2026-01-01T00:00:00Z",
         }
     )
@@ -181,20 +229,19 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         os.environ["AIIX_MODEL_BACKEND"] = "mock"
         recorder = RecordingModelGateway(inner=MockModelGateway())
-        app = build_application(data_root=Path(temp_dir), model_gateway=recorder)
+        app, bus, loop = _start_orchestrated_application(Path(temp_dir), recorder)
 
-        session = app.session_service.create_session(title="subagent context test")
+        session = _create_orchestrated_session(app, bus)
         print(f"session: {session.session_id}")
-        main_agent = session.agents[session.main_agent_id]
+        main_agent = session.agents[session.main_runtime_id]
         print(f"major instruction chain: {main_agent.config['instruction_names']}\n")
 
-        event_sink = ConsoleEventSink()
-        result = app.runtime.run_message(
-            session_id=session.session_id,
-            user_message="run subagent demo",
-            event_sink=event_sink,
+        response_text = _run_orchestrated_turn(
+            bus,
+            session.session_id,
+            "run subagent demo",
         )
-        print(f"\nfinal assistant reply:\n  {result.response_text}")
+        print(f"\nfinal assistant reply:\n  {response_text}")
 
         major_calls = [call for call in recorder.calls if call.role == "major"]
         subagent_calls = [call for call in recorder.calls if call.role == "subagent"]
@@ -217,29 +264,46 @@ def main() -> int:
                 content = content[:157] + "..."
             print(f"  - [{message.role}] {content}")
 
-        if len(event_sink.subagent_agent_ids) != 1:
+        persisted_after_delegation = app.session_service.get_session(session.session_id)
+        nested_runtime_ids = set(persisted_after_delegation.agents) - {
+            persisted_after_delegation.main_runtime_id
+        }
+        if len(nested_runtime_ids) != 1:
             raise RuntimeError(
                 "Expected exactly one nested subagent, found "
-                f"{sorted(event_sink.subagent_agent_ids)}."
+                f"{sorted(nested_runtime_ids)}."
             )
-        subagent_agent_id = next(iter(event_sink.subagent_agent_ids))
+        subagent_runtime_id = next(iter(nested_runtime_ids))
         expected_delegation_record = (
             f"delegate the {TASK_NAME} to the subagent "
-            f"(agent_id: {subagent_agent_id})"
+            f"(runtime_id: {subagent_runtime_id})"
         )
         stored_subagent = app.session_service.list_messages(
             session.session_id,
-            subagent_agent_id,
+            subagent_runtime_id,
         )
 
         # Drive a later turn through the normal storage-backed context builder.
         # Its first model call must still contain the prior compact delegate
         # result, proving the summary crossed the persistence boundary.
+        # RUN_RESPONSE is emitted just before RuntimeObject releases its worker;
+        # wait for that safe checkpoint so this input starts a new turn instead
+        # of correctly becoming an instruction for the tail of the prior turn.
+        main_runtime = app.runtime_registry.get(session.main_runtime_id)
+        idle_deadline = time.monotonic() + 5.0
+        while (
+            main_runtime is not None
+            and main_runtime.check_status().active_operations
+            and time.monotonic() < idle_deadline
+        ):
+            time.sleep(0.01)
+        assert main_runtime is not None
+        assert main_runtime.check_status().active_operations == 0
         prior_call_count = len(recorder.calls)
-        app.runtime.run_message(
-            session_id=session.session_id,
-            user_message="follow-up after delegation",
-            event_sink=NullRuntimeEventSink(),
+        _run_orchestrated_turn(
+            bus,
+            session.session_id,
+            "follow-up after delegation",
         )
         follow_up_calls = recorder.calls[prior_call_count:]
         follow_up_major = next(
@@ -256,16 +320,22 @@ def main() -> int:
         )
 
         failures: list[str] = []
+        job_tools = {
+            "shell_job_cancel",
+            "shell_job_read",
+            "shell_job_status",
+            "shell_job_wait",
+        }
         if any(
-            set(call.tool_names) != {"call_subagent", "shell_command"}
+            set(call.tool_names) != {"call_subagent", "shell_command", *job_tools}
             for call in major_calls
         ):
             failures.append("major agent received the wrong tool surface")
         if any(
-            set(call.tool_names) != {"apply_patch", "shell_command"}
+            set(call.tool_names) != {"apply_patch", "shell_command", *job_tools}
             for call in subagent_calls
         ):
-            failures.append("coding subagent did not receive shell + apply_patch only")
+            failures.append("coding subagent received the wrong tool surface")
         if CHURN_MARKER in major_context:
             failures.append("major context leaked subagent search churn (CHURN_MARKER present)")
         if CHURN_MARKER not in subagent_context:
@@ -310,8 +380,28 @@ def main() -> int:
             delegate_output = raw_output if isinstance(raw_output, dict) else {}
         if delegate_output.get("task_name") != TASK_NAME:
             failures.append("main context is missing the delegated task name")
-        if delegate_output.get("agent_id") != subagent_agent_id:
-            failures.append("main context agent_id does not match the nested agent id")
+        if delegate_output.get("runtime_id") != subagent_runtime_id:
+            failures.append("main context runtime_id does not match the nested agent id")
+        subagent_runtime_id = delegate_output.get("runtime_id")
+        if not isinstance(subagent_runtime_id, str):
+            failures.append("delegate result is missing the one-shot subagent runtime id")
+        else:
+            runtime_record = app.storage.runtimes.load(subagent_runtime_id)
+            if runtime_record is None:
+                failures.append("one-shot subagent runtime record was not persisted")
+            elif runtime_record.runtime_kind != "subagent":
+                failures.append("delegated runtime has the wrong runtime kind")
+            elif runtime_record.status != "succeeded":
+                failures.append(
+                    f"delegated runtime did not finish successfully: {runtime_record.status}"
+                )
+            elif (
+                runtime_record.parent_runtime_id
+                != persisted_after_delegation.main_runtime_id
+            ):
+                failures.append("subagent runtime lost its parent runtime correlation")
+            if app.runtime_registry.get(subagent_runtime_id) is not None:
+                failures.append("terminal subagent runtime remained in the live registry")
         if delegate_output.get("delegation_record") != expected_delegation_record:
             failures.append("main context is missing the explicit delegation record")
         if "agent_feedback" in delegate_output:
@@ -346,15 +436,20 @@ def main() -> int:
         else:
             persisted_session = persisted_sessions[0]
             if set(persisted_session.agents) != {
-                persisted_session.main_agent_id,
-                subagent_agent_id,
+                persisted_session.main_runtime_id,
+                subagent_runtime_id,
             }:
                 failures.append("shared session does not contain both agent records")
-            nested_agent = persisted_session.agents.get(subagent_agent_id)
-            if nested_agent is None or nested_agent.parent_agent_id != persisted_session.main_agent_id:
-                failures.append("nested agent is missing its parent_agent_id")
+            nested_agent = persisted_session.agents.get(subagent_runtime_id)
+            if nested_agent is None or nested_agent.parent_runtime_id != persisted_session.main_runtime_id:
+                failures.append("nested agent is missing its parent_runtime_id")
             if nested_agent is None or nested_agent.task_name != TASK_NAME:
                 failures.append("nested agent is missing its delegated task_name")
+            if (
+                isinstance(subagent_runtime_id, str)
+                and subagent_runtime_id not in persisted_session.runtime_ids
+            ):
+                failures.append("session is missing its delegated runtime reference")
         if follow_up_major is None:
             failures.append("no later major-agent model call was recorded")
         else:
@@ -393,6 +488,9 @@ def main() -> int:
 
         if failures:
             raise RuntimeError("Isolation checks failed:\n- " + "\n- ".join(failures))
+
+        bus.close_input()
+        loop.join(timeout=5.0)
 
     print("\nsubagent context test passed")
     return 0

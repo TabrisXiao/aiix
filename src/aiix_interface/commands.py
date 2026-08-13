@@ -320,6 +320,38 @@ def build_default_registry() -> CommandRegistry:
     registry.register("help", _cmd_help, "List internal commands.")
     registry.register("stop", _cmd_stop, "Interrupt the active run.")
     registry.register("status", _cmd_status, "Show session, run, and key status.")
+    registry.register(
+        "tool.confirm",
+        _cmd_tool_confirm,
+        "Resolve a paused tool call: /tool.confirm <signature> <approve|reject>.",
+    )
+    registry.register("runtime", _cmd_runtime, "Show runtime-control subcommands.")
+    registry.register("runtime.list", _cmd_runtime_list, "List session runtimes.")
+    registry.register(
+        "runtime.status",
+        _cmd_runtime_status,
+        "Show one runtime: /runtime.status <runtime_id>.",
+    )
+    registry.register(
+        "runtime.cancel",
+        _cmd_runtime_cancel,
+        "Cancel current runtime work: /runtime.cancel <runtime_id>.",
+    )
+    registry.register(
+        "runtime.instruction",
+        _cmd_runtime_instruction,
+        "Send an instruction: /runtime.instruction <runtime_id> <message>.",
+    )
+    registry.register(
+        "runtime.watch",
+        _cmd_runtime_watch,
+        "Watch lifecycle updates: /runtime.watch [runtime_id|all].",
+    )
+    registry.register(
+        "runtime.unwatch",
+        _cmd_runtime_unwatch,
+        "Stop lifecycle updates: /runtime.unwatch [runtime_id|all].",
+    )
     registry.register("secret", _cmd_secret, "Show secret-management subcommands.")
     registry.register("secret.list", _cmd_secret_list, "List configured secret item names.")
     registry.register(
@@ -347,6 +379,11 @@ def build_default_registry() -> CommandRegistry:
         "debug.history.dump",
         _cmd_debug_history_dump,
         "Dump the conversation panel: /debug.history.dump [file_path].",
+    )
+    registry.register(
+        "debug.dump",
+        _cmd_debug_dump,
+        "Bundle session, config, and chat history: /debug.dump [folder_path].",
     )
     registry.register("reinit", _cmd_reinit, "Recreate the .aiix workspace (reset config).")
     registry.register("exit", _cmd_exit, "Quit the frontend.")
@@ -407,6 +444,169 @@ def _cmd_status(ctx: CommandContext) -> InterfaceResponse:
             "model": client.current_model,
             "api_key_set": has_key,
         },
+    )
+
+
+def _cmd_tool_confirm(ctx: CommandContext) -> InterfaceResponse:
+    """Send one backend tool-confirmation decision by opaque signature."""
+
+    parts = ctx.argument.split(maxsplit=2)
+    if len(parts) < 2 or parts[1].lower() not in {"approve", "reject"}:
+        return error_response(
+            ctx.raw_input,
+            "Usage: /tool.confirm <signature> <approve|reject> [message].",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    signature, decision = parts[0], parts[1].lower()
+    message = parts[2].strip() if len(parts) == 3 and parts[2].strip() else None
+    request_id = ctx.protocol.confirm_tool(signature, decision, message)
+    return command_response(
+        ctx.raw_input,
+        f"Tool confirmation {decision} submitted for {signature}.",
+        data={
+            "signature": signature,
+            "decision": decision,
+            "request_id": request_id,
+        },
+    )
+
+
+def _cmd_runtime(ctx: CommandContext) -> InterfaceResponse:
+    """Show the shared runtime-control command family."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "/runtime does not accept arguments. Use one of its subcommands.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    subcommands = ctx.protocol.list_subcommands("runtime")
+    lines = ["Runtime commands:"]
+    lines.extend(f"  /{command.name} - {command.summary}" for command in subcommands)
+    return command_response(
+        ctx.raw_input,
+        "\n".join(lines),
+        data={
+            "parent": "runtime",
+            "subcommands": [
+                {"name": command.name, "summary": command.summary}
+                for command in subcommands
+            ],
+        },
+    )
+
+
+def _cmd_runtime_list(ctx: CommandContext) -> InterfaceResponse:
+    """Request a session-scoped runtime tree without blocking the renderer."""
+
+    if ctx.argument.strip():
+        return _runtime_usage(ctx, "Usage: /runtime.list.")
+    return _runtime_requested(ctx, "list", ctx.protocol.list_runtimes())
+
+
+def _cmd_runtime_status(ctx: CommandContext) -> InterfaceResponse:
+    """Request one runtime's current lifecycle snapshot."""
+
+    runtime_id = ctx.argument.strip()
+    if not runtime_id or len(runtime_id.split()) != 1:
+        return _runtime_usage(ctx, "Usage: /runtime.status <runtime_id>.")
+    return _runtime_requested(
+        ctx,
+        "status",
+        ctx.protocol.runtime_status(runtime_id),
+        runtime_id,
+    )
+
+
+def _cmd_runtime_cancel(ctx: CommandContext) -> InterfaceResponse:
+    """Cancel current work while preserving session-lifetime runtime hosts."""
+
+    runtime_id = ctx.argument.strip()
+    if not runtime_id or len(runtime_id.split()) != 1:
+        return _runtime_usage(ctx, "Usage: /runtime.cancel <runtime_id>.")
+    return _runtime_requested(
+        ctx,
+        "cancel",
+        ctx.protocol.cancel_runtime(runtime_id),
+        runtime_id,
+    )
+
+
+def _cmd_runtime_instruction(ctx: CommandContext) -> InterfaceResponse:
+    """Queue a domain instruction on a runtime accepting safe-checkpoint input."""
+
+    parts = ctx.argument.split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].strip():
+        return _runtime_usage(
+            ctx,
+            "Usage: /runtime.instruction <runtime_id> <message>.",
+        )
+    runtime_id, content = parts[0], parts[1].strip()
+    return _runtime_requested(
+        ctx,
+        "instruction",
+        ctx.protocol.instruct_runtime(runtime_id, content),
+        runtime_id,
+    )
+
+
+def _cmd_runtime_watch(ctx: CommandContext) -> InterfaceResponse:
+    """Subscribe to one runtime or every runtime in the active session."""
+
+    argument = ctx.argument.strip()
+    if len(argument.split()) > 1:
+        return _runtime_usage(ctx, "Usage: /runtime.watch [runtime_id|all].")
+    runtime_id = None if not argument or argument.lower() == "all" else argument
+    return _runtime_requested(
+        ctx,
+        "watch",
+        ctx.protocol.subscribe_runtime(runtime_id, enabled=True),
+        runtime_id,
+    )
+
+
+def _cmd_runtime_unwatch(ctx: CommandContext) -> InterfaceResponse:
+    """Remove one runtime lifecycle subscription or every session subscription."""
+
+    argument = ctx.argument.strip()
+    if len(argument.split()) > 1:
+        return _runtime_usage(ctx, "Usage: /runtime.unwatch [runtime_id|all].")
+    runtime_id = None if not argument or argument.lower() == "all" else argument
+    return _runtime_requested(
+        ctx,
+        "unwatch",
+        ctx.protocol.subscribe_runtime(runtime_id, enabled=False),
+        runtime_id,
+    )
+
+
+def _runtime_requested(
+    ctx: CommandContext,
+    action: str,
+    request_id: str,
+    runtime_id: str | None = None,
+) -> InterfaceResponse:
+    """Build the immediate acknowledgement for an asynchronous runtime command."""
+
+    target = f" for {runtime_id}" if runtime_id else ""
+    return command_response(
+        ctx.raw_input,
+        f"Runtime {action} requested{target}.",
+        code="RUNTIME_REQUESTED",
+        data={"action": action, "runtime_id": runtime_id, "request_id": request_id},
+    )
+
+
+def _runtime_usage(ctx: CommandContext, message: str) -> InterfaceResponse:
+    """Return consistent runtime-command argument validation."""
+
+    return error_response(
+        ctx.raw_input,
+        message,
+        code="INVALID_ARGUMENT",
+        kind="internal_command",
     )
 
 
@@ -627,7 +827,7 @@ def _cmd_core_list_tool_call(ctx: CommandContext) -> InterfaceResponse:
         "\n".join(lines),
         code="TOOL_CALLS_LISTED",
         data={
-            "agent_id": description.get("agent_id"),
+            "runtime_id": description.get("runtime_id"),
             "tools": rendered_tools,
         },
     )
@@ -799,6 +999,27 @@ def _cmd_debug_history_dump(ctx: CommandContext) -> InterfaceResponse:
         f"Conversation history dumped to: {written_path}",
         code="HISTORY_DUMPED",
         data={"path": str(written_path)},
+    )
+
+
+def _cmd_debug_dump(ctx: CommandContext) -> InterfaceResponse:
+    """Bundle the active session, workspace config, and frontend history."""
+
+    raw_path = ctx.argument.strip()
+    if (
+        len(raw_path) >= 2
+        and raw_path[0] in {'"', "'"}
+        and raw_path[-1] == raw_path[0]
+    ):
+        raw_path = raw_path[1:-1]
+    destination = Path(raw_path) if raw_path else None
+    bundle = ctx.protocol.dump_debug_bundle(destination)
+    written_path = str(bundle["path"])
+    return command_response(
+        ctx.raw_input,
+        f"Debug bundle dumped to: {written_path}",
+        code="DEBUG_DUMPED",
+        data=bundle,
     )
 
 

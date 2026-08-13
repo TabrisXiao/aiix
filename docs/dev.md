@@ -26,7 +26,32 @@ These decisions are currently in scope for the prototype unless later updated.
 - Memory module: keep placeholder interfaces/signatures only
 - Tooling: local backend tools, shell command only for the first tool
 - User model: single local user
-- Session rule: one active run per session
+- Session runtime rule: one session-lifetime main Agent Runtime and one Standby
+  Tool Runtime. A message received during active work becomes an ordered agent
+  instruction rather than a busy rejection.
+- Runtime control: `RuntimeObject` owns status, worker supervision, cancellation,
+  instructions, and transient operations; the orchestrator owns/indexes all
+  runtime objects. Its typed `RuntimeRouter` validates session-scoped status,
+  cancel, instruction, and signed-result messages.
+- Frontend runtime control: shared `/runtime.*` commands use typed gateway events
+  for list/status/cancel/Agent Runtime instruction and opt-in lifecycle watching.
+- Runtime recovery: workspace initialization marks orphaned nonterminal
+  in-process records `lost`, records session/agent recovery metadata, and
+  recreates stable hosts for non-stopped sessions before accepting work.
+- Durable shell jobs: foreground and detached modes share a supervisor-backed
+  Job Runtime and `temp/jobs` spool. Detached jobs survive ordinary shutdown and
+  support status, wait, bounded log read, cancel, and startup reattachment.
+- Runtime retention: terminal records use age/per-session/global limits, while
+  inactive operation and terminal job artifacts use age/byte quotas. Active or
+  diagnostically corrupt artifacts are protected and quota shortfalls are visible
+  in backend health.
+- Tool operation rule: signed operations execute in the persistent Standby Tool
+  Runtime and are exclusive by default. Normal tool calls do not get their own
+  runtime records. The shell tool explicitly opts into parallel execution for
+  independent signed groups.
+- Delegation rule: each delegated agent runs in a one-shot child `RuntimeObject`.
+  Its transcript remains in a nested `AgentRecord`; its minimal runtime lifecycle
+  remains queryable after the live wrapper is removed.
 - Complexity target: keep the prototype simple and easy to change later
 
 ## 3. Working Principles
@@ -48,7 +73,6 @@ src/aiix/
     stdio_server.py
   application/
     session_service.py
-    run_service.py
   runtime/
     agent.py
     model_gateway.py
@@ -66,7 +90,6 @@ src/aiix/
   domain/
     models.py
     protocol.py
-  main.py
 ```
 
 Notes:
@@ -112,7 +135,7 @@ Status: `completed`
 Goal:
 
 - create storage interfaces
-- add a filesystem-backed implementation for sessions, runs, and messages
+- add a filesystem-backed implementation for sessions and messages
 - keep format simple and human-inspectable
 
 Expected output:
@@ -124,7 +147,8 @@ Expected output:
 Completed notes:
 
 - expanded storage interfaces with simple list operations needed by the prototype
-- added `FilesystemStorageProvider` with JSON-backed repositories for sessions, runs, messages, and profiles
+- added `FilesystemStorageProvider` with JSON-backed repositories for sessions,
+  runtime lifecycles, messages, and profiles
 - kept the storage layout human-inspectable and easy to replace later
 
 ### Task 2A: Add in-memory secret store boundary
@@ -169,8 +193,9 @@ Completed notes:
 
 - session service now creates, loads, lists, and updates sessions
 - session service also persists session-owned messages for the current prototype phase
-- run service now starts, lists, and updates runs
-- run service enforces the `one active run per session` rule
+- superseded: `RunService` and persisted run records were deleted during the
+  RuntimeObject hard cutover
+- the session Agent RuntimeObject now enforces one active turn and owns its status
 
 ### Task 4: Add OpenAI-backed model gateway
 
@@ -315,7 +340,7 @@ Expected output:
 Completed notes:
 
 - added `src/aiix_cli/` (originally `src/aiix/cli.py`) as an interactive stdio protocol client
-- added root launcher `aiix.cli` so the CLI can be started with `python aiix.cli`
+- installed the plain frontend as the `aiixc` command
 - added `--log` with `raw` and scaffolded `format` output modes
 - masked `api_key` in CLI log output while still forwarding the real value to the backend
 - added `--api_key` to override the session API key on startup
@@ -345,7 +370,7 @@ Expected output:
 Notes:
 
 - control-plane messages stay as normal protocol envelopes
-- stream-plane payloads should use framed transport messages with metadata such as `stream_id`, `tool_call_id`, `channel`, and `sequence`
+- stream-plane payloads should use framed transport messages with metadata such as `stream_id`, tool `signature`, `channel`, and `sequence`
 - CLI should display informational tool events automatically and only respond when confirmation is required
 
 Completed notes:
@@ -358,7 +383,7 @@ Completed notes:
 
 ### Task 11: Implement interactive tool confirmation state and request handling
 
-Status: `pending`
+Status: `completed`
 
 Goal:
 
@@ -379,32 +404,38 @@ Notes:
 - the current default policy allows all tool calls, so this task should focus on the paused-flow mechanics
 - later policies should be able to reuse the same interaction storage and resume path
 - this backend tool-confirmation task is separate from frontend-local command
-  confirmation in `InterfaceProtocol`; its `tool_call_id` and
+  confirmation in `InterfaceProtocol`; its tool `signature` and
   `request.tool.confirm` must not reuse a command continuation ID
+- pending interactions are persisted before the frontend sees them and removed
+  only after the waiting worker consumes the decision; cancellation wakes it
 
 ### Task 12: Strengthen recovery payloads and paused-run resume metadata
 
-Status: `pending`
+Status: `completed`
 
 Goal:
 
-- store enough recovery metadata to restore paused or interrupted runs safely
+- store enough recovery metadata to reconcile paused or interrupted runtime
+  operations safely
 - make recovery payloads useful for tool confirmation and future resume work
 
 Expected output:
 
 - richer `recovery_payload` updates during run execution
 - recovery metadata for pending tool interactions
-- clear restore rules for `active`, `waiting_instruction`, `interrupted`, and `failed` runs
+- clear restore rules for active, waiting, interrupted, and failed runtime
+  operations
 
 Notes:
 
 - keep the payload small and backend-owned
 - prefer milestone state over full transcript duplication
+- active turns and pending confirmations store only identity/status milestones;
+  startup moves abandoned entries to explicit interrupted history
 
 ### Task 13: Add confirmation and recovery smoke tests
 
-Status: `pending`
+Status: `completed`
 
 Goal:
 
@@ -421,10 +452,11 @@ Notes:
 
 - tests should continue to use the mock model path where possible
 - prefer inspection-friendly scripts that another agent or developer can run locally
+- `test_tool_confirmation.py` and `test_runtime_recovery_metadata.py` cover these paths
 
 ### Task 14: Add richer runtime inspection and trace views
 
-Status: `pending`
+Status: `completed`
 
 Goal:
 
@@ -436,11 +468,14 @@ Expected output:
 - clearer formatted CLI inspection for confirmation-required turns
 - optional trace or inspect commands later if needed
 - documentation for the most useful demo and inspection scripts
+- shared CLI/TUI runtime catalog, status, control, and lifecycle watch output
 
 Notes:
 
 - keep the normal chat path simple
 - avoid adding heavy persistence just for tracing
+- `/runtime.*` controls are shared, the CLI prints `/tool.confirm` guidance, and
+  the TUI uses its default-no modal
 
 ## 6. Progress Notes
 
@@ -449,13 +484,13 @@ Notes:
 - architecture spec exists in `docs/spec.md`
 - dev plan exists in `docs/dev.md`
 - Python project scaffold exists under `src/aiix`
-- minimal `stdio` protocol loop exists
+- typed in-process `EventBus` protocol loop exists
 - status check request path has been smoke-tested with Python 3.12
 - secret handling is designed as an in-memory module, not part of filesystem storage
 - session configuration now uses a default JSON file plus safe UI overrides
-- filesystem storage, session/run services, OpenAI gateway, and shell tool support are implemented
+- filesystem storage, session services, OpenAI gateways, and shell tool support are implemented
 - agent runtime loop is implemented for both direct responses and iterative tool-calling responses
-- stdio protocol flow and a basic smoke-test path are implemented
+- in-process event flow and repeatable smoke-test paths are implemented
 - interactive CLI testing path is implemented
 - tool-call events and framed tool stream transport are now implemented in the prototype
 - tool-call confirmation now goes through a dedicated policy layer with an allow-all default
@@ -467,8 +502,11 @@ Notes:
 - CLI secret overwrite/clear confirmation uses an opaque one-time ID; the TUI
   wrapper design consumes the same toolkit contract, while third-party frontends
   may use it or integrate directly with the backend `EventContract`
-- interactive confirmation requests still have placeholder backend handling and need the paused-flow implementation
-- recovery metadata is still shallow and should be expanded before full confirmation/resume support is considered complete
+- interactive backend tool confirmation now has durable pending state,
+  cancellation, stale/unknown reply errors, CLI commands, and a TUI modal
+- recovery metadata records active-turn and confirmation milestones and
+  reconciles abandoned work as interrupted without replaying model calls
+- detached job completions are delivered once at an agent safe checkpoint
 
 ### Update Rule
 
@@ -488,4 +526,8 @@ If another agent continues from here, it should:
 
 ## 8. Immediate Next Step
 
-Start the next pass with Task 11: implement interactive tool confirmation state and request handling.
+The RuntimeObject refactor roadmap is complete: runtime ownership, scheduling,
+retention, detached-job notification, tool confirmation, recovery milestones,
+and shared inspection controls are implemented and covered by regression scripts.
+Future SQLite storage, external wire transport, and broader memory work are
+separate product changes rather than legacy refactor steps.

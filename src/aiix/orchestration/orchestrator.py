@@ -3,21 +3,20 @@
 The orchestrator is the communication center between a frontend and the agent
 runtime. It reads every inbound `Event` from one `EventBus` (emergency plane first,
 then input) and pushes every reply back onto the same bus's output plane. It hosts
-the session, run, memory, and secret services and owns run concurrency,
+the session, memory, and secret services and owns turn concurrency,
 interruption, and tool execution.
 
 Concurrency model
 -----------------
 - **One dispatch loop.** `run_forever` reads events sequentially and returns each to
-  a handler quickly. Fast requests (status, secrets, session create/stop, interrupt)
-  are serviced inline; a `RUN_MESSAGE` is validated, accepted, and handed to a
-  run-worker thread.
-- **One active run per session.** A second `RUN_MESSAGE` for a busy session gets a
-  `BUSY` signal.
-- **Full tool inversion.** A run worker does not execute tools; it emits a
-  `TOOL_EXEC` event back onto the input plane and blocks for the result. The dispatch
-  loop hands each `TOOL_EXEC` to a tool-executor thread, so the loop is never blocked
-  by tool work and can still service an emergency stop.
+  a handler quickly. Fast requests are serviced inline; long operations are handed
+  to session-lifetime runtime wrappers owned by the runtime registry.
+- **One active agent turn per session.** A second `RUN_MESSAGE` becomes an ordered
+  instruction for the active Agent Runtime and is applied at a safe checkpoint.
+- **Full tool inversion.** An Agent Runtime emits a signed `TOOL_EXEC` request and
+  waits for its transient response. The dispatch loop routes the request to the
+  session's persistent Standby Tool Runtime, whose wrapper owns operation workers,
+  cancellation, supervision, and concurrency admission.
 - **Emergency stop.** `RUN_STOP` arrives on the emergency plane and is serviced ahead
   of queued input. It cancels the run's `CancellationToken`, which both unwinds the
   run loop at its next checkpoint and lets a live shell subprocess's watchdog kill it.
@@ -26,20 +25,31 @@ Concurrency model
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
 from aiix.config.session_config import SessionConfigurationError
+from aiix.domain.models import RuntimeRecord
 from aiix.domain.protocol import new_message_id
 from aiix.orchestration.event_bus import EventBus
 from aiix.orchestration.event_contract import (
     Accepted,
+    AgentInstruction,
     BackendStatus,
     Busy,
     Error,
     Event,
     EventType,
     RunResponse,
+    RuntimeCancelRequest,
+    RuntimeCatalog,
+    RuntimeControl,
+    RuntimeInstructionRequest,
+    RuntimeState,
+    RuntimeStatus as RuntimeStatusPayload,
+    RuntimeStatusRequest,
+    RuntimeSubscribeRequest,
+    RuntimeSubscription,
+    RuntimeUpdated,
     SecretStatus,
     SessionCatalog,
     SessionConfigUpdate,
@@ -49,16 +59,42 @@ from aiix.orchestration.event_contract import (
     SessionUpdated,
     Source,
     ToolExec,
+    ToolConfirm,
     WorkspaceStatus,
 )
 from aiix.orchestration.event_sink import GatewayEventSink
+from aiix.orchestration.tool_confirmation import ToolConfirmationBroker
 from aiix.orchestration.workspace import (
     Workspace,
     WorkspaceError,
     initialize_workspace,
     load_core_config,
 )
-from aiix.runtime.cancellation import CancellationToken
+from aiix.runtime.runtime_modules import (
+    AgentRuntimeModule,
+    AgentTurnPayload,
+    StandbyToolModule,
+    StandbyToolPayload,
+)
+from aiix.runtime.agent import AgentRuntime
+from aiix.runtime.runtime_object import (
+    RuntimeInstruction,
+    RuntimeObject,
+    RuntimeOperationContext,
+    RuntimeOperationKey,
+    RuntimeSnapshot,
+)
+from aiix.runtime.runtime_registry import RuntimeRegistry
+from aiix.runtime.runtime_scheduler import RuntimeResourceClaim
+from aiix.runtime.runtime_router import (
+    RuntimeCancel,
+    RuntimeEmpty,
+    RuntimeInstructionSend,
+    RuntimeMessage,
+    RuntimeMessageType,
+    RuntimeResult,
+    RuntimeRouter,
+)
 from aiix.runtime.tool_gateway import ToolExecRequest
 from aiix.runtime.tool_registry import ToolExecutionContext, ToolRegistry, ToolResult
 from aiix.security.secret_store import DEFAULT_SECRET_NAME, load_secret_from_environment
@@ -68,76 +104,24 @@ if TYPE_CHECKING:
     from aiix.bootstrap import ApplicationContext
 
 
-@dataclass(slots=True)
-class _ActiveRun:
-    """Track one in-flight run so it can be interrupted or awaited on shutdown."""
-
-    thread: threading.Thread
-    cancellation: CancellationToken
-    request_id: str | None
-
-
-@dataclass
-class _ToolExecWaiter:
-    """Correlate one `TOOL_EXEC` event with the executor thread's result."""
-
-    done: threading.Event = field(default_factory=threading.Event)
-    result: ToolResult | None = None
-
-
-class PendingToolExecs:
-    """Thread-safe registry pairing an `exec_id` with its result waiter."""
-
-    def __init__(self) -> None:
-        """Create an empty pending-exec registry."""
-
-        self._lock = threading.Lock()
-        self._waiters: dict[str, _ToolExecWaiter] = {}
-
-    def register(self, exec_id: str) -> _ToolExecWaiter:
-        """Register and return a fresh waiter for one tool exec."""
-
-        waiter = _ToolExecWaiter()
-        with self._lock:
-            self._waiters[exec_id] = waiter
-        return waiter
-
-    def resolve(self, exec_id: str, result: ToolResult) -> None:
-        """Deliver the executed tool's result and wake the waiting run worker."""
-
-        with self._lock:
-            waiter = self._waiters.pop(exec_id, None)
-        if waiter is not None:
-            waiter.result = result
-            waiter.done.set()
-
-    def fail_all(self, error: str) -> None:
-        """Resolve every outstanding waiter with a failure (used on shutdown)."""
-
-        with self._lock:
-            waiters = list(self._waiters.values())
-            self._waiters.clear()
-        for waiter in waiters:
-            if not waiter.done.is_set():
-                waiter.result = ToolResult(tool_name="tool", success=False, error=error)
-                waiter.done.set()
-
-
-class BusToolGateway:
-    """Runtime-facing tool gateway that round-trips through the `EventBus`.
+class RuntimeToolGateway:
+    """Route signed tool requests through the bus and requesting runtime.
 
     The runtime calls `execute`; this gateway emits a `TOOL_EXEC` event onto the
-    input plane (`source: agent_runtime`) and blocks on a pending waiter that the
-    orchestrator's executor fills. The `event_sink`/`session_config`/`cancellation`
-    arguments are accepted for interface parity with `LocalToolGateway` but are
-    reconstructed orchestrator-side from the event, so they are not sent.
+    input plane and waits on the source RuntimeObject's transient request
+    controller. The orchestrator only routes the response; no global pending
+    response registry exists.
     """
 
-    def __init__(self, bus: EventBus, pending: PendingToolExecs) -> None:
-        """Store the bus and the pending-exec registry."""
+    def __init__(
+        self,
+        bus: EventBus,
+        resolve_runtime: Callable[[str], RuntimeObject | None],
+    ) -> None:
+        """Store the bus and active-runtime resolver."""
 
         self._bus = bus
-        self._pending = pending
+        self._resolve_runtime = resolve_runtime
 
     def execute(
         self,
@@ -149,34 +133,39 @@ class BusToolGateway:
     ) -> ToolResult:
         """Ask the orchestrator to run one tool and block for its result."""
 
-        exec_id = new_message_id("exec")
-        waiter = self._pending.register(exec_id)
-        self._bus.put_input(
-            Event(
-                type=EventType.TOOL_EXEC,
-                source=Source.AGENT_RUNTIME,
-                payload=ToolExec(
-                    exec_id=exec_id,
-                    tool_call_id=exec_request.tool_call_id,
-                    tool_name=exec_request.tool_name,
-                    arguments=exec_request.arguments,
-                    agent_id=exec_request.agent_id,
-                    workspace=exec_request.workspace,
-                    stream_id=exec_request.stream_id,
-                ),
-                request_id=exec_request.request_id,
-                session_id=exec_request.session_id,
-                run_id=exec_request.run_id,
+        source_runtime_id = exec_request.source_runtime_id
+        source_runtime = self._resolve_runtime(source_runtime_id)
+        if source_runtime is None:
+            raise RuntimeError(f"Requesting runtime is unavailable: {source_runtime_id}")
+        signature = exec_request.signature
+        try:
+            source_runtime.requests.mark_dispatched(signature)
+            self._bus.put_input(
+                Event(
+                    type=EventType.TOOL_EXEC,
+                    source=Source.AGENT_RUNTIME,
+                    payload=ToolExec(
+                        signature=signature,
+                        tool_name=exec_request.tool_name,
+                        arguments=exec_request.arguments,
+                        source_runtime_id=source_runtime_id,
+                        workspace=exec_request.workspace,
+                        stream_id=exec_request.stream_id,
+                    ),
+                    request_id=exec_request.request_id,
+                    session_id=exec_request.session_id,
+                    turn_signature=exec_request.turn_signature,
+                )
             )
-        )
-        waiter.done.wait()
-        if waiter.result is not None:
-            return waiter.result
-        return ToolResult(
-            tool_name=exec_request.tool_name,
-            success=False,
-            error="Tool execution returned no result.",
-        )
+            result = source_runtime.requests.await_response(signature)
+            if not isinstance(result, ToolResult):
+                raise RuntimeError("Tool runtime returned an invalid response.")
+            return result
+        except BaseException:
+            request = source_runtime.requests.get(signature)
+            if request.status not in {"succeeded", "failed", "cancelled"}:
+                source_runtime.requests.cancel(signature)
+            raise
 
 
 class Orchestrator(AiixUnit):
@@ -186,7 +175,6 @@ class Orchestrator(AiixUnit):
         self,
         context_factory: Callable[[Workspace, dict], ApplicationContext],
         bus: EventBus,
-        pending: PendingToolExecs,
     ) -> None:
         """Store the event bus and the factory that binds services to a workspace.
 
@@ -198,14 +186,17 @@ class Orchestrator(AiixUnit):
         super().__init__()
         self._context_factory = context_factory
         self._bus = bus
-        self._pending = pending
         self._ctx: ApplicationContext | None = None
         self._exec_tools: ToolRegistry | None = None
         self._workspace: Workspace | None = None
+        self._runtime_registry: RuntimeRegistry | None = None
+        self._runtime_router: RuntimeRouter | None = None
+        self._confirmation_broker: ToolConfirmationBroker | None = None
+        self._runtime_subscription_remove: Callable[[], None] | None = None
+        self._runtime_watch_all: set[str] = set()
+        self._runtime_watches: dict[str, set[str]] = {}
         self._stop_requested = False
-        self._active_runs: dict[str, _ActiveRun] = {}
         self._active_command_tool_calls: set[str] = set()
-        self._run_tokens: dict[str, CancellationToken] = {}
         self._lock = threading.Lock()
         # When `core.stream_activity` is on, every inbound event is echoed onto the
         # output plane so a frontend can trace the workflow. Set at workspace init.
@@ -230,9 +221,9 @@ class Orchestrator(AiixUnit):
         if self._ctx is None or self._exec_tools is None:
             raise RuntimeError("The workspace is not initialized.")
         session = self._ctx.session_service.get_session(session_id)
-        self._ctx.session_service.get_agent(session_id, session.main_agent_id)
+        self._ctx.session_service.get_agent(session_id, session.main_runtime_id)
         return {
-            "agent_id": session.main_agent_id,
+            "runtime_id": session.main_runtime_id,
             "tools": [
                 {
                     "name": definition.name,
@@ -252,7 +243,7 @@ class Orchestrator(AiixUnit):
         """Execute and persist one interface-originated tool call.
 
         The wrapper writes session-level operational history but deliberately
-        bypasses AgentRuntime, so the invoking agent gains no messages or runs.
+        bypasses AgentRuntime, so the invoking agent gains no transcript turn.
         Tools remain free to perform their own documented side effects, including
         creating a nested agent through ``call_subagent``.
         """
@@ -262,7 +253,7 @@ class Orchestrator(AiixUnit):
         session = self._ctx.session_service.get_session(session_id)
         agent = self._ctx.session_service.get_agent(
             session_id,
-            session.main_agent_id,
+            session.main_runtime_id,
         )
         definitions = {
             definition.name: definition
@@ -272,7 +263,7 @@ class Orchestrator(AiixUnit):
             raise KeyError(tool_name)
 
         with self._lock:
-            if session_id in self._active_runs:
+            if self.has_active_run(session_id):
                 raise RuntimeError(
                     "Cannot call a core tool while an agent run is active."
                 )
@@ -285,45 +276,51 @@ class Orchestrator(AiixUnit):
         try:
             record = self._ctx.session_service.start_command_tool_call(
                 session_id,
-                agent_id=agent.agent_id,
+                runtime_id=agent.runtime_id,
                 tool_name=tool_name,
                 arguments=arguments,
             )
-            try:
-                event_sink = GatewayEventSink(self._bus, record.command_call_id)
-                execution_context = ToolExecutionContext(
-                    tool_call_id=record.command_call_id,
-                    event_sink=event_sink,
-                    session_id=session_id,
-                    agent_id=agent.agent_id,
-                    workspace=agent.workspace,
-                    session_config=self._ctx.session_service.get_agent_config(
-                        session_id,
-                        agent.agent_id,
-                    ),
-                    command_call_id=record.command_call_id,
-                    request_id=record.command_call_id,
-                )
-                result = self._exec_tools.call(
-                    tool_name,
-                    dict(arguments),
-                    execution_context,
-                )
-            except Exception as exc:  # noqa: BLE001
-                result = ToolResult(
+            source_runtime = self._session_runtime(session_id, "agent")
+            signature = new_message_id("sig_tool")
+            source_runtime.requests.plan(signature, record)
+            source_runtime.requests.mark_dispatched(signature)
+            tool_request = Event(
+                type=EventType.TOOL_EXEC,
+                source=Source.FRONTEND,
+                payload=ToolExec(
+                    signature=signature,
                     tool_name=tool_name,
-                    success=False,
-                    error=str(exc),
-                )
-            spawned_agent_ids: list[str] = []
-            spawned_agent_id = result.output.get("agent_id")
-            if isinstance(spawned_agent_id, str) and spawned_agent_id:
-                spawned_agent_ids.append(spawned_agent_id)
+                    arguments=dict(arguments),
+                    source_runtime_id=source_runtime.runtime_id,
+                    workspace=agent.workspace,
+                    command_call_id=record.command_call_id,
+                ),
+                request_id=record.command_call_id,
+                session_id=session_id,
+            )
+            try:
+                self._handle_tool_exec(tool_request)
+                result = source_runtime.requests.await_response(signature)
+                if not isinstance(result, ToolResult):
+                    raise RuntimeError("Standby Tool Runtime returned an invalid response.")
+            finally:
+                request_state = source_runtime.requests.get(signature)
+                if request_state.status not in {"succeeded", "failed", "cancelled"}:
+                    source_runtime.requests.cancel(signature)
+                source_runtime.requests.forget((signature,))
+            spawned_runtime_ids: list[str] = []
+            spawned_runtime_id = result.output.get("runtime_id")
+            if (
+                tool_name == "call_subagent"
+                and isinstance(spawned_runtime_id, str)
+                and spawned_runtime_id
+            ):
+                spawned_runtime_ids.append(spawned_runtime_id)
             completed = self._ctx.session_service.finish_command_tool_call(
                 session_id,
                 record.command_call_id,
                 result=result.to_dict(),
-                spawned_agent_ids=spawned_agent_ids,
+                spawned_runtime_ids=spawned_runtime_ids,
             )
             return {
                 "command_call_id": completed.command_call_id,
@@ -332,7 +329,7 @@ class Orchestrator(AiixUnit):
                 "result": dict(completed.result or {}),
                 "session_recorded": True,
                 "agent_transcript_recorded": False,
-                "spawned_agent_ids": list(completed.spawned_agent_ids),
+                "spawned_runtime_ids": list(completed.spawned_runtime_ids),
             }
         finally:
             with self._lock:
@@ -385,15 +382,15 @@ class Orchestrator(AiixUnit):
             self._reject(event, str(exc), code="REQUEST_FAILED")
 
     def shutdown(self) -> None:
-        """Cancel in-flight runs, fail pending tool execs, and join run workers."""
+        """Cancel in-flight runtime operations and join their workers."""
 
-        with self._lock:
-            active_runs = list(self._active_runs.values())
-        for active_run in active_runs:
-            active_run.cancellation.cancel()
-        self._pending.fail_all("Orchestrator is shutting down.")
-        for active_run in active_runs:
-            active_run.thread.join(timeout=5.0)
+        if self._confirmation_broker is not None:
+            self._confirmation_broker.cancel_all("Orchestrator is shutting down.")
+        if self._runtime_subscription_remove is not None:
+            self._runtime_subscription_remove()
+            self._runtime_subscription_remove = None
+        if self._runtime_registry is not None:
+            self._runtime_registry.stop_all("orchestrator is shutting down")
         if self._ctx is not None:
             self._ctx.stop()
 
@@ -427,6 +424,11 @@ class Orchestrator(AiixUnit):
             EventType.SECRET_STATUS_REQUEST: self._handle_secret_status,
             EventType.TOOL_CONFIRM: self._handle_tool_confirm,
             EventType.TOOL_EXEC: self._handle_tool_exec,
+            EventType.RUNTIME_LIST: self._handle_runtime_list,
+            EventType.RUNTIME_STATUS_REQUEST: self._handle_runtime_status,
+            EventType.RUNTIME_CANCEL: self._handle_runtime_cancel,
+            EventType.RUNTIME_INSTRUCTION: self._handle_runtime_instruction,
+            EventType.RUNTIME_SUBSCRIBE: self._handle_runtime_subscribe,
         }
         handler = handlers.get(event.type)
         if handler is None:
@@ -446,7 +448,7 @@ class Orchestrator(AiixUnit):
         event_type: EventType,
         payload,
         session_id: str | None = None,
-        run_id: str | None = None,
+        turn_signature: str | None = None,
     ) -> None:
         """Emit one outbound event correlated to the originating request."""
 
@@ -457,11 +459,17 @@ class Orchestrator(AiixUnit):
                 payload=payload,
                 request_id=request.request_id,
                 session_id=session_id or request.session_id,
-                run_id=run_id or request.run_id,
+                turn_signature=turn_signature or request.turn_signature,
             )
         )
 
-    def _accept(self, request: Event, summary: str, session_id: str | None = None, run_id: str | None = None) -> None:
+    def _accept(
+        self,
+        request: Event,
+        summary: str,
+        session_id: str | None = None,
+        turn_signature: str | None = None,
+    ) -> None:
         """Emit the acceptance handshake for a valid request."""
 
         self._reply(
@@ -469,7 +477,7 @@ class Orchestrator(AiixUnit):
             EventType.ACCEPTED,
             Accepted(request_type=request.type.value, summary=summary),
             session_id,
-            run_id,
+            turn_signature,
         )
 
     def _reject(self, request: Event, message: str, code: str = "INVALID_REQUEST") -> None:
@@ -508,6 +516,33 @@ class Orchestrator(AiixUnit):
         self._workspace = workspace
         self._ctx = context
         self._exec_tools = context.exec_tool_registry
+        self._runtime_registry = context.runtime_registry
+        self._runtime_router = RuntimeRouter(context.runtime_registry)
+        self._confirmation_broker = ToolConfirmationBroker(context.session_service)
+        self._runtime_subscription_remove = context.runtime_registry.subscribe(
+            self._on_runtime_updated
+        )
+        try:
+            self._rehydrate_session_hosts()
+        except Exception as exc:  # noqa: BLE001
+            context.stop()
+            self._workspace = None
+            self._ctx = None
+            self._exec_tools = None
+            self._runtime_registry = None
+            self._runtime_router = None
+            self._confirmation_broker = None
+            if self._runtime_subscription_remove is not None:
+                self._runtime_subscription_remove()
+                self._runtime_subscription_remove = None
+            self._reject(
+                request,
+                f"Workspace runtime recovery failed: {exc}",
+                code="INIT_FAILED",
+            )
+            self._stop_requested = True
+            self._bus.close_input()
+            return
 
         self._accept(request, "Workspace ready.")
         self._reply(
@@ -555,6 +590,296 @@ class Orchestrator(AiixUnit):
             BackendStatus(status=readiness, message=own_status.message, units=units),
         )
 
+    # -- Frontend runtime controls ---------------------------------------------
+
+    def _handle_runtime_list(self, request: Event) -> None:
+        """Return the complete live/durable runtime tree for one session."""
+
+        session_id = self._runtime_request_session(request)
+        if session_id is None:
+            return
+        assert self._runtime_registry is not None
+        states = tuple(
+            _runtime_state(state)
+            for state in self._runtime_registry.list_session_states(session_id)
+        )
+        self._accept(request, "Runtime catalog ready.", session_id=session_id)
+        self._reply(
+            request,
+            EventType.RUNTIME_CATALOG,
+            RuntimeCatalog(runtimes=states),
+            session_id=session_id,
+        )
+
+    def _handle_runtime_status(self, request: Event) -> None:
+        """Return one live snapshot or durable terminal runtime record."""
+
+        session_id = self._runtime_request_session(request)
+        if session_id is None:
+            return
+        payload = request.payload
+        if not isinstance(payload, RuntimeStatusRequest) or not payload.runtime_id.strip():
+            self._reject(request, "A runtime_id is required for runtime status.")
+            return
+        reply = self._route_frontend_runtime(
+            request,
+            session_id,
+            payload.runtime_id,
+            RuntimeMessageType.STATUS_GET,
+        )
+        if reply is None or reply.message_type is not RuntimeMessageType.STATUS:
+            self._reject(request, _runtime_route_message(reply), code="RUNTIME_UNAVAILABLE")
+            return
+        state = getattr(reply.payload, "value", None)
+        if not isinstance(state, (RuntimeSnapshot, RuntimeRecord)):
+            self._reject(request, "Runtime router returned an invalid status.")
+            return
+        self._accept(request, "Runtime status ready.", session_id=session_id)
+        self._reply(
+            request,
+            EventType.RUNTIME_STATUS,
+            RuntimeStatusPayload(runtime=_runtime_state(state)),
+            session_id=session_id,
+        )
+
+    def _handle_runtime_cancel(self, request: Event) -> None:
+        """Cancel runtime work after validating session ownership."""
+
+        session_id = self._runtime_request_session(request)
+        if session_id is None:
+            return
+        payload = request.payload
+        if not isinstance(payload, RuntimeCancelRequest) or not payload.runtime_id.strip():
+            self._reject(request, "A runtime_id is required for runtime cancellation.")
+            return
+        status_reply = self._route_frontend_runtime(
+            request,
+            session_id,
+            payload.runtime_id,
+            RuntimeMessageType.STATUS_GET,
+        )
+        if status_reply is None or status_reply.message_type is not RuntimeMessageType.STATUS:
+            self._reject(
+                request,
+                _runtime_route_message(status_reply),
+                code="RUNTIME_UNAVAILABLE",
+            )
+            return
+        self._accept(request, "Runtime cancellation accepted.", session_id=session_id)
+        reply = self._route_frontend_runtime(
+            request,
+            session_id,
+            payload.runtime_id,
+            RuntimeMessageType.CANCEL,
+            RuntimeCancel(reason=payload.reason, terminate=payload.terminate),
+        )
+        snapshot = self._runtime_registry.snapshot(payload.runtime_id)
+        accepted = reply is not None and reply.message_type is RuntimeMessageType.ACCEPTED
+        self._reply(
+            request,
+            EventType.RUNTIME_CONTROL,
+            RuntimeControl(
+                action="cancel",
+                runtime_id=payload.runtime_id,
+                status=(snapshot.status if snapshot is not None else "unknown"),
+                accepted=accepted,
+                message=("Cancellation requested." if accepted else _runtime_route_message(reply)),
+            ),
+            session_id=session_id,
+        )
+
+    def _handle_runtime_instruction(self, request: Event) -> None:
+        """Deliver an instruction to a live runtime's safe-checkpoint mailbox."""
+
+        session_id = self._runtime_request_session(request)
+        if session_id is None:
+            return
+        payload = request.payload
+        if (
+            not isinstance(payload, RuntimeInstructionRequest)
+            or not payload.runtime_id.strip()
+            or not payload.content.strip()
+        ):
+            self._reject(
+                request,
+                "A runtime_id and non-empty instruction are required.",
+            )
+            return
+        status_reply = self._route_frontend_runtime(
+            request,
+            session_id,
+            payload.runtime_id,
+            RuntimeMessageType.STATUS_GET,
+        )
+        state = getattr(getattr(status_reply, "payload", None), "value", None)
+        if (
+            status_reply is None
+            or status_reply.message_type is not RuntimeMessageType.STATUS
+            or not isinstance(state, (RuntimeSnapshot, RuntimeRecord))
+        ):
+            self._reject(
+                request,
+                _runtime_route_message(status_reply),
+                code="RUNTIME_UNAVAILABLE",
+            )
+            return
+        if state.runtime_kind != "agent":
+            self._reject(
+                request,
+                "Frontend instructions are supported only by the session Agent Runtime.",
+                code="RUNTIME_UNSUPPORTED",
+            )
+            return
+
+        accepted = False
+
+        def emit_accepted() -> None:
+            nonlocal accepted
+            self._accept(request, "Runtime instruction accepted.", session_id=session_id)
+            accepted = True
+
+        reply = self._route_frontend_runtime(
+            request,
+            session_id,
+            payload.runtime_id,
+            RuntimeMessageType.INSTRUCTION_SEND,
+            RuntimeInstructionSend(
+                {
+                    "content": payload.content,
+                    "request": request,
+                    "runtime_control": True,
+                    "runtime_id": payload.runtime_id,
+                }
+            ),
+            before_delivery=emit_accepted,
+        )
+        if reply is None or reply.message_type is not RuntimeMessageType.ACCEPTED:
+            if not accepted:
+                self._reject(
+                    request,
+                    _runtime_route_message(reply),
+                    code="RUNTIME_UNAVAILABLE",
+                )
+            return
+        self._reply(
+            request,
+            EventType.RUNTIME_CONTROL,
+            RuntimeControl(
+                action="instruction",
+                runtime_id=payload.runtime_id,
+                status="queued",
+                message="Instruction queued.",
+            ),
+            session_id=session_id,
+        )
+
+    def _handle_runtime_subscribe(self, request: Event) -> None:
+        """Enable or disable lifecycle projections for a session runtime scope."""
+
+        session_id = self._runtime_request_session(request)
+        if session_id is None:
+            return
+        payload = request.payload
+        if not isinstance(payload, RuntimeSubscribeRequest):
+            self._reject(request, "A runtime subscription payload is required.")
+            return
+        runtime_id = payload.runtime_id.strip() if payload.runtime_id else None
+        if runtime_id is not None:
+            reply = self._route_frontend_runtime(
+                request,
+                session_id,
+                runtime_id,
+                RuntimeMessageType.STATUS_GET,
+            )
+            if reply is None or reply.message_type is not RuntimeMessageType.STATUS:
+                self._reject(
+                    request,
+                    _runtime_route_message(reply),
+                    code="RUNTIME_UNAVAILABLE",
+                )
+                return
+        with self._lock:
+            watched = self._runtime_watches.setdefault(session_id, set())
+            if runtime_id is None:
+                if payload.enabled:
+                    self._runtime_watch_all.add(session_id)
+                else:
+                    self._runtime_watch_all.discard(session_id)
+                    watched.clear()
+            elif payload.enabled:
+                watched.add(runtime_id)
+            else:
+                watched.discard(runtime_id)
+            if not watched:
+                self._runtime_watches.pop(session_id, None)
+        self._accept(request, "Runtime subscription updated.", session_id=session_id)
+        self._reply(
+            request,
+            EventType.RUNTIME_SUBSCRIPTION,
+            RuntimeSubscription(runtime_id=runtime_id, enabled=payload.enabled),
+            session_id=session_id,
+        )
+
+    def _runtime_request_session(self, request: Event) -> str | None:
+        """Validate that a frontend runtime request names a durable session."""
+
+        session_id = request.session_id
+        if not session_id:
+            self._reject(request, "A session_id is required for runtime control.")
+            return None
+        try:
+            self._ctx.session_service.get_session(session_id)
+        except Exception as exc:  # noqa: BLE001
+            self._reject(request, str(exc), code="UNKNOWN_SESSION")
+            return None
+        return session_id
+
+    def _route_frontend_runtime(
+        self,
+        request: Event,
+        session_id: str,
+        runtime_id: str,
+        message_type: RuntimeMessageType,
+        payload=None,
+        *,
+        before_delivery: Callable[[], None] | None = None,
+    ):
+        """Adapt a frontend request to the existing internal runtime router."""
+
+        if self._runtime_router is None:
+            return None
+        return self._runtime_router.route(
+            RuntimeMessage(
+                message_type=message_type,
+                source_runtime_id=None,
+                target_runtime_id=runtime_id,
+                session_id=session_id,
+                signature=request.request_id or new_message_id("runtime_control"),
+                payload=payload if payload is not None else RuntimeEmpty(),
+            ),
+            before_delivery=before_delivery,
+        )
+
+    def _on_runtime_updated(self, snapshot: RuntimeSnapshot) -> None:
+        """Project opt-in live lifecycle updates onto the frontend output plane."""
+
+        with self._lock:
+            watched = (
+                snapshot.session_id in self._runtime_watch_all
+                or snapshot.runtime_id
+                in self._runtime_watches.get(snapshot.session_id, set())
+            )
+        if not watched:
+            return
+        self._bus.emit(
+            Event(
+                type=EventType.RUNTIME_UPDATED,
+                source=Source.ORCHESTRATOR,
+                payload=RuntimeUpdated(runtime=_runtime_state(snapshot)),
+                session_id=snapshot.session_id,
+            )
+        )
+
     def _handle_session_create(self, request: Event) -> None:
         """Create one new session."""
 
@@ -564,6 +889,7 @@ class Orchestrator(AiixUnit):
             session_config=getattr(payload, "session_config", None),
             workspace=getattr(payload, "workspace", None),
         )
+        session = self._ensure_session_runtimes(session.session_id)
         self._accept(request, "Session created.", session_id=session.session_id)
         self._reply(
             request,
@@ -609,10 +935,8 @@ class Orchestrator(AiixUnit):
                     ),
                     None,
                 ),
-                "last_run_status": (
-                    _main_agent(session).runs[-1].status
-                    if _main_agent(session).runs
-                    else None
+                "last_turn_status": (
+                    _last_turn_status(_main_agent(session))
                 ),
                 "preview": next(
                     (
@@ -655,10 +979,8 @@ class Orchestrator(AiixUnit):
             )
             return
         try:
-            stale_run = self._ctx.run_service.get_active_run(session_id)
-            if stale_run is not None:
-                self._ctx.run_service.interrupt_run(stale_run.run_id)
             session = self._ctx.session_service.touch_session(session_id, status="active")
+            session = self._ensure_session_runtimes(session_id)
         except RuntimeError as exc:
             self._reject(request, str(exc), code="REQUEST_FAILED")
             return
@@ -672,14 +994,14 @@ class Orchestrator(AiixUnit):
                 title=session.title,
                 status=session.status,
                 updated_at=session.updated_at,
-                main_agent_id=session.main_agent_id,
+                main_runtime_id=session.main_runtime_id,
                 agents={
-                    agent_id: agent.to_dict()
-                    for agent_id, agent in session.agents.items()
+                    runtime_id: agent.to_dict()
+                    for runtime_id, agent in session.agents.items()
                 },
                 session_config=self._ctx.session_service.get_agent_config(
                     session_id,
-                    main_agent.agent_id,
+                    main_agent.runtime_id,
                 ),
                 session_metadata=dict(session.session_metadata),
                 command_tool_calls=tuple(
@@ -694,7 +1016,6 @@ class Orchestrator(AiixUnit):
                     for message in main_agent.messages
                     if _is_visible_chat_message(message)
                 ),
-                runs=tuple(run.to_dict() for run in main_agent.runs),
             ),
             session_id=session_id,
         )
@@ -716,10 +1037,8 @@ class Orchestrator(AiixUnit):
                 EventType.BUSY,
                 Busy(
                     request_type=request.type.value,
-                    active_run_id=(
-                        active.run_id
-                        if (active := self._ctx.run_service.get_active_run(session_id))
-                        else None
+                    active_signature=_active_signature(
+                        self._session_runtime(session_id, "agent")
                     ),
                 ),
                 session_id=session_id,
@@ -745,7 +1064,8 @@ class Orchestrator(AiixUnit):
             self._reject(request, "A session_id is required to stop a session.")
             return
 
-        self._cancel_active_run(session_id)
+        if self._runtime_registry is not None:
+            self._runtime_registry.stop_session(session_id, "session stopped")
         try:
             self._ctx.session_service.touch_session(session_id, status="stopped")
         except RuntimeError as exc:
@@ -796,24 +1116,121 @@ class Orchestrator(AiixUnit):
         )
 
     def _handle_tool_confirm(self, request: Event) -> None:
-        """Reject tool confirmation until interactive approval is implemented."""
+        """Resume or reject one backend-owned paused tool call."""
 
-        self._reject(
-            request,
-            "Interactive tool confirmation is not implemented yet.",
-            code="NOT_IMPLEMENTED",
+        if not request.session_id or not isinstance(request.payload, ToolConfirm):
+            self._reject(request, "A session_id and tool confirmation are required.")
+            return
+        if self._confirmation_broker is None:
+            self._reject(request, "Tool confirmation service is unavailable.")
+            return
+        result = self._confirmation_broker.resolve(
+            request.session_id,
+            request.payload.signature,
+            request.payload.decision,
+            request.payload.message,
         )
+        if result == "accepted":
+            self._accept(request, "Tool confirmation accepted.")
+            return
+        messages = {
+            "unknown": ("Unknown tool confirmation signature.", "UNKNOWN_TOOL_CONFIRMATION"),
+            "stale": ("Tool confirmation was already resolved.", "STALE_TOOL_CONFIRMATION"),
+            "invalid": ("Decision must be 'approve' or 'reject'.", "INVALID_DECISION"),
+        }
+        message, code = messages[result]
+        self._reject(request, message, code=code)
+
+    # -- Runtime ownership -----------------------------------------------------
+
+    def _rehydrate_session_hosts(self) -> None:
+        """Recreate stable session runtimes before accepting workspace work."""
+
+        if self._ctx is None:
+            raise RuntimeError("The application context is not initialized.")
+        for session in self._ctx.session_service.list_sessions():
+            if session.status == "stopped":
+                continue
+            self._ensure_session_runtimes(session.session_id)
+
+    def _ensure_session_runtimes(self, session_id: str):
+        """Create or rehydrate the session-lifetime agent and tool runtimes."""
+
+        if self._ctx is None or self._runtime_registry is None:
+            raise RuntimeError("The runtime registry is not initialized.")
+        session = self._ctx.session_service.get_session(session_id)
+        main_runtime_id = session.main_runtime_id
+        tool_runtime_id = session.tool_runtime_id
+
+        if self._runtime_registry.get(main_runtime_id) is None:
+            self._runtime_registry.create(
+                runtime_kind="agent",
+                session_id=session_id,
+                runtime_id=main_runtime_id,
+                module=AgentRuntimeModule(
+                    self._ctx.main_agent_runtime_factory(),
+                    self._execute_agent_turn,
+                ),
+                max_operations=1,
+            )
+        self._runtime_registry.create(
+            runtime_kind="standby_tool",
+            session_id=session_id,
+            runtime_id=tool_runtime_id,
+            module=StandbyToolModule(
+                self._execute_standby_tool_operation,
+                self._tool_operation_concurrency_class,
+            ),
+            # The wrapper permits nested coordination operations (delegation may
+            # call back into shell/apply_patch). Tool policy remains exclusive by
+            # default at the handler/resource layer when parallel dispatch lands.
+            max_operations=8,
+        )
+        return session
+
+    def _tool_operation_concurrency_class(
+        self,
+        operation: StandbyToolPayload,
+    ) -> str:
+        """Return explicit opt-in concurrency metadata for one tool operation."""
+
+        request = operation.request
+        payload = request.payload if isinstance(request, Event) else None
+        definition = (
+            self._exec_tools.get_definition(payload.tool_name)
+            if isinstance(payload, ToolExec) and self._exec_tools is not None
+            else None
+        )
+        return definition.concurrency_class if definition is not None else "exclusive"
+
+    def _session_runtime(self, session_id: str, kind: str) -> RuntimeObject:
+        """Return one persistent session runtime, creating it when necessary."""
+
+        session = self._ensure_session_runtimes(session_id)
+        runtime_id = (
+            session.main_runtime_id if kind == "agent" else session.tool_runtime_id
+        )
+        runtime = (
+            self._runtime_registry.get(runtime_id)
+            if self._runtime_registry is not None and runtime_id is not None
+            else None
+        )
+        if runtime is None:
+            raise RuntimeError(f"Session {kind} runtime is unavailable: {session_id}")
+        return runtime
 
     # -- Run control ------------------------------------------------------------
 
     def has_active_run(self, session_id: str | None) -> bool:
-        """Return whether a live run worker is active for the given session."""
+        """Return whether the session-lifetime agent runtime has active work."""
 
         if not session_id:
             return False
-        with self._lock:
-            active_run = self._active_runs.get(session_id)
-        return active_run is not None and active_run.thread.is_alive()
+        try:
+            runtime = self._session_runtime(session_id, "agent")
+        except RuntimeError:
+            return False
+        return runtime.check_status().active_operations > 0
 
     def _handle_run_stop(self, request: Event) -> None:
         """Interrupt the active run for one session.
@@ -828,24 +1245,30 @@ class Orchestrator(AiixUnit):
             self._reject(request, "A session_id is required to stop a run.")
             return
 
-        with self._lock:
-            active_run = self._active_runs.get(session_id)
-
-        stored_run = self._ctx.run_service.get_active_run(session_id)
-        if active_run is not None and active_run.thread.is_alive():
-            active_run.cancellation.cancel()
+        agent_runtime = self._session_runtime(session_id, "agent")
+        active_signature = _active_signature(agent_runtime)
+        if active_signature is not None and self._runtime_router is not None:
+            reply = self._runtime_router.route(
+                RuntimeMessage(
+                    message_type=RuntimeMessageType.CANCEL,
+                    source_runtime_id=None,
+                    target_runtime_id=agent_runtime.runtime_id,
+                    session_id=session_id,
+                    signature=request.request_id or new_message_id("runtime_control"),
+                    payload=RuntimeCancel(
+                        reason="run interrupted",
+                        terminate=False,
+                    ),
+                )
+            )
+        else:
+            reply = None
+        if reply is not None and reply.message_type is RuntimeMessageType.ACCEPTED:
             self._accept(
                 request,
                 "Run interrupt requested.",
                 session_id=session_id,
-                run_id=stored_run.run_id if stored_run else None,
-            )
-            return
-
-        if stored_run is not None:
-            self._ctx.run_service.interrupt_run(stored_run.run_id)
-            self._accept(
-                request, "Run interrupted.", session_id=session_id, run_id=stored_run.run_id
+                turn_signature=active_signature,
             )
             return
 
@@ -872,55 +1295,96 @@ class Orchestrator(AiixUnit):
             return
 
         with self._lock:
-            active_run = self._active_runs.get(session_id)
             direct_tool_call_active = session_id in self._active_command_tool_calls
-        if direct_tool_call_active or (
-            active_run is not None and active_run.thread.is_alive()
-        ):
-            stored_run = self._ctx.run_service.get_active_run(session_id)
+        if direct_tool_call_active:
             self._reply(
                 request,
                 EventType.BUSY,
-                Busy(
-                    request_type=request.type.value,
-                    active_run_id=stored_run.run_id if stored_run else None,
-                ),
+                Busy(request_type=request.type.value),
                 session_id=session_id,
             )
             return
 
         # Resolve the pre-created session; an unknown one is a client error.
         try:
-            self._ctx.session_service.get_session(session_id)
+            self._ensure_session_runtimes(session_id)
         except (SessionConfigurationError, RuntimeError) as exc:
             self._reject(request, str(exc), code="REQUEST_FAILED")
             return
 
-        self._accept(request, "Run accepted.", session_id=session_id)
+        runtime = self._session_runtime(session_id, "agent")
+        if runtime.check_status().active_operations:
+            def emit_queued() -> None:
+                """Emit the handshake before the worker can apply the instruction."""
 
-        cancellation = CancellationToken()
-        worker = threading.Thread(
-            target=self._execute_run,
-            args=(request, session_id, content, cancellation),
-            name=f"aiix-run-{session_id}",
-            daemon=True,
-        )
-        with self._lock:
-            self._active_runs[session_id] = _ActiveRun(
-                thread=worker,
-                cancellation=cancellation,
-                request_id=request.request_id,
+                self._accept(request, "Instruction accepted.", session_id=session_id)
+                self._reply(
+                    request,
+                    EventType.AGENT_INSTRUCTION,
+                    AgentInstruction(status="queued", runtime_id=runtime.runtime_id),
+                    session_id=session_id,
+                )
+
+            signature = request.request_id or new_message_id("instruction")
+            if self._runtime_router is None:
+                self._reject(request, "Runtime router is unavailable.")
+                return
+            reply = self._runtime_router.route(
+                RuntimeMessage(
+                    message_type=RuntimeMessageType.INSTRUCTION_SEND,
+                    source_runtime_id=None,
+                    target_runtime_id=runtime.runtime_id,
+                    session_id=session_id,
+                    signature=signature,
+                    payload=RuntimeInstructionSend(
+                        {"content": content, "request": request}
+                    ),
+                ),
+                before_delivery=emit_queued,
             )
-            if request.request_id:
-                self._run_tokens[request.request_id] = cancellation
-        worker.start()
+            if reply.message_type is not RuntimeMessageType.ACCEPTED:
+                self._reject(
+                    request,
+                    getattr(reply.payload, "message", "Instruction was rejected."),
+                )
+            return
 
-    def _execute_run(
+        key = RuntimeOperationKey(
+            source_runtime_id="frontend",
+            signature=request.request_id or new_message_id("turn"),
+        )
+        agent = self._ctx.session_service.get_agent(session_id, runtime.runtime_id)
+        started = runtime.start_operation(
+            key,
+            AgentTurnPayload(request=request, session_id=session_id, content=content),
+            on_result=lambda _result: None,
+            on_error=lambda exc: self._reject(
+                request,
+                str(exc),
+                code="REQUEST_FAILED",
+            ),
+            thread_name=f"aiix-agent-{session_id}",
+            before_start=lambda: self._accept(
+                request,
+                "Run accepted.",
+                session_id=session_id,
+            ),
+            resource_claims=(
+                RuntimeResourceClaim("provider", agent.adapter_type),
+            ),
+        )
+        if not started:
+            self._reject(
+                request,
+                started.message,
+                code=("RUNTIME_OVERLOADED" if started.retryable else "BUSY"),
+            )
+
+    def _execute_agent_turn(
         self,
-        request: Event,
-        session_id: str,
-        content: str,
-        cancellation: CancellationToken,
+        agent_engine: AgentRuntime,
+        runtime_context: RuntimeOperationContext,
+        payload: AgentTurnPayload,
     ) -> None:
         """Run one conversation turn to completion on a worker thread.
 
@@ -928,22 +1392,46 @@ class Orchestrator(AiixUnit):
         never overrides it, so the runtime just runs the message against it.
         """
 
-        sink = GatewayEventSink(self._bus, request.request_id)
+        request = payload.request
+        session_id = payload.session_id
+        content = payload.content
+        sink = GatewayEventSink(
+            self._bus,
+            request.request_id,
+            confirmation_broker=self._confirmation_broker,
+            cancellation=runtime_context.cancellation,
+        )
+        recovery_started = False
+        recovery_status = "failed"
         try:
             session = self._ctx.session_service.get_session(session_id)
+            self._ctx.session_service.begin_turn_recovery(
+                session_id,
+                runtime_context.runtime_id,
+                runtime_context.key.signature,
+                request.request_id,
+            )
+            recovery_started = True
             if _should_run_initial_triage(session):
                 self._run_initial_triage(session_id, content, sink)
 
-            result = self._ctx.runtime.run_message(
+            result = agent_engine.run_message(
                 session_id=session_id,
                 user_message=content,
                 event_sink=sink,
-                cancellation=cancellation,
+                cancellation=runtime_context.cancellation,
                 request_id=request.request_id,
+                runtime_id=runtime_context.runtime_id,
+                turn_signature=runtime_context.key.signature,
+                instruction_source=runtime_context.drain_instructions,
+                instruction_applied=self._emit_instruction_applied,
+                instruction_rejected=self._emit_instruction_rejected,
+                request_controller=runtime_context.requests,
             )
 
             updated_session = self._ctx.session_service.get_session(result.session_id)
             if result.status == "interrupted":
+                recovery_status = "interrupted"
                 # The runtime already emitted the interrupted run status while
                 # unwinding; close out the request so a client waiting on this turn
                 # does not hang.
@@ -956,10 +1444,11 @@ class Orchestrator(AiixUnit):
                     EventType.RUN_RESPONSE,
                     RunResponse(content=result.response_text, mode="interrupted"),
                     result.session_id,
-                    result.run_id,
+                    result.turn_signature,
                 )
                 return
 
+            recovery_status = "completed"
             sink.emit(
                 EventType.SESSION_UPDATED,
                 _session_updated_payload(updated_session, result.session_metadata),
@@ -969,88 +1458,213 @@ class Orchestrator(AiixUnit):
                 EventType.RUN_RESPONSE,
                 RunResponse(content=result.response_text),
                 result.session_id,
-                result.run_id,
+                result.turn_signature,
             )
         except (SessionConfigurationError, RuntimeError) as exc:
             self._reject(request, str(exc), code="REQUEST_FAILED")
         except Exception as exc:  # noqa: BLE001
             self._reject(request, str(exc), code="REQUEST_FAILED")
         finally:
-            with self._lock:
-                self._active_runs.pop(session_id, None)
-                if request.request_id:
-                    self._run_tokens.pop(request.request_id, None)
+            if recovery_started:
+                try:
+                    self._ctx.session_service.finish_turn_recovery(
+                        session_id,
+                        runtime_context.key.signature,
+                        recovery_status,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            # Close any instruction accepted after the agent's last safe
+            # checkpoint. It cannot silently remain in the frontend's in-flight
+            # set after this turn has become terminal.
+            for instruction in runtime_context.drain_instructions():
+                self._emit_instruction_rejected(instruction)
 
     # -- Tool execution (inversion) ---------------------------------------------
 
     def _handle_tool_exec(self, request: Event) -> None:
-        """Run one runtime-requested tool on a dedicated executor thread.
-
-        The executor is its own thread so the dispatch loop is never blocked by tool
-        work — an emergency stop can still land while a shell command runs.
-        """
-
-        worker = threading.Thread(
-            target=self._execute_tool,
-            args=(request,),
-            name="aiix-tool-exec",
-            daemon=True,
-        )
-        worker.start()
-
-    def _execute_tool(self, request: Event) -> None:
-        """Execute one tool for a `TOOL_EXEC` event and resolve its waiter."""
+        """Route one signed request to the session's Standby Tool Runtime."""
 
         payload = request.payload
-        if not isinstance(payload, ToolExec):
+        if not isinstance(payload, ToolExec) or not request.session_id:
             return
+        if not payload.source_runtime_id or not payload.signature:
+            return
+        self._ensure_session_runtimes(request.session_id)
+        tool_runtime = self._session_runtime(request.session_id, "tool")
+        source_runtime_id = payload.source_runtime_id
+        key = RuntimeOperationKey(
+            source_runtime_id=source_runtime_id,
+            signature=payload.signature,
+        )
+        started = tool_runtime.start_operation(
+            key,
+            StandbyToolPayload(request=request),
+            on_result=lambda result: self._deliver_runtime_response(
+                tool_runtime.runtime_id,
+                source_runtime_id,
+                request.session_id or "",
+                payload.signature,
+                result,
+            ),
+            on_error=lambda exc: self._deliver_runtime_response(
+                tool_runtime.runtime_id,
+                source_runtime_id,
+                request.session_id or "",
+                payload.signature,
+                ToolResult(
+                    tool_name=payload.tool_name or "tool",
+                    success=False,
+                    error=str(exc),
+                ),
+            ),
+            thread_name=f"aiix-tool-{payload.tool_name}",
+            resource_claims=(
+                RuntimeResourceClaim("standby_tool", request.session_id),
+                RuntimeResourceClaim("tool", payload.tool_name or "unknown"),
+            ),
+        )
+        if not started:
+            self._deliver_runtime_response(
+                tool_runtime.runtime_id,
+                source_runtime_id,
+                request.session_id or "",
+                payload.signature,
+                ToolResult(
+                    tool_name=payload.tool_name or "tool",
+                    success=False,
+                    error=started.message,
+                ),
+            )
+
+    def _deliver_runtime_response(
+        self,
+        delivering_runtime_id: str,
+        source_runtime_id: str,
+        session_id: str,
+        signature: str,
+        result: ToolResult,
+    ) -> bool:
+        """Route a transient signed response through the runtime control plane."""
+
+        if self._runtime_router is None:
+            return False
+        reply = self._runtime_router.route(
+            RuntimeMessage(
+                message_type=RuntimeMessageType.RESULT,
+                source_runtime_id=delivering_runtime_id,
+                target_runtime_id=source_runtime_id,
+                session_id=session_id,
+                signature=signature,
+                payload=RuntimeResult(result, success=result.success),
+            )
+        )
+        return reply.message_type is RuntimeMessageType.ACCEPTED
+
+    def _execute_standby_tool_operation(
+        self,
+        runtime_context: RuntimeOperationContext,
+        operation: StandbyToolPayload,
+    ) -> ToolResult:
+        """Execute one operation inside the persistent Standby Tool Runtime."""
+
+        request = operation.request
+        payload = request.payload
+        if not isinstance(payload, ToolExec):
+            return ToolResult(tool_name="tool", success=False, error="Invalid tool request.")
 
         session_id = request.session_id or ""
-        run_id = request.run_id or ""
+        turn_signature = request.turn_signature or ""
 
         # A fresh sink bound to the parent request correlates stream chunks (and any
         # nested subagent events) back to the originating run.
         sink = GatewayEventSink(self._bus, request.request_id)
-        token = self._run_tokens.get(request.request_id) if request.request_id else None
-
         session_config: dict[str, object] | None = None
         try:
             session_config = self._ctx.session_service.get_agent_config(
                 session_id,
-                payload.agent_id or None,
+                payload.source_runtime_id,
             )
         except Exception:  # noqa: BLE001
             session_config = None
 
         exec_ref = ToolExecRequest(
-            tool_call_id=payload.tool_call_id,
             tool_name=payload.tool_name,
+            source_runtime_id=payload.source_runtime_id,
+            signature=payload.signature,
             arguments=payload.arguments,
             session_id=session_id,
-            agent_id=payload.agent_id,
-            run_id=run_id,
+            turn_signature=turn_signature,
             workspace=payload.workspace,
             stream_id=payload.stream_id,
             request_id=request.request_id,
         )
         context = ToolExecutionContext(
-            tool_call_id=payload.tool_call_id,
+            signature=payload.signature,
             stream_id=payload.stream_id,
             emit_stream=lambda channel, content: sink.on_tool_stream(exec_ref, channel, content),
             event_sink=sink,
             session_id=session_id,
-            agent_id=payload.agent_id or None,
-            run_id=run_id,
+            turn_signature=turn_signature,
             workspace=payload.workspace or None,
             session_config=session_config,
-            cancellation=token,
+            cancellation=runtime_context.cancellation,
+            command_call_id=payload.command_call_id,
             request_id=request.request_id,
+            runtime_id=runtime_context.runtime_id,
+            source_runtime_id=runtime_context.key.source_runtime_id,
         )
         try:
-            result = self._exec_tools.call(payload.tool_name, payload.arguments, context)
+            return self._exec_tools.call(payload.tool_name, payload.arguments, context)
         except Exception as exc:  # noqa: BLE001
-            result = ToolResult(tool_name=payload.tool_name or "tool", success=False, error=str(exc))
-        self._pending.resolve(payload.exec_id, result)
+            return ToolResult(
+                tool_name=payload.tool_name or "tool",
+                success=False,
+                error=str(exc),
+            )
+
+    def _emit_instruction_applied(self, instruction: RuntimeInstruction) -> None:
+        """Complete the frontend lifecycle for one applied agent instruction."""
+
+        self._emit_instruction_status(instruction, "applied")
+
+    def _emit_instruction_rejected(self, instruction: RuntimeInstruction) -> None:
+        """Close one instruction lifecycle when its active turn is interrupted."""
+
+        self._emit_instruction_status(instruction, "rejected")
+
+    def _emit_instruction_status(
+        self,
+        instruction: RuntimeInstruction,
+        status: str,
+    ) -> None:
+        """Emit one terminal frontend instruction lifecycle state."""
+
+        payload = instruction.payload
+        request = payload.get("request") if isinstance(payload, dict) else None
+        if not isinstance(request, Event) or not request.session_id:
+            return
+        if bool(payload.get("runtime_control")):
+            runtime_id = str(payload.get("runtime_id") or "")
+            self._reply(
+                request,
+                EventType.RUNTIME_CONTROL,
+                RuntimeControl(
+                    action="instruction",
+                    runtime_id=runtime_id,
+                    status=status,
+                    message=f"Instruction {status}.",
+                ),
+                session_id=request.session_id,
+            )
+            return
+        runtime = self._session_runtime(request.session_id, "agent")
+        self._reply(
+            request,
+            EventType.AGENT_INSTRUCTION,
+            AgentInstruction(status=status, runtime_id=runtime.runtime_id),
+            session_id=request.session_id,
+        )
 
     def _run_initial_triage(self, session_id: str, content: str, sink: GatewayEventSink) -> None:
         """Classify a new session and emit the resulting metadata update."""
@@ -1061,7 +1675,7 @@ class Orchestrator(AiixUnit):
             user_message=content,
             session_config=self._ctx.session_service.get_agent_config(
                 session_id,
-                main_agent.agent_id,
+                main_agent.runtime_id,
             ),
         )
         session = self._ctx.session_service.apply_triage_result(
@@ -1079,15 +1693,6 @@ class Orchestrator(AiixUnit):
         )
 
     # -- Helpers ----------------------------------------------------------------
-
-    def _cancel_active_run(self, session_id: str) -> None:
-        """Signal cancellation for a session's live run worker if one exists."""
-
-        with self._lock:
-            active_run = self._active_runs.get(session_id)
-        if active_run is not None and active_run.thread.is_alive():
-            active_run.cancellation.cancel()
-
 
 def _session_updated_payload(
     session,
@@ -1114,6 +1719,41 @@ def _session_updated_payload(
     )
 
 
+def _runtime_state(state: RuntimeSnapshot | RuntimeRecord) -> RuntimeState:
+    """Translate internal lifecycle state into the typed frontend projection."""
+
+    return RuntimeState(
+        runtime_id=state.runtime_id,
+        runtime_kind=state.runtime_kind,
+        session_id=state.session_id,
+        parent_runtime_id=state.parent_runtime_id,
+        signature=state.signature,
+        status=state.status,
+        created_at=state.created_at,
+        updated_at=state.updated_at,
+        worker_alive=(
+            state.worker_alive if isinstance(state, RuntimeSnapshot) else None
+        ),
+        active_operations=(
+            state.active_operations if isinstance(state, RuntimeSnapshot) else 0
+        ),
+        pending_instructions=(
+            state.pending_instructions if isinstance(state, RuntimeSnapshot) else 0
+        ),
+        pending_requests=(
+            state.pending_requests if isinstance(state, RuntimeSnapshot) else 0
+        ),
+    )
+
+
+def _runtime_route_message(reply) -> str:
+    """Extract a stable frontend error from one internal routing reply."""
+
+    if reply is None:
+        return "Runtime router is unavailable."
+    message = getattr(reply.payload, "message", None)
+    return str(message or "Runtime request was rejected.")
+
 def _should_run_initial_triage(session) -> bool:
     """Return whether the orchestrator should classify the session before first run.
 
@@ -1136,7 +1776,24 @@ def _should_run_initial_triage(session) -> bool:
 def _main_agent(session):
     """Return the session's designated user-facing agent."""
 
-    return session.agents[session.main_agent_id]
+    return session.agents[session.main_runtime_id]
+
+
+def _last_turn_status(agent) -> str | None:
+    """Return the latest persisted conversation outcome, if one exists."""
+
+    status = agent.metadata.get("conversation_status", {})
+    if not isinstance(status, dict):
+        return None
+    value = status.get("last_turn_status")
+    return str(value) if isinstance(value, str) and value else None
+
+
+def _active_signature(runtime: RuntimeObject) -> str | None:
+    """Return the signature of the runtime's active turn."""
+
+    keys = runtime.active_operation_keys()
+    return keys[0].signature if keys else None
 
 
 def _is_visible_chat_message(message) -> bool:

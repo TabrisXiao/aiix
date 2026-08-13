@@ -190,7 +190,7 @@ class AnthropicModelGateway(AiixUnit):
             if message.role == "tool":
                 result_block: dict[str, Any] = {
                     "type": "tool_result",
-                    "tool_use_id": message.tool_call_id or "",
+                    "tool_use_id": message.tool_signature or "",
                     "content": message.content,
                 }
                 if _tool_result_is_error(message.content):

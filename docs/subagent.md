@@ -6,7 +6,9 @@ This document defines the design for the `aiix` subagent system.
 
 The goal is to keep the **major agent's model context tight and compact** by moving noisy, multi-step information-gathering work (file search, failed lookups, reading large file contents) out of the major agent's conversation and into a disposable subagent context. The major agent receives only a bounded summary of what the subagent found, never the search churn.
 
-This document is design-only. It defines the mechanism, the isolation guarantees, the new modules, and a phased implementation plan so another agent or developer can pick up the work.
+The core delegation flow is implemented. Each delegation now uses a one-shot
+`RuntimeObject`; later sections also retain historical design rationale and
+possible extensions.
 
 It builds on the existing architecture in [spec.md](C:/Users/Tabris/project/aiix/docs/spec.md) and the context-engineering direction in [ACE.md](C:/Users/Tabris/project/aiix/docs/ACE.md).
 
@@ -37,7 +39,9 @@ Everything else in this design follows from that one rule.
 
 These were confirmed before writing this document.
 
-- **Process model:** in-process nested loop. The subagent runs synchronously in the same backend process and reuses the existing runtime machinery. No subprocess transport in v1; no parallel subagents in v1.
+- **Process model:** in-process one-shot child runtime. The delegate tool waits for
+  its signed result, while the child wrapper independently owns its worker,
+  cancellation, status, and terminal lifecycle record.
 - **Scope:** a general typed-subagent framework (registry + generic delegate tool + generic runner), populated with exactly one subagent type in v1: `coding_engineer`. Adding more types later is a JSON entry plus a prompt file, with no code refactor.
 - **Tools:** the subagent uses `shell_command` for inspection, formatting,
   testing, and execution, plus `apply_patch` for workspace-scoped structured
@@ -117,7 +121,7 @@ An earlier draft proposed giving the subagent dedicated read-only tools the majo
 These must hold for the feature to deliver its benefit:
 
 1. The subagent conversation is a local variable inside `SubagentRunner`. It is never merged into the major `conversation` list.
-2. Only the model-supplied `task_name`, nested `agent_id`, bounded critical steps/result/references, and their delegation record cross the boundary, packaged as a single tool result.
+2. Only the model-supplied `task_name`, nested `runtime_id`, bounded critical steps/result/references, and their delegation record cross the boundary, packaged as a single tool result.
 3. The subagent never writes to the major session's message store; it does not call `SessionService.save_message` on the major session.
 4. Recursion guard: the subagent tool set excludes `call_subagent`. No nested subagents in v1.
 
@@ -171,11 +175,15 @@ The subagent's tool set is implicitly `shell_command` plus `apply_patch`; v1
 does not need a per-profile tool-set field. A `tool_set` field can be added later
 if a subagent type needs a different surface.
 
-### 8.3 New: the subagent wrapper (reusing `AgentRuntime`)
+### 8.3 Subagent wrapper and one-shot runtime
 
 `src/aiix/runtime/subagent.py`
 
-The subagent does **not** re-implement the model/tool loop. It reuses a normal `AgentRuntime` ([agent.py](C:/Users/Tabris/project/aiix/src/aiix/runtime/agent.py)), so context assembly, the tool loop, lifecycle events, the tool policy, and the injected environment brief all apply to subagents automatically. `SubagentService` is a thin wrapper that only does the subagent-specific work around that runtime.
+The subagent does **not** re-implement the model/tool loop. `SubagentService`
+creates a one-shot `RuntimeObject` whose module owns a fresh subagent `AgentRuntime`.
+The wrapper owns the worker, cancellation token, status, request controller, and
+artifact directory; the nested `AgentRecord` owns model configuration, transcript,
+and run history.
 
 ```python
 @dataclass(slots=True)
@@ -183,7 +191,7 @@ class SubagentResult:
     subagent_type: str
     success: bool
     result: str
-    agent_id: str | None = None
+    runtime_id: str | None = None
     critical_steps: list[str] = field(default_factory=list)
     references: list[str] = field(default_factory=list)  # e.g. ["agent.py:152"]
     confidence: float = 0.0  # clamped 0.0-1.0, mirroring TriageDecision.confidence
@@ -191,10 +199,11 @@ class SubagentResult:
     error: str | None = None
 
 class SubagentService:
-    def __init__(self, subagent_runtime, session_service, profile_registry): ...
+    def __init__(self, runtime_factory, session_service, profile_registry,
+                 runtime_registry): ...
     def run(self, subagent_type, task_name, task, context_hints, session_config,
-            event_sink, parent_session_id, parent_agent_id, parent_run_id,
-            parent_tool_call_id):
+            event_sink, parent_session_id, source_runtime_id,
+            parent_turn_signature, parent_tool_signature, parent_runtime_id):
         # 1. resolve the requested subagent profile
         # 2. build independent agent config from the profile:
         #      instruction_names = profile chain, memory disabled,
@@ -202,27 +211,32 @@ class SubagentService:
         #      inherited from the parent agent
         # 3. create_agent(parent_session_id, ...) -> a nested agent; this also
         #      injects the environment heads-up as a system message
-        # 4. emit signal.subagent.started (keyed by the nested agent id)
-        # 5. subagent_runtime.run_message(parent_session_id, task,
-        #      agent_id=nested_agent_id, event_sink=event_sink)
-        #      -> the reused loop drives inference/tools and emits the full
+        # 4. create a one-shot Subagent Runtime parented to the requesting Agent
+        #      Runtime and carrying a caller-generated creation signature
+        # 5. emit signal.subagent.started (runtime id)
+        # 6. the wrapper-owned engine runs AgentRuntime.run_message(...)
+        #      -> the standard loop drives inference/tools and emits the full
         #         lifecycle through the same event sink
-        # 6. parse the final CRITICAL STEPS / RESULT / REFERENCES / CONFIDENCE reply
+        # 7. parse the final CRITICAL STEPS / RESULT / REFERENCES / CONFIDENCE reply
         #      (Section 8.9) into SubagentResult; truncate to summary_budget
-        # 7. emit signal.subagent.completed / failed
+        # 8. emit signal.subagent.completed / failed, persist terminal lifecycle,
+        #      and remove the terminal wrapper from the live registry
 ```
 
 Why this shape:
 
 - **Reuse over duplication.** There is no second loop to keep in sync with `AgentRuntime`; new runtime features (better ACE context policies, streaming, richer events) reach subagents for free.
 - **Customization by config.** A subagent's behavior is defined by its profile-derived agent config and independently stored runtime properties, not by a separate code path. Adding or tuning a subagent type is a JSON/prompt change.
-- **Isolation preserved.** The subagent and main agent share a session record but own separate transcripts and runs. Only the task/agent delegation record, critical steps, result, references, and confidence cross back through the delegate tool result. The environment heads-up uses that agent's own workspace.
+- **Isolation preserved.** The subagent and main agent share a session record but own separate transcripts and runtime operations. Only the task/agent delegation record, critical steps, result, references, and confidence cross back through the delegate tool result. The environment heads-up uses that agent's own workspace.
 - **Workspace inherited.** Unless explicitly customized, a nested agent inherits
   its parent agent's project workspace, so shell inspection and `apply_patch`
   operate on the same codebase rather than the `.aiix` persistence directory.
 - **Memory off.** The subagent runtime is wired with `memory_service=None` and its session disables the memory flags, keeping it a stateless worker.
 
-Creating a subagent mutates the parent session by adding one durable `AgentRecord` keyed by `agent_id`. It never creates another `SessionRecord`.
+Creating a subagent mutates the parent session by adding one durable `AgentRecord`
+keyed by the same `runtime_id` as its lifecycle-only `RuntimeRecord`.
+It never creates another `SessionRecord`, and runtime results are not persisted in
+the lifecycle record.
 
 ### 8.4 New: the delegate tool
 
@@ -258,8 +272,8 @@ ToolResult(
     output={
         "subagent_type": result.subagent_type,
         "task_name": resolved_task_name,
-        "agent_id": result.agent_id,
-        "delegation_record": "delegate the <task_name> to the subagent (agent_id: <agent_id>)",
+        "runtime_id": result.runtime_id,
+        "delegation_record": "delegate the <task_name> to the subagent (runtime_id: <runtime_id>)",
         "critical_steps": result.critical_steps,
         "result": result.result,
         "references": result.references,
@@ -279,11 +293,15 @@ Because the major loop already serializes `ToolResult.to_dict()` into the tool m
 
 `src/aiix/runtime/tool_registry.py`
 
-`ToolExecutionContext` currently carries `tool_call_id`, `stream_id`, `emit_stream`. Add optional fields so the delegate handler can spawn a subagent and emit nested events:
+`ToolExecutionContext` carries ordinary tool/run correlation plus runtime routing
+fields used by coordination tools:
 
 - `event_sink: RuntimeEventSink | None`
 - `session_id: str | None`
-- `run_id: str | None`
+- `turn_signature: str | None`
+- `runtime_id: str | None` — target Standby Tool Runtime
+- `source_runtime_id: str | None` — runtime that requested this operation
+- `signature: str | None` — caller-owned operation signature
 
 These default to `None`, so ordinary tools (`shell_command` and `apply_patch`)
 remain transport-agnostic. `AgentRuntime._execute_tool_call` populates them when
@@ -299,23 +317,29 @@ Because the subagent reuses `AgentRuntime`, wiring builds **two** runtime instan
   delegate, per the recursion guard), `memory_service=None`, the same
   `ShellCommandPolicy`.
 
-`src/aiix/bootstrap.py` ([build_application](C:/Users/Tabris/project/aiix/src/aiix/bootstrap.py)) constructs both runtimes, the subagent registry/profiles, and a `SubagentService` bound to the subagent runtime. The delegate tool is built from that service and registered into the major runtime's registry. `build_application` also accepts an optional `model_gateway` override so tests can inject a recording gateway shared by both runtimes.
+`src/aiix/bootstrap.py` constructs agent-engine factories, the profiles, the
+orchestrator-owned `RuntimeRegistry`, and a `SubagentService`. The session-lifetime
+Standby Tool Runtime invokes the service; the service creates one child wrapper
+per delegation and removes it from the live registry after terminal dispatch.
 
 ### 8.7 Changed: subagent event parity (observability)
 
-Subagent activity is surfaced to the UI/CLI using the **same event types the major agent emits**, because the subagent literally runs a reused `AgentRuntime`. No separate event adapter is needed: the delegate handler passes the major event sink straight into `subagent_runtime.run_message(...)`.
+Subagent activity is surfaced to the UI/CLI using the **same event types the major agent emits**, because the subagent module owns a standard `AgentRuntime`. No separate event adapter is needed: the delegate handler passes the major event sink into the one-shot runtime module.
 
 Emitted for each subagent run, in parallel with the major run:
 
-- `signal.subagent.started` — bracket open, `source: "subagent"`: `{subagent_type, subagent_agent_id, task_name, parent_run_id, parent_tool_call_id, task}`. Emitted before `run_message`.
-- The full inner lifecycle carries the shared `session_id`, nested `agent_id`, and the subagent's own `run_id`:
+- `signal.subagent.started` — bracket open, `source: "subagent"`, carrying
+  `subagent_runtime_id`. Emitted before the child worker
+  begins.
+- The full inner lifecycle carries the shared `session_id`, nested `runtime_id`, and the subagent's own `turn_signature`:
   - `signal.run.status` (subagent run states)
   - `signal.agent.inference` (each subagent reasoning pass)
   - `signal.tool.call_requested` / `signal.tool.started` / `signal.tool.completed` / `signal.tool.failed` (every shell command the subagent runs)
   - `text/plain` stream frames for the subagent's shell stdout/stderr
-- `signal.subagent.completed` / `signal.subagent.failed` — bracket close: `{subagent_type, subagent_agent_id, parent_run_id, parent_tool_call_id, tool_calls, reference_count, confidence}` or `{... error}`.
+- `signal.subagent.completed` / `signal.subagent.failed` — bracket close carrying
+  the same runtime ID plus completion metrics or error.
 
-Grouping: every lifecycle payload carries `agent_id`. A client groups and indents events matching the bracket's `subagent_agent_id` under `parent_tool_call_id`. The shared session ID alone is not an agent discriminator.
+Grouping: every lifecycle payload carries `runtime_id`. A client groups and indents events matching the bracket's `subagent_runtime_id` under `parent_tool_signature`. The shared session ID alone is not an agent discriminator.
 
 ### 8.8 Changed: stdio sink and CLI
 
@@ -435,12 +459,15 @@ To keep both contexts bounded:
 2. Major agent model calls `call_subagent(subagent_type="coding_engineer", task_name="inspect tool-call confirmation", task="Find where tool-call confirmation is decided in the runtime and summarize the relevant files and functions.")`.
 3. `SubagentService` creates a nested agent (seeded with its workspace/OS/shell brief) and runs the subagent runtime, which loops on `shell_command`: `findstr /s /n "requires_confirmation" src\*.py` → `type src\aiix\runtime\tool_policy.py` → ranged read around `_execute_tool_call` in `agent.py`. Every command and its stdout is streamed to the CLI/UI as nested subagent events.
 4. Subagent returns: *"Confirmation is decided by `ToolCallPolicy.evaluate` in `tool_policy.py`; the default `AllowAllToolCallPolicy` never requires confirmation. The runtime consults it in `AgentRuntime._execute_tool_call` (`agent.py:335`) and pauses the run to `waiting_instruction` when confirmation is required."* references: `["tool_policy.py:46", "agent.py:335"]`.
-5. The main conversation gains one durable tool message containing `delegate the inspect tool-call confirmation to the subagent (agent_id: <agent_id>)`, the critical steps, and the result. All shell commands and their output stay in the nested agent transcript.
+5. The main conversation gains one durable tool message containing `delegate the inspect tool-call confirmation to the subagent (runtime_id: <runtime_id>)`, the critical steps, and the result. All shell commands and their output stay in the nested agent transcript.
 6. Major agent answers the user from the summary.
 
-## 12. Phased Implementation Plan
+## 12. Implemented Phases
 
-A future task should implement in this order, keeping each step independently testable with the mock gateway (`AIIX_MODEL_BACKEND=mock`).
+The following phases are implemented and remain independently testable with the
+mock gateway (`AIIX_MODEL_BACKEND=mock`). The runtime-object follow-up adds a
+one-shot wrapper, parent signature, terminal record, and cancellation propagation
+around the original delegation flow.
 
 ### Phase 1 — Shell policy layer
 - Add `ShellCommandPolicy` (read-only classifier matching the actual shell) to `tool_policy.py`.

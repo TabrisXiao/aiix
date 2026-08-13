@@ -15,7 +15,7 @@ import sys
 import threading
 from typing import Any, TextIO
 
-from aiix.orchestration.event_contract import Event, EventType, SessionCreate
+from aiix.orchestration.event_contract import Event, EventType, SessionCreate, Source
 
 ORANGE = "\x1b[38;5;214m"
 GRAY = "\x1b[90m"
@@ -97,12 +97,33 @@ class CliRenderer:
         # arrives to couple onto the same trace line (request_id -> request label).
         self._pending_requests: dict[str, str] = {}
         self._output_lock = threading.Lock()
+        self._history_lock = threading.RLock()
+        self._history_parts: list[str] = []
         self._interactive = False
 
     def set_interactive(self, interactive: bool) -> None:
         """Enable chat presentation once the startup handshake is complete."""
 
         self._interactive = interactive
+
+    def record_user_input(self, text: str) -> None:
+        """Add one submitted input to the plain diagnostic transcript."""
+
+        self._record_history(f"you> {text}\n")
+
+    def conversation_history(self) -> str:
+        """Return a thread-safe plain-text snapshot of rendered CLI history."""
+
+        with self._history_lock:
+            return "".join(self._history_parts).rstrip("\n")
+
+    def _record_history(self, text: str) -> None:
+        """Append visible unstyled text to the diagnostic transcript."""
+
+        if not text:
+            return
+        with self._history_lock:
+            self._history_parts.append(text)
 
     # -- IO item rendering ------------------------------------------------------
 
@@ -199,6 +220,7 @@ class CliRenderer:
 
         rendered = json.dumps(payload, indent=2, ensure_ascii=True)
         with self._output_lock:
+            self._record_history(rendered + "\n")
             self._output_stream.write(rendered + "\n")
             self._output_stream.flush()
 
@@ -229,6 +251,7 @@ class CliRenderer:
             return
         with self._output_lock:
             if role == "error":
+                self._record_history(f"error> {text}\n")
                 self._output_stream.write(f"error> {text}\n")
                 self._output_stream.flush()
             else:
@@ -243,8 +266,10 @@ class CliRenderer:
         return_code = data.get("return_code")
         with self._output_lock:
             if stdout:
+                self._record_history(stdout if stdout.endswith("\n") else stdout + "\n")
                 self._output_stream.write(stdout if stdout.endswith("\n") else stdout + "\n")
             if stderr:
+                self._record_history(stderr if stderr.endswith("\n") else stderr + "\n")
                 self._output_stream.write(stderr if stderr.endswith("\n") else stderr + "\n")
             self._output_stream.flush()
             self._write_system_message(f"sys> [exit {return_code}]")
@@ -276,16 +301,40 @@ class CliRenderer:
                 self._write_system_message(f"sys> run interrupted.{suffix}")
             else:
                 self._print_assistant(content if isinstance(content, str) else "")
+            return
+
+        if event.type is EventType.AGENT_MESSAGE:
+            content = getattr(payload, "content", None)
+            if isinstance(content, str) and content:
+                if event.source is Source.SUBAGENT:
+                    self._write_system_message(f"subagent> {content}")
+                else:
+                    self._print_assistant(content)
+            return
+
+        if (
+            event.type is EventType.TOOL_CALL_REQUESTED
+            and bool(getattr(payload, "requires_confirmation", False))
+        ):
+            signature = str(getattr(payload, "signature", ""))
+            tool_name = str(getattr(payload, "tool_name", "tool"))
+            self._write_system_message(
+                "sys> "
+                f"{tool_name} is waiting for approval. "
+                f"Use /tool.confirm {signature} approve or /tool.confirm {signature} reject."
+            )
 
     def _print_assistant(self, text: str) -> None:
         """Print one assistant chat response, offset from the live input line."""
 
+        self._record_history(f"aiix> {text}\n")
         self._output_stream.write(f"\naiix> {text}\n")
         self._output_stream.flush()
 
     def _print_assistant_error(self, text: str) -> None:
         """Print one request-scoped error for a chat turn."""
 
+        self._record_history(f"error> {text}\n")
         self._output_stream.write(f"\nerror> {text}\n")
         self._output_stream.flush()
 
@@ -453,16 +502,77 @@ class CliRenderer:
 
         payload = event.payload
 
-        if event.type is EventType.TOOL_STARTED:
-            tool_name = self._format_system_tool_name(
-                str(getattr(payload, "tool_name", "tool"))
+        if event.type is EventType.RUNTIME_CATALOG:
+            runtimes = tuple(getattr(payload, "runtimes", ()) or ())
+            if not runtimes:
+                self._write_system_message("runtime> no runtimes found.")
+                return
+            self._write_system_message(f"runtime> {len(runtimes)} runtime(s):")
+            for state in runtimes:
+                self._write_system_message(
+                    "runtime> " + self._format_runtime_state(state)
+                )
+            return
+
+        if event.type is EventType.RUNTIME_STATUS:
+            state = getattr(payload, "runtime", None)
+            if state is not None:
+                self._write_system_message(
+                    "runtime> " + self._format_runtime_state(state)
+                )
+            return
+
+        if event.type is EventType.RUNTIME_CONTROL:
+            action = str(getattr(payload, "action", "control"))
+            runtime_id = str(getattr(payload, "runtime_id", "runtime"))
+            status = str(getattr(payload, "status", "unknown"))
+            accepted = bool(getattr(payload, "accepted", True))
+            message = str(getattr(payload, "message", "") or "")
+            suffix = f" {message}" if message else ""
+            outcome = action if accepted else f"{action} rejected"
+            self._write_system_message(
+                f"runtime> {outcome} {runtime_id}: {status}.{suffix}".rstrip()
             )
-            self._write_system_message(f"sys> {tool_name} running.")
+            return
+
+        if event.type is EventType.RUNTIME_SUBSCRIPTION:
+            runtime_id = getattr(payload, "runtime_id", None) or "all"
+            enabled = bool(getattr(payload, "enabled", False))
+            action = "watching" if enabled else "stopped watching"
+            self._write_system_message(f"runtime> {action} {runtime_id}.")
+            return
+
+        if event.type is EventType.RUNTIME_UPDATED:
+            state = getattr(payload, "runtime", None)
+            if state is not None:
+                self._write_system_message(
+                    "runtime> updated " + self._format_runtime_state(state)
+                )
+            return
+
+        if event.type is EventType.TOOL_STARTED:
+            raw_tool_name = str(getattr(payload, "tool_name", "tool"))
+            tool_name = self._format_system_tool_name(raw_tool_name)
+            activity = (
+                "checking"
+                if raw_tool_name == "shell_job_status"
+                else "waiting"
+                if raw_tool_name == "shell_job_wait"
+                else "running"
+            )
+            self._write_system_message(f"sys> {tool_name} {activity}.")
             return
 
         if event.type is EventType.TOOL_COMPLETED:
-            tool_name = self._format_system_tool_name(str(getattr(payload, "tool_name", "tool")))
-            self._write_system_message(f"sys> {tool_name} finished.")
+            raw_tool_name = str(getattr(payload, "tool_name", "tool"))
+            tool_name = self._format_system_tool_name(raw_tool_name)
+            result_status = getattr(payload, "result_status", None)
+            if raw_tool_name in {"shell_job_status", "shell_job_wait"}:
+                self._write_system_message(
+                    f"sys> {tool_name}: {result_status or 'unknown'}."
+                )
+            else:
+                self._write_system_message(f"sys> {tool_name} finished.")
             return
 
         if event.type is EventType.TOOL_FAILED:
@@ -493,6 +603,21 @@ class CliRenderer:
                 self._write_system_message(f"sys> {subagent_type} subagent failed.")
             return
 
+    @staticmethod
+    def _format_runtime_state(state: object) -> str:
+        """Render one typed runtime state as a compact stable line."""
+
+        runtime_id = str(getattr(state, "runtime_id", "runtime"))
+        runtime_kind = str(getattr(state, "runtime_kind", "unknown"))
+        status = str(getattr(state, "status", "unknown"))
+        operations = int(getattr(state, "active_operations", 0) or 0)
+        parent = getattr(state, "parent_runtime_id", None)
+        parent_text = f" parent={parent}" if parent else ""
+        return (
+            f"{runtime_id} [{runtime_kind}] {status} ops={operations}"
+            f"{parent_text}"
+        )
+
     def _display_stream_frame(self, channel: str, content: str) -> None:
         """Show one streamed tool stdout/stderr chunk in the interactive CLI."""
 
@@ -521,6 +646,8 @@ class CliRenderer:
 
     def _write_colored_output_line(self, text: str, color_kind: str) -> None:
         """Write one CLI-visible line using the requested presentation color."""
+
+        self._record_history(text)
 
         if color_kind == "log":
             ansi_color = ORANGE

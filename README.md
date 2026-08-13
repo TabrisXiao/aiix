@@ -51,12 +51,6 @@ Start the installed CLI:
 aiixc
 ```
 
-Or start the repo-local launcher:
-
-```powershell
-python aiix.cli
-```
-
 Use formatted protocol logs:
 
 ```powershell
@@ -85,8 +79,25 @@ $env:ANTHROPIC_API_KEY="..."
 Use `/model` to select `gpt-4.1-mini`, `gpt-5.6-luna`, `gpt-5.6-sol`, or
 `claude-sonnet-4-6`. Manage credentials with `/secret`, `/secret.list`,
 `/secret.set <item_name> <value>`, and `/secret.clear <item_name>`. Overwrites
-and clears use a frontend confirmation continuation. The former `/api` command
+and clears use a frontend confirmation continuation. An `/api` command
 is not supported.
+
+Runtime inspection and control is available from both frontends:
+
+```text
+/runtime.list
+/runtime.status <runtime_id>
+/runtime.cancel <runtime_id>
+/runtime.instruction <runtime_id> <message>
+/runtime.watch [runtime_id|all]
+/runtime.unwatch [runtime_id|all]
+/tool.confirm <signature> <approve|reject> [message]
+```
+
+These commands use the typed gateway asynchronously, so the command is
+acknowledged immediately and its correlated result renders when the orchestrator
+answers. Watching is opt-in; ordinary chat does not print every internal runtime
+transition.
 
 Each model selects its provider protocol through `core.models` in `config.json`.
 The bundled defaults keep GPT-4.1 mini on Chat Completions and use the Responses
@@ -109,14 +120,8 @@ API for GPT-5.6 Luna and Sol:
 }
 ```
 
-Existing workspace files using `"adapter_type": "openai"` remain supported as
-a compatibility alias for `openai_chat_completion`.
-
-If you prefer the repo-local launcher, use:
-
-```powershell
-python aiix.cli --log
-```
+Adapter names are strict. Use `openai_chat_completion`, `openai_response`, or
+`anthropic`; unknown or retired names are rejected.
 
 ## Mock Backend Mode
 
@@ -201,11 +206,29 @@ python scripts\test_subagent_context.py
 - the coding agent inspects and executes with `shell_command` and makes
   structured, workspace-scoped file edits with `apply_patch`
 - the major agent can call `shell_command` and `call_subagent`
+- `shell_command` uses a durable child Job Runtime. Its default `foreground`
+  mode waits and streams as before; `{"command": "...", "mode": "job"}`
+  returns immediately with a runtime/job ID
+- detached jobs persist logs and manifests under `$AIIX_HOME/temp/jobs` and can
+  be inspected with `shell_job_status`, `shell_job_wait`, `shell_job_read`, or
+  cancelled with `shell_job_cancel`; healthy jobs reattach after AIIX restarts,
+  and completion is incorporated once at the owning agent's next safe checkpoint
+- `/runtime.*` commands expose session-scoped live/durable status, safe
+  cancellation, Agent Runtime instructions, and opt-in lifecycle updates
+- `core.runtime` configures bounded global/session/child runtime admission,
+  operation/tool/provider limits, admission waiting, and RuntimeObject mailbox
+  sizes; overload is returned explicitly before a worker or artifact is created
+- `core.runtime.retention` configures terminal-record age/count retention and
+  inactive operation/job artifact age/byte quotas; active work is always retained
+  and protected quota excess is reported through backend health
 - `/core.list_tool_call` lists every implemented core tool, and
   `/core.tool_call.<tool_name> ...` executes any of those tools while persisting
   operational history outside the main transcript
 - codebase investigation and substantive coding work are delegated to a `coding_engineer` subagent; the major context keeps a compact task-name/agent-ID delegation record plus the critical steps and result while detailed subagent work remains isolated
-- tool-call confirmation uses a policy layer; `ShellCommandPolicy` classifies read-only shell commands so they run directly
+- tool-call confirmation uses a backend-owned durable pause/resume broker;
+  `ShellCommandPolicy` classifies read-only shell commands so they run directly,
+  and `core.shell.confirm_side_effecting` opts side-effecting shell calls into
+  approval (off by default)
 
 ## More Design Detail
 

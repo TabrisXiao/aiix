@@ -53,7 +53,18 @@ class SessionConfigManager:
         self._secret_store = secret_store
         self._prompt_collection = prompt_collection or PromptCollection()
         self._agent_defaults = dict(agent_defaults) if agent_defaults else None
-        self._model_catalog = model_catalog
+        self._model_catalog = model_catalog or self._load_bundled_model_catalog()
+
+    @staticmethod
+    def _load_bundled_model_catalog() -> ModelCatalog:
+        """Load the required canonical model catalog from bundled defaults."""
+
+        resource = resources.files("aiix.config").joinpath("default_config.json")
+        with resource.open("r", encoding="utf-8") as handle:
+            bundled = json.load(handle)
+        core = bundled.get("core") if isinstance(bundled, dict) else {}
+        models = core.get("models") if isinstance(core, dict) else {}
+        return ModelCatalog(models if isinstance(models, dict) else {})
 
     def load_default_config(self) -> dict[str, Any]:
         """Return the default session config for this workspace."""
@@ -94,20 +105,11 @@ class SessionConfigManager:
         merged["model"] = str(merged.get("model", default_config["model"])).strip()
         if not merged["model"]:
             raise SessionConfigurationError("Session config 'model' must be a non-empty string.")
-        if self._model_catalog is not None:
-            try:
-                model_backend = self._model_catalog.require(merged["model"])
-            except ValueError as exc:
-                raise SessionConfigurationError(str(exc)) from exc
-            # The model catalog is authoritative for provider credentials. Keeping
-            # the resolved name in the safe session config preserves the existing
-            # gateway/subagent boundary without duplicating it in core.agent.
-            merged["credential_name"] = model_backend.credential_name
-        else:
-            fallback_credential = default_config.get("credential_name", "openai_api_key")
-            merged["credential_name"] = str(
-                merged.get("credential_name", fallback_credential)
-            )
+        try:
+            model_backend = self._model_catalog.require(merged["model"])
+        except ValueError as exc:
+            raise SessionConfigurationError(str(exc)) from exc
+        merged["credential_name"] = model_backend.credential_name
         if override:
             self._apply_transient_secret_updates(merged, override)
         agent_category = merged.get("agent_category", default_config.get("agent_category", ""))
@@ -178,20 +180,12 @@ class SessionConfigManager:
         """Resolve the first-class model properties stored on one agent."""
 
         model = str(agent_config.get("model", "")).strip()
-        backend = self._model_catalog.get(model) if self._model_catalog else None
+        backend = self._model_catalog.require(model)
         return {
             "workspace": workspace,
             "model": model,
-            "adapter_type": (
-                backend.adapter_type
-                if backend is not None
-                else str(agent_config.get("adapter_type", "")).strip().lower()
-            ),
-            "credential_name": (
-                backend.credential_name
-                if backend is not None
-                else str(agent_config.get("credential_name", "")).strip()
-            ),
+            "adapter_type": backend.adapter_type,
+            "credential_name": backend.credential_name,
             "appended_message": appended_message,
         }
 
@@ -215,14 +209,8 @@ class SessionConfigManager:
             or merged_config.get("model")
             or self.load_default_config().get("model", "")
         ).strip()
-        model_backend = self._model_catalog.get(model_name) if self._model_catalog else None
-        credential_name = str(
-            (model_backend.credential_name if model_backend else None)
-            or override.get("credential_name")
-            or merged_config.get("credential_name")
-            or self.load_default_config().get("credential_name")
-            or "openai_api_key"
-        )
+        model_backend = self._model_catalog.require(model_name)
+        credential_name = model_backend.credential_name
         api_key = override.get("api_key")
 
         if isinstance(api_key, str) and api_key.strip():

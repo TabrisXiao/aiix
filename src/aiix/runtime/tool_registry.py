@@ -16,6 +16,9 @@ class ToolDefinition:
     description: str
     input_schema: dict[str, object]
     requires_confirmation: bool = False
+    concurrency_class: str = "exclusive"
+    argument_defaults: dict[str, object] = field(default_factory=dict)
+    workspace_argument: str | None = None
 
 
 @dataclass(slots=True)
@@ -32,13 +35,12 @@ class ToolExecutionContext:
     import cycle.
     """
 
-    tool_call_id: str
+    signature: str
     stream_id: str | None = None
     emit_stream: Callable[[str, str], None] | None = None
     event_sink: Any | None = None
     session_id: str | None = None
-    agent_id: str | None = None
-    run_id: str | None = None
+    turn_signature: str | None = None
     workspace: str | None = None
     session_config: dict[str, object] | None = None
     cancellation: Any | None = None
@@ -46,8 +48,11 @@ class ToolExecutionContext:
     # that create durable objects (such as subagents) back to session history.
     command_call_id: str | None = None
     # The originating gateway request id, so coordination tools (the delegate
-    # tool) can thread run correlation into nested subagent runs.
+    # tool) can thread turn correlation into nested subagent execution.
     request_id: str | None = None
+    # Runtime routing identity for coordination tools that create child work.
+    runtime_id: str | None = None
+    source_runtime_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -108,6 +113,33 @@ class ToolRegistry(AiixUnit):
 
         return [tool.definition for _, tool in sorted(self._tools.items(), key=lambda item: item[0])]
 
+    def resolve_arguments(
+        self,
+        name: str,
+        arguments: dict[str, object],
+        *,
+        workspace: str | None = None,
+    ) -> dict[str, object]:
+        """Return the effective arguments after tool-owned defaults are applied."""
+
+        registered = self._tools.get(name)
+        if registered is None:
+            return dict(arguments)
+        definition = registered.definition
+        resolved = dict(definition.argument_defaults)
+        resolved.update(arguments)
+        workspace_argument = definition.workspace_argument
+        if (
+            workspace_argument
+            and workspace
+            and not (
+                isinstance(resolved.get(workspace_argument), str)
+                and str(resolved[workspace_argument]).strip()
+            )
+        ):
+            resolved[workspace_argument] = workspace
+        return resolved
+
     def call(
         self,
         name: str,
@@ -119,5 +151,5 @@ class ToolRegistry(AiixUnit):
         tool = self._tools.get(name)
         if tool is None:
             raise KeyError(f"Unknown tool: {name}")
-        active_context = context or ToolExecutionContext(tool_call_id="tool_call_unknown")
+        active_context = context or ToolExecutionContext(signature="sig_tool_unknown")
         return tool.handler(payload, active_context)

@@ -69,7 +69,7 @@ def main() -> int:
                                     "credential_name": "openai_api_key",
                                 },
                                 "gpt-4.4": {
-                                    "adapter_type": "openai",
+                                    "adapter_type": "openai_chat_completion",
                                     "credential_name": "openai_api_key",
                                 },
                             },
@@ -144,7 +144,10 @@ def main() -> int:
                 workspace.joinpath("config.json").read_text(encoding="utf-8")
             )
             assert saved_config["core"]["agent"]["model"] == "claude-sonnet-4-6"
-            assert saved_config["core"]["models"]["gpt-4.4"]["adapter_type"] == "openai"
+            assert (
+                saved_config["core"]["models"]["gpt-4.4"]["adapter_type"]
+                == "openai_chat_completion"
+            )
             reloaded = InterfaceConfig.load(workspace=workspace)
             assert reloaded.current_model == "claude-sonnet-4-6"
             assert reloaded.credential_name == "claude_api_key"

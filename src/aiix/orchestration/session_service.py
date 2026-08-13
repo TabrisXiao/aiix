@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import threading
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from aiix.config.session_config import SessionConfigManager
 from aiix.domain.models import (
-    MAIN_AGENT_ID,
     AgentRecord,
     CommandToolCallRecord,
     MessageRecord,
@@ -19,6 +20,9 @@ from aiix.runtime.runtime_environment import (
     format_runtime_environment_heads_up,
 )
 from aiix.storage.base import StorageProvider
+
+if TYPE_CHECKING:
+    from aiix.runtime.runtime_registry import RuntimeReconciliationReport
 
 _FIRST_CLASS_AGENT_CONFIG_KEYS = {"model", "adapter_type", "credential_name"}
 
@@ -49,7 +53,11 @@ class SessionService:
         self._storage = storage
         self._config_manager = config_manager
         self._workspace = workspace
+        self._message_lock = threading.RLock()
+        self._synchronize_agent_model_properties()
         self._recover_interrupted_command_tool_calls()
+        self._recover_active_turns()
+        self._recover_pending_tool_interactions()
 
     def create_session(
         self,
@@ -65,29 +73,34 @@ class SessionService:
         """
 
         timestamp = utc_now_iso()
+        resolved_session_id = session_id or f"sess_{uuid4().hex[:12]}"
+        main_runtime_id = f"runtime_agent_{uuid4().hex[:12]}"
+        tool_runtime_id = f"runtime_tool_{uuid4().hex[:12]}"
         resolved_config = self._config_manager.resolve_config(session_config)
         main_agent = self._build_agent_record(
-            agent_id=MAIN_AGENT_ID,
+            runtime_id=main_runtime_id,
             agent_type="main",
             agent_config=resolved_config,
-            parent_agent_id=None,
+            parent_runtime_id=None,
             task_name=None,
             appended_message=None,
             timestamp=timestamp,
             workspace=workspace,
         )
         session = SessionRecord(
-            session_id=session_id or f"sess_{uuid4().hex[:12]}",
+            session_id=resolved_session_id,
             title=title,
             status="active",
             updated_at=timestamp,
-            main_agent_id=main_agent.agent_id,
-            agents={main_agent.agent_id: main_agent},
+            main_runtime_id=main_agent.runtime_id,
+            tool_runtime_id=tool_runtime_id,
+            runtime_ids=[main_runtime_id, tool_runtime_id],
+            agents={main_agent.runtime_id: main_agent},
             session_metadata={},
             recovery_payload={},
         )
         self._storage.sessions.save(session)
-        self._save_agent_start_heads_up(session.session_id, main_agent.agent_id)
+        self._save_agent_start_heads_up(session.session_id, main_agent.runtime_id)
         return self.get_session(session.session_id)
 
     def get_session(self, session_id: str) -> SessionRecord:
@@ -104,21 +117,21 @@ class SessionService:
         *,
         agent_type: str,
         agent_config: dict[str, object] | None = None,
-        parent_agent_id: str | None = None,
+        parent_runtime_id: str | None = None,
         task_name: str | None = None,
         workspace: str | None = None,
         model: str | None = None,
         adapter_type: str | None = None,
         credential_name: str | None = None,
         appended_message: str | None = None,
-        agent_id: str | None = None,
+        runtime_id: str | None = None,
         metadata: dict[str, object] | None = None,
     ) -> AgentRecord:
         """Create one independently configured agent inside an existing session."""
 
         session = self.get_session(session_id)
-        if parent_agent_id is not None:
-            parent_agent = self._find_agent(session, parent_agent_id)
+        if parent_runtime_id is not None:
+            parent_agent = self._find_agent(session, parent_runtime_id)
             if workspace is None:
                 workspace = parent_agent.workspace
         config_override = dict(agent_config or {})
@@ -127,10 +140,10 @@ class SessionService:
         resolved_config = self._config_manager.resolve_config(config_override)
         timestamp = utc_now_iso()
         agent = self._build_agent_record(
-            agent_id=agent_id or f"agent_{uuid4().hex[:12]}",
+            runtime_id=runtime_id or f"runtime_agent_{uuid4().hex[:12]}",
             agent_type=agent_type,
             agent_config=resolved_config,
-            parent_agent_id=parent_agent_id,
+            parent_runtime_id=parent_runtime_id,
             task_name=task_name,
             appended_message=appended_message,
             timestamp=timestamp,
@@ -144,19 +157,20 @@ class SessionService:
             "credential_name": credential_name,
         }
         self._apply_explicit_agent_properties(agent, explicit_properties)
-        if agent.agent_id in session.agents:
-            raise ValueError(f"Agent already exists in session: {agent.agent_id}")
-        session.agents[agent.agent_id] = agent
+        if agent.runtime_id in session.runtime_ids:
+            raise ValueError(f"Runtime already exists in session: {agent.runtime_id}")
+        session.agents[agent.runtime_id] = agent
+        session.runtime_ids.append(agent.runtime_id)
         session.updated_at = timestamp
         self._storage.sessions.save(session)
-        self._save_agent_start_heads_up(session_id, agent.agent_id)
-        return self.get_agent(session_id, agent.agent_id)
+        self._save_agent_start_heads_up(session_id, agent.runtime_id)
+        return self.get_agent(session_id, agent.runtime_id)
 
-    def get_agent(self, session_id: str, agent_id: str | None = None) -> AgentRecord:
+    def get_agent(self, session_id: str, runtime_id: str | None = None) -> AgentRecord:
         """Return one agent from a session, defaulting to its main agent."""
 
         session = self.get_session(session_id)
-        return self._find_agent(session, agent_id or session.main_agent_id)
+        return self._find_agent(session, runtime_id or session.main_runtime_id)
 
     def list_agents(self, session_id: str) -> list[AgentRecord]:
         """Return all agents contained by one session."""
@@ -166,16 +180,16 @@ class SessionService:
     def get_agent_config(
         self,
         session_id: str,
-        agent_id: str | None = None,
+        runtime_id: str | None = None,
     ) -> dict[str, object]:
         """Return the independently persisted config for one session agent."""
 
-        return self._effective_agent_config(self.get_agent(session_id, agent_id))
+        return self._effective_agent_config(self.get_agent(session_id, runtime_id))
 
     def update_agent_config(
         self,
         session_id: str,
-        agent_id: str,
+        runtime_id: str,
         agent_config: dict[str, object] | None = None,
         *,
         properties: dict[str, object] | None = None,
@@ -183,7 +197,7 @@ class SessionService:
         """Update one agent's runtime config and first-class properties."""
 
         session = self.get_session(session_id)
-        agent = self._find_agent(session, agent_id)
+        agent = self._find_agent(session, runtime_id)
         provided = properties or {}
         config_override = dict(agent_config or {})
         if "model" in provided:
@@ -228,7 +242,7 @@ class SessionService:
     def update_agent_metadata(
         self,
         session_id: str,
-        agent_id: str,
+        runtime_id: str,
         metadata: dict[str, object],
         *,
         merge: bool = True,
@@ -236,7 +250,7 @@ class SessionService:
         """Persist status and accounting metadata for one agent."""
 
         session = self.get_session(session_id)
-        agent = self._find_agent(session, agent_id)
+        agent = self._find_agent(session, runtime_id)
         if merge:
             updated = dict(agent.metadata)
             updated.update(metadata)
@@ -245,7 +259,7 @@ class SessionService:
             agent.metadata = dict(metadata)
         agent.updated_at = utc_now_iso()
         session.updated_at = agent.updated_at
-        if agent_id == session.main_agent_id:
+        if runtime_id == session.main_runtime_id:
             session.session_metadata = dict(agent.metadata)
         self._storage.sessions.save(session)
         return agent
@@ -254,7 +268,7 @@ class SessionService:
         self,
         session_id: str,
         *,
-        agent_id: str,
+        runtime_id: str,
         tool_name: str,
         arguments: dict[str, object],
         command_call_id: str | None = None,
@@ -262,13 +276,13 @@ class SessionService:
         """Persist a running interface-originated direct tool call."""
 
         session = self.get_session(session_id)
-        self._find_agent(session, agent_id)
+        self._find_agent(session, runtime_id)
         resolved_tool_name = tool_name.strip()
         if not resolved_tool_name:
             raise ValueError("Command tool-call name must not be empty.")
         record = CommandToolCallRecord(
             command_call_id=command_call_id or f"cmdtool_{uuid4().hex[:12]}",
-            agent_id=agent_id,
+            source_runtime_id=runtime_id,
             tool_name=resolved_tool_name,
             arguments=dict(arguments),
             status="running",
@@ -292,7 +306,7 @@ class SessionService:
         command_call_id: str,
         *,
         result: dict[str, object],
-        spawned_agent_ids: list[str] | None = None,
+        spawned_runtime_ids: list[str] | None = None,
     ) -> CommandToolCallRecord:
         """Complete one durable direct tool-call record."""
 
@@ -311,11 +325,11 @@ class SessionService:
             raise ValueError(
                 f"Command tool call is already terminal: {command_call_id}"
             )
-        resolved_spawned_ids = list(spawned_agent_ids or [])
+        resolved_spawned_ids = list(spawned_runtime_ids or [])
         missing_agents = [
-            agent_id
-            for agent_id in resolved_spawned_ids
-            if agent_id not in session.agents
+            runtime_id
+            for runtime_id in resolved_spawned_ids
+            if runtime_id not in session.agents
         ]
         if missing_agents:
             raise ValueError(
@@ -323,7 +337,7 @@ class SessionService:
                 + ", ".join(missing_agents)
             )
         record.result = dict(result)
-        record.spawned_agent_ids = resolved_spawned_ids
+        record.spawned_runtime_ids = resolved_spawned_ids
         record.status = "completed" if bool(result.get("success")) else "failed"
         record.completed_at = utc_now_iso()
         session.updated_at = record.completed_at
@@ -365,7 +379,7 @@ class SessionService:
         """
 
         session = self.get_session(session_id)
-        main_agent = self._find_agent(session, session.main_agent_id)
+        main_agent = self._find_agent(session, session.main_runtime_id)
         resolved_config = self._config_manager.resolve_config(
             override=session_config,
             base_config=self._effective_agent_config(main_agent),
@@ -399,7 +413,7 @@ class SessionService:
 
         session = self.get_session(session_id)
         session.title = title
-        main_agent = self._find_agent(session, session.main_agent_id)
+        main_agent = self._find_agent(session, session.main_runtime_id)
         resolved_config = self._config_manager.resolve_config(
             override=triage_config,
             base_config=self._effective_agent_config(main_agent),
@@ -414,7 +428,7 @@ class SessionService:
 
         session = self.get_session(session_id)
         return self._effective_agent_config(
-            self._find_agent(session, session.main_agent_id)
+            self._find_agent(session, session.main_runtime_id)
         )
 
     def update_recovery_payload(self, session_id: str, payload: dict[str, object]) -> SessionRecord:
@@ -425,6 +439,183 @@ class SessionService:
         session.updated_at = utc_now_iso()
         self._storage.sessions.save(session)
         return session
+
+    def set_pending_tool_interaction(
+        self,
+        session_id: str,
+        signature: str,
+        interaction: dict[str, object],
+    ) -> SessionRecord:
+        """Persist one paused tool interaction in session recovery metadata."""
+
+        with self._message_lock:
+            session = self.get_session(session_id)
+            recovery = dict(session.recovery_payload)
+            pending = dict(recovery.get("pending_tool_interactions", {}))
+            if signature in pending:
+                raise ValueError(f"Tool interaction is already pending: {signature}")
+            pending[signature] = dict(interaction)
+            recovery["pending_tool_interactions"] = pending
+            session.recovery_payload = recovery
+            session.updated_at = utc_now_iso()
+            self._storage.sessions.save(session)
+            return session
+
+    def begin_turn_recovery(
+        self,
+        session_id: str,
+        runtime_id: str,
+        turn_signature: str,
+        request_id: str | None,
+    ) -> SessionRecord:
+        """Record minimal identity needed to explain an interrupted active turn."""
+
+        with self._message_lock:
+            session = self.get_session(session_id)
+            recovery = dict(session.recovery_payload)
+            existing = recovery.get("active_turn")
+            if isinstance(existing, dict):
+                raise RuntimeError("Session recovery already records an active turn.")
+            timestamp = utc_now_iso()
+            recovery["active_turn"] = {
+                "runtime_id": runtime_id,
+                "turn_signature": turn_signature,
+                "request_id": request_id,
+                "status": "running",
+                "started_at": timestamp,
+                "updated_at": timestamp,
+            }
+            session.recovery_payload = recovery
+            session.updated_at = timestamp
+            self._storage.sessions.save(session)
+            return session
+
+    def finish_turn_recovery(
+        self,
+        session_id: str,
+        turn_signature: str,
+        status: str,
+    ) -> SessionRecord:
+        """Clear the matching active turn and retain its bounded terminal summary."""
+
+        with self._message_lock:
+            session = self.get_session(session_id)
+            recovery = dict(session.recovery_payload)
+            active = recovery.get("active_turn")
+            if not isinstance(active, dict):
+                return session
+            if str(active.get("turn_signature")) != turn_signature:
+                raise RuntimeError("Active recovery turn signature does not match.")
+            timestamp = utc_now_iso()
+            recovery.pop("active_turn", None)
+            recovery["last_turn"] = {
+                **active,
+                "status": status,
+                "updated_at": timestamp,
+                "finished_at": timestamp,
+            }
+            session.recovery_payload = recovery
+            session.updated_at = timestamp
+            self._storage.sessions.save(session)
+            return session
+
+    def clear_pending_tool_interaction(
+        self,
+        session_id: str,
+        signature: str,
+        *,
+        outcome: str,
+        message: str | None = None,
+    ) -> SessionRecord:
+        """Remove one resolved interaction and retain a bounded last outcome."""
+
+        with self._message_lock:
+            session = self.get_session(session_id)
+            recovery = dict(session.recovery_payload)
+            pending = dict(recovery.get("pending_tool_interactions", {}))
+            interaction = pending.pop(signature, None)
+            recovery["pending_tool_interactions"] = pending
+            if isinstance(interaction, dict):
+                recovery["last_tool_interaction"] = {
+                    **interaction,
+                    "status": outcome,
+                    "message": message,
+                    "resolved_at": utc_now_iso(),
+                }
+            session.recovery_payload = recovery
+            session.updated_at = utc_now_iso()
+            self._storage.sessions.save(session)
+            return session
+
+    def register_runtime(self, session_id: str, runtime_id: str) -> SessionRecord:
+        """Register a newly created non-agent runtime in its owning session."""
+
+        if not runtime_id:
+            raise ValueError("A runtime_id is required.")
+        session = self.get_session(session_id)
+        if runtime_id in session.runtime_ids:
+            raise ValueError(f"Runtime is already registered: {runtime_id}")
+        session.runtime_ids.append(runtime_id)
+        session.updated_at = utc_now_iso()
+        self._storage.sessions.save(session)
+        return session
+
+    def record_runtime_reconciliation(
+        self,
+        report: "RuntimeReconciliationReport",
+    ) -> None:
+        """Attach startup runtime repairs to their owning session records.
+
+        This is operational recovery metadata, not a replayable runtime result.
+        It lets a resumed session explain why an in-process turn, subagent, or
+        tool host disappeared without copying tool/model output into the minimal
+        runtime lifecycle record.
+        """
+
+        entries_by_session: dict[str, list[object]] = {}
+        for entry in report.entries:
+            entries_by_session.setdefault(entry.session_id, []).append(entry)
+
+        for session_id, entries in entries_by_session.items():
+            try:
+                session = self.get_session(session_id)
+            except SessionNotFoundError:
+                # Keep the orphaned RuntimeRecord queryable even when its owning
+                # session file is missing or invalid.
+                continue
+            serialized_entries: list[dict[str, object]] = []
+            for entry in entries:
+                execution_status = (
+                    "interrupted"
+                    if entry.previous_status
+                    in {"starting", "running", "waiting", "blocked", "cancelling"}
+                    else "abandoned"
+                )
+                serialized = {
+                    "runtime_id": entry.runtime_id,
+                    "runtime_kind": entry.runtime_kind,
+                    "previous_status": entry.previous_status,
+                    "status": entry.status,
+                    "action": entry.action,
+                    "execution_status": execution_status,
+                }
+                serialized_entries.append(serialized)
+                agent = session.agents.get(entry.runtime_id)
+                if agent is not None:
+                    agent.metadata["runtime_recovery"] = {
+                        **serialized,
+                        "reconciled_at": report.reconciled_at,
+                    }
+                    agent.updated_at = report.reconciled_at
+
+            recovery_payload = dict(session.recovery_payload)
+            recovery_payload["runtime_reconciliation"] = {
+                "reconciled_at": report.reconciled_at,
+                "runtimes": serialized_entries,
+            }
+            session.recovery_payload = recovery_payload
+            session.updated_at = report.reconciled_at
+            self._storage.sessions.save(session)
 
     def get_session_metadata(self, session_id: str) -> dict[str, object]:
         """Return the stored session metadata for one session."""
@@ -466,7 +657,7 @@ class SessionService:
         parent_id: str | None = None,
         name: str | None = None,
         tool_calls: list[dict[str, object]] | None = None,
-        agent_id: str | None = None,
+        runtime_id: str | None = None,
     ) -> MessageRecord:
         """Create and persist one message for a session.
 
@@ -484,7 +675,7 @@ class SessionService:
                     "parent_id": parent_id,
                     "name": name,
                     "tool_calls": list(tool_calls or []),
-                    "agent_id": agent_id,
+                    "runtime_id": runtime_id,
                 }
             ],
         )[0]
@@ -493,7 +684,7 @@ class SessionService:
         self,
         session_id: str,
         messages: list[dict[str, object]],
-        agent_id: str | None = None,
+        runtime_id: str | None = None,
     ) -> list[MessageRecord]:
         """Persist an ordered batch of model-facing messages in one session write.
 
@@ -502,9 +693,68 @@ class SessionService:
         resumed session from observing a partially persisted provider turn.
         """
 
+        with self._message_lock:
+            return self._save_messages_locked(session_id, messages, runtime_id)
+
+    def save_message_once(
+        self,
+        session_id: str,
+        runtime_id: str,
+        *,
+        info_id: str,
+        role: str,
+        content: str,
+        parent_id: str | None = None,
+    ) -> tuple[MessageRecord, bool]:
+        """Persist one deterministic backend message exactly once.
+
+        The caller may safely retry after a crash: an existing message with the
+        same information ID is returned instead of being appended again. A
+        conflicting reuse of the ID remains an error.
+        """
+
+        with self._message_lock:
+            session = self.get_session(session_id)
+            target = self._find_agent(session, runtime_id)
+            for agent in session.agents.values():
+                for message in agent.messages:
+                    if message.sys.info_id != info_id:
+                        continue
+                    if (
+                        agent.runtime_id != runtime_id
+                        or message.role != role
+                        or message.content != content
+                    ):
+                        raise ValueError(
+                            f"Information ID '{info_id}' is already used by another message."
+                        )
+                    return message, False
+            records = self._save_messages_locked(
+                session_id,
+                [
+                    {
+                        "role": role,
+                        "content": content,
+                        "info_id": info_id,
+                        "parent_id": parent_id,
+                        "runtime_id": target.runtime_id,
+                    }
+                ],
+                target.runtime_id,
+            )
+            return records[0], True
+
+    def _save_messages_locked(
+        self,
+        session_id: str,
+        messages: list[dict[str, object]],
+        runtime_id: str | None,
+    ) -> list[MessageRecord]:
+        """Implement message persistence while `_message_lock` is held."""
+
         session = self.get_session(session_id)
-        default_agent_id = agent_id or session.main_agent_id
-        self._find_agent(session, default_agent_id)
+        default_runtime_id = runtime_id or session.main_runtime_id
+        self._find_agent(session, default_runtime_id)
         known_info_ids = self._collect_information_ids(session)
         records: list[MessageRecord] = []
         for payload in messages:
@@ -521,13 +771,13 @@ class SessionService:
             raw_info_id = payload.get("info_id")
             raw_parent_id = payload.get("parent_id")
             raw_name = payload.get("name")
-            raw_agent_id = payload.get("agent_id")
-            resolved_agent_id = (
-                str(raw_agent_id)
-                if isinstance(raw_agent_id, str) and raw_agent_id
-                else default_agent_id
+            raw_runtime_id = payload.get("runtime_id")
+            resolved_runtime_id = (
+                str(raw_runtime_id)
+                if isinstance(raw_runtime_id, str) and raw_runtime_id
+                else default_runtime_id
             )
-            resolved_agent = self._find_agent(session, resolved_agent_id)
+            resolved_agent = self._find_agent(session, resolved_runtime_id)
             resolved_info_id = (
                 str(raw_info_id)
                 if isinstance(raw_info_id, str) and raw_info_id
@@ -573,7 +823,7 @@ class SessionService:
     def _save_agent_start_heads_up(
         self,
         session_id: str,
-        agent_id: str,
+        runtime_id: str,
     ) -> MessageRecord:
         """Persist backend-generated runtime context for the model.
 
@@ -582,12 +832,12 @@ class SessionService:
         should treat `system` messages as backend context.
         """
 
-        agent = self.get_agent(session_id, agent_id)
+        agent = self.get_agent(session_id, runtime_id)
         environment = collect_runtime_environment_info()
         environment["current_working_directory"] = agent.workspace
         return self.save_message(
             session_id=session_id,
-            agent_id=agent_id,
+            runtime_id=runtime_id,
             role="system",
             content=format_runtime_environment_heads_up(environment),
         )
@@ -595,7 +845,7 @@ class SessionService:
     def list_messages(
         self,
         session_id: str,
-        agent_id: str | None = None,
+        runtime_id: str | None = None,
         *,
         include_all_agents: bool = False,
     ) -> list[MessageRecord]:
@@ -608,16 +858,16 @@ class SessionService:
                 for agent in session.agents.values()
                 for message in agent.messages
             ]
-        resolved_agent_id = agent_id or session.main_agent_id
-        return list(self._find_agent(session, resolved_agent_id).messages)
+        resolved_runtime_id = runtime_id or session.main_runtime_id
+        return list(self._find_agent(session, resolved_runtime_id).messages)
 
     def _build_agent_record(
         self,
         *,
-        agent_id: str,
+        runtime_id: str,
         agent_type: str,
         agent_config: dict[str, object],
-        parent_agent_id: str | None,
+        parent_runtime_id: str | None,
         task_name: str | None,
         appended_message: str | None,
         timestamp: str,
@@ -630,7 +880,7 @@ class SessionService:
             appended_message=appended_message,
         )
         return AgentRecord(
-            agent_id=agent_id,
+            runtime_id=runtime_id,
             agent_type=agent_type,
             workspace=str(properties["workspace"]),
             model=str(properties["model"]),
@@ -641,7 +891,7 @@ class SessionService:
                 if properties["appended_message"] is not None
                 else None
             ),
-            parent_agent_id=parent_agent_id,
+            parent_runtime_id=parent_runtime_id,
             task_name=task_name,
             config=self._behavior_config(agent_config),
             metadata=dict(metadata or {}),
@@ -671,6 +921,97 @@ class SessionService:
             if changed:
                 session.updated_at = timestamp
                 self._storage.sessions.save(session)
+
+    def _synchronize_agent_model_properties(self) -> None:
+        """Make the current model catalog authoritative for stored agents.
+
+        Adapter and credential values are persisted on each agent for inspection,
+        but they are derived properties of the agent's model. Re-resolving them
+        on startup prevents stale duplicated metadata from overriding a changed
+        workspace catalog. This does not accept removed adapter aliases: an
+        unsupported value in `core.models` remains invalid at the gateway.
+        """
+
+        for session in self._storage.sessions.list_all():
+            changed = False
+            timestamp = utc_now_iso()
+            for agent in session.agents.values():
+                try:
+                    properties = self._config_manager.resolve_agent_properties(
+                        {"model": agent.model},
+                        workspace=agent.workspace,
+                        appended_message=agent.appended_message,
+                    )
+                except ValueError:
+                    # Preserve the record so normal model validation can report
+                    # an unconfigured model with its full user-facing context.
+                    continue
+                adapter_type = str(properties["adapter_type"])
+                credential_name = str(properties["credential_name"])
+                if (
+                    agent.adapter_type == adapter_type
+                    and agent.credential_name == credential_name
+                ):
+                    continue
+                agent.adapter_type = adapter_type
+                agent.credential_name = credential_name
+                agent.updated_at = timestamp
+                changed = True
+            if changed:
+                session.updated_at = timestamp
+                self._storage.sessions.save(session)
+
+    def _recover_pending_tool_interactions(self) -> None:
+        """Turn pre-crash confirmation waits into explicit interrupted metadata."""
+
+        for session in self._storage.sessions.list_all():
+            recovery = dict(session.recovery_payload)
+            raw_pending = recovery.get("pending_tool_interactions", {})
+            pending = dict(raw_pending) if isinstance(raw_pending, dict) else {}
+            if not pending:
+                continue
+            timestamp = utc_now_iso()
+            recovery["pending_tool_interactions"] = {}
+            recovery["interrupted_tool_interactions"] = [
+                {
+                    **dict(interaction),
+                    "signature": signature,
+                    "status": "interrupted",
+                    "message": "Tool confirmation was interrupted by process recovery.",
+                    "reconciled_at": timestamp,
+                }
+                for signature, interaction in pending.items()
+                if isinstance(interaction, dict)
+            ]
+            session.recovery_payload = recovery
+            session.updated_at = timestamp
+            self._storage.sessions.save(session)
+
+    def _recover_active_turns(self) -> None:
+        """Reconcile a pre-crash active turn as interrupted without replaying it."""
+
+        for session in self._storage.sessions.list_all():
+            recovery = dict(session.recovery_payload)
+            active = recovery.get("active_turn")
+            if not isinstance(active, dict):
+                continue
+            timestamp = utc_now_iso()
+            recovery.pop("active_turn", None)
+            interrupted = recovery.get("interrupted_turns", [])
+            history = list(interrupted) if isinstance(interrupted, list) else []
+            history.append(
+                {
+                    **active,
+                    "status": "interrupted",
+                    "message": "Agent turn was interrupted by process recovery.",
+                    "reconciled_at": timestamp,
+                }
+            )
+            recovery["interrupted_turns"] = history[-20:]
+            recovery["last_turn"] = history[-1]
+            session.recovery_payload = recovery
+            session.updated_at = timestamp
+            self._storage.sessions.save(session)
 
     def _apply_agent_config(
         self,
@@ -732,11 +1073,11 @@ class SessionService:
         return config
 
     @staticmethod
-    def _find_agent(session: SessionRecord, agent_id: str) -> AgentRecord:
-        agent = session.agents.get(agent_id)
+    def _find_agent(session: SessionRecord, runtime_id: str) -> AgentRecord:
+        agent = session.agents.get(runtime_id)
         if agent is None:
             raise AgentNotFoundError(
-                f"Unknown agent '{agent_id}' in session '{session.session_id}'."
+                f"Unknown agent '{runtime_id}' in session '{session.session_id}'."
             )
         return agent
 
