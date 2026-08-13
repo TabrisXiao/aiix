@@ -69,7 +69,6 @@ class CanonicalToolCall:
             "arguments": _thaw_json(self.arguments),
         }
 
-
 @dataclass(frozen=True, slots=True)
 class CanonicalMessage:
     """Represent one provider-neutral message with general information lineage."""
@@ -121,10 +120,10 @@ class InferenceOrigin:
     """Identify which session agent owns this context."""
 
     session_id: str
-    agent_id: str
+    runtime_id: str
     agent_type: str
     workspace: str
-    parent_agent_id: str | None = None
+    parent_runtime_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,8 +170,8 @@ class CanonicalInferenceContext:
             raise ValueError(
                 f"Unsupported canonical context schema: {self.schema_version}"
             )
-        if not self.origin.session_id or not self.origin.agent_id:
-            raise ValueError("Canonical context session_id and agent_id are required.")
+        if not self.origin.session_id or not self.origin.runtime_id:
+            raise ValueError("Canonical context session_id and runtime_id are required.")
         if not self.target.model or not self.target.adapter_type:
             raise ValueError("Canonical context model and adapter_type are required.")
         object.__setattr__(self, "instructions", tuple(self.instructions))
@@ -206,10 +205,10 @@ class CanonicalInferenceContext:
             "schema_version": self.schema_version,
             "origin": {
                 "session_id": self.origin.session_id,
-                "agent_id": self.origin.agent_id,
+                "runtime_id": self.origin.runtime_id,
                 "agent_type": self.origin.agent_type,
                 "workspace": self.origin.workspace,
-                "parent_agent_id": self.origin.parent_agent_id,
+                "parent_runtime_id": self.origin.parent_runtime_id,
             },
             "target": {
                 "model": self.target.model,

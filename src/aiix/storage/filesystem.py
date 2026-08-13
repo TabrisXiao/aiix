@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
 from pathlib import Path
 from typing import Any, TypeVar
 
-from aiix.domain.models import MemoryRecord, SessionRecord, UserProfile
+from aiix.domain.models import MemoryRecord, RuntimeRecord, SessionRecord, UserProfile
 from aiix.storage.base import (
     MemoryRepository,
     ProfileRepository,
+    RuntimeRepository,
     SessionRepository,
 )
 from aiix.unit import AiixUnit
@@ -22,7 +26,7 @@ class FilesystemLayout:
 
     The root is the orchestrator's **workspace** folder. Sessions are
     self-contained (each session file carries its agents, and every agent carries
-    its own messages and runs), so there are no separate agent, message, or run
+    its own messages), so there are no separate agent or message
     stores — only cross-session profile and memory stores sit alongside `sessions/`.
     """
 
@@ -33,6 +37,8 @@ class FilesystemLayout:
         self.sessions_dir = root / "sessions"
         self.profiles_dir = root / "profiles"
         self.memories_dir = root / "memories"
+        self.runtimes_dir = root / "runtimes"
+        self.temp_dir = root / "temp"
 
     def ensure_exists(self) -> None:
         """Create the directory layout if it does not already exist."""
@@ -42,13 +48,36 @@ class FilesystemLayout:
             self.sessions_dir,
             self.profiles_dir,
             self.memories_dir,
+            self.runtimes_dir,
+            self.temp_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
 
     def write_json(self, path: Path, payload: dict[str, Any]) -> None:
-        """Write one JSON payload to disk."""
+        """Atomically replace one JSON payload on disk.
 
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=True), encoding="utf-8")
+        Session and runtime workers may read while another worker persists an
+        update. Writing directly to the destination exposes a truncate-to-empty
+        window; a sibling reader then sees invalid JSON. A same-directory
+        temporary plus ``os.replace`` keeps every visible version complete.
+        """
+
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(20):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.02)
 
     def read_json(self, path: Path) -> dict[str, Any] | None:
         """Read one JSON payload from disk if the file exists."""
@@ -79,6 +108,11 @@ class FilesystemLayout:
 
         return self.memories_dir / f"{memory_id}.json"
 
+    def runtime_path(self, runtime_id: str) -> Path:
+        """Return the storage path for one runtime lifecycle record."""
+
+        return self.runtimes_dir / f"{runtime_id}.json"
+
 
 def _sort_records_by_timestamp(records: list[RecordType], attribute_name: str) -> list[RecordType]:
     """Sort records by an ISO timestamp-like attribute in ascending order."""
@@ -100,7 +134,7 @@ class FilesystemSessionRepository(SessionRepository):
         self._layout.write_json(self._layout.session_path(session.session_id), session.to_dict())
 
     def load(self, session_id: str) -> SessionRecord | None:
-        """Load one current-schema session, ignoring discarded legacy files."""
+        """Load one current-schema session, ignoring unsupported files."""
 
         payload = self._layout.read_json(self._layout.session_path(session_id))
         if payload is None:
@@ -121,9 +155,8 @@ class FilesystemSessionRepository(SessionRepository):
             try:
                 sessions.append(SessionRecord.from_dict(payload))
             except (KeyError, TypeError, ValueError):
-                # Session schema v1 is intentionally not migrated. Keeping the
-                # file untouched is safer than deleting it, but it is excluded
-                # from all current session catalogs and lookups.
+                # Unsupported files remain untouched but are excluded from all
+                # current session catalogs and lookups.
                 continue
         return list(reversed(_sort_records_by_timestamp(sessions, "updated_at")))
 
@@ -195,6 +228,103 @@ class FilesystemMemoryRepository(MemoryRepository):
         return list(reversed(_sort_records_by_timestamp(memories, "updated_at")))
 
 
+class FilesystemRuntimeRepository(RuntimeRepository):
+    """Persist one lifecycle-only JSON record per runtime object."""
+
+    _TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "lost"}
+
+    def __init__(self, layout: FilesystemLayout) -> None:
+        """Store the shared filesystem layout helper."""
+
+        self._layout = layout
+        self._lock = threading.RLock()
+
+    def save(self, runtime: RuntimeRecord) -> None:
+        """Create or replace one runtime record."""
+
+        with self._lock:
+            self._layout.write_json(
+                self._layout.runtime_path(runtime.runtime_id),
+                runtime.to_dict(),
+            )
+
+    def load(self, runtime_id: str) -> RuntimeRecord | None:
+        """Load one runtime record if it exists and is valid."""
+
+        with self._lock:
+            payload = self._layout.read_json(self._layout.runtime_path(runtime_id))
+        if payload is None:
+            return None
+        try:
+            return RuntimeRecord.from_dict(payload)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def list_by_session(self, session_id: str) -> list[RuntimeRecord]:
+        """Return runtime records for one session ordered by update time."""
+
+        with self._lock:
+            records = [
+                record
+                for path in self._layout.list_json_files(self._layout.runtimes_dir)
+                if (payload := self._layout.read_json(path)) is not None
+                if (record := self._load_payload(payload)) is not None
+                and record.session_id == session_id
+            ]
+        return list(reversed(_sort_records_by_timestamp(records, "updated_at")))
+
+    def list_active(self) -> list[RuntimeRecord]:
+        """Return every nonterminal runtime record."""
+
+        with self._lock:
+            records = [
+                record
+                for path in self._layout.list_json_files(self._layout.runtimes_dir)
+                if (payload := self._layout.read_json(path)) is not None
+                if (record := self._load_payload(payload)) is not None
+                and record.status not in self._TERMINAL_STATUSES
+            ]
+        return list(reversed(_sort_records_by_timestamp(records, "updated_at")))
+
+    def list_all(self) -> list[RuntimeRecord]:
+        """Return every valid runtime record ordered by update time."""
+
+        with self._lock:
+            records = [
+                record
+                for path in self._layout.list_json_files(self._layout.runtimes_dir)
+                if (payload := self._layout.read_json(path)) is not None
+                if (record := self._load_payload(payload)) is not None
+            ]
+        return list(reversed(_sort_records_by_timestamp(records, "updated_at")))
+
+    def delete_terminal(self, runtime_id: str) -> bool:
+        """Delete a still-terminal record without allowing a path escape."""
+
+        path = self._layout.runtime_path(runtime_id).resolve()
+        root = self._layout.runtimes_dir.resolve()
+        if path.parent != root:
+            raise ValueError(f"Runtime ID escapes the runtime store: {runtime_id}")
+        with self._lock:
+            payload = self._layout.read_json(path)
+            record = self._load_payload(payload) if payload is not None else None
+            if record is None or record.status not in self._TERMINAL_STATUSES:
+                return False
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return False
+            return True
+
+    @staticmethod
+    def _load_payload(payload: dict[str, Any]) -> RuntimeRecord | None:
+        """Decode one record while leaving corrupt files untouched."""
+
+        try:
+            return RuntimeRecord.from_dict(payload)
+        except (KeyError, TypeError, ValueError):
+            return None
+
 class FilesystemStorageProvider(AiixUnit):
     """Group together JSON-backed repositories for the prototype.
 
@@ -210,6 +340,7 @@ class FilesystemStorageProvider(AiixUnit):
         self._sessions = FilesystemSessionRepository(self.layout)
         self._profiles = FilesystemProfileRepository(self.layout)
         self._memories = FilesystemMemoryRepository(self.layout)
+        self._runtimes = FilesystemRuntimeRepository(self.layout)
         self.start()
 
     def _on_start(self) -> None:
@@ -234,3 +365,9 @@ class FilesystemStorageProvider(AiixUnit):
         """Return the configured memory repository."""
 
         return self._memories
+
+    @property
+    def runtimes(self) -> FilesystemRuntimeRepository:
+        """Return the lifecycle-only runtime repository."""
+
+        return self._runtimes

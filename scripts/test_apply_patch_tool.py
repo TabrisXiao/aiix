@@ -21,12 +21,12 @@ def main() -> int:
         source.write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
         registry = build_default_tool_registry()
         context = ToolExecutionContext(
-            tool_call_id="tool_patch_test",
+            signature="sig_tool_patch_test",
             workspace=str(workspace),
         )
 
         definitions = {definition.name for definition in registry.list_definitions()}
-        assert definitions == {"apply_patch", "shell_command"}
+        assert definitions == {"apply_patch"}
 
         result = registry.call(
             APPLY_PATCH_TOOL_NAME,
@@ -55,21 +55,6 @@ def main() -> int:
             {"path": "nested/new.txt", "action": "add"},
         ]
 
-        compatible_header = registry.call(
-            APPLY_PATCH_TOOL_NAME,
-            {
-                "patch": """*** Begin Patch
-*** Update File notes.txt
-@@
--beta two
-+beta compatible
-*** End Patch"""
-            },
-            context,
-        )
-        assert compatible_header.success, compatible_header.error
-        assert source.read_bytes() == b"alpha\r\nbeta compatible\r\ngamma\r\n"
-
         mismatch = registry.call(
             APPLY_PATCH_TOOL_NAME,
             {
@@ -84,7 +69,7 @@ def main() -> int:
         )
         assert not mismatch.success
         assert "did not match" in (mismatch.error or "")
-        assert source.read_bytes() == b"alpha\r\nbeta compatible\r\ngamma\r\n"
+        assert source.read_bytes() == b"alpha\r\nbeta two\r\ngamma\r\n"
 
         escape = registry.call(
             APPLY_PATCH_TOOL_NAME,
@@ -99,6 +84,22 @@ def main() -> int:
         assert not escape.success
         assert "cannot contain '..'" in (escape.error or "")
         assert not (workspace.parent / "outside.txt").exists()
+
+        old_header = registry.call(
+            APPLY_PATCH_TOOL_NAME,
+            {
+                "patch": """*** Begin Patch
+*** Update File notes.txt
+@@
+-alpha
++old spelling
+*** End Patch"""
+            },
+            context,
+        )
+        assert not old_header.success
+        assert "Expected a file operation header" in (old_header.error or "")
+        assert source.read_bytes() == b"alpha\r\nbeta two\r\ngamma\r\n"
 
         delete = registry.call(
             APPLY_PATCH_TOOL_NAME,

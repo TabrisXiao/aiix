@@ -47,9 +47,9 @@ CLI/TUI input
   -> aiix_interface.GatewayClient
   -> typed Event on EventBus input/emergency plane
   -> Orchestrator dispatch loop
-  -> per-run worker -> AgentRuntime -> ModelGateway
-  -> BusToolGateway -> request.tool.exec back through EventBus when a tool is needed
-  -> orchestrator tool-executor thread
+  -> session-lifetime RuntimeObject wrapping AgentRuntime -> ModelGateway
+  -> RuntimeToolGateway -> signed request.tool.exec back through EventBus
+  -> session-lifetime Standby Tool Runtime operation worker
   -> typed signals/info/stream chunks on EventBus output plane
   -> one frontend renderer consumer
 ```
@@ -62,6 +62,12 @@ Start at these files when tracing the path:
 - Queue planes and output serialization: `src/aiix/orchestration/event_bus.py`
 - Dispatch, concurrency, run workers, interrupts, and tool execution:
   `src/aiix/orchestration/orchestrator.py`
+- Runtime lifecycle, worker supervision, operations, and active-object indexing:
+  `src/aiix/runtime/runtime_object.py`, `runtime_registry.py`, and
+  `runtime_scheduler.py`
+- Terminal lifecycle-record retention and reserved-temp quotas:
+  `src/aiix/runtime/runtime_retention.py`, `storage/base.py`, and
+  `storage/filesystem.py`
 - Model/tool iteration loop and message persistence: `src/aiix/runtime/agent.py`
 - Frontend correlation and request lifecycle:
   `src/aiix_interface/gateway_client.py`
@@ -78,21 +84,57 @@ design documentation:
   crosses `EventBus` using typed `Event` objects from the closed `EventType` and
   `Payload` set.
 - Three planes: ordinary requests and internal tool requests use input; run stop
-  uses emergency and is drained first; all replies and stream chunks use output.
+  and runtime cancellation use emergency and are drained first; all replies and
+  stream chunks use output.
 - The orchestrator stays responsive: slow agent runs and tool executions happen on
   workers, not on the dispatch loop.
-- Only one active run is allowed per session. A second message receives
-  `signal.busy`; it is not silently queued and must not disturb the active run.
+- Runtime and operation creation must acquire a `RuntimeScheduler` lease before
+  publishing a record, worker, or artifact. Saturation is an explicit typed
+  rejection; dependency meaning remains runtime-owned.
+- Retention may delete only still-terminal records and verified inactive children
+  of `temp/operations` or `temp/jobs`. Never prune live runtime IDs, active
+  operation directories, nonterminal/corrupt jobs, or paths outside those roots.
+- The main agent and Standby Tool Runtime live for the session lifetime. A second
+  user message during active inference is accepted as an ordered instruction;
+  it emits `signal.agent.instruction` (`queued`, then `applied` or `rejected`).
+- RuntimeObject owns worker supervision, status, cancellation, instruction queues,
+  and transient operations. The orchestrator owns/indexes runtime objects and
+  routes typed control/results through `RuntimeRouter`; it does not manage their
+  threads or infer dependencies.
+- Frontend runtime controls use `request.runtime.*` events and the same internal
+  `RuntimeRouter`. List/status/control replies preserve request correlation;
+  lifecycle projection is opt-in through `/runtime.watch` and never broadcasts by
+  default.
+- Workspace startup reconciles orphaned nonterminal runtime records before
+  admission. Stable main-agent/tool hosts are reset for non-stopped sessions;
+  one-shot subagents remain `lost` and are never blindly replayed. Healthy
+  supervisor-backed shell jobs are reattached from their durable manifests.
+- Tool calls are signed transient operations inside the Standby Tool Runtime, not
+  separate runtime records. They are exclusive by default unless their
+  `ToolDefinition.concurrency_class` opts into another class.
+- Every shell command creates a child Job Runtime under `temp/jobs`. Foreground
+  mode waits and streams; `mode: "job"` returns immediately. Detached jobs
+  survive ordinary shutdown, but explicit job cancel or session stop terminates
+  the command process tree. Full logs stay on disk; model results use bounded
+  tails or paged reads.
+- Request dependencies are transient state in the requesting runtime's
+  `RuntimeRequestController`; the orchestrator routes signatures but does not
+  interpret dependency edges or retain responses. Signed response waiting and
+  delivery are owned by that controller; there is no global waiter registry.
+- Each delegation creates a one-shot Subagent Runtime parented to the requesting
+  Agent Runtime. The nested `AgentRecord` owns transcript/history; the terminal
+  `RuntimeRecord` owns only operational identity and lifecycle.
 - Cancellation is cooperative for the model loop and immediate for a live shell
   subprocess. Keep cancellation checks around model calls, iterations, and tools.
-- In the orchestrated app, `AgentRuntime` advertises tool definitions but does not
-  execute tools directly. `BusToolGateway` inverts execution back to the
-  orchestrator. `LocalToolGateway` is for standalone/test use.
+- `AgentRuntime` advertises tool definitions but never executes tools directly.
+  Its required gateway inverts every execution back to the orchestrator-owned
+  Standby Tool Runtime; there is no standalone execution fallback.
 - The main agent has shell plus delegation. The coding subagent has shell plus
   structured `apply_patch` and cannot recursively delegate. Detailed subagent
   context must not leak into the main agent conversation.
 - Sessions are topic boundaries. A session record owns its agents, messages,
-  runs, command-tool history, configuration, metadata, and recovery payload.
+  command-tool history, configuration, metadata, and recovery payload. Active
+  turn lifecycle belongs exclusively to RuntimeObject.
 - Persistence goes through repository/storage interfaces. Filesystem storage is
   the current adapter; do not make services depend on filesystem-specific types.
 - Frontend and backend secrets are separate: the interface may persist credentials
@@ -105,6 +147,10 @@ design documentation:
 - Provider-specific request/response translation stays inside model gateways.
   Runtime and orchestration code operate on canonical inference/message/tool
   structures.
+- Refactors use hard cutovers. Do not retain old schema readers, adapter names,
+  import aliases, launchers, protocol spellings, or parallel runtime-routing
+  paths. Update every in-repository caller and test in the same change, then
+  delete the superseded implementation.
 
 ## Code Routing By Problem
 
@@ -112,14 +158,14 @@ design documentation:
 | --- | --- | --- |
 | Application composition, lifecycle, tool availability | `src/aiix/bootstrap.py`, `src/aiix/unit.py` | `build_application`, `build_orchestrator`, unit start/stop ordering |
 | Event type, payload, correlation, request lifecycle | `docs/event-communication-contract.md` | `src/aiix/orchestration/event_contract.py`, `event_bus.py`, `event_sink.py`, orchestrator handler, `GatewayClient` |
-| Concurrency, busy behavior, interrupt, tool inversion | `docs/spec.md` sections 6.2.1, 8.1, 9 | `orchestrator.py`, `cancellation.py`, `tool_gateway.py`, `shell_tool.py`, `scripts/smoke_concurrency.py` |
-| Sessions, agents, messages, runs, resume/recovery | `docs/spec.md` sections 9-12 | `domain/models.py`, `session_service.py`, `run_service.py`, `storage/base.py`, `storage/filesystem.py` |
+| Runtime lifecycle, recovery, frontend controls, instruction behavior, interrupt, tool inversion | `refactor.md`, `docs/spec.md` sections 6.2.1, 8.1, 9 | `runtime_object.py`, `runtime_registry.py`, `runtime_router.py`, `orchestrator.py`, `gateway_client.py`, `commands.py`, `scripts/test_runtime_recovery.py`, `scripts/test_runtime_router.py`, `scripts/test_runtime_frontend.py`, `scripts/smoke_concurrency.py` |
+| Sessions, agents, messages, turn summaries, resume/recovery | `docs/spec.md` sections 9-12 | `domain/models.py`, `session_service.py`, `runtime/runtime_object.py`, `storage/base.py`, `storage/filesystem.py` |
 | Model routing or provider translation | `src/aiix/config/default_config.json` | `runtime/model_gateway.py` (OpenAI Chat Completions + Responses), `runtime/anthropic_gateway.py`, `config/models.py`, provider test scripts |
-| Agent loop, tool calls, approvals | `docs/spec.md` sections 6.3 and 8.2 | `runtime/agent.py`, `tool_policy.py`, `tool_registry.py`, `orchestration/event_sink.py` |
+| Agent loop, tool calls, approvals | `docs/spec.md` sections 6.3 and 8.2 | `runtime/agent.py`, `tool_policy.py`, `tool_registry.py`, `orchestration/event_sink.py`, `orchestration/tool_confirmation.py` |
 | Prompts, triage, agent profile | `src/aiix/config/agent_profiles.json` | `config/prompt_collection.py`, `config/prompts/`, `runtime/triage.py`, `session_service.apply_triage_result` |
 | Context assembly or memory | `docs/ACE.md` | `runtime/agentic_context_engineering.py`, `runtime/memory.py`, `inference_context.py`, `domain/inference.py` |
 | Delegation or subagent isolation | `docs/subagent.md` | `runtime/subagent.py`, `delegate_tool.py`, `config/subagent_profiles.*`, `scripts/test_subagent_context.py` |
-| Shell command safety or structured edits | `docs/subagent.md` sections 8 and 15 | `runtime/shell_tool.py`, `tool_policy.py`, `apply_patch_tool.py`, related scripts |
+| Shell execution, durable jobs, safety, or structured edits | `thoughts.md`, `docs/subagent.md` sections 8 and 15 | `runtime/shell_execution.py`, `shell_job_runner.py`, `shell_tool.py`, `tool_policy.py`, `apply_patch_tool.py`, `scripts/test_shell_jobs.py` |
 | Shared command/input behavior | `docs/interface-protocol.md` | `aiix_interface/protocol.py`, `commands.py`, `gateway_client.py` |
 | Workspace config, model selection, frontend secrets | `docs/interface-protocol.md` sections 6-7 | `aiix_interface/config.py`, `default_config.json`, `secrets.py`, backend `orchestration/workspace.py` |
 | CLI behavior or rendering | `README.md` | `aiix_cli/app.py`, `renderer.py`, `clipboard.py` |
@@ -141,7 +187,7 @@ An event-contract change is cross-layer. Update all applicable pieces together:
 
 Maintain the handshake rule: every frontend request gets exactly one first reply,
 normally `signal.accepted`, `signal.busy`, or `signal.error`, with the same
-`request_id`. Keep `session_id`, `run_id`, `tool_call_id`, `exec_id`, and stream
+`request_id`. Keep `session_id`, `turn_signature`, tool-operation `signature`, and stream
 metadata stable through their lifecycle.
 
 ## Data And Configuration Notes
@@ -198,6 +244,8 @@ Useful focused checks:
 - Secrets: `test_interface_secret.py`, `test_cli_prompt.py`
 - CLI streams and cancellation: `test_cli_mock_stream.py`,
   `test_cli_interrupt.py`
+- Runtime lifecycle/control: `test_runtime_object.py`, `test_runtime_recovery.py`,
+  `test_runtime_router.py`, `test_runtime_frontend.py`, `test_shell_jobs.py`
 - Models: `test_model_selection.py`, `test_openai_gateways.py`,
   `test_anthropic_gateway.py`
 - Tools: `test_apply_patch_tool.py`

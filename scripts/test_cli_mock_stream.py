@@ -31,7 +31,7 @@ def main() -> int:
             json.dumps({"core": {"stream_activity": True}}), encoding="utf-8"
         )
         completed = subprocess.run(
-            [sys.executable, "aiix.cli", "--log"],
+            [sys.executable, "-m", "aiix_cli.app", "--log"],
             cwd=repo_root,
             env=env,
             input="run mock stream tool\n/exit\n",
@@ -40,7 +40,7 @@ def main() -> int:
             check=False,
         )
         plain_completed = subprocess.run(
-            [sys.executable, "aiix.cli"],
+            [sys.executable, "-m", "aiix_cli.app"],
             cwd=repo_root,
             env=env,
             input="run mock stream tool\n/exit\n",
@@ -48,6 +48,35 @@ def main() -> int:
             capture_output=True,
             check=False,
         )
+        debug_bundle = Path(temp_dir) / "cli debug bundle"
+        debug_completed = subprocess.run(
+            [sys.executable, "-m", "aiix_cli.app"],
+            cwd=repo_root,
+            env=env,
+            input=f'/debug.dump "{debug_bundle}"\n/exit\n',
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        debug_session_files = list(debug_bundle.glob("sess_*.json"))
+        debug_has_config = (debug_bundle / "config.json").is_file()
+        debug_chat = (
+            (debug_bundle / "chat.txt").read_text(encoding="utf-8")
+            if (debug_bundle / "chat.txt").is_file()
+            else ""
+        )
+        effective_shell_arguments = None
+        for session_path in (Path(temp_dir) / "sessions").glob("sess_*.json"):
+            session_payload = json.loads(session_path.read_text(encoding="utf-8"))
+            for agent in session_payload.get("agents", {}).values():
+                for message in agent.get("messages", []):
+                    for tool_call in message.get("tool_calls", []):
+                        arguments = tool_call.get("arguments", {})
+                        if (
+                            tool_call.get("name") == "shell_command"
+                            and "mock stdout" in str(arguments.get("command", ""))
+                        ):
+                            effective_shell_arguments = arguments
 
     if completed.returncode != 0:
         raise RuntimeError(
@@ -95,7 +124,18 @@ def main() -> int:
             f"stdout:\n{plain_completed.stdout}\n"
             f"stderr:\n{plain_completed.stderr}"
         )
+    if debug_completed.returncode != 0:
+        raise RuntimeError(
+            "CLI debug-bundle test failed.\n"
+            f"stdout:\n{debug_completed.stdout}\n"
+            f"stderr:\n{debug_completed.stderr}"
+        )
+    if not debug_has_config or len(debug_session_files) != 1:
+        raise RuntimeError("CLI debug bundle is missing config or session JSON.")
+    if "you> /debug.dump" not in debug_chat:
+        raise RuntimeError(f"CLI debug bundle is missing chat history:\n{debug_chat}")
     plain_required = [
+        "aiix> I will run the mock shell tool now.",
         "sys> shell command running.",
         "sys> shell command finished.",
         "aiix> Mock stream tool finished.",
@@ -110,6 +150,16 @@ def main() -> int:
             f"stdout:\n{plain_completed.stdout}\n"
             f"stderr:\n{plain_completed.stderr}"
         )
+    if plain_completed.stdout.index(
+        "aiix> I will run the mock shell tool now."
+    ) > plain_completed.stdout.index("sys> shell command running."):
+        raise RuntimeError("Assistant pre-tool content was printed after tool execution began.")
+    if not isinstance(effective_shell_arguments, dict):
+        raise RuntimeError("Persisted shell tool request was not found.")
+    if effective_shell_arguments.get("mode") != "foreground":
+        raise RuntimeError("Persisted shell tool request is missing effective mode.")
+    if not effective_shell_arguments.get("working_directory"):
+        raise RuntimeError("Persisted shell tool request is missing effective working directory.")
     plain_leaked = [
         fragment for fragment in suppressed_fragments if fragment in plain_completed.stdout
     ]

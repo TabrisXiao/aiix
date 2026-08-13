@@ -25,7 +25,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         env["AIIX_HOME"] = temp_dir
         completed = subprocess.run(
-            [sys.executable, "aiix.cli", "--log"],
+            [sys.executable, "-m", "aiix_cli.app", "--log"],
             cwd=repo_root,
             env=env,
             input="what's my python version?\n/exit\n",

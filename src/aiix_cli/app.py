@@ -228,6 +228,9 @@ def _serve(
         if not renderer._raw:
             _report_api_key_warning(client, bus)
         renderer.set_interactive(True)
+        history_provider = getattr(renderer, "conversation_history", None)
+        if callable(history_provider):
+            protocol.set_history_provider(history_provider)
 
         # Start the single output consumer only after the blocking handshake, so
         # the two never both drain the output plane.
@@ -257,6 +260,9 @@ def _serve(
 
             # Classify + act; the result is pushed to the output plane (rendered by
             # the printer). Only the directive is handled here.
+            record_user_input = getattr(renderer, "record_user_input", None)
+            if callable(record_user_input):
+                record_user_input(line)
             response = protocol.handle_input(line)
             if response.directive == "confirm":
                 response, end_of_input = _resolve_cli_confirmation(

@@ -22,7 +22,9 @@ cross back through the delegate tool.
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass, field
+from typing import Callable
 
 from aiix.orchestration.session_service import SessionService
 from aiix.config.subagent_profiles import SubagentProfile, SubagentProfileRegistry
@@ -33,6 +35,11 @@ from aiix.runtime.agent import (
     SubagentEventInfo,
 )
 from aiix.runtime.cancellation import CancellationToken
+from aiix.domain.protocol import new_message_id
+from aiix.runtime.runtime_modules import SubagentRuntimeModule
+from aiix.runtime.runtime_object import RuntimeOperationContext, RuntimeOperationKey
+from aiix.runtime.runtime_registry import RuntimeRegistry
+from aiix.runtime.runtime_scheduler import RuntimeAdmissionError, RuntimeResourceClaim
 
 _DEFAULT_CONFIDENCE = 0.5
 _INHERITED_CONFIG_KEYS = ("model", "credential_name")
@@ -45,7 +52,7 @@ class SubagentResult:
     subagent_type: str
     success: bool
     result: str
-    agent_id: str | None = None
+    runtime_id: str | None = None
     critical_steps: list[str] = field(default_factory=list)
     references: list[str] = field(default_factory=list)
     confidence: float = 0.0
@@ -63,15 +70,17 @@ class SubagentService:
 
     def __init__(
         self,
-        subagent_runtime: AgentRuntime,
+        runtime_factory: Callable[[], AgentRuntime],
         session_service: SessionService,
         profile_registry: SubagentProfileRegistry,
+        runtime_registry: RuntimeRegistry,
     ) -> None:
         """Store the runtime and services used to run subagents."""
 
-        self._subagent_runtime = subagent_runtime
+        self._runtime_factory = runtime_factory
         self._session_service = session_service
         self._profile_registry = profile_registry
+        self._runtime_registry = runtime_registry
 
     def available_types(self) -> list[SubagentProfile]:
         """Return the configured subagent profiles for tool-schema generation."""
@@ -87,12 +96,13 @@ class SubagentService:
         session_config: dict[str, object] | None,
         event_sink: RuntimeEventSink | None,
         parent_session_id: str,
-        parent_agent_id: str,
-        parent_run_id: str,
-        parent_tool_call_id: str,
+        source_runtime_id: str,
+        parent_turn_signature: str,
+        parent_tool_signature: str,
         cancellation: CancellationToken | None = None,
         request_id: str | None = None,
         origin_command_call_id: str | None = None,
+        parent_runtime_id: str | None = None,
     ) -> SubagentResult:
         """Run one delegated subagent and emit start/complete/failure brackets.
 
@@ -113,80 +123,194 @@ class SubagentService:
                 error=str(exc),
             )
 
+        signature = new_message_id("sig_subagent")
+        runtime_id = new_message_id("runtime_subagent")
+        agent_engine = self._runtime_factory()
+
         # A fresh agent inside the parent session carries its own prompt chain,
         # model settings, transcript, run history, and environment heads-up.
         subagent_config = self._build_subagent_config(profile, session_config)
-        agent = self._session_service.create_agent(
-            parent_session_id,
-            agent_type=profile.subagent_type,
-            agent_config=subagent_config,
-            parent_agent_id=parent_agent_id,
-            task_name=task_name,
-            metadata=(
-                {
-                    "created_by": {
-                        "kind": "command_tool_call",
-                        "command_call_id": origin_command_call_id,
-                    }
-                }
-                if origin_command_call_id
-                else None
-            ),
-        )
         task_text = self._compose_task(task, context_hints)
 
         def _event_info(**overrides: object) -> SubagentEventInfo:
             base = {
                 "parent_session_id": parent_session_id,
-                "parent_run_id": parent_run_id,
-                "parent_tool_call_id": parent_tool_call_id,
-                "subagent_agent_id": agent.agent_id,
+                "parent_turn_signature": parent_turn_signature,
+                "parent_tool_signature": parent_tool_signature,
+                "subagent_runtime_id": runtime_id,
                 "subagent_type": profile.subagent_type,
                 "task_name": task_name,
             }
             base.update(overrides)
             return SubagentEventInfo(**base)  # type: ignore[arg-type]
 
-        active_event_sink.on_subagent_started(_event_info(task=task))
+        def execute_subagent(
+            engine: AgentRuntime,
+            runtime_context: RuntimeOperationContext,
+            _payload: object,
+        ) -> SubagentResult:
+            """Run and parse the isolated agent inside its one-shot wrapper."""
 
-        try:
-            run_result = self._subagent_runtime.run_message(
+            run_result = engine.run_message(
                 session_id=parent_session_id,
-                agent_id=agent.agent_id,
                 user_message=task_text,
                 event_sink=active_event_sink,
-                cancellation=cancellation,
+                cancellation=runtime_context.cancellation,
                 request_id=request_id,
+                runtime_id=runtime_context.runtime_id,
+                turn_signature=runtime_context.key.signature,
+                request_controller=runtime_context.requests,
             )
-        except Exception as exc:  # noqa: BLE001
-            active_event_sink.on_subagent_failed(_event_info(error=str(exc)))
+            if run_result.status != "completed":
+                raise RuntimeError(f"Subagent run ended with status: {run_result.status}")
+            critical_steps, result, references, confidence = self._parse_final_answer(
+                run_result.response_text
+            )
+            return SubagentResult(
+                subagent_type=profile.subagent_type,
+                success=True,
+                result=result[: profile.summary_budget],
+                runtime_id=runtime_id,
+                critical_steps=critical_steps,
+                references=references,
+                confidence=confidence,
+                tool_calls=run_result.tool_call_count,
+            )
+
+        try:
+            runtime = self._runtime_registry.create(
+                runtime_kind="subagent",
+                session_id=parent_session_id,
+                runtime_id=runtime_id,
+                parent_runtime_id=parent_runtime_id,
+                signature=signature,
+                module=SubagentRuntimeModule(agent_engine, execute_subagent),
+                persistent=False,
+                admission_timeout=None,
+            )
+        except RuntimeAdmissionError as exc:
+            agent_engine.stop()
+            try:
+                active_event_sink.on_subagent_failed(
+                    _event_info(error=exc.admission.message)
+                )
+            except Exception:  # noqa: BLE001
+                pass
             return SubagentResult(
                 subagent_type=profile.subagent_type,
                 success=False,
                 result="",
-                agent_id=agent.agent_id,
-                error=str(exc),
+                runtime_id=runtime_id,
+                error=exc.admission.message,
             )
+        try:
+            agent = self._session_service.create_agent(
+                parent_session_id,
+                agent_type=profile.subagent_type,
+                agent_config=subagent_config,
+                parent_runtime_id=source_runtime_id,
+                task_name=task_name,
+                runtime_id=runtime_id,
+                metadata=(
+                    {
+                        "created_by": {
+                            "kind": "command_tool_call",
+                            "command_call_id": origin_command_call_id,
+                        }
+                    }
+                    if origin_command_call_id
+                    else {}
+                ),
+            )
+        except BaseException:
+            runtime.request_cancel("subagent agent creation failed")
+            self._runtime_registry.remove_terminal(runtime_id)
+            raise
+        done = threading.Event()
+        result_box: list[SubagentResult] = []
 
-        critical_steps, result, references, confidence = self._parse_final_answer(
-            run_result.response_text
-        )
-        active_event_sink.on_subagent_completed(
-            _event_info(
-                tool_calls=run_result.tool_call_count,
-                reference_count=len(references),
-                confidence=confidence,
+        def complete(result: SubagentResult) -> None:
+            """Dispatch the transient result and close the observable bracket."""
+
+            result_box.append(result)
+            try:
+                active_event_sink.on_subagent_completed(
+                    _event_info(
+                        tool_calls=result.tool_calls,
+                        reference_count=len(result.references),
+                        confidence=result.confidence,
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                done.set()
+
+        def fail(exc: BaseException) -> None:
+            """Dispatch a transient failure without storing it in RuntimeRecord."""
+
+            result_box.append(SubagentResult(
+                subagent_type=profile.subagent_type,
+                success=False,
+                result="",
+                runtime_id=runtime_id,
+                error=str(exc),
+            ))
+            try:
+                active_event_sink.on_subagent_failed(_event_info(error=str(exc)))
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                done.set()
+
+        remove_parent_cancellation = (
+            cancellation.add_callback(
+                lambda: self._runtime_registry.cancel_runtime(
+                    runtime_id,
+                    "parent operation cancelled",
+                    terminate=True,
+                )
             )
+            if cancellation is not None
+            else lambda: None
         )
+        try:
+            started = runtime.start_operation(
+                RuntimeOperationKey(
+                    source_runtime_id=parent_runtime_id or "runtime_parent_unknown",
+                    signature=signature,
+                ),
+                None,
+                on_result=complete,
+                on_error=fail,
+                before_start=lambda: active_event_sink.on_subagent_started(
+                    _event_info(task=task)
+                ),
+                thread_name=f"aiix-subagent-{runtime_id}",
+                resource_claims=(
+                    RuntimeResourceClaim("provider", agent.adapter_type),
+                ),
+                admission_timeout=None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            runtime.request_cancel("subagent start failed")
+            fail(exc)
+            started = False
+        if not started and not done.is_set():
+            fail(RuntimeError(started.message))
+
+        done.wait()
+        remove_parent_cancellation()
+        runtime.wait(timeout=5.0)
+        self._runtime_registry.remove_terminal(runtime_id)
+        if result_box:
+            return result_box[0]
         return SubagentResult(
             subagent_type=profile.subagent_type,
-            success=True,
-            result=result[: profile.summary_budget],
-            agent_id=agent.agent_id,
-            critical_steps=critical_steps,
-            references=references,
-            confidence=confidence,
-            tool_calls=run_result.tool_call_count,
+            success=False,
+            result="",
+            runtime_id=runtime_id,
+            error="Subagent runtime returned no result.",
         )
 
     def _build_subagent_config(
@@ -261,14 +385,6 @@ class SubagentService:
                 section = "result"
                 header_seen = True
                 remainder = line[len("result:"):].strip()
-                if remainder:
-                    result_lines.append(remainder)
-                continue
-            # Accept the previous response contract for stored/custom prompts.
-            if header.startswith("summary:"):
-                section = "result"
-                header_seen = True
-                remainder = line[len("summary:"):].strip()
                 if remainder:
                     result_lines.append(remainder)
                 continue

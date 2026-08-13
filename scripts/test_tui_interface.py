@@ -16,6 +16,7 @@ from textual.geometry import Offset
 from textual.selection import Selection
 from textual.widgets import RichLog, Static
 
+from aiix.orchestration.event_contract import AgentMessage, Event, EventType, Source
 from aiix_tui import __version__
 from aiix_tui.app import (
     AIIX_THEME,
@@ -48,7 +49,7 @@ async def _submit(app: AiixApp, pilot, text: str) -> None:
     """Submit one line through the real Composer widget."""
 
     composer = app.query_one("#composer")
-    composer.value = text
+    composer.replace_text(text)
     composer.focus()
     await pilot.press("enter")
 
@@ -105,38 +106,37 @@ def _seed_session(
                 "created_at": updated_at,
             }
         )
-    runs = []
-    if run_status is not None:
-        runs.append(
-            {
-                "run_id": f"run_{session_id}",
-                "status": run_status,
-                "started_at": updated_at,
-                "finished_at": updated_at,
-            }
-        )
     payload = {
-        "schema_version": 4,
+        "schema_version": 7,
         "session_id": session_id,
         "title": title,
         "status": "idle",
         "updated_at": updated_at,
-        "main_agent_id": "agent_main",
+        "main_runtime_id": "runtime_agent_main",
+        "tool_runtime_id": "runtime_tool_main",
+        "runtime_ids": [
+            "runtime_agent_main",
+            "runtime_tool_main",
+            *(extra_agents or {}).keys(),
+        ],
         "agents": {
-            "agent_main": {
-                "agent_id": "agent_main",
+            "runtime_agent_main": {
+                "runtime_id": "runtime_agent_main",
                 "agent_type": "main",
                 "workspace": str(workspace),
                 "model": "gpt-4.1-mini",
                 "adapter_type": "openai_chat_completion",
                 "credential_name": "openai_api_key",
                 "appended_message": None,
-                "parent_agent_id": None,
+                "parent_runtime_id": None,
                 "task_name": None,
                 "config": session_config,
-                "metadata": {},
+                "metadata": (
+                    {"conversation_status": {"last_turn_status": run_status}}
+                    if run_status is not None
+                    else {}
+                ),
                 "messages": messages,
-                "runs": runs,
                 "created_at": updated_at,
                 "updated_at": updated_at,
             }
@@ -183,6 +183,12 @@ async def _run() -> None:
                 assert app._connected, _transcript(app)
                 assert _transcript(app) == ""
 
+                await _submit(app, pilot, "/runtime.list")
+                await _wait_for(app, pilot, "runtime> 2 runtime(s):")
+                assert "[agent] idle" in _transcript(app)
+                assert "[standby_tool] idle" in _transcript(app)
+                app._clear_transcript()  # noqa: SLF001
+
                 app._assistant(  # noqa: SLF001
                     "A long assistant message should wrap beneath its prefix "
                     "instead of returning to column zero.\n"
@@ -211,15 +217,27 @@ async def _run() -> None:
                     )
 
                 first_shell = {
-                    "tool_call_id": "tool_live_shell_first",
+                    "signature": "sig_tool_live_shell_first",
                     "tool_name": "shell_command",
                     "arguments": {"command": "echo first"},
                 }
                 second_shell = {
-                    "tool_call_id": "tool_live_shell_second",
+                    "signature": "sig_tool_live_shell_second",
                     "tool_name": "shell_command",
                     "arguments": {"command": "echo second"},
                 }
+                pre_tool_text = "I will run both shell commands now."
+                app._on_event(  # noqa: SLF001
+                    Event(
+                        type=EventType.AGENT_MESSAGE,
+                        source=Source.ORCHESTRATOR,
+                        payload=AgentMessage(
+                            info_id="info_pre_tool",
+                            content=pre_tool_text,
+                            runtime_id="runtime_agent_test",
+                        ),
+                    )
+                )
                 app._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.call_requested", "data": first_shell}
                 )
@@ -229,6 +247,9 @@ async def _run() -> None:
                 running_history = app._conversation_history()  # noqa: SLF001
                 assert "terminal> echo first" in running_history
                 assert "terminal> echo second" in running_history
+                assert running_history.index(pre_tool_text) < running_history.index(
+                    "terminal> echo first"
+                )
                 assert running_history.count("Running ...") == 2
                 running_lines = [
                     line for line in transcript.lines if "Running ..." in line.text
@@ -258,8 +279,34 @@ async def _run() -> None:
                 assert failed_history.index("echo first") < failed_history.index("Success")
                 assert failed_history.index("Success") < failed_history.index("echo second")
                 assert failed_history.index("echo second") < failed_history.index("Failed:")
+                status_check = {
+                    "signature": "sig_shell_job_status",
+                    "tool_name": "shell_job_status",
+                    "arguments": {"job_id": "runtime_job_example"},
+                }
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.call_requested", "data": status_check}
+                )
+                checking_history = app._conversation_history()  # noqa: SLF001
+                assert (
+                    "shell job status: job_id=runtime_job_example (checking)"
+                    in checking_history
+                )
+                assert (
+                    "shell job status: job_id=runtime_job_example (running)"
+                    not in checking_history
+                )
+                app._on_control_event(  # noqa: SLF001
+                    {
+                        "type": "signal.tool.completed",
+                        "data": dict(status_check, result_status="running"),
+                    }
+                )
+                assert (  # noqa: SLF001
+                    "shell job status: running" in app._conversation_history()
+                )
                 app._clear_transcript()  # noqa: SLF001
-                composer.value = "copy from input"
+                composer.replace_text("copy from input")
                 composer.action_select_all()
                 with patch("aiix_tui.app.write_os_clipboard") as write_clipboard:
                     await pilot.press("ctrl+c")
@@ -318,45 +365,45 @@ async def _run() -> None:
                     write_clipboard.assert_called_once_with("partial")
                 assert app.clipboard == "partial"
                 await pilot.press("x", "y", "z")
-                assert composer.value.endswith("xyz")
+                assert composer.text.endswith("xyz")
                 app.screen.selections = {}
 
-                composer.value = "/sec"
+                composer.replace_text("/sec")
                 await pilot.pause()
                 hint = str(app.query_one("#assistant-hint", Static).render())
                 assert "/secret" in hint
                 assert "/secret.list" in hint
-                composer.value = "draft"
+                composer.replace_text("draft")
                 await pilot.press("escape")
-                assert composer.value == "draft"
+                assert composer.text == "draft"
                 await pilot.press("escape")
-                assert composer.value == ""
+                assert composer.text == ""
 
-                composer.value = "first line"
+                composer.replace_text("first line")
                 await pilot.press("shift+enter")
                 await pilot.pause()
-                assert composer.value == "first line\n"
+                assert composer.text == "first line\n"
                 assert composer_row.region.height == 4
                 composer.insert("second line", maintain_selection_offset=False)
                 await pilot.press("enter")
                 await _wait_for(app, pilot, "Mock reply: first line")
 
                 await pilot.press("up")
-                assert composer.value == "first line\nsecond line"
+                assert composer.text == "first line\nsecond line"
                 await pilot.press("escape")
                 await pilot.press("escape")
-                assert composer.value == ""
+                assert composer.text == ""
 
                 await _submit(app, pilot, "/help")
                 await _wait_for(app, pilot, "/secret.list")
                 await pilot.press("up")
-                assert composer.value == "/help"
+                assert composer.text == "/help"
                 await pilot.press("up")
-                assert composer.value == "first line\nsecond line"
+                assert composer.text == "first line\nsecond line"
                 await pilot.press("escape")
                 await pilot.press("escape")
 
-                composer.value = "wrapped input " * 40
+                composer.replace_text("wrapped input " * 40)
                 await pilot.pause()
                 assert composer.virtual_size.height > 4
                 assert composer_row.region.height == 6
@@ -508,7 +555,7 @@ async def _run() -> None:
             )
             visible_messages = [
                 (message["role"], message["content"])
-                for message in saved["agents"][saved["main_agent_id"]]["messages"]
+                for message in saved["agents"][saved["main_runtime_id"]]["messages"]
                 if message["role"] in {"user", "assistant"}
             ]
             assert visible_messages[-2:] == [
@@ -530,7 +577,7 @@ async def _run() -> None:
                 command_tool_calls=[
                     {
                         "command_call_id": "cmdtool_saved",
-                        "agent_id": "agent_main",
+                        "source_runtime_id": "runtime_agent_main",
                         "tool_name": "call_subagent",
                         "arguments": {
                             "subagent_type": "coding_engineer",
@@ -544,25 +591,27 @@ async def _run() -> None:
                             "tool_name": "call_subagent",
                             "success": True,
                             "return_code": None,
-                            "output": {"agent_id": "agent_saved"},
+                            "output": {"runtime_id": "runtime_subagent_saved"},
                             "error": None,
                         },
-                        "spawned_agent_ids": ["agent_saved"],
+                        "spawned_runtime_ids": ["runtime_subagent_saved"],
                     }
                 ],
                 extra_agents={
-                    "agent_saved": {
-                        "agent_id": "agent_saved",
+                    "runtime_subagent_saved": {
+                        "runtime_id": "runtime_subagent_saved",
                         "agent_type": "coding_engineer",
                         "workspace": str(command_workspace),
                         "model": "gpt-4.1-mini",
                         "adapter_type": "openai_chat_completion",
                         "credential_name": "openai_api_key",
                         "appended_message": None,
-                        "parent_agent_id": "agent_main",
+                        "parent_runtime_id": "runtime_agent_main",
                         "task_name": "saved task",
                         "config": {},
-                        "metadata": {},
+                        "metadata": {
+                            "conversation_status": {"last_turn_status": "completed"}
+                        },
                         "messages": [
                             {
                                 "sys": {
@@ -640,14 +689,6 @@ async def _run() -> None:
                                 "created_at": "2026-02-02T09:59:59.320000+00:00",
                                 "tool_calls": [],
                             },
-                        ],
-                        "runs": [
-                            {
-                                "run_id": "run_saved",
-                                "status": "completed",
-                                "started_at": "2026-02-02T09:59:59.100000+00:00",
-                                "finished_at": "2026-02-02T09:59:59.400000+00:00",
-                            }
                         ],
                         "created_at": "2026-02-02T09:59:59.100000+00:00",
                         "updated_at": "2026-02-02T09:59:59.400000+00:00",

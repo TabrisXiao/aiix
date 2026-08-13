@@ -11,6 +11,39 @@
       "enable_long_term_memory": false,
       "max_iterations": 8
     },
+    "shell": {
+      "confirm_side_effecting": false,
+      "monitor_interval_seconds": 0.1,
+      "heartbeat_interval_seconds": 1.0,
+      "stale_after_seconds": 10.0,
+      "cancel_grace_seconds": 5.0,
+      "default_max_runtime_seconds": null,
+      "result_tail_bytes": 32768
+    },
+    "runtime": {
+      "max_active_runtimes": 256,
+      "max_active_runtimes_per_session": 32,
+      "max_child_runtimes_per_parent": 8,
+      "max_active_operations": 64,
+      "max_active_operations_per_session": 16,
+      "max_standby_tool_operations_per_session": 8,
+      "max_tool_operations": 4,
+      "max_provider_operations": 8,
+      "max_waiters": 64,
+      "admission_timeout_seconds": 0.0,
+      "max_instructions_per_runtime": 32,
+      "max_requests_per_runtime": 64,
+      "retention": {
+        "cleanup_interval_seconds": 300.0,
+        "terminal_record_max_age_days": 90.0,
+        "terminal_records_per_session": 1000,
+        "terminal_records_global": 10000,
+        "operation_artifact_max_age_days": 14.0,
+        "operation_artifact_max_bytes": 536870912,
+        "job_artifact_max_age_days": 30.0,
+        "job_artifact_max_bytes": 2147483648
+      }
+    },
     "models": {
       "gpt-4.1-mini": {
         "adapter_type": "openai_chat_completion",

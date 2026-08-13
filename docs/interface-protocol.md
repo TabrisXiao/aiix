@@ -187,6 +187,8 @@ Every result serializes (`.to_dict()` / `.to_json()`) to the same section layout
 A `CommandRegistry` maps normalized dotted paths to handlers and can enumerate a
 parent's direct children. Built-ins: `/help`, `/stop`, `/status`, `/secret`,
 `/secret.list`, `/secret.set`, `/secret.clear`, `/model`,
+`/runtime`, `/runtime.list`, `/runtime.status`, `/runtime.cancel`,
+`/runtime.instruction`, `/runtime.watch`, `/runtime.unwatch`, `/tool.confirm`,
 `/core.list_tool_call`, `/debug.context.dump`, `/debug.history.dump`, `/reinit`, `/exit`
 (+ `/quit`, `/q`), and `/clear`. Credential changes use the named `/secret.*`
 family; there is no `/api` alias.
@@ -194,6 +196,9 @@ family; there is no `/api` alias.
 number on the next input line. A successful selection updates the active session
 and atomically saves `core.agent.model` in the workspace `config.json`, so future
 CLI/TUI launches keep the selection. Each catalog entry also selects a protocol
+adapter and credential name. The catalog is authoritative: stale copies on
+persisted agents are synchronized when the backend starts and never act as
+adapter aliases.
 adapter: `openai_chat_completion`, `openai_response`, or `anthropic`. `/exit` and
 `/clear` carry a `directive`; the rest map to layer actions (`/reinit` recreates
 the `.aiix` workspace — see §6). Frontends add their own with `register_command`,
@@ -213,12 +218,22 @@ agent's inference-time tools and does not modify session state.
 `<tool_name>` may be any entry in `/core.list_tool_call`; otherwise dispatch uses
 the normal `UNKNOWN_COMMAND` response. Positional arguments map to required
 schema properties first and then optional properties in declaration order.
+
+The `/runtime.*` family is asynchronous because the frontend renderer already
+owns the output plane during interactive use. Each handler returns
+`RUNTIME_REQUESTED` with a `request_id`; the typed, correlated runtime catalog,
+status, control, or subscription event renders afterward. Runtime identity and
+session ownership are validated by the backend `RuntimeRouter`. `/runtime.cancel`
+cancels current work without closing a session-lifetime host. Only the main Agent
+Runtime accepts `/runtime.instruction`; it reports `queued`, followed by `applied`
+or `rejected`. `/runtime.watch all` or `/runtime.watch <runtime_id>` opts into
+uncorrelated lifecycle updates; `/runtime.unwatch` removes the subscription.
 Quoted strings preserve spaces, while integer, number, boolean, null, array,
 object, and enum values are schema-coerced before execution.
 
-Direct calls bypass the invoking agent's model loop, messages, and runs, but are
+Direct calls bypass the invoking agent's model loop and messages, but are
 durably stored in the session's `command_tool_calls`. A direct `call_subagent`
-stores its nested agent, transcript, and runs in the same session and links the
+stores its nested agent and transcript in the same session and links the
 agent to the command-call record. Successful and failed handlers return
 `TOOL_CALL_COMPLETED` and `TOOL_CALL_FAILED`, respectively. Direct calls are
 rejected while an agent run is active.
@@ -239,6 +254,14 @@ relative path is resolved from the frontend's current working directory. If
 omitted, the command writes `chat.txt` there; parent directories are created for
 an explicit path. The successful dump response is displayed after the snapshot
 and therefore is not included in the file it just created.
+
+`/debug.dump [folder_path]` creates a self-contained diagnostic folder containing
+the active session file (`<session_id>.json`), the workspace `config.json`, and
+the same plain-text `chat.txt` snapshot produced by `/debug.history.dump`. An
+explicit argument names the folder itself and its parent directories are created.
+If omitted, the folder is created in the frontend's current working directory
+using the session ID as its name. Existing files with those names are atomically
+replaced.
 
 ### Confirmation continuation contract
 
@@ -302,6 +325,13 @@ and schedule a second operation. It resolves the retained continuation instead.
 The confirmation ID must also not be sent as backend
 `request.tool.confirm`; frontend-local command confirmation and paused backend
 tool confirmation are separate flows.
+
+When `signal.tool.call_requested` has `requires_confirmation: true`, the backend
+has already persisted a pending interaction. The TUI presents its default-no
+modal and calls `GatewayClient.confirm_tool(signature, "approve"|"reject")`.
+The plain CLI prints the signature and accepts
+`/tool.confirm <signature> <approve|reject> [message]`. The first valid reply
+wins; stale or unknown replies render a correlated backend error.
 
 Minimal frontend handling:
 
@@ -379,7 +409,11 @@ Message types a frontend typically renders (contract in
 [event-communication-contract.md](event-communication-contract.md)):
 `info.run.response`
 (`final` / `interrupted`), `signal.busy`, `signal.error`, `signal.run.status`,
-`signal.agent.inference`, `signal.tool.*`, `signal.subagent.*`.
+`signal.agent.inference`, `signal.agent.instruction`, `signal.tool.*`,
+`signal.subagent.*`, `info.runtime.catalog`, `info.runtime.status`, and
+`signal.runtime.*`. A message sent while the main agent runtime is active is an
+instruction: `queued` is progress, and `applied`/`rejected` clears that frontend
+request from `GatewayClient`'s in-flight set without a separate assistant reply.
 
 ### Session replay
 
@@ -410,8 +444,8 @@ at a temp dir so they never touch the real home). Its paths are passed into the
 in-process orchestration services:
 
 - `AIIX_WORKSPACE` = the workspace root
-- `AIIX_DATA_ROOT` = `<workspace>/sessions` — where the backend persists sessions,
-  runs, and messages (so a session can be restored later)
+- `AIIX_DATA_ROOT` = `<workspace>/sessions` — where the backend persists sessions
+  and messages (so a session can be restored later)
 - `AIIX_TEMP_DIR` = `<workspace>/temp`
 
 `config.json` combines the backend-owned default `core` section with the
@@ -435,9 +469,8 @@ The `/reinit` command routes through `InterfaceProtocol` to
 
 Fields: `workspace` (the `.aiix` folder; derived `config_path` / `sessions_dir` /
 `temp_dir`), `develop_mode`, `suppress_tool_output`, `tool_call_policy`
-(interface behavior — see below), `backend_command` /
-`backend_cwd` / `backend_env` (how to launch the backend), `api_key` (seeded into
-the backend secret store, never persisted by the backend), `secret_name` /
+(interface behavior — see below), `api_key` (seeded into the backend secret
+store, never persisted by the backend), `secret_name` /
 `credential_name` / `credential_service` / `use_credential_store` (persistent
 secret storage, see §7),
 and `request_timeout` / `drain_timeout`.
@@ -464,7 +497,6 @@ records the frontend tool-call handling mode; `auto` is the current default.
       "tool_call_policy": "auto"
     }
   },
-  "backend": { "python": "python", "args": ["-m", "aiix.main", "--mode", "stdio"] },
   "secrets": {
     "openai_api_key": { "type": "PAT", "use_credential_store": true },
     "claude_api_key": { "type": "PAT", "use_credential_store": true }
@@ -515,7 +547,8 @@ tests.
 - `CliRenderer.render_item(BusItem)` turns each output-queue item into terminal
   text: `request`/`event` → the `--log` trace and Windows-console colors, `stream`
   → tool output, `response` → command/terminal/error text, `system` → chrome. The
-  assistant reply, busy hint, and interrupted notice come from `event` items.
+  assistant reply, instruction lifecycle, busy hint for incompatible operations,
+  and interrupted notice come from `event` items.
 - `run_cli` builds an `EventBus`, `GatewayClient(config, bus)`, and
   `InterfaceProtocol(client)`, then starts a **printer thread** that drains the
   bus output queue. Input has two paths:
@@ -587,4 +620,6 @@ lifecycle and rendering behavior.
 - [`scripts/test_tui_interface.py`](../scripts/test_tui_interface.py) runs the
   Textual app headlessly and covers shared commands, terminal execution,
   confirmation modal resolution, chat rendering, and shutdown.
+- [`scripts/test_tool_confirmation.py`](../scripts/test_tool_confirmation.py)
+  covers backend pause/resume, approve, reject, stale replies, and cancellation.
 - [smoke-test.md](smoke-test.md) lists the commands for focused and full runs.

@@ -17,6 +17,7 @@ from aiix.domain.inference import (
 )
 from aiix.runtime.model_gateway import (
     ModelMessage,
+    ModelConfigurationError,
     ModelResponse,
     OpenAIChatCompletionModelGateway,
     OpenAIResponseModelGateway,
@@ -92,7 +93,7 @@ def _canonical_context(
     return CanonicalInferenceContext(
         origin=InferenceOrigin(
             session_id="sess_response_test",
-            agent_id="agent_main",
+            runtime_id="agent_main",
             agent_type="main",
             workspace="C:/workspace",
         ),
@@ -161,7 +162,7 @@ def main() -> int:
                 role="tool",
                 content="Python 3.14.4",
                 name="shell_command",
-                tool_call_id="call_local",
+                tool_signature="call_local",
             ),
         ],
         tools=[tool],
@@ -322,26 +323,44 @@ def main() -> int:
                     "adapter_type": "openai_response",
                     "credential_name": "openai_api_key",
                 },
-                "legacy-openai": {
-                    "adapter_type": "openai",
-                    "credential_name": "openai_api_key",
-                },
             }
         ),
         adapters={
             "openai_chat_completion": chat_adapter,
             "openai_response": responses_adapter,
-            "openai": chat_adapter,
         },
         default_model="gpt-4.1-mini",
     )
     assert router.complete([], [], model="gpt-4.1-mini").content == "chat"
     assert router.complete([], [], model="gpt-5.6-luna").content == "responses"
     assert router.complete([], [], model="gpt-5.6-sol").content == "responses"
-    assert router.complete([], [], model="legacy-openai").content == "chat"
-    assert chat_adapter.models == ["gpt-4.1-mini", "legacy-openai"]
+    assert chat_adapter.models == ["gpt-4.1-mini"]
     assert responses_adapter.models == ["gpt-5.6-luna", "gpt-5.6-sol"]
     router.stop()
+
+    old_adapter_router = RoutingModelGateway(
+        catalog=ModelCatalog(
+            {
+                "old-model": {
+                    "adapter_type": "openai",
+                    "credential_name": "openai_api_key",
+                }
+            }
+        ),
+        adapters={
+            "openai_chat_completion": _RecordingAdapter("chat"),
+            "openai_response": _RecordingAdapter("responses"),
+        },
+        default_model="old-model",
+    )
+    try:
+        old_adapter_router.complete([], [])
+    except ModelConfigurationError as exc:
+        assert "unsupported adapter_type 'openai'" in str(exc)
+    else:
+        raise AssertionError("The removed 'openai' adapter alias was accepted.")
+    finally:
+        old_adapter_router.stop()
 
     print("OpenAI Chat Completions + Responses adapters: ok")
     return 0

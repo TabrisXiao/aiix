@@ -1,5 +1,5 @@
 """aiix prototype backend package."""
 
-from aiix.unit import AIIXUnit, AiixUnit, UnitStatus, UnitStatusCode
+from aiix.unit import AiixUnit, UnitStatus, UnitStatusCode
 
-__all__ = ["AIIXUnit", "AiixUnit", "UnitStatus", "UnitStatusCode"]
+__all__ = ["AiixUnit", "UnitStatus", "UnitStatusCode"]

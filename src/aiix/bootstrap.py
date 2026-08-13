@@ -6,14 +6,13 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from aiix.config.agent_profiles import AgentProfileRegistry
 from aiix.config.models import ModelCatalog
 from aiix.config.prompt_collection import PromptCollection
 from aiix.config.session_config import SessionConfigManager
 from aiix.config.subagent_profiles import SubagentProfileRegistry
-from aiix.orchestration.run_service import RunService
 from aiix.orchestration.session_service import SessionService
 from aiix.orchestration.workspace import default_core_config
 from aiix.runtime.agent import AgentRuntime
@@ -32,6 +31,13 @@ from aiix.runtime.subagent import SubagentService
 from aiix.runtime.tool_gateway import ToolGateway
 from aiix.runtime.tool_policy import ShellCommandPolicy
 from aiix.runtime.tool_registry import ToolRegistry
+from aiix.runtime.runtime_registry import RuntimeRegistry
+from aiix.runtime.runtime_retention import (
+    RuntimeRetentionManager,
+    RuntimeRetentionPolicy,
+)
+from aiix.runtime.runtime_scheduler import RuntimeScheduler, RuntimeSchedulerLimits
+from aiix.runtime.shell_execution import ShellExecutionUnit
 from aiix.runtime.triage import AgentTriageService
 from aiix.runtime.shell_tool import build_default_tool_registry
 from aiix.security.secret_store import InMemorySecretStore
@@ -51,18 +57,20 @@ class ApplicationContext:
     secret_store: InMemorySecretStore
     config_manager: SessionConfigManager
     session_service: SessionService
-    run_service: RunService
     model_gateway: ModelGateway
     triage_service: AgentTriageService
     memory_service: SimpleMemoryService
     subagent_service: SubagentService
-    runtime: AgentRuntime
-    agent_runtimes: tuple[AgentRuntime, ...]
+    main_agent_runtime_factory: Callable[[], AgentRuntime]
     agent_tool_registries: tuple[ToolRegistry, ...]
     # The registry the orchestrator executes tools from (shell + delegate). The
     # major runtime advertises these same definitions to its model; execution is
     # routed here through the tool gateway.
     exec_tool_registry: ToolRegistry
+    runtime_registry: RuntimeRegistry
+    runtime_scheduler: RuntimeScheduler
+    runtime_retention: RuntimeRetentionManager
+    shell_execution: ShellExecutionUnit
 
     def unit_statuses(self) -> dict[str, dict[str, str]]:
         """Return health for the workspace-bound backend units."""
@@ -72,19 +80,70 @@ class ApplicationContext:
             status = check() if callable(check) else UnitStatus(UnitStatusCode.GOOD)
             return status.to_dict()
 
-        return {
-            "agent_runtime": status_of(self.runtime),
+        statuses = {
             "storage_service": status_of(self.storage),
             "memory_system": status_of(self.memory_service),
             "model_gateway": status_of(self.model_gateway),
             "tool_runtime": status_of(self.exec_tool_registry),
         }
+        active_snapshots = [
+            runtime.check_status()
+            for session in self.session_service.list_sessions()
+            for runtime in self.runtime_registry.list_session(session.session_id)
+        ]
+        failed = [
+            snapshot
+            for snapshot in active_snapshots
+            if snapshot.status in {"failed", "lost"}
+        ]
+        agent_snapshots = [
+            snapshot
+            for snapshot in active_snapshots
+            if snapshot.runtime_kind in {"agent", "subagent"}
+        ]
+        statuses["agent_runtime"] = {
+            "status": (
+                "Bad"
+                if any(snapshot.status in {"failed", "lost"} for snapshot in agent_snapshots)
+                else "Good"
+            ),
+            "message": f"{len(agent_snapshots)} runtime-owned agent engine(s).",
+        }
+        statuses["runtime_registry"] = {
+            "status": "Bad" if failed else "Good",
+            "message": (
+                f"{len(active_snapshots)} active runtime object(s); "
+                f"{len(failed)} failed/lost; "
+                f"{self.runtime_registry.startup_reconciliation.count} "
+                "startup record(s) reconciled."
+            ),
+        }
+        scheduler = self.runtime_scheduler.snapshot()
+        statuses["runtime_scheduler"] = {
+            "status": "Good",
+            "message": (
+                f"{scheduler.active_runtimes} runtime lease(s); "
+                f"{scheduler.active_operations} operation lease(s); "
+                f"{scheduler.waiting_admissions} waiting admission(s)."
+            ),
+        }
+        retention = self.runtime_retention.last_report
+        statuses["runtime_retention"] = {
+            "status": "Bad" if retention.errors else "Good",
+            "message": (
+                f"{retention.deleted_runtime_records} record(s), "
+                f"{retention.deleted_operation_artifacts} operation artifact(s), "
+                f"{retention.deleted_job_artifacts} job artifact(s) removed; "
+                f"{retention.quota_shortfall_bytes} quota byte(s) protected/unresolved."
+            ),
+        }
+        return statuses
 
     def stop(self) -> None:
         """Stop workspace-bound units in dependency order."""
 
-        for runtime in self.agent_runtimes:
-            runtime.stop()
+        self.runtime_retention.stop()
+        self.runtime_registry.stop_all("application context stopped")
         for registry in self.agent_tool_registries:
             registry.stop()
         self.exec_tool_registry.stop()
@@ -105,26 +164,27 @@ class ApplicationContext:
         self.exec_tool_registry.start()
         for registry in self.agent_tool_registries:
             registry.start()
-        for runtime in self.agent_runtimes:
-            runtime.start()
+        self.runtime_retention.start()
 
 
 def build_application(
     data_root: Path | None = None,
     model_gateway: ModelGateway | None = None,
-    tool_gateway: "ToolGateway | None" = None,
+    *,
+    tool_gateway: "ToolGateway",
     agent_defaults: dict | None = None,
     model_defaults: dict | None = None,
+    shell_defaults: dict | None = None,
+    runtime_defaults: dict | None = None,
 ) -> ApplicationContext:
     """Create the default application wiring for the local prototype.
 
     A `model_gateway` override may be supplied so tests can inject a recording or
     custom gateway while keeping the rest of the wiring identical to production.
 
-    `tool_gateway` selects how the runtimes execute tools. When omitted, each
-    runtime defaults to a `LocalToolGateway` over its own registry (direct,
-    in-thread execution — used by standalone callers and tests). The orchestrator
-    passes a `BusToolGateway` so tool calls invert back through the `EventBus`.
+    `tool_gateway` is mandatory: runtimes may advertise tools, but all execution
+    must be routed through the owner supplied by the caller. The normal
+    application path supplies the orchestrator's runtime gateway.
     """
 
     env_data_root = os.getenv("AIIX_DATA_ROOT")
@@ -140,6 +200,20 @@ def build_application(
     profile_registry = AgentProfileRegistry(prompt_collection=prompt_collection)
     subagent_profile_registry = SubagentProfileRegistry(prompt_collection=prompt_collection)
     bundled_core = default_core_config()
+    resolved_shell_defaults = (
+        shell_defaults
+        if isinstance(shell_defaults, dict)
+        else bundled_core.get("shell", {})
+    )
+    if not isinstance(resolved_shell_defaults, dict):
+        resolved_shell_defaults = {}
+    resolved_runtime_defaults = (
+        runtime_defaults
+        if isinstance(runtime_defaults, dict)
+        else bundled_core.get("runtime", {})
+    )
+    if not isinstance(resolved_runtime_defaults, dict):
+        resolved_runtime_defaults = {}
     resolved_model_defaults = (
         model_defaults
         if model_defaults is not None
@@ -159,8 +233,70 @@ def build_application(
         config_manager=config_manager,
         workspace=str(resolved_data_root),
     )
-    run_service = RunService(storage=storage)
     memory_service = SimpleMemoryService(storage=storage)
+    runtime_scheduler = RuntimeScheduler(
+        RuntimeSchedulerLimits.from_dict(resolved_runtime_defaults)
+    )
+    runtime_registry = RuntimeRegistry(
+        storage.runtimes,
+        storage.layout.temp_dir,
+        scheduler=runtime_scheduler,
+    )
+    shell_execution = ShellExecutionUnit(
+        storage.layout.temp_dir,
+        runtime_registry,
+        storage.runtimes,
+        session_service,
+        monitor_interval_seconds=_positive_float(
+            resolved_shell_defaults.get("monitor_interval_seconds"),
+            0.1,
+        ),
+        heartbeat_interval_seconds=_positive_float(
+            resolved_shell_defaults.get("heartbeat_interval_seconds"),
+            1.0,
+        ),
+        stale_after_seconds=_positive_float(
+            resolved_shell_defaults.get("stale_after_seconds"),
+            10.0,
+        ),
+        result_tail_bytes=_positive_int(
+            resolved_shell_defaults.get("result_tail_bytes"),
+            32768,
+        ),
+        default_max_runtime_seconds=_optional_positive_float(
+            resolved_shell_defaults.get("default_max_runtime_seconds")
+        ),
+        cancel_grace_seconds=_positive_float(
+            resolved_shell_defaults.get("cancel_grace_seconds"),
+            5.0,
+        ),
+    )
+    recoverable_jobs = shell_execution.prepare_startup_recovery()
+    runtime_reconciliation = runtime_registry.reconcile_startup(
+        recoverable_runtime_ids=recoverable_jobs,
+    )
+    session_service.record_runtime_reconciliation(runtime_reconciliation)
+    shell_execution.reattach_recovered_jobs()
+    retention_values = resolved_runtime_defaults.get("retention", {})
+    runtime_retention = RuntimeRetentionManager(
+        storage.runtimes,
+        storage.layout.temp_dir,
+        RuntimeRetentionPolicy.from_dict(
+            retention_values if isinstance(retention_values, dict) else None
+        ),
+        protected_runtime_ids=runtime_registry.protected_runtime_ids,
+        protected_artifact_paths=runtime_registry.protected_artifact_paths,
+        artifact_guard=runtime_registry.artifact_guard,
+    )
+    runtime_registry.subscribe(
+        lambda snapshot: (
+            runtime_retention.request_cleanup()
+            if snapshot.status in {"succeeded", "failed", "cancelled", "lost"}
+            else None
+        )
+    )
+    runtime_retention.cleanup()
+    runtime_retention.start()
     if model_gateway is not None:
         resolved_model_gateway: ModelGateway = model_gateway
     elif os.getenv("AIIX_MODEL_BACKEND") == "mock":
@@ -179,9 +315,6 @@ def build_application(
             adapters={
                 "openai_chat_completion": openai_chat_completion_gateway,
                 "openai_response": openai_response_gateway,
-                # Existing workspace files used this adapter name before the API
-                # split. Keep it as a Chat Completions compatibility alias.
-                "openai": openai_chat_completion_gateway,
                 "anthropic": anthropic_gateway,
             },
             default_model=default_model,
@@ -194,67 +327,87 @@ def build_application(
 
     # One shell policy is shared by the major runtime and the subagent runtime so
     # read-only commands execute directly in both contexts.
-    shell_policy = ShellCommandPolicy()
+    shell_policy = ShellCommandPolicy(
+        confirm_side_effecting=bool(
+            resolved_shell_defaults.get("confirm_side_effecting", False)
+        )
+    )
 
     # The subagent reuses a full AgentRuntime with shell and structured patch
     # tools (but no delegate tool, which is the recursion guard). Memory stays
     # disabled so it is a stateless worker whose behavior comes from its profile.
-    subagent_tool_registry = build_default_tool_registry()
-    subagent_runtime = AgentRuntime(
-        session_service=session_service,
-        run_service=run_service,
-        model_gateway=resolved_model_gateway,
-        tool_registry=subagent_tool_registry,
-        context_engineer=AgenticContextEngineer(
-            prompt_collection=prompt_collection,
-            memory_service=None,
-        ),
-        memory_service=None,
-        tool_call_policy=shell_policy,
-        tool_gateway=tool_gateway,
+    subagent_tool_registry = build_default_tool_registry(
+        shell_execution=shell_execution
     )
+    def build_subagent_runtime() -> AgentRuntime:
+        """Create an engine owned by one one-shot Subagent Runtime."""
+
+        return AgentRuntime(
+            session_service=session_service,
+            model_gateway=resolved_model_gateway,
+            tool_registry=subagent_tool_registry,
+            context_engineer=AgenticContextEngineer(
+                prompt_collection=prompt_collection,
+                memory_service=None,
+            ),
+            memory_service=None,
+            tool_call_policy=shell_policy,
+            tool_gateway=tool_gateway,
+            runtime_notification_ingestor=shell_execution.incorporate_pending_notifications,
+        )
+
     subagent_service = SubagentService(
-        subagent_runtime=subagent_runtime,
+        runtime_factory=build_subagent_runtime,
         session_service=session_service,
         profile_registry=subagent_profile_registry,
+        runtime_registry=runtime_registry,
     )
 
     # The execution registry is a superset because it handles inverted calls for
     # both runtimes. The major agent advertises only shell + delegation; the
     # coding subagent additionally advertises apply_patch.
-    exec_tool_registry = build_default_tool_registry()
+    exec_tool_registry = build_default_tool_registry(shell_execution=shell_execution)
     delegate_definition, delegate_handler = build_delegate_tool(subagent_service)
     exec_tool_registry.register(delegate_definition, delegate_handler)
-    main_tool_registry = build_default_tool_registry(include_apply_patch=False)
+    main_tool_registry = build_default_tool_registry(
+        include_apply_patch=False,
+        shell_execution=shell_execution,
+    )
     main_tool_registry.register(delegate_definition, delegate_handler)
 
-    runtime = AgentRuntime(
-        session_service=session_service,
-        run_service=run_service,
-        model_gateway=resolved_model_gateway,
-        tool_registry=main_tool_registry,
-        context_engineer=AgenticContextEngineer(
-            prompt_collection=prompt_collection,
+    def build_main_agent_runtime() -> AgentRuntime:
+        """Create an engine owned by one session-lifetime Agent Runtime."""
+
+        return AgentRuntime(
+            session_service=session_service,
+            model_gateway=resolved_model_gateway,
+            tool_registry=main_tool_registry,
+            context_engineer=AgenticContextEngineer(
+                prompt_collection=prompt_collection,
+                memory_service=memory_service,
+            ),
             memory_service=memory_service,
-        ),
-        memory_service=memory_service,
-        tool_call_policy=shell_policy,
-        tool_gateway=tool_gateway,
-    )
+            tool_call_policy=shell_policy,
+            tool_gateway=tool_gateway,
+            runtime_notification_ingestor=shell_execution.incorporate_pending_notifications,
+        )
+
     return ApplicationContext(
         storage=storage,
         secret_store=secret_store,
         config_manager=config_manager,
         session_service=session_service,
-        run_service=run_service,
         model_gateway=resolved_model_gateway,
         triage_service=triage_service,
         memory_service=memory_service,
         subagent_service=subagent_service,
-        runtime=runtime,
-        agent_runtimes=(runtime, subagent_runtime),
+        main_agent_runtime_factory=build_main_agent_runtime,
         agent_tool_registries=(main_tool_registry, subagent_tool_registry),
         exec_tool_registry=exec_tool_registry,
+        runtime_registry=runtime_registry,
+        runtime_scheduler=runtime_scheduler,
+        runtime_retention=runtime_retention,
+        shell_execution=shell_execution,
     )
 
 
@@ -267,28 +420,79 @@ def build_orchestrator(
     Creates (or reuses) the shared `EventBus` and returns an **uninitialized**
     orchestrator: its services are built only once a `request.workspace.init`
     establishes the workspace, so storage and config are always bound to a real
-    workspace folder. Tool calls round-trip through the bus via `BusToolGateway`.
+    workspace folder. Tool calls round-trip through the runtime-owned request
+    controller via `RuntimeToolGateway`.
     """
 
     from aiix.orchestration.event_bus import EventBus
-    from aiix.orchestration.orchestrator import BusToolGateway, Orchestrator, PendingToolExecs
+    from aiix.orchestration.orchestrator import (
+        Orchestrator,
+        RuntimeToolGateway,
+    )
 
     shared_bus = bus or EventBus()
-    pending = PendingToolExecs()
-    tool_gateway = BusToolGateway(shared_bus, pending)
+    orchestrator_holder: dict[str, Orchestrator] = {}
+
+    def resolve_runtime(runtime_id: str):
+        """Resolve a live runtime after workspace composition is established."""
+
+        orchestrator = orchestrator_holder.get("orchestrator")
+        context = orchestrator.context if orchestrator is not None else None
+        return context.runtime_registry.get(runtime_id) if context is not None else None
+
+    tool_gateway = RuntimeToolGateway(shared_bus, resolve_runtime)
 
     def context_factory(workspace, core_config: dict) -> ApplicationContext:
         """Build the services bound to one workspace and its `core` config."""
 
         agent_defaults = core_config.get("agent")
         model_defaults = core_config.get("models")
+        shell_defaults = core_config.get("shell")
+        runtime_defaults = core_config.get("runtime")
         return build_application(
             data_root=workspace.root,
             model_gateway=model_gateway,
             tool_gateway=tool_gateway,
             agent_defaults=agent_defaults if isinstance(agent_defaults, dict) else None,
             model_defaults=model_defaults if isinstance(model_defaults, dict) else None,
+            shell_defaults=shell_defaults if isinstance(shell_defaults, dict) else None,
+            runtime_defaults=(
+                runtime_defaults if isinstance(runtime_defaults, dict) else None
+            ),
         )
 
-    orchestrator = Orchestrator(context_factory, shared_bus, pending)
+    orchestrator = Orchestrator(context_factory, shared_bus)
+    orchestrator_holder["orchestrator"] = orchestrator
     return orchestrator, shared_bus
+
+
+def _positive_float(value: object, default: float) -> float:
+    """Return one validated positive configuration float."""
+
+    try:
+        resolved = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return resolved if resolved > 0 else default
+
+
+def _positive_int(value: object, default: int) -> int:
+    """Return one validated positive configuration integer."""
+
+    try:
+        resolved = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return resolved if resolved > 0 else default
+
+
+def _optional_positive_float(value: object) -> float | None:
+    """Return a positive optional duration or disable the limit."""
+
+    if value is None:
+        return None
+    try:
+        resolved = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return resolved if resolved > 0 else None

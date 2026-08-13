@@ -17,6 +17,7 @@ from aiix.domain.inference import (
     InferenceTarget,
 )
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
+from aiix.runtime.tool_gateway import DisabledToolGateway
 
 
 def _canonical_message(message: Any) -> CanonicalMessage:
@@ -49,11 +50,11 @@ def _canonical_message(message: Any) -> CanonicalMessage:
     )
 
 
-def _appended_info_id(agent_id: str, messages: list[CanonicalMessage]) -> str:
+def _appended_info_id(runtime_id: str, messages: list[CanonicalMessage]) -> str:
     """Return a deterministic unused ID for an ephemeral appended message."""
 
     existing_ids = {message.sys.info_id for message in messages}
-    base = f"info_appended_{agent_id}"
+    base = f"info_appended_{runtime_id}"
     candidate = base
     suffix = 2
     while candidate in existing_ids:
@@ -73,7 +74,10 @@ def build_session_canonical_contexts(
     if not normalized_session_id:
         raise ValueError("The session id must not be empty.")
 
-    application = build_application(data_root=resolved_workspace)
+    application = build_application(
+        data_root=resolved_workspace,
+        tool_gateway=DisabledToolGateway(),
+    )
     try:
         session = application.session_service.get_session(normalized_session_id)
         context_engineer = AgenticContextEngineer(
@@ -88,7 +92,7 @@ def build_session_canonical_contexts(
                 messages.append(
                     CanonicalMessage(
                         sys=InformationMetadata(
-                            info_id=_appended_info_id(agent.agent_id, messages),
+                            info_id=_appended_info_id(agent.runtime_id, messages),
                             parent_id=(messages[-1].sys.info_id if messages else None),
                         ),
                         role="user",
@@ -96,7 +100,7 @@ def build_session_canonical_contexts(
                     )
                 )
             tools = all_tool_definitions
-            if agent.agent_id == session.main_agent_id:
+            if agent.runtime_id == session.main_runtime_id:
                 tools = [
                     tool for tool in all_tool_definitions if tool.name != "apply_patch"
                 ]
@@ -110,10 +114,10 @@ def build_session_canonical_contexts(
                 context_engineer.prepare_context(
                     origin=InferenceOrigin(
                         session_id=session.session_id,
-                        agent_id=agent.agent_id,
+                        runtime_id=agent.runtime_id,
                         agent_type=agent.agent_type,
                         workspace=agent.workspace,
-                        parent_agent_id=agent.parent_agent_id,
+                        parent_runtime_id=agent.parent_runtime_id,
                     ),
                     target=InferenceTarget(
                         model=agent.model,

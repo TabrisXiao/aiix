@@ -66,7 +66,9 @@ frontend stay compatible.
 
 ### Session-Centric Execution
 
-Every user conversation belongs to a session. A session may contain multiple runs. Session state should be resumable and isolated from other sessions.
+Every user conversation belongs to a session. A session may contain multiple
+turns, while one session-lifetime Agent Runtime owns their live execution. Session
+state should be resumable and isolated from other sessions.
 
 ### Memory Is Layered
 
@@ -320,10 +322,50 @@ agent runtime. It hosts the runtime and stays responsive at all times: it can
 receive input at any moment and take the required action, even while a previous run
 is still executing.
 
-Because a `request.run.message` runs on its own worker thread rather than inline,
-the dispatch loop is never blocked by an in-flight run — an interrupt, a status
-check, or a second message are all serviced immediately. This is what makes the
-layer always-on.
+Each session has a session-lifetime main Agent Runtime and Standby Tool Runtime,
+both implemented by the reusable `RuntimeObject` wrapper. The wrapper owns worker
+supervision, status, cancellation, instruction queues, and transient operations.
+The orchestrator owns and indexes every runtime object, but the dispatch loop never
+blocks on its work.
+
+Cross-runtime status, cancellation, instruction, and signed-result delivery uses
+the orchestrator-owned `RuntimeRouter`. It validates runtime identity and session
+scope, resolves live state through `RuntimeRegistry`, and falls back to the
+minimal durable `RuntimeRecord` for terminal status queries. Results remain
+transient in the requesting runtime and are not copied into lifecycle records.
+The same router backs typed frontend `request.runtime.*` adapters. CLI and TUI can
+list the session runtime tree, query live or durable state, cancel work, send an
+Agent Runtime instruction, and opt into lifecycle updates without receiving
+internal runtime objects or bypassing the event contract.
+
+`RuntimeScheduler` is the infrastructure admission boundary. Before a wrapper is
+published or an operation thread/artifact is created, it acquires a lease under
+global, per-session, per-parent-child, Standby Tool, per-tool, and per-provider
+limits. Admission is nonblocking on the orchestrator path and returns a typed,
+retryable rejection on saturation. Callers that are already off the dispatch
+loop may opt into the bounded scheduler wait queue with a separate admission
+timeout. The scheduler counts resources only; request dependencies and group
+failure policy remain inside the requesting RuntimeObject. Runtime instruction
+and signed-request mailboxes are bounded independently.
+
+`RuntimeRetentionManager` is the lifecycle-storage boundary. It periodically
+removes only still-terminal lifecycle records and inactive artifacts under the
+reserved `temp/operations` and `temp/jobs` roots. Record age/count and artifact
+age/byte quotas are configured under `core.runtime.retention`. Live registry IDs,
+currently active operation directories, nonterminal job manifests, corrupt job
+artifacts, and any path outside those two reserved roots are never deleted. If
+protected data alone exceeds a byte quota, health reports the shortfall instead
+of weakening those protections.
+
+Before a workspace reports ready, `RuntimeRegistry` reconciles records left
+nonterminal by a prior process. Orphaned records are first persisted as `lost`.
+The session records bounded recovery facts, then non-stopped sessions recreate
+their stable main-agent and Standby Tool hosts as fresh `idle` wrappers.
+One-shot subagents and ordinary in-process work remain `lost`; AIIX never blindly
+replays an ambiguous provider or tool operation. A detached shell Job Runtime is
+the exception because its separate supervisor owns a durable manifest,
+heartbeat, process tree, and logs. Healthy supervisors are reattached before
+workspace admission; stale ones become `lost`.
 
 Responsibilities:
 
@@ -331,51 +373,89 @@ Responsibilities:
   then input** — through one dispatch loop
 - push protocol messages back onto the conduit's output plane through the
   `Gateway Event Sink`
-- dispatch each request to the right service, to the runtime, or to a tool executor
-- own run concurrency, interruption, and tool execution
+- dispatch each request to the right service or persistent runtime object
+- own runtime creation, indexing, routing, and shutdown
 
 Concurrency model:
 
-- **One dispatch loop, many workers.** The loop reads requests sequentially and
-  returns each to its handler quickly. Fast requests (status, secrets, session
-  create/stop, interrupt) are serviced inline. A `request.run.message` is validated,
-  accepted, and handed to a dedicated worker thread that runs the model/tool loop.
-- **One active run per session.** This preserves the run-service rule. A second
-  `request.run.message` for a busy session receives `signal.busy` (not an error and
-  not a queue); the active run is untouched.
-- **Tool inversion on its own threads.** A run worker does not run tools; it raises
-  `request.tool.exec` onto the input plane and blocks. The dispatch loop hands each
-  exec to a tool-executor thread, so the loop stays free to service an emergency
-  stop even while a shell command is running.
+- **One dispatch loop, runtime-owned workers.** Fast requests are serviced inline.
+  Agent and tool workers are created and supervised by their `RuntimeObject`, not
+  by the orchestrator.
+- **One session-lifetime agent runtime.** A second `request.run.message` during an
+  active turn is accepted as an ordered instruction. It is applied at the next
+  agent-safe checkpoint and has its own `signal.agent.instruction` lifecycle.
+- **Persistent Standby Tool Runtime.** An agent emits a signed `request.tool.exec`.
+  The orchestrator routes it to the session's Standby Tool Runtime, which runs it
+  as a transient operation. The requesting runtime owns the wait and response in
+  its `RuntimeRequestController`; no global waiter exists. A normal tool call has
+  no separate runtime record.
+- **One-shot Subagent Runtimes.** Delegation creates a child `RuntimeObject`
+  parented to the requesting Agent Runtime. Completion or failure is dispatched to
+  the waiting operation, the live wrapper is removed, and its minimal terminal
+  lifecycle record remains available for status inspection.
+- **Supervisor-backed Job Runtimes.** Every shell command gets a child Job
+  Runtime and an atomic spool under `temp/jobs/<runtime_id>`. Foreground mode
+  waits for its one terminal result and streams output. `mode: "job"` returns the
+  runtime ID immediately; status, bounded wait, paged log read, and process-tree
+  cancellation are explicit tools. Detached jobs survive ordinary AIIX shutdown
+  and reattach on startup. Session stop or explicit job cancel terminates them.
+  Required manifest reads retry short atomic-replace sharing/decode windows; a
+  failed foreground monitor cancels and settles any still-live process before
+  returning, so foreground work cannot silently become detached work. Shell
+  stdin is disabled; on Windows, multiline commands are materialized as a `.cmd`
+  file so batch blocks cannot return a false zero exit without executing. Both
+  the tool description and new-session environment brief advertise the
+  non-interactive stdin constraint.
+- **Exclusive by default.** Tool operations may be dispatched together, but each
+  tool definition is exclusive unless its `concurrency_class` opts into another
+  class. `shell_command` explicitly opts into the parallel class, allowing an
+  independent group of commands to run concurrently. Independent groups wait for
+  all responses. Dependency-bearing plans stay
+  with the requesting runtime, whose controller can cancel dependents or siblings
+  without asking the orchestrator to infer their relationship.
 - **Interrupt while running.** `request.run.stop` arrives on the emergency plane and
   is drained ahead of queued input. It signals the run's `CancellationToken`, which
   unwinds the run loop at its next safe checkpoint (never mid-write) *and* lets a
   live shell subprocess be killed at once.
 - **Parallel independent services.** Requests that do not touch a busy session's run
   are answered immediately, in parallel with the active run.
-- **Serialized output.** The conduit's output plane is a single queue drained by one
-  renderer, so messages emitted by the dispatch loop, run workers, and tool
-  executors never interleave.
+- **Immediate status, checkpointed instructions.** `RuntimeObject.check_status()`
+  reads wrapper state at any time. Ordinary instructions are accepted immediately
+  but cannot mutate an already in-flight provider request.
+- **Asynchronous frontend runtime inspection.** `/runtime.*` commands enqueue a
+  typed request and return immediately; the renderer consumes its correlated
+  `info.runtime.*` or `signal.runtime.*` result. Runtime cancellation shares the
+  emergency plane. Lifecycle updates are emitted only for an explicit
+  per-runtime or whole-session watch subscription.
+- **Serialized output.** The output plane remains a single renderer queue.
+- **Bounded admission.** Runtime and operation leases prevent unbounded wrapper,
+  worker, tool/provider, or child creation. A rejected request creates no worker,
+  operation artifact, or new runtime lifecycle record.
+- **Safe retention.** A periodic janitor enforces terminal-record and reserved-temp
+  quotas. Repository deletion rechecks terminal status atomically, and recursive
+  artifact deletion verifies the resolved target remains below its exact reserved
+  root.
 
 ```mermaid
 flowchart TB
     subgraph CORE["Orchestration Layer (always listening)"]
         DL["dispatch loop<br/>read_next: emergency, then input"]
-        RC["Run controller<br/>session_id -> cancel token + worker"]
-        TX["Tool executor threads<br/>(live subprocess handles)"]
+        RR["Runtime registry<br/>orchestrator-owned objects"]
+        AR["Agent RuntimeObject<br/>session lifetime"]
+        TR["Standby Tool RuntimeObject<br/>signed operations"]
         ES["Gateway Event Sink"]
     end
     IN["EventBus input"] --> DL
     EM["EventBus emergency"] --> DL
-    DL -->|"status / secret / session / busy"| ES
-    DL -->|"run.message (not busy)"| W["Run worker thread<br/>AgentRuntime loop"]
-    DL -->|"run.stop -> cancel()"| RC
-    DL -->|"tool.exec"| TX
-    W -.->|"request.tool.exec"| IN
-    RC -.->|"CancellationToken"| W
-    RC -.->|"kill"| TX
-    W --> ES
-    TX --> ES
+    DL -->|"status / secret / session"| ES
+    DL --> RR
+    RR --> AR
+    RR --> TR
+    AR -.->|"signed request.tool.exec"| IN
+    DL -->|"route tool.exec"| TR
+    DL -->|"run.stop -> cancel"| AR
+    AR --> ES
+    TR --> ES
     ES --> OUT["EventBus output"]
 ```
 
@@ -386,7 +466,7 @@ Cooperative cancellation:
   each model call, and before each tool call
 - the same token is shared into tool execution, so a live shell command's watchdog
   kills its subprocess the instant the token is cancelled
-- the token is threaded into delegated subagent runs, so stopping the major run also
+- the token is threaded into delegated subagent turns, so stopping the major turn also
   unwinds in-flight subagent work at its next checkpoint
 
 ### 6.3 Agent Runtime Layer
@@ -399,7 +479,7 @@ Modules:
   - decides the next step in a run
   - calls the model
   - decides whether to answer directly, call a function, or request user interaction
-  - runs on a per-run worker thread hosted by the orchestration layer
+  - runs as a supervised operation in the session-lifetime Agent RuntimeObject
 - `Triage Agent`
   - classifies the first user request in a new session against a fixed set of candidate agent categories
   - selects the instruction chain that should configure the session
@@ -422,7 +502,10 @@ Modules:
 - `Tool Gateway`
   - the runtime does not execute tools itself: it raises `request.tool.exec` onto the
     `EventBus` conduit (`source: "agent_runtime"`) and blocks for the result
-  - a local, in-thread gateway is used when a runtime runs standalone (tests)
+  - internal correlation is exactly `(source_runtime_id, signature)`; the
+    orchestrator delivers the response to the source runtime without retaining it
+  - every agent turn requires an orchestrator-assigned runtime ID and configured
+    gateway; there is no local execution path
 - `Tool Executor` (in the orchestration layer)
   - executes the requested functions and returns normalized results to the runtime
   - emits tool lifecycle events and streams stdout/stderr, and holds the live
@@ -535,7 +618,7 @@ Responsibilities:
 - accept `request.*` messages from the conduit's input/emergency planes
 - return exactly one first response:
   - `signal.accepted`
-  - `signal.busy` (for a second run on a busy session)
+  - `signal.busy` (for an incompatible operation that cannot be admitted)
   - or `signal.error`
 - emit follow-up `signal.*` (workflow indicators), `info.*` (content results), and
   stream chunks only after acceptance, on the
@@ -787,9 +870,12 @@ Prototype rules:
 - the backend ships one default session config JSON file
 - `core.models` is an ordered object mapping model names to `adapter_type` and
   `credential_name`; the selected session `model` must exist in this catalog
+- stored agent adapter/credential fields are inspection snapshots derived from
+  that catalog and are synchronized on startup; they cannot override the current
+  catalog or resurrect a removed adapter alias
 - OpenAI models select their endpoint adapter explicitly:
   `openai_chat_completion` uses `/v1/chat/completions`, while `openai_response`
-  uses `/v1/responses`; legacy `openai` remains a Chat Completions alias
+  uses `/v1/responses`; adapter names are strict and have no aliases
 - provider credentials are resolved from the selected catalog entry rather than
   duplicated in `core.agent`
 - if the UI sends no `session_config`, the backend uses the default config
@@ -856,7 +942,7 @@ The backend should preserve:
 
 - `request_id`
 - `session_id`
-- `run_id`
+- `turn_signature`
 - ordered `sequence` when streaming
 
 ### 8.1 Tool Call Boundary
@@ -883,14 +969,14 @@ Related session metadata event:
 
 Recommended fields for `signal.tool.call_requested`:
 
-- `tool_call_id`
+- tool `signature`
   - stable ID for this one tool call
 - `tool_name`
   - requested tool name such as `shell_command`
 - `arguments`
-  - structured arguments returned by the model for the tool call
-- `agent_message`
-  - optional assistant-side explanatory text that came with the tool call
+  - effective structured arguments after tool-owned defaults are applied; shell
+    calls therefore persist `mode` and `working_directory` even when omitted by
+    the model
 - `requires_confirmation`
   - whether the backend is waiting for an explicit UI/user decision
 - `confirmation_options`
@@ -898,6 +984,8 @@ Recommended fields for `signal.tool.call_requested`:
 
 Rule:
 
+- nonempty assistant content accompanying a tool group is emitted once as
+  `info.agent.message` before any tool-call lifecycle event in that group
 - if `requires_confirmation` is false, the UI may display the event and the backend continues automatically
 - if `requires_confirmation` is true, the backend must move the run into `waiting_instruction` and wait for the matching UI reply
 
@@ -915,7 +1003,7 @@ Recommended client reply:
 
 Recommended payload:
 
-- `tool_call_id`
+- tool `signature`
   - tool call being answered
 - `decision`
   - user choice such as `approve` or `reject`
@@ -992,14 +1080,16 @@ The CLI does not need to actively respond when the event is only informational. 
    original `request.run.message` also has a terminal event
 6. recovery state is updated only if durable state changed
 
-### 9.6 Busy Flow
+### 9.6 Concurrent Instruction Flow
 
 1. frontend sends `request.run.message` for a session that already has an active run
-2. the orchestrator detects the live run worker for that session
-3. the orchestrator replies with `signal.busy` (including the `active_run_id` when known)
-4. the active run is untouched and keeps streaming its own events
-5. the frontend may resend after the run completes, or send `request.run.stop` to
-   interrupt the active run first
+2. the orchestrator resolves the session-lifetime Agent Runtime
+3. the orchestrator replies with `signal.accepted` and queues the message as a
+   signed instruction
+4. the runtime reports `signal.agent.instruction` with `queued`, then applies it
+   at the next safe checkpoint between model/tool actions
+5. `applied` is terminal for the instruction request; `rejected` is emitted if
+   the turn ends before application
 
 ### 9.5 Tool Approval Flow
 
@@ -1027,51 +1117,49 @@ The following logical records are the simplest useful starting point for the arc
 - `title` - short human-readable name for the session.
 - `status` - current session state such as `active`, `idle`, or `stopped`.
 - `updated_at` - last time the session changed.
-- `main_agent_id` - the agent whose transcript is projected as the user-facing chat.
+- `main_runtime_id` - the agent whose transcript is projected as the user-facing chat.
 - `agents` - ID-keyed collection of all agents participating in the session.
 - `command_tool_calls` - ordered durable history of interface-originated direct
   tool calls; these records are not agent transcript messages.
 - `session_metadata` - shared UI/accounting metadata for the topic.
 - `recovery_payload` - small backend-owned state used to restore the session later.
-- `schema_version` - exact persisted schema version; only version 4 is accepted.
+- `schema_version` - exact persisted schema version; only version 7 is accepted.
 
 ### Agent
 
-- `agent_id` - stable ID unique inside the session.
+- `runtime_id` - stable ID unique inside the session.
 - `agent_type` - runtime/profile role such as `main` or `coding_engineer`.
-- `parent_agent_id` - delegating agent, or `null` for the main agent.
+- `parent_runtime_id` - delegating agent, or `null` for the main agent.
 - `task_name` - the model-supplied delegated task name, when applicable.
-- `workspace`, `model`, `adapter_type`, `credential_name`, `appended_message` -
-  independently customizable first-class runtime properties.
+- `workspace`, `model`, and `appended_message` - independently customizable
+  first-class runtime properties; `adapter_type` and `credential_name` are
+  first-class persisted snapshots derived from the current model catalog.
 - `config` - behavioral settings only (prompt chain, memory flags, iteration limit);
   first-class properties are not duplicated here.
-- `metadata` - agent-scoped usage and runtime status.
+- `metadata` - agent-scoped usage and compact conversation outcome summaries.
 - `messages` - this agent's isolated model transcript.
-- `runs` - this agent's run history.
 
-### Run
-
-- `run_id` - stable ID for one execution inside a session.
-- `status` - current run state such as `running`, `completed`, or `failed`.
-- `started_at` - time the run began.
-- `finished_at` - time the run ended, if it has ended.
+Active turn lifecycle is owned solely by the agent's session-lifetime
+`RuntimeObject`. It is not duplicated in the session record. The latest terminal
+conversation outcome may be summarized under agent metadata for catalog and
+resume rendering, but it is not an operational authority.
 
 ### Command Tool Call
 
 - `command_call_id` - stable ID for one `/core.tool_call.<tool_name>` execution.
-- `agent_id` - session agent whose workspace/config provide execution context;
+- `source_runtime_id` - session agent runtime whose workspace/config provide execution context;
   direct-call authorization comes from the complete core execution registry.
 - `tool_name`, `arguments` - resolved tool invocation.
 - `status` - `running`, `completed`, `failed`, or recovery-marked `interrupted`.
 - `requested_at`, `completed_at` - durable lifecycle timestamps.
 - `result` - normalized `ToolResult`, or `null` while running.
-- `spawned_agent_ids` - agents created by the tool, including direct
+- `spawned_runtime_ids` - agents created by the tool, including direct
   `call_subagent` results.
 
 Command tool-call records are session operational history. They do not become
-messages or runs for the invoking agent and are excluded from that agent's
+messages for the invoking agent and are excluded from that agent's
 `CanonicalInferenceContext`. Agents created by a command are ordinary nested
-agents and therefore retain their own messages, runs, and canonical contexts.
+agents and therefore retain their own messages and canonical contexts.
 
 ### Message
 
@@ -1093,7 +1181,7 @@ Persistence rule:
   frontend chat messages
 - a delegated subagent's compact result is stored in the major session as the
   `call_subagent` tool result, including its model-supplied `task_name`,
-  nested agent ID, human-readable delegation record, and agent
+  nested runtime ID, human-readable delegation record, and agent
   `critical_steps` and `result`
 - the subagent's detailed tool turns stay in its own agent transcript within the
   same session
@@ -1102,17 +1190,19 @@ Canonical filesystem shape (abbreviated):
 
 ```json
 {
-  "schema_version": 4,
+  "schema_version": 7,
   "session_id": "sess_123",
   "title": "Implement caching",
   "status": "idle",
   "updated_at": "2026-08-08T12:00:00Z",
-  "main_agent_id": "agent_main",
+  "main_runtime_id": "runtime_agent_123",
+  "tool_runtime_id": "runtime_tool_123",
+  "runtime_ids": ["runtime_agent_123", "runtime_tool_123"],
   "agents": {
-    "agent_main": {
-      "agent_id": "agent_main",
+    "runtime_agent_123": {
+      "runtime_id": "runtime_agent_123",
       "agent_type": "main",
-      "parent_agent_id": null,
+      "parent_runtime_id": null,
       "task_name": null,
       "workspace": "C:\\work\\repo",
       "model": "claude-sonnet-4-6",
@@ -1121,8 +1211,7 @@ Canonical filesystem shape (abbreviated):
       "appended_message": null,
       "config": {"instruction_names": ["core_identity", "reasoning_loop"]},
       "metadata": {},
-      "messages": [],
-      "runs": []
+      "messages": []
     }
   },
   "command_tool_calls": [],
@@ -1234,14 +1323,15 @@ runtime subfolders and only *reads* `core`. The write is skipped when `config.js
 already exists, so user edits survive a restart.
 
 - `session_store`
-  - session metadata, config, recovery payload, **conversation context, and runs**
+  - session metadata, config, recovery payload, and **conversation context**
 - `profile_store`
   - user personality and preference records (cross-session)
 - `memory_store`
   - retrievable memory entries (cross-session)
 
-Messages and runs are not separate stores: they live inside their session record,
-because they *are* the state needed to restore that session.
+Messages live inside their session record because they are the durable model and
+frontend context needed to restore that session. Runtime lifecycle records live
+separately under `runtimes/`.
 
 ### Adapter Examples
 
@@ -1257,7 +1347,7 @@ Possible adapters later:
 
 - repository interfaces should use backend domain models, not SQL-specific types
 - query behavior should stay simple in v1
-- migration logic should stay inside the concrete storage adapter
+- schema validation should stay inside the concrete storage adapter
 - switching storage should not require changes in session, run, memory, or protocol services
 
 ### Persistence Rules
@@ -1318,7 +1408,9 @@ The system should treat sessions as the topic boundary.
 Requirements:
 
 - users can create multiple sessions
-- one active run at a time per session in v1
+- one session-lifetime main agent runtime and one Standby Tool Runtime per session
+- one active agent turn state machine per session; later user messages become
+  instructions for it
 - session switching should not mix memory or pending execution state across topics
 - long-term user profile may be shared across sessions
 - session memory should remain scoped unless explicitly promoted into long-term memory
@@ -1421,7 +1513,7 @@ Recommended metadata for one stream chunk:
 
 - `stream_id`
   - stable ID for the stdout/stderr stream
-- `tool_call_id`
+- tool `signature`
   - owning tool call
 - `channel`
   - `stdout` or `stderr`
@@ -1442,7 +1534,7 @@ Control message frame:
 Content-Type: application/json
 Content-Length: 178
 
-{"type":"signal.tool.started","request_id":"req_1","run_id":"run_1","data":{"tool_call_id":"tool_1","tool_name":"shell_command","stream_id":"stream_1"}}
+{"type":"signal.tool.started","request_id":"req_1","turn_signature":"sig_turn_1","data":{"signature":"sig_tool_1","tool_name":"shell_command","stream_id":"stream_1"}}
 ```
 
 Stream chunk frame:
@@ -1464,7 +1556,7 @@ Completion stays on the control plane:
 Content-Type: application/json
 Content-Length: 173
 
-{"type":"signal.tool.completed","request_id":"req_1","run_id":"run_1","data":{"tool_call_id":"tool_1","stream_id":"stream_1","exit_code":0}}
+{"type":"signal.tool.completed","request_id":"req_1","turn_signature":"sig_turn_1","data":{"signature":"sig_tool_1","stream_id":"stream_1","exit_code":0}}
 ```
 
 ### 13.6 Why This Is Preferred
@@ -1492,7 +1584,7 @@ aiix/
   src/
     aiix/
       orchestration/  # orchestrator.py, event_bus.py (EventBus), event_sink.py,
-                      # session_service.py, run_service.py, workspace.py
+                      # session_service.py, workspace.py
       runtime/        # agent.py, tool_gateway.py, tool_registry.py, tool_policy.py,
                       # shell_tool.py, delegate_tool.py, subagent.py, triage.py,
                       # model_gateway.py, agentic_context_engineering.py, memory.py,
@@ -1502,7 +1594,6 @@ aiix/
       security/       # secret_store.py
       storage/        # base.py, filesystem.py (storage provider + repositories)
       bootstrap.py    # build_application / build_orchestrator wiring
-      main.py         # compatibility entry point -> delegates to aiix_cli
     aiix_interface/   # protocol.py, gateway_client.py, commands.py, config.py, secrets.py
     aiix_cli/         # CLI frontend: app.py (session loop + main), renderer.py
     aiix_tui/         # Textual wrapper over aiix_interface + EventBus

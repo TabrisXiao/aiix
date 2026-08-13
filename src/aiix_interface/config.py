@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import tempfile
 from dataclasses import dataclass, field
 from importlib import resources
@@ -123,27 +122,12 @@ def default_workspace() -> Path:
     return Path.home() / DEFAULT_WORKSPACE_DIR
 
 
-def _detect_repo_root() -> Path:
-    """Return the repository root that contains the backend `src` tree.
-
-    `src/aiix_interface/config.py` -> parents[2] is the repo root. This lets the
-    layer launch the backend from a source checkout without an install step.
-    """
-
-    return Path(__file__).resolve().parents[2]
-
-
 @dataclass
 class InterfaceConfig:
     """Hold the resolved settings the interface layer uses to run a session."""
 
     # The per-user `.aiix` workspace (config.json, sessions/, temp/).
     workspace: Path
-
-    # How to launch the backend subprocess.
-    backend_command: list[str]
-    backend_cwd: Path
-    backend_env: dict[str, str] = field(default_factory=dict)
 
     # Interface-layer behavior (the `cli` section of config.json).
     develop_mode: bool = False
@@ -174,13 +158,7 @@ class InterfaceConfig:
     def default(cls, workspace: Path | None = None) -> "InterfaceConfig":
         """Return the built-in defaults for a local source checkout."""
 
-        repo_root = _detect_repo_root()
-        config = cls(
-            workspace=workspace or default_workspace(),
-            backend_command=[sys.executable, "-m", "aiix.main", "--mode", "stdio"],
-            backend_cwd=repo_root,
-            backend_env={"PYTHONPATH": str(repo_root / "src")},
-        )
+        config = cls(workspace=workspace or default_workspace())
         config._apply_file({"core": _backend_core_default()})
         return config
 
@@ -378,31 +356,8 @@ class InterfaceConfig:
         value = os.getenv(environment_name)
         return value.strip() if isinstance(value, str) and value.strip() else None
 
-    def build_backend_env(self) -> dict[str, str]:
-        """Return the environment for the backend subprocess.
-
-        The workspace is passed to the backend so it stores session data under
-        `<workspace>/sessions` (restorable) and has a temp/workspace folder to use.
-        """
-
-        env = dict(os.environ)
-        env.update(self.backend_env)
-        env["AIIX_WORKSPACE"] = str(self.workspace)
-        env["AIIX_DATA_ROOT"] = str(self.sessions_dir)
-        env["AIIX_TEMP_DIR"] = str(self.temp_dir)
-        return env
-
     def _apply_file(self, file_data: dict[str, Any]) -> None:
         """Merge a parsed config-file mapping over the current values."""
-
-        backend = file_data.get("backend")
-        if isinstance(backend, dict):
-            python = backend.get("python")
-            args = backend.get("args")
-            if isinstance(python, str) and python.strip():
-                self.backend_command = [python, *self.backend_command[1:]]
-            if isinstance(args, list) and all(isinstance(item, str) for item in args):
-                self.backend_command = [self.backend_command[0], *args]
 
         cli = file_data.get("cli")
         if isinstance(cli, dict):
@@ -418,18 +373,14 @@ class InterfaceConfig:
                 if isinstance(tool_call_policy, str) and tool_call_policy.strip():
                     self.tool_call_policy = tool_call_policy.strip().lower()
 
-        # The selected agent model resolves its adapter and credential through the
-        # core.models catalog. A legacy core.agent.credential_name remains a
-        # fallback for older workspace files.
+        # The selected model resolves its adapter and credential exclusively
+        # through the canonical core.models catalog.
         core = file_data.get("core")
         agent = core.get("agent") if isinstance(core, dict) else None
         if isinstance(agent, dict):
             model = agent.get("model")
             if isinstance(model, str) and model.strip():
                 self.current_model = model.strip()
-            credential_name = agent.get("credential_name")
-            if isinstance(credential_name, str) and credential_name.strip():
-                self.credential_name = credential_name.strip()
 
         models = core.get("models") if isinstance(core, dict) else None
         if isinstance(models, dict):
@@ -482,13 +433,11 @@ class InterfaceConfig:
     ) -> tuple[str, dict[str, Any]] | None:
         """Return the active secret entry, matched by key to `credential_name`.
 
-        The canonical format is a mapping whose keys are credential names. The
-        previous list format remains readable so existing workspace files continue
-        to work. When no entry matches, the first valid entry is used so a
-        single-secret config still resolves.
+        Secret configuration is a mapping whose keys are credential names. When
+        no entry matches, the first valid entry is used for a single-secret setup.
         """
 
-        entries = list(self._parse_secret_entries(secrets).items())
+        entries = list(secrets.items()) if isinstance(secrets, dict) else []
         for name, settings in entries:
             if name == self.credential_name:
                 return name, settings
@@ -496,22 +445,13 @@ class InterfaceConfig:
 
     @staticmethod
     def _parse_secret_entries(secrets: object) -> dict[str, dict[str, Any]]:
-        """Normalize canonical mappings and legacy lists by credential name."""
+        """Validate canonical secret mappings by credential name."""
 
         entries: dict[str, dict[str, Any]] = {}
         if isinstance(secrets, dict):
             for name, settings in secrets.items():
                 if isinstance(name, str) and name.strip() and isinstance(settings, dict):
                     entries[name.strip()] = dict(settings)
-        elif isinstance(secrets, list):
-            for settings in secrets:
-                if not isinstance(settings, dict):
-                    continue
-                name = settings.get("name")
-                if isinstance(name, str) and name.strip():
-                    entries[name.strip()] = {
-                        key: value for key, value in settings.items() if key != "name"
-                    }
         return entries
 
 

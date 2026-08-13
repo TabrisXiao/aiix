@@ -188,20 +188,11 @@ def _parse_operation_header(header: str) -> tuple[str, str]:
             if not path:
                 raise PatchError(f"Missing path in patch header: {header}")
             return action, path
-        compatibility_prefix = prefix.removesuffix(": ") + " "
-        if header.startswith(compatibility_prefix):
-            path = header[len(compatibility_prefix) :].strip()
-            if path:
-                return action, path
     raise PatchError(f"Expected a file operation header, got: {header}")
 
 
 def _is_operation_header(line: str) -> bool:
-    exact_prefixes = (_ADD_PREFIX, _UPDATE_PREFIX, _DELETE_PREFIX)
-    compatibility_prefixes = tuple(
-        prefix.removesuffix(": ") + " " for prefix in exact_prefixes
-    )
-    return line.startswith(exact_prefixes + compatibility_prefixes)
+    return line.startswith((_ADD_PREFIX, _UPDATE_PREFIX, _DELETE_PREFIX))
 
 
 def _resolve_target(workspace: Path, raw_path: str) -> Path:

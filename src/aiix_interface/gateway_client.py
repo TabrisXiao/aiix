@@ -34,8 +34,13 @@ from aiix.orchestration.event_contract import (
     EventType,
     Payload,
     RunMessage,
+    RuntimeCancelRequest,
+    RuntimeInstructionRequest,
+    RuntimeStatusRequest,
+    RuntimeSubscribeRequest,
     SecretSet,
     SecretStatusRequest,
+    ToolConfirm,
     SessionCreate,
     SessionConfigUpdate,
     SessionResume,
@@ -335,17 +340,16 @@ class GatewayClient:
         self._session_id = resumed.session_id
         raw_agents = getattr(payload, "agents", {})
         messages = getattr(payload, "messages", ())
-        runs = getattr(payload, "runs", ())
         command_tool_calls = getattr(payload, "command_tool_calls", ())
         return {
             "session_id": resumed.session_id,
             "title": str(getattr(payload, "title", "") or ""),
             "status": str(getattr(payload, "status", "") or ""),
             "updated_at": str(getattr(payload, "updated_at", "") or ""),
-            "main_agent_id": str(getattr(payload, "main_agent_id", "") or ""),
+            "main_runtime_id": str(getattr(payload, "main_runtime_id", "") or ""),
             "agents": {
-                str(agent_id): dict(agent)
-                for agent_id, agent in (
+                str(runtime_id): dict(agent)
+                for runtime_id, agent in (
                     raw_agents.items() if isinstance(raw_agents, dict) else ()
                 )
                 if isinstance(agent, dict)
@@ -360,7 +364,6 @@ class GatewayClient:
             "messages": [
                 dict(message) for message in messages if isinstance(message, dict)
             ],
-            "runs": [dict(run) for run in runs if isinstance(run, dict)],
         }
 
     def send_message(self, content: str) -> str:
@@ -390,6 +393,76 @@ class GatewayClient:
             return
         self._bus.put_emergency(
             self._build_event(EventType.RUN_STOP, Empty(), session_id=self._session_id)
+        )
+
+    def confirm_tool(
+        self,
+        signature: str,
+        decision: str,
+        message: str | None = None,
+    ) -> str:
+        """Resolve one backend tool-confirmation request without blocking."""
+
+        if not self._session_id:
+            raise InterfaceError("No active session exists.")
+        event = self._build_event(
+            EventType.TOOL_CONFIRM,
+            ToolConfirm(signature=signature, decision=decision, message=message),
+            session_id=self._session_id,
+        )
+        self._bus.put_input(event)
+        return str(event.request_id)
+
+    def list_runtimes(self) -> str:
+        """Request the active session's durable/live runtime catalog."""
+
+        return self._submit_runtime_request(EventType.RUNTIME_LIST, Empty())
+
+    def runtime_status(self, runtime_id: str) -> str:
+        """Request one runtime's immediate or durable lifecycle state."""
+
+        return self._submit_runtime_request(
+            EventType.RUNTIME_STATUS_REQUEST,
+            RuntimeStatusRequest(runtime_id=runtime_id),
+        )
+
+    def cancel_runtime(
+        self,
+        runtime_id: str,
+        *,
+        reason: str = "frontend requested runtime cancellation",
+        terminate: bool = False,
+    ) -> str:
+        """Cancel runtime work through the emergency input plane."""
+
+        return self._submit_runtime_request(
+            EventType.RUNTIME_CANCEL,
+            RuntimeCancelRequest(
+                runtime_id=runtime_id,
+                reason=reason,
+                terminate=terminate,
+            ),
+        )
+
+    def instruct_runtime(self, runtime_id: str, content: str) -> str:
+        """Send a safe-checkpoint instruction to an active runtime."""
+
+        return self._submit_runtime_request(
+            EventType.RUNTIME_INSTRUCTION,
+            RuntimeInstructionRequest(runtime_id=runtime_id, content=content),
+        )
+
+    def subscribe_runtime(
+        self,
+        runtime_id: str | None,
+        *,
+        enabled: bool,
+    ) -> str:
+        """Enable or disable lifecycle projections for one runtime or all."""
+
+        return self._submit_runtime_request(
+            EventType.RUNTIME_SUBSCRIBE,
+            RuntimeSubscribeRequest(runtime_id=runtime_id, enabled=enabled),
         )
 
     def stop_session(self) -> None:
@@ -530,7 +603,11 @@ class GatewayClient:
 
         if not isinstance(event.request_id, str):
             return
-        if event.type in _CHAT_TERMINALS:
+        instruction_terminal = (
+            event.type is EventType.AGENT_INSTRUCTION
+            and getattr(event.payload, "status", None) in {"applied", "rejected"}
+        )
+        if event.type in _CHAT_TERMINALS or instruction_terminal:
             with self._inflight_lock:
                 self._inflight.discard(event.request_id)
 
@@ -546,6 +623,15 @@ class GatewayClient:
         return not self.has_active_work()
 
     # -- Request internals ------------------------------------------------------
+
+    def _submit_runtime_request(self, event_type: EventType, payload: Payload) -> str:
+        """Submit one correlated, non-blocking runtime frontend request."""
+
+        if not self._session_id:
+            raise InterfaceError("No active session exists.")
+        event = self._build_event(event_type, payload, session_id=self._session_id)
+        self._bus.submit(event)
+        return str(event.request_id)
 
     def _build_event(
         self,

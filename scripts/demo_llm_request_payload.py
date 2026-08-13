@@ -22,7 +22,7 @@ from aiix.runtime.model_gateway import (  # noqa: E402
     RequestedToolCall,
 )
 from aiix.runtime.runtime_environment import format_runtime_environment_heads_up  # noqa: E402
-from aiix.runtime.shell_tool import build_default_tool_registry  # noqa: E402
+from aiix.runtime.shell_tool import SHELL_TOOL_DEFINITION  # noqa: E402
 from aiix.security.secret_store import InMemorySecretStore  # noqa: E402
 from aiix.storage.filesystem import FilesystemStorageProvider  # noqa: E402
 
@@ -44,7 +44,6 @@ def main() -> int:
     storage = FilesystemStorageProvider(REPO_ROOT / "data-demo-llm-payload")
     memory_service = SimpleMemoryService(storage=storage)
     context_engineer = AgenticContextEngineer(memory_service=memory_service)
-    tool_registry = build_default_tool_registry()
     gateway = OpenAIChatCompletionModelGateway(
         secret_store=secret_store,
         model=str(session_config.get("model", "gpt-4.1-mini")),
@@ -62,7 +61,7 @@ def main() -> int:
     )
     initial_payload = gateway.build_request_payload(
         messages=initial_context.messages,
-        tools=tool_registry.list_definitions(),
+        tools=[SHELL_TOOL_DEFINITION],
         system_prompt=initial_context.system_prompt,
         model=str(session_config.get("model", "")) or None,
     )
@@ -85,7 +84,7 @@ def main() -> int:
         ModelMessage(
             role="tool",
             name="shell_command",
-            tool_call_id="tool_mock_stream",
+            tool_signature="tool_mock_stream",
             content=json.dumps(
                 {
                     "tool_name": "shell_command",
