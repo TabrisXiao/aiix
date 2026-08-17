@@ -18,6 +18,7 @@ from aiix.orchestration.event_contract import (  # noqa: E402
     EventType,
     Empty,
     RunMessage,
+    RuntimeCancelRequest,
     SessionCreate,
     Source,
     WorkspaceInit,
@@ -107,7 +108,10 @@ def main() -> int:
             )
             events = _collect_until(
                 bus,
-                lambda event: event.type is EventType.RUN_RESPONSE,
+                lambda event: (
+                    event.type is EventType.RUN_RESPONSE
+                    and getattr(event.payload, "mode", None) == "final"
+                ),
                 timeout=15.0,
             )
             started = next(
@@ -126,7 +130,7 @@ def main() -> int:
             record = context.storage.runtimes.load(runtime_id)
             assert record is not None
             assert record.runtime_kind == "subagent"
-            assert record.status == "succeeded"
+            assert record.status == "terminated"
             assert record.parent_runtime_id == session.main_runtime_id
             assert record.signature
             assert runtime_id in session.runtime_ids
@@ -185,7 +189,16 @@ def main() -> int:
             assert isinstance(subagent_runtime.module, SubagentRuntimeModule)
             assert main_runtime.module.engine is not subagent_runtime.module.engine
 
-            stop_request_id = _send(bus, EventType.RUN_STOP, Empty(), session_id)
+            stop_request_id = _send(
+                bus,
+                EventType.RUNTIME_CANCEL,
+                RuntimeCancelRequest(
+                    runtime_id=runtime_id,
+                    reason="test cancellation",
+                    terminate=True,
+                ),
+                session_id,
+            )
             _collect_until(
                 bus,
                 lambda event: (
@@ -198,7 +211,7 @@ def main() -> int:
                 bus,
                 lambda event: (
                     event.type is EventType.RUN_RESPONSE
-                    and getattr(event.payload, "mode", None) == "interrupted"
+                    and getattr(event.payload, "mode", None) == "final"
                 ),
                 timeout=15.0,
             )
@@ -206,7 +219,7 @@ def main() -> int:
                 event.type is EventType.SUBAGENT_FAILED for event in terminal
             ), [event.type.value for event in terminal]
             record = context.storage.runtimes.load(runtime_id)
-            assert record is not None and record.status == "cancelled"
+            assert record is not None and record.status == "terminated"
             assert context.runtime_registry.get(runtime_id) is None
             assert subagent_runtime.module.engine.check_status().status.value == "None"
             assert main_runtime.module.engine.check_status().status.value == "Good"

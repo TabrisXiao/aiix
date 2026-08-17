@@ -1,4 +1,4 @@
-"""The delegate tool that hands coding work to a subagent.
+"""The asynchronous tool that starts context-isolated subagent work.
 
 This is the only delegation tool the main agent sees. Its handler runs a subagent in an
 isolated context (via `SubagentService`) and returns a compact delegation record,
@@ -11,7 +11,7 @@ from __future__ import annotations
 from aiix.runtime.subagent import SubagentService
 from aiix.runtime.tool_registry import ToolDefinition, ToolExecutionContext, ToolResult
 
-DELEGATE_TOOL_NAME = "call_subagent"
+DELEGATE_TOOL_NAME = "start_subagent"
 
 
 def build_delegate_tool(
@@ -31,11 +31,11 @@ def build_delegate_tool(
     definition = ToolDefinition(
         name=DELEGATE_TOOL_NAME,
         description=(
-            "Delegate codebase investigation or a general coding task to a "
+            "Start codebase investigation or a general coding task in a "
             "specialized subagent. The "
-            "subagent works in an isolated context and returns only a compact "
-            "delegation record, critical steps, and result, keeping your own "
-            "context clean. "
+            "subagent. It runs asynchronously in an isolated context. This call "
+            "returns its runtime ID and yields; completion later arrives as a new "
+            "agent input that resumes inference. "
             "Provide a short task_name that can identify the work in later "
             "context. Available subagent types:\n"
             f"{type_lines}"
@@ -69,7 +69,7 @@ def build_delegate_tool(
     )
 
     def handler(payload: dict[str, object], context: ToolExecutionContext) -> ToolResult:
-        """Run a subagent and return its durable delegation context record."""
+        """Start a subagent and return its context-only acknowledgement."""
 
         subagent_type = payload.get("subagent_type")
         task_name = payload.get("task_name")
@@ -99,7 +99,7 @@ def build_delegate_tool(
         if not isinstance(context_hints, str):
             context_hints = None
 
-        result = subagent_service.run(
+        result = subagent_service.start(
             subagent_type=subagent_type.strip(),
             task_name=resolved_task_name,
             task=task,
@@ -110,31 +110,32 @@ def build_delegate_tool(
             source_runtime_id=context.source_runtime_id or "",
             parent_turn_signature=context.turn_signature or "",
             parent_tool_signature=context.signature,
-            cancellation=context.cancellation,
             request_id=context.request_id,
             origin_command_call_id=context.command_call_id,
             parent_runtime_id=context.source_runtime_id,
         )
         runtime_id = result.runtime_id
-        delegation_record = (
-            f"delegate the {resolved_task_name} to the subagent "
-            f"(runtime_id: {runtime_id or 'unavailable'})"
-        )
-        task_result = result.result if result.success else (result.error or "")
+        if not result.success:
+            return ToolResult(
+                tool_name=DELEGATE_TOOL_NAME,
+                success=False,
+                output={
+                    "subagent_type": result.subagent_type,
+                    "task_name": resolved_task_name,
+                },
+                error=result.error or "Could not start subagent.",
+            )
         return ToolResult(
             tool_name=DELEGATE_TOOL_NAME,
-            success=result.success,
+            success=True,
             output={
                 "subagent_type": result.subagent_type,
                 "task_name": resolved_task_name,
-                "runtime_id": result.runtime_id,
-                "delegation_record": delegation_record,
-                "critical_steps": result.critical_steps,
-                "result": task_result,
-                "references": result.references,
-                "confidence": result.confidence,
+                "runtime_id": runtime_id,
+                "status": result.status,
             },
-            error=result.error,
+            yield_after_append=True,
+            after_append=result.release,
         )
 
     return definition, handler

@@ -37,11 +37,17 @@ class ToolGateway(Protocol):
         self,
         exec_request: ToolExecRequest,
         *,
+        conduit: Any,
         event_sink: Any,
         session_config: dict[str, object] | None,
         cancellation: Any,
     ) -> ToolResult:
-        """Run the requested tool and return a normalized result."""
+        """Run the requested tool and return a normalized result.
+
+        `conduit` is the caller's own port conduit, handed down from its operation
+        context. A gateway routes through it rather than resolving a route from
+        `exec_request`, whose `source_runtime_id` only labels the request.
+        """
 
 
 class DisabledToolGateway:
@@ -51,11 +57,12 @@ class DisabledToolGateway:
         self,
         exec_request: ToolExecRequest,
         *,
+        conduit: Any = None,
         event_sink: Any,
         session_config: dict[str, object] | None,
         cancellation: Any,
     ) -> ToolResult:
         """Reject execution instead of silently creating a second tool path."""
 
-        _ = (exec_request, event_sink, session_config, cancellation)
+        _ = (exec_request, conduit, event_sink, session_config, cancellation)
         raise RuntimeError("Tool execution is disabled in this application context.")

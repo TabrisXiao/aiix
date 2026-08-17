@@ -33,6 +33,8 @@ class ModelMessage:
 
     role: str
     content: str
+    origin: str = "user"
+    kind: str = "message"
     tool_signature: str | None = None
     name: str | None = None
     tool_calls: list[RequestedToolCall] = field(default_factory=list)
@@ -47,6 +49,24 @@ class ModelResponse:
     usage: UsageSnapshot | None = None
 
 
+SELF_EVIDENT_ORIGINS = frozenset({"user", "agent", "system"})
+
+
+def project_message_content(content: str, *, origin: str, kind: str) -> str:
+    """Prefix an origin tag onto content whose provenance the role cannot express.
+
+    The canonical vocabulary keeps only `agent`/`user`/`system` roles, so a subagent
+    report and a detached shell-job completion both project to `user`. Without an
+    explicit tag the receiving agent cannot tell either one from the human it is
+    talking to. Tool results are excluded because the provider's native call/result
+    pairing already carries their provenance.
+    """
+
+    if kind != "message" or origin in SELF_EVIDENT_ORIGINS:
+        return content
+    return f"[origin: {origin}]\n{content}"
+
+
 def canonical_gateway_inputs(
     context: CanonicalInferenceContext,
 ) -> tuple[list[ModelMessage], list[ToolDefinition], str]:
@@ -55,10 +75,22 @@ def canonical_gateway_inputs(
     serialized_messages = [message.to_dict() for message in context.messages]
     messages = [
         ModelMessage(
-            role=message.role,
-            content=message.content,
+            role=(
+                "tool"
+                if message.kind == "tool_result"
+                else "assistant"
+                if message.role == "agent"
+                else message.role
+            ),
+            content=project_message_content(
+                message.content,
+                origin=message.origin,
+                kind=message.kind,
+            ),
+            origin=message.origin,
+            kind=message.kind,
             tool_signature=(
-                message.sys.parent_id if message.role == "tool" else None
+                message.sys.parent_id if message.kind == "tool_result" else None
             ),
             name=message.name,
             tool_calls=[

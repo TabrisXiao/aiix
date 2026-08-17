@@ -89,16 +89,41 @@ def main() -> int:
             assert [event.type for event in denied_replies] == [EventType.ERROR]
             assert "Cross-session" in str(denied_replies[0].payload.message)
 
+            # Admission never depends on busyness: an idle runtime accepts into its
+            # runtime-level inbox. Because no worker exists to apply it, the runtime
+            # must wake itself and drain, rather than stranding the instruction.
             instruction = app.protocol.handle_input(
                 f"/runtime.instruction {session.main_runtime_id} keep going"
             )
             instruction_request = str(instruction.data["request_id"])
-            assert _wait_request(app, instruction_request, EventType.ERROR)
+            assert _wait_request(app, instruction_request, EventType.RUNTIME_CONTROL)
             instruction_replies = _events_for(app, instruction_request)
-            assert [event.type for event in instruction_replies] == [EventType.ERROR]
-            assert "not accepting instructions" in str(
-                instruction_replies[0].payload.message
+            # Only the opening pair is deterministic. The wake this test goes on to
+            # require (below) emits a second RUNTIME_CONTROL carrying `applied`, and
+            # whether it lands before this snapshot is a race with the drain. Assert
+            # the prefix and the queued handshake; the drain is asserted on its own.
+            assert [event.type for event in instruction_replies[:2]] == [
+                EventType.ACCEPTED,
+                EventType.RUNTIME_CONTROL,
+            ]
+            assert instruction_replies[1].payload.status == "queued"
+            assert all(
+                event.type is EventType.RUNTIME_CONTROL
+                for event in instruction_replies[2:]
             )
+
+            def _instruction_drained() -> bool:
+                return any(
+                    "keep going" in message.content
+                    for message in app.context.session_service.list_messages(
+                        session_id, session.main_runtime_id
+                    )
+                )
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not _instruction_drained():
+                time.sleep(0.05)
+            assert _instruction_drained(), "idle runtime never drained its inbox"
 
             watch = app.protocol.handle_input("/runtime.watch all")
             watch_request = str(watch.data["request_id"])
@@ -131,7 +156,7 @@ def main() -> int:
             assert app.wait_for(
                 lambda event: event.type is EventType.RUNTIME_UPDATED
                 and event.payload.runtime.runtime_id == job_id
-                and event.payload.runtime.status == "cancelled"
+                and event.payload.runtime.status == "terminated"
             )
 
             unwatch = app.protocol.handle_input("/runtime.unwatch all")

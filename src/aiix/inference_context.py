@@ -45,6 +45,8 @@ def _canonical_message(message: Any) -> CanonicalMessage:
         sys=message.sys,
         role=message.role,
         content=message.content,
+        origin=message.origin,
+        kind=message.kind,
         name=message.name,
         tool_calls=tuple(tool_calls),
     )
@@ -74,9 +76,12 @@ def build_session_canonical_contexts(
     if not normalized_session_id:
         raise ValueError("The session id must not be empty.")
 
+    # Read-only: this builds a throwaway application over a workspace the real one may
+    # still be using. Startup recovery would mark its live runtimes lost.
     application = build_application(
         data_root=resolved_workspace,
         tool_gateway=DisabledToolGateway(),
+        recover_runtimes=False,
     )
     try:
         session = application.session_service.get_session(normalized_session_id)
@@ -96,6 +101,7 @@ def build_session_canonical_contexts(
                             parent_id=(messages[-1].sys.info_id if messages else None),
                         ),
                         role="user",
+                        origin="system",
                         content=agent.appended_message,
                     )
                 )
@@ -108,7 +114,7 @@ def build_session_canonical_contexts(
                 tools = [
                     tool
                     for tool in all_tool_definitions
-                    if tool.name != "call_subagent"
+                    if tool.name != "start_subagent"
                 ]
             contexts.append(
                 context_engineer.prepare_context(

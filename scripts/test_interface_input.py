@@ -107,7 +107,7 @@ def main() -> int:
                 tool["name"]
                 for tool in contexts_by_agent[main_runtime_id]["tools"]
             } == {
-                "call_subagent",
+                "start_subagent",
                 "shell_command",
                 "shell_job_cancel",
                 "shell_job_read",
@@ -211,14 +211,14 @@ def main() -> int:
             assert listed_tools.status["code"] == "TOOL_CALLS_LISTED"
             assert [tool["name"] for tool in listed_tools.data["tools"]] == [
                 "apply_patch",
-                "call_subagent",
                 "shell_command",
                 "shell_job_cancel",
                 "shell_job_read",
                 "shell_job_status",
                 "shell_job_wait",
+                "start_subagent",
             ]
-            assert listed_tools.data["tools"][2]["positional_arguments"] == [
+            assert listed_tools.data["tools"][1]["positional_arguments"] == [
                 {"name": "command", "required": True, "type": "string"},
                 {
                     "name": "working_directory",
@@ -288,7 +288,7 @@ def main() -> int:
             assert failed_call.status["code"] == "TOOL_CALL_FAILED"
 
             delegated_call = protocol.handle_input(
-                "/core.tool_call.call_subagent coding_engineer "
+                "/core.tool_call.start_subagent coding_engineer "
                 '"direct command subagent" '
                 '"Inspect direct command persistence."'
             )

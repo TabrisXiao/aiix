@@ -51,10 +51,16 @@ class RuntimeInstructionSend:
 
 @dataclass(slots=True, frozen=True)
 class RuntimeResult:
-    """Carry one transient signed response back to its requesting runtime."""
+    """Carry one transient signed response back to its requesting runtime.
+
+    A request may receive several responses. `final` states a fact about the work —
+    whether this response closes the request — and never instructs the receiver what
+    to do about it; that policy belongs to the receiving runtime.
+    """
 
     value: Any
     success: bool
+    final: bool = True
 
 
 @dataclass(slots=True, frozen=True)
@@ -204,9 +210,10 @@ class RuntimeRouter:
             if message.message_type is RuntimeMessageType.RESULT:
                 if not isinstance(message.payload, RuntimeResult):
                     return self._invalid_payload(message, "RuntimeResult")
-                target.requests.complete(
+                target.requests.respond(
                     message.signature,
                     message.payload.value,
+                    final=message.payload.final,
                     success=message.payload.success,
                 )
                 return self._reply(

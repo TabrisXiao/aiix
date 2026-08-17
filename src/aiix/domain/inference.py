@@ -76,12 +76,20 @@ class CanonicalMessage:
     sys: InformationMetadata
     role: str
     content: str
+    origin: str = "user"
+    kind: str = "message"
     name: str | None = None
     tool_calls: tuple[CanonicalToolCall, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.role not in {"system", "user", "assistant", "tool"}:
+        if self.role not in {"system", "user", "agent"}:
             raise ValueError(f"Unsupported canonical message role: {self.role}")
+        if self.kind not in {"message", "tool_result"}:
+            raise ValueError(f"Unsupported canonical message kind: {self.kind}")
+        if self.kind == "tool_result" and self.role != "user":
+            raise ValueError("Canonical tool results must use the user role.")
+        if not self.origin.strip():
+            raise ValueError("Canonical message origin must not be empty.")
         object.__setattr__(self, "tool_calls", tuple(self.tool_calls))
 
     def to_dict(self) -> dict[str, Any]:
@@ -89,6 +97,8 @@ class CanonicalMessage:
             "sys": self.sys.to_dict(),
             "role": self.role,
             "content": self.content,
+            "origin": self.origin,
+            "kind": self.kind,
             "name": self.name,
             "tool_calls": [tool_call.to_dict() for tool_call in self.tool_calls],
         }

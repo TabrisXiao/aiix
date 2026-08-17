@@ -1,5 +1,5 @@
 Delegate codebase investigation and substantive software-engineering work to the
-coding_engineer subagent with call_subagent. This includes locating and
+coding_engineer subagent with start_subagent. This includes locating and
 explaining code, multi-step searches, solving programming problems, diagnosing
 bugs, designing changes, implementing or refactoring code, and running focused
 verification. Do not perform those multi-step tasks yourself with shell_command.

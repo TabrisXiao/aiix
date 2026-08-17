@@ -96,6 +96,58 @@ def _test_request_translation() -> None:
     print("anthropic request translation: ok")
 
 
+def _test_background_completion_merges_after_tool_result() -> None:
+    """A background completion following a tool result must stay alternation-valid.
+
+    Subagent and shell-job completions arrive as standalone role=user messages, so
+    after a yielding tool turn they land directly behind that turn's tool_result --
+    an adjacency the parent transcript never produced before. Anthropic requires
+    strict alternation, so the two must merge into one user turn with the
+    tool_result blocks still ahead of the text.
+    """
+
+    gateway = AnthropicModelGateway(InMemorySecretStore())
+    payload = gateway.build_request_payload(
+        messages=[
+            ModelMessage(role="user", content="run subagent demo"),
+            ModelMessage(
+                role="assistant",
+                content="Delegating.",
+                tool_calls=[
+                    RequestedToolCall(
+                        id="tool_delegate_1",
+                        name="start_subagent",
+                        arguments={"task_name": "inspect"},
+                    )
+                ],
+            ),
+            ModelMessage(
+                role="tool",
+                tool_signature="tool_delegate_1",
+                name="start_subagent",
+                content='{"success": true, "output": {"runtime_id": "runtime_subagent_1"}}',
+            ),
+            ModelMessage(
+                role="user",
+                origin="subagent",
+                content="[origin: subagent]\nSubagent completion:\n{}",
+            ),
+        ],
+        tools=[_tool()],
+    )
+
+    assert [message["role"] for message in payload["messages"]] == [
+        "user",
+        "assistant",
+        "user",
+    ]
+    merged_blocks = payload["messages"][2]["content"]
+    assert [block["type"] for block in merged_blocks] == ["tool_result", "text"]
+    assert merged_blocks[0]["tool_use_id"] == "tool_delegate_1"
+    assert "[origin: subagent]" in merged_blocks[1]["text"]
+    print("background completion merge after tool result: ok")
+
+
 def _test_canonical_schema_is_json_serializable() -> None:
     """Thaw recursively frozen canonical schemas before provider encoding."""
 
@@ -203,6 +255,7 @@ def _test_response_translation_and_environment_key() -> None:
 
 def main() -> int:
     _test_request_translation()
+    _test_background_completion_merges_after_tool_result()
     _test_canonical_schema_is_json_serializable()
     _test_response_translation_and_environment_key()
     print("anthropic gateway test passed")

@@ -167,6 +167,9 @@ class RunMessage(Payload):
     """
 
     content: str
+    role: str = "user"
+    origin: str = "user"
+    info_id: str | None = None
 
 
 @dataclass(slots=True, frozen=True)

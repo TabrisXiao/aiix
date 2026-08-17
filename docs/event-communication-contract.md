@@ -443,6 +443,53 @@ When the agent is already active, the request instead completes through:
 
 The instruction request does not receive its own `info.run.response`.
 
+#### 6.3.1 Background runtime inputs
+
+Completed background work re-enters the session through this same request, not
+through a private completion channel. A subagent or shell job calls the trusted
+`RuntimeInputSink` with a `RuntimeInput` carrying only `session_id`, `role`,
+`origin`, `content`, and a deterministic `info_id`. It never supplies source or
+target runtime IDs: the orchestrator already knows which runtime submitted the
+input and which Main Agent Runtime owns that session, so it derives the routing
+itself. This is what prevents a model-authored runtime from spoofing a target.
+
+Three policies govern any such event. They are deliberately expressed by the
+mechanism that matches the message's *shape*, rather than by flags on a single
+type:
+
+| Event | Append | Infer | Deliver | Mechanism |
+| --- | --- | --- | --- | --- |
+| `start_subagent` / `start_shell_job` ack | yes | no | none | `ToolResult.yield_after_append` |
+| subagent completion | yes | yes | UI | `RuntimeInput` → `request.run.message` |
+| shell job completion | yes | yes | UI | `RuntimeInput` → `request.run.message` |
+| status poll | yes | yes | caller | ordinary tool result |
+| runtime lifecycle update | no | no | monitoring | `signal.runtime.updated` |
+
+Start acknowledgements are tool results, so they must stay inside the provider's
+call/result pairing; `yield_after_append` appends the result and ends the turn
+without another inference. Completions are standalone messages, so they take the
+ordinary request path and wake the agent exactly once.
+
+There is deliberately no append-without-inference form for a standalone message.
+Writing one into a live transcript means a direct session write racing the agent
+runtime's own turn, which is the failure mode the runtime input plane exists to
+avoid. A background runtime that has nothing worth waking the agent for simply
+does not submit an input; monitoring-only state belongs on the signal plane.
+
+Delivery of the resulting response is always to the UI. Routing a response back
+to the requesting runtime has no receiver today, because a subagent has already
+terminated by the time the parent answers.
+
+#### 6.3.2 Idle handoff race
+
+The orchestrator queues an instruction when the target runtime reports active
+operations, and starts a fresh turn when it does not. That check is a TOCTOU: the
+turn can finish between the check and delivery, closing the instruction mailbox.
+Rejecting there would silently discard a background completion, so a failed
+instruction delivery re-checks the runtime and falls through to start a new turn.
+A runtime that is still active when re-checked has genuinely refused the
+instruction — a full mailbox — and the request is rejected as normal.
+
 ### 6.4 `request.session.stop`
 
 Purpose:
@@ -592,7 +639,13 @@ Later signed calls to `shell_job_status`, `shell_job_wait`, `shell_job_read`, or
 `shell_job_cancel` operate on that ID. These are model/core tool calls, not new
 frontend event types. Full output is retained under the workspace `temp/jobs`
 spool until the configured terminal-artifact retention policy prunes it; tool
-results contain bounded tails or explicitly paged content.
+results contain concise status projections, bounded nonempty tails, or explicitly
+paged content. Internal manifests are not copied into model context.
+`shell_job_cancel` waits a bounded grace period for a confirmed outcome and
+uses an operation-specific response: `result` is `success` or `failed`, while
+`output` contains `job_id` and a concise `content` value (`terminated`,
+`terminated_already`, `finished_already`, or a failure reason). It does not report
+a stale `running` snapshot as successful cancellation.
 
 ### 6.10 `request.runtime.*` (frontend runtime control)
 

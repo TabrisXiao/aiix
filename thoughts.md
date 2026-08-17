@@ -106,12 +106,15 @@ The 30-second interval is a health-check cadence, not a maximum command duration
 
 The agent can then use:
 
-- `shell_job_status(job_id)` — return current state and a small output tail;
+- `shell_job_status(job_id)` — return a concise current state and only nonempty,
+  bounded output details;
 - `shell_job_wait(job_id, wait_seconds=30)` — wait for completion or return a
   healthy `running` snapshot when that wait window expires;
 - `shell_job_read(job_id, channel, offset, limit)` — read bounded output without
   placing the complete log in model context;
-- `shell_job_cancel(job_id)` — request process-tree termination.
+- `shell_job_cancel(job_id)` — request process-tree termination, wait a bounded
+  grace period for confirmation, and return a cancellation-specific
+  `result`/`output.content` projection.
 
 For the common "start it and answer when done" workflow, the agent should call
 `shell_job_wait` after `shell_command(mode="job")`. The wait tool wakes as soon as
@@ -258,8 +261,19 @@ must never observe a partially written JSON file.
 }
 ```
 
-The full output stays in the log files. The result returned to the model should
-contain bounded tails and explicit truncation flags, not multi-gigabyte output.
+The full output stays in the log files. The manifest and `result.json` are
+internal recovery/debug records and are not copied wholesale into model context.
+Agent-facing status and wait results contain `job_id`, `status`, and `updated_at`,
+plus only nonempty bounded output or a concise error. Null/default fields,
+internal `runtime_id`, process return codes, byte counts, and `finished_at` are
+omitted. An explicit `shell_job_read` call provides paged raw output when needed.
+
+Cancellation has its own operation-specific projection. `result` is `success` or
+`failed`; `output` contains only `job_id` and `content`. Content is `terminated`
+only after terminal cancellation is observed, `terminated_already` when the job
+was previously cancelled, `finished_already` when another terminal outcome
+already existed, or the concise reason when `result` is `failed`. It never
+returns a stale generic `running` snapshot as a successful cancel result.
 
 ## Monitor Algorithm
 

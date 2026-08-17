@@ -123,7 +123,7 @@ class RecordingModelGateway:
     def _record(self, system_prompt, messages, tools) -> None:
         tool_names = [getattr(tool, "name", "?") for tool in tools]
         role = "other"
-        if "call_subagent" in tool_names:
+        if "start_subagent" in tool_names:
             role = "major"
         elif system_prompt and "coding engineer" in system_prompt.lower():
             role = "subagent"
@@ -182,13 +182,19 @@ def _run_orchestrated_turn(bus, session_id: str, content: str) -> str:
         )
     )
     deadline = time.monotonic() + 15.0
+    yielded = False
     while time.monotonic() < deadline:
         event = bus.poll_output(timeout=0.1)
         if (
             isinstance(event, Event)
-            and event.request_id == request_id
+            and event.session_id == session_id
             and event.type is EventType.RUN_RESPONSE
         ):
+            if event.request_id == request_id and event.payload.mode == "yielded":
+                yielded = True
+                continue
+            if event.request_id != request_id and not yielded:
+                continue
             return str(event.payload.content)
     raise RuntimeError("Timed out waiting for the orchestrated agent response.")
 
@@ -214,7 +220,9 @@ def main() -> int:
     stored_message = MessageRecord.from_dict(
         {
             "sys": {"info_id": "info_test", "parent_id": None},
-            "role": "assistant",
+            "role": "agent",
+            "origin": "agent",
+            "kind": "message",
             "content": "Stored final answer.",
             "created_at": "2026-01-01T00:00:00Z",
         }
@@ -274,10 +282,6 @@ def main() -> int:
                 f"{sorted(nested_runtime_ids)}."
             )
         subagent_runtime_id = next(iter(nested_runtime_ids))
-        expected_delegation_record = (
-            f"delegate the {TASK_NAME} to the subagent "
-            f"(runtime_id: {subagent_runtime_id})"
-        )
         stored_subagent = app.session_service.list_messages(
             session.session_id,
             subagent_runtime_id,
@@ -327,7 +331,7 @@ def main() -> int:
             "shell_job_wait",
         }
         if any(
-            set(call.tool_names) != {"call_subagent", "shell_command", *job_tools}
+            set(call.tool_names) != {"start_subagent", "shell_command", *job_tools}
             for call in major_calls
         ):
             failures.append("major agent received the wrong tool surface")
@@ -347,9 +351,10 @@ def main() -> int:
         if [message.role for message in stored] != [
             "system",
             "user",
-            "assistant",
-            "tool",
-            "assistant",
+            "agent",
+            "user",
+            "user",
+            "agent",
         ]:
             failures.append("stored major messages are missing the delegate tool turn")
         delegate_request = next(
@@ -359,7 +364,7 @@ def main() -> int:
         if (
             delegate_request is None
             or len(delegate_request.tool_calls) != 1
-            or delegate_request.tool_calls[0].get("name") != "call_subagent"
+            or delegate_request.tool_calls[0].get("name") != "start_subagent"
         ):
             failures.append("stored major assistant message is missing the delegate request")
         elif (
@@ -368,11 +373,11 @@ def main() -> int:
         ):
             failures.append("stored delegate request is missing the model-provided task_name")
         delegate_result = next(
-            (message for message in stored if message.role == "tool"),
+            (message for message in stored if message.kind == "tool_result"),
             None,
         )
-        if delegate_result is None or SUMMARY_MARKER not in delegate_result.content:
-            failures.append("stored major tool result is missing the subagent result")
+        if delegate_result is None:
+            failures.append("stored major context is missing the subagent start result")
             delegate_output: dict[str, object] = {}
         else:
             delegate_payload = json.loads(delegate_result.content)
@@ -382,6 +387,15 @@ def main() -> int:
             failures.append("main context is missing the delegated task name")
         if delegate_output.get("runtime_id") != subagent_runtime_id:
             failures.append("main context runtime_id does not match the nested agent id")
+        completion_message = next(
+            (message for message in stored if message.origin == "subagent"),
+            None,
+        )
+        if completion_message is None or SUMMARY_MARKER not in completion_message.content:
+            failures.append("stored major context is missing the subagent completion input")
+            completion_payload: dict[str, object] = {}
+        else:
+            completion_payload = json.loads(completion_message.content.split("\n", 1)[1])
         subagent_runtime_id = delegate_output.get("runtime_id")
         if not isinstance(subagent_runtime_id, str):
             failures.append("delegate result is missing the one-shot subagent runtime id")
@@ -391,7 +405,7 @@ def main() -> int:
                 failures.append("one-shot subagent runtime record was not persisted")
             elif runtime_record.runtime_kind != "subagent":
                 failures.append("delegated runtime has the wrong runtime kind")
-            elif runtime_record.status != "succeeded":
+            elif runtime_record.status != "terminated":
                 failures.append(
                     f"delegated runtime did not finish successfully: {runtime_record.status}"
                 )
@@ -402,28 +416,26 @@ def main() -> int:
                 failures.append("subagent runtime lost its parent runtime correlation")
             if app.runtime_registry.get(subagent_runtime_id) is not None:
                 failures.append("terminal subagent runtime remained in the live registry")
-        if delegate_output.get("delegation_record") != expected_delegation_record:
-            failures.append("main context is missing the explicit delegation record")
         if "agent_feedback" in delegate_output:
             failures.append("main context still contains the removed agent_feedback wrapper")
-        critical_steps = delegate_output.get("critical_steps")
+        critical_steps = completion_payload.get("critical_steps")
         if (
             not isinstance(critical_steps, list)
             or not critical_steps
             or CRITICAL_STEP_MARKER not in str(critical_steps[0])
         ):
             failures.append("main context is missing the subagent's critical steps")
-        task_result = delegate_output.get("result")
+        task_result = completion_payload.get("content")
         if not isinstance(task_result, str) or SUMMARY_MARKER not in task_result:
             failures.append("main context is missing the subagent result")
         if [message.role for message in stored_subagent] != [
             "system",
             "user",
-            "assistant",
-            "tool",
-            "assistant",
-            "tool",
-            "assistant",
+            "agent",
+            "user",
+            "agent",
+            "user",
+            "agent",
         ]:
             failures.append("stored subagent messages are missing shell tool turns")
         if sum(len(message.tool_calls) for message in stored_subagent) != 2:
@@ -458,8 +470,8 @@ def main() -> int:
                 failures.append("later major context lost the persisted subagent result")
             if CRITICAL_STEP_MARKER not in follow_up_context:
                 failures.append("later major context lost the persisted critical steps")
-            if expected_delegation_record not in follow_up_context:
-                failures.append("later major context lost the persisted delegation record")
+            if str(subagent_runtime_id) not in follow_up_context:
+                failures.append("later major context lost the subagent runtime id")
             if CHURN_MARKER in follow_up_context:
                 failures.append("later major context leaked persisted subagent shell churn")
 
@@ -478,8 +490,8 @@ def main() -> int:
             f"{follow_up_major is not None and CRITICAL_STEP_MARKER in follow_up_major.context_text()}"
         )
         print(
-            f"delegation record persisted into later major context: "
-            f"{follow_up_major is not None and expected_delegation_record in follow_up_major.context_text()}"
+            f"subagent runtime id persisted into later major context: "
+            f"{follow_up_major is not None and str(subagent_runtime_id) in follow_up_major.context_text()}"
         )
         print(
             f"stored subagent shell calls: "
