@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 from uuid import uuid4
 
 from aiix.domain.inference import (
@@ -23,7 +23,13 @@ from aiix.runtime.cancellation import CancellationToken, RunCancelled
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.model_gateway import ModelGateway, RequestedToolCall
 from aiix.runtime.runtime_object import RuntimeInstruction
-from aiix.runtime.runtime_request import RuntimeRequestController
+from aiix.orchestration.ports import read_package
+from aiix.runtime.agent_update import AgentUpdateType
+from aiix.runtime.runtime_request import (
+    TERMINAL_REQUEST_STATUSES,
+    RequestResponse,
+    RuntimeRequestController,
+)
 from aiix.runtime.tool_gateway import ToolExecRequest, ToolGateway
 from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
 from aiix.runtime.tool_registry import ToolDefinition, ToolRegistry, ToolResult
@@ -42,6 +48,7 @@ class AgentRunResult:
     tool_call_count: int
     status: str
     session_metadata: dict[str, object] = field(default_factory=dict)
+    after_yield: tuple[Callable[[], None], ...] = field(default_factory=tuple, repr=False)
 
 
 @dataclass(slots=True)
@@ -264,7 +271,6 @@ class AgentRuntime(AiixUnit):
         tool_call_policy: ToolCallPolicy | None = None,
         system_prompt: str | None = None,
         max_iterations: int = 8,
-        runtime_notification_ingestor: Callable[[str, str], list[MessageRecord]] | None = None,
     ) -> None:
         """Store the runtime dependencies needed for one loop execution.
 
@@ -284,7 +290,6 @@ class AgentRuntime(AiixUnit):
         self._tool_call_policy = tool_call_policy or AllowAllToolCallPolicy()
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
-        self._runtime_notification_ingestor = runtime_notification_ingestor
         self.start()
 
     def list_tool_definitions(self) -> list[ToolDefinition]:
@@ -295,7 +300,7 @@ class AgentRuntime(AiixUnit):
     def run_message(
         self,
         session_id: str,
-        user_message: str,
+        user_message: str | None = None,
         event_sink: RuntimeEventSink | None = None,
         cancellation: CancellationToken | None = None,
         request_id: str | None = None,
@@ -305,8 +310,12 @@ class AgentRuntime(AiixUnit):
         instruction_applied: Callable[[RuntimeInstruction], None] | None = None,
         instruction_rejected: Callable[[RuntimeInstruction], None] | None = None,
         request_controller: RuntimeRequestController | None = None,
+        conduit: Any = None,
+        input_role: str = "user",
+        input_origin: str = "user",
+        input_info_id: str | None = None,
     ) -> AgentRunResult:
-        """Run the iterative model/tool loop for one user message.
+        """Run the iterative model/tool loop for one trusted session input.
 
         `request_id` is the originating gateway request; it is threaded onto each
         tool-exec request so the orchestrator can correlate streamed tool output
@@ -336,13 +345,37 @@ class AgentRuntime(AiixUnit):
                 "credential_name": active_agent.credential_name,
             }
         )
-        user_record = self._session_service.save_message(
-            session_id=session_id,
-            runtime_id=resolved_runtime_id,
-            role="user",
-            content=user_message,
-        )
-        if self._memory_service is not None and bool(session_config.get("enable_session_memory", True)):
+        if input_role not in {"agent", "user"}:
+            raise ValueError(f"Unsupported agent input role: {input_role}")
+        # A turn may start with no message of its own: a runtime woken because its
+        # inbox holds queued work has nothing to append, and drains that work at the
+        # loop's first safe checkpoint instead.
+        user_record: MessageRecord | None = None
+        if user_message:
+            if input_info_id:
+                user_record, _ = self._session_service.save_message_once(
+                    session_id,
+                    resolved_runtime_id,
+                    info_id=input_info_id,
+                    role=input_role,
+                    origin=input_origin,
+                    content=user_message,
+                )
+            else:
+                user_record = self._session_service.save_message(
+                    session_id=session_id,
+                    runtime_id=resolved_runtime_id,
+                    role=input_role,
+                    origin=input_origin,
+                    content=user_message,
+                )
+        if (
+            user_message
+            and input_role == "user"
+            and input_origin == "user"
+            and self._memory_service is not None
+            and bool(session_config.get("enable_session_memory", True))
+        ):
             self._memory_service.capture_session_memory_from_user_message(
                 session_id=session_id,
                 content=user_message,
@@ -351,48 +384,115 @@ class AgentRuntime(AiixUnit):
             session_id, resolved_runtime_id, turn_signature, "running"
         )
 
-        if self._runtime_notification_ingestor is not None:
-            self._runtime_notification_ingestor(session_id, resolved_runtime_id)
         conversation = self._build_conversation(session_id, resolved_runtime_id)
         if active_agent.appended_message:
             conversation.append(
                 CanonicalMessage(
                     sys=InformationMetadata(
                         info_id=f"info_{uuid4().hex[:12]}",
-                        parent_id=user_record.sys.info_id,
+                        parent_id=(
+                            user_record.sys.info_id
+                            if user_record is not None
+                            else conversation[-1].sys.info_id
+                            if conversation
+                            else None
+                        ),
                     ),
                     role="user",
+                    origin="system",
                     content=active_agent.appended_message,
                 )
             )
         tool_call_count = 0
         max_iterations = int(session_config.get("max_iterations", self._max_iterations))
         usage_snapshots: list[UsageSnapshot] = []
+        # Requests whose tool only acknowledged background work. They stay open past
+        # this turn, so they must survive the per-turn cancel-and-forget sweep.
+        deferred_signatures: set[str] = set()
+        # Whether anything applied from the inbox is worth waking the model for. A turn
+        # started only to drain status updates records them and stops without inferring.
+        inference_worthy = False
 
         def apply_pending_instructions() -> bool:
-            """Persist queued instructions at a model-loop safe checkpoint."""
+            """Persist queued instructions at a model-loop safe checkpoint.
 
+            Returns whether anything was applied. Whether any of it is worth a model
+            call is tracked separately in `inference_worthy`: a status update belongs
+            in context but must not, on its own, cost an inference.
+            """
+
+            nonlocal inference_worthy
             if instruction_source is None:
                 return False
             applied = False
             for instruction in instruction_source():
-                raw_payload = instruction.payload
-                content = (
-                    raw_payload.get("content")
-                    if isinstance(raw_payload, dict)
+                # Everything in the inbox arrives as a port package: {"name", "data"}.
+                # `name` selects the handler this runtime should apply — `session_input`
+                # for new input, `update` for a report on work this agent requested.
+                package_name, raw_payload = read_package(instruction.payload)
+                # An `update` is a report about a request this agent filed, so its data
+                # is a RequestResponse. Anything else carries its text directly.
+                response = (
+                    RequestResponse.from_dict(raw_payload)
+                    if package_name == "update"
                     else None
+                )
+                content = (
+                    response.content.get("text")
+                    if response is not None
+                    else raw_payload.get("content")
                 )
                 if not isinstance(content, str) or not content.strip():
                     continue
-                record = self._session_service.save_message(
-                    session_id=session_id,
-                    runtime_id=resolved_runtime_id,
-                    role="user",
-                    content=content.strip(),
-                    parent_id=(conversation[-1].sys.info_id if conversation else None),
-                )
+                role = str(raw_payload.get("role") or "user")
+                origin = str(raw_payload.get("origin") or "user")
+                info_id = raw_payload.get("info_id")
+                if isinstance(info_id, str) and info_id:
+                    record, _ = self._session_service.save_message_once(
+                        session_id,
+                        resolved_runtime_id,
+                        info_id=info_id,
+                        role=role,
+                        origin=origin,
+                        content=content.strip(),
+                        parent_id=(conversation[-1].sys.info_id if conversation else None),
+                    )
+                else:
+                    record = self._session_service.save_message(
+                        session_id=session_id,
+                        runtime_id=resolved_runtime_id,
+                        role=role,
+                        origin=origin,
+                        content=content.strip(),
+                        parent_id=(conversation[-1].sys.info_id if conversation else None),
+                    )
                 conversation.append(self._message_record_to_model_message(record))
-                if self._memory_service is not None and bool(
+                # An update reaching this agent is marked with how to treat it. Ordinary
+                # session input carries no mark and is always worth a turn; a reporting
+                # runtime picks from the agent's vocabulary instead.
+                update_type = AgentUpdateType.parse(raw_payload.get("type"))
+                if update_type is None or update_type.warrants_inference:
+                    inference_worthy = True
+
+                # `stage` is the only thing that ends a request. A report that is not
+                # the last one leaves it open, so dependents stay blocked until the
+                # work actually finishes.
+                if response is not None and request_controller is not None:
+                    try:
+                        request_controller.respond(
+                            response.signature_id,
+                            content.strip(),
+                            final=response.closes_request,
+                            success=bool(response.content.get("success", True)),
+                            reporter_signature_id=response.reporter_signature_id,
+                        )
+                    except (KeyError, RuntimeError):
+                        # No open request under that signature: a restart can lose the
+                        # entry while the work keeps running (refactor.md G8). The
+                        # report still reached the transcript above, which is what the
+                        # agent actually needs.
+                        pass
+                if role == "user" and origin == "user" and self._memory_service is not None and bool(
                     session_config.get("enable_session_memory", True)
                 ):
                     self._memory_service.capture_session_memory_from_user_message(
@@ -404,23 +504,36 @@ class AgentRuntime(AiixUnit):
                 applied = True
             return applied
 
-        def apply_runtime_notifications() -> bool:
-            """Append newly completed detached work at a safe checkpoint."""
-
-            if self._runtime_notification_ingestor is None:
-                return False
-            records = self._runtime_notification_ingestor(
-                session_id, resolved_runtime_id
-            )
-            conversation.extend(
-                self._message_record_to_model_message(record) for record in records
-            )
-            return bool(records)
-
         try:
+            if user_message is None:
+                # This turn exists only because the inbox had work. Drain it first: if
+                # none of it was worth a model call, record it and stop rather than
+                # spending an inference to say nothing.
+                apply_pending_instructions()
+                if not inference_worthy:
+                    active_event_sink.on_run_status(
+                        session_id, resolved_runtime_id, turn_signature, "completed"
+                    )
+                    return AgentRunResult(
+                        turn_signature=turn_signature,
+                        session_id=session_id,
+                        runtime_id=resolved_runtime_id,
+                        response_text="",
+                        tool_call_count=0,
+                        status="yielded",
+                        session_metadata=self._update_conversation_status(
+                            session_id=session_id,
+                            runtime_id=resolved_runtime_id,
+                            turn_signature=turn_signature,
+                            run_status="yielded",
+                            session_config=session_config,
+                            usage_snapshots=usage_snapshots,
+                            tool_call_count=0,
+                        ),
+                    )
+
             for _ in range(max_iterations):
                 self._raise_if_cancelled(cancellation)
-                apply_runtime_notifications()
                 apply_pending_instructions()
                 canonical_context = self._context_engineer.prepare_context(
                     origin=InferenceOrigin(
@@ -470,7 +583,8 @@ class AgentRuntime(AiixUnit):
                     self._session_service.save_message(
                         session_id=session_id,
                         runtime_id=resolved_runtime_id,
-                        role="assistant",
+                        role="agent",
+                        origin="agent",
                         content=assistant_text,
                         parent_id=(
                             conversation[-1].sys.info_id if conversation else None
@@ -522,7 +636,8 @@ class AgentRuntime(AiixUnit):
                             conversation[-1].sys.info_id if conversation else None
                         ),
                     ),
-                    role="assistant",
+                    role="agent",
+                    origin="agent",
                     content=model_response.content or "",
                     tool_calls=tuple(
                         CanonicalToolCall(
@@ -549,6 +664,8 @@ class AgentRuntime(AiixUnit):
                     {
                         "role": assistant_tool_message.role,
                         "content": assistant_tool_message.content,
+                        "origin": assistant_tool_message.origin,
+                        "kind": assistant_tool_message.kind,
                         "info_id": assistant_tool_message.sys.info_id,
                         "parent_id": assistant_tool_message.sys.parent_id,
                         "tool_calls": [
@@ -599,6 +716,7 @@ class AgentRuntime(AiixUnit):
                                 cancellation=cancellation,
                                 request_id=request_id,
                                 source_runtime_id=runtime_id,
+                                conduit=conduit,
                             )
                             for tool_call in ready_calls.values()
                         }
@@ -606,23 +724,35 @@ class AgentRuntime(AiixUnit):
                         for signature in signatures:
                             tool_result = futures[signature].result()
                             request_state = request_graph.get(signature)
-                            if request_state.status not in {
-                                "succeeded",
-                                "failed",
-                                "cancelled",
-                            }:
-                                request_graph.complete(
+                            if request_state.status not in TERMINAL_REQUEST_STATUSES:
+                                # A tool that started background work has only
+                                # acknowledged it. The acknowledgement carries the
+                                # spawned runtime_id and leaves the request open; the
+                                # work reports its own final response later.
+                                deferred = bool(tool_result.yield_after_append)
+                                if deferred:
+                                    deferred_signatures.add(signature)
+                                request_graph.respond(
                                     signature,
                                     tool_result,
+                                    final=not deferred,
                                     success=tool_result.success,
                                 )
                             tool_results.append(tool_result)
                 finally:
                     for signature in signatures:
+                        if signature in deferred_signatures:
+                            continue
                         request = request_graph.get(signature)
-                        if request.status not in {"succeeded", "failed", "cancelled"}:
+                        if request.status not in TERMINAL_REQUEST_STATUSES:
                             request_graph.cancel(signature)
-                    request_graph.forget(signatures)
+                    request_graph.forget(
+                        tuple(
+                            signature
+                            for signature in signatures
+                            if signature not in deferred_signatures
+                        )
+                    )
 
                 for tool_call, tool_result in zip(
                     normalized_tool_calls,
@@ -630,7 +760,7 @@ class AgentRuntime(AiixUnit):
                     strict=True,
                 ):
                     serialized_tool_result = json.dumps(
-                        tool_result.to_dict(),
+                        tool_result.to_agent_dict(),
                         ensure_ascii=True,
                     )
                     tool_message = CanonicalMessage(
@@ -638,7 +768,9 @@ class AgentRuntime(AiixUnit):
                             info_id=f"info_{uuid4().hex[:12]}",
                             parent_id=tool_call.id,
                         ),
-                        role="tool",
+                        role="user",
+                        origin="tool",
+                        kind="tool_result",
                         name=tool_call.name,
                         content=serialized_tool_result,
                     )
@@ -647,6 +779,8 @@ class AgentRuntime(AiixUnit):
                         {
                             "role": tool_message.role,
                             "content": tool_message.content,
+                            "origin": tool_message.origin,
+                            "kind": tool_message.kind,
                             "name": tool_message.name,
                             "info_id": tool_message.sys.info_id,
                             "parent_id": tool_message.sys.parent_id,
@@ -658,6 +792,44 @@ class AgentRuntime(AiixUnit):
                     messages=persisted_tool_turn,
                     runtime_id=resolved_runtime_id,
                 )
+                yielding = any(result.yield_after_append for result in tool_results)
+                if yielding:
+                    # A background runtime may have completed while this tool turn
+                    # was committing; its input is already queued as an instruction.
+                    if not apply_pending_instructions():
+                        active_event_sink.on_run_status(
+                            session_id,
+                            resolved_runtime_id,
+                            turn_signature,
+                            "completed",
+                        )
+                        updated_metadata = self._update_conversation_status(
+                            session_id=session_id,
+                            runtime_id=resolved_runtime_id,
+                            turn_signature=turn_signature,
+                            run_status="yielded",
+                            session_config=session_config,
+                            usage_snapshots=usage_snapshots,
+                            tool_call_count=tool_call_count,
+                        )
+                        return AgentRunResult(
+                            turn_signature=turn_signature,
+                            session_id=session_id,
+                            runtime_id=resolved_runtime_id,
+                            response_text="",
+                            tool_call_count=tool_call_count,
+                            status="yielded",
+                            session_metadata=updated_metadata,
+                            after_yield=tuple(
+                                result.after_append
+                                for result in tool_results
+                                if result.after_append is not None
+                            ),
+                        )
+                if not yielding:
+                    for result in tool_results:
+                        if result.after_append is not None:
+                            result.after_append()
 
                 active_event_sink.on_run_status(
                     session_id, resolved_runtime_id, turn_signature, "running"
@@ -733,6 +905,8 @@ class AgentRuntime(AiixUnit):
             sys=message.sys,
             role=message.role,
             content=message.content,
+            origin=message.origin,
+            kind=message.kind,
             name=message.name,
             tool_calls=tuple(
                 CanonicalToolCall(
@@ -783,13 +957,14 @@ class AgentRuntime(AiixUnit):
         cancellation: CancellationToken | None = None,
         request_id: str | None = None,
         source_runtime_id: str | None = None,
+        conduit: Any = None,
     ) -> ToolResult:
         """Request execution of one tool through the gateway and normalize failures.
 
         Under inversion the runtime does not run the tool itself: it emits the
         lifecycle events, then hands the call to `self._tool_gateway`, which routes
-        it to the orchestration layer. The wrapper still guarantees the runtime can
-        continue even if execution raises.
+        it through `conduit` — this runtime's own, from its operation context. The
+        wrapper still guarantees the runtime can continue even if execution raises.
         """
 
         tool_name = tool_call.name
@@ -842,6 +1017,7 @@ class AgentRuntime(AiixUnit):
         try:
             tool_result = self._tool_gateway.execute(
                 exec_request,
+                conduit=conduit,
                 event_sink=event_sink,
                 session_config=session_config,
                 cancellation=cancellation,

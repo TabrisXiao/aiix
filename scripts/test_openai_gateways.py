@@ -264,7 +264,8 @@ def main() -> int:
     # the provider's original call_id when resuming the Responses request.
     assistant_tool_message = CanonicalMessage(
         sys=InformationMetadata(info_id="info_assistant", parent_id="info_user"),
-        role="assistant",
+        role="agent",
+        origin="agent",
         content="",
         tool_calls=(
             CanonicalToolCall(
@@ -282,7 +283,9 @@ def main() -> int:
             info_id="info_tool_result",
             parent_id="info_local_call",
         ),
-        role="tool",
+        role="user",
+        origin="tool",
+        kind="tool_result",
         name="shell_command",
         content="Python 3.14.4",
     )

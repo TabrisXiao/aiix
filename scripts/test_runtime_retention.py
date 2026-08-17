@@ -79,12 +79,12 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         storage = FilesystemStorageProvider(Path(temp_dir))
         repository = storage.runtimes
-        repository.save(_record("runtime_old", status="succeeded", days_ago=60))
-        repository.save(_record("runtime_new", status="failed", days_ago=1))
+        repository.save(_record("runtime_old", status="terminated", days_ago=60))
+        repository.save(_record("runtime_new", status="terminated", days_ago=1))
         repository.save(_record("runtime_active", status="running", days_ago=60))
         repository.save(_record("runtime_protected", status="lost", days_ago=60))
         repository.save(
-            _record("runtime_job_pending", status="succeeded", days_ago=60)
+            _record("runtime_job_pending", status="terminated", days_ago=60)
         )
 
         operations = storage.layout.temp_dir / "operations"

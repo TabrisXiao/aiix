@@ -7,20 +7,36 @@ from typing import Any
 
 from aiix.domain.inference import InformationMetadata
 
-SESSION_SCHEMA_VERSION = 7
-RUNTIME_KINDS = {"agent", "standby_tool", "subagent", "job"}
+SESSION_SCHEMA_VERSION = 8
+
+# Session-lifetime hosts: exactly one of each per session. Asking for one by kind
+# returns the session's own, creating it if the session has none yet.
+SESSION_HOST_RUNTIME_KINDS = frozenset({"agent", "standby_tool"})
+
+# Per-request runtimes: a fresh one for every piece of work, and one-shot. Asking for
+# one by kind must *mint* it — returning an existing instance would hand new work to a
+# runtime already carrying someone else's. Cardinality is a property of the kind, not
+# a convention each caller has to remember (refactor.md G5/G6).
+PER_REQUEST_RUNTIME_KINDS = frozenset({"subagent", "job"})
+
+RUNTIME_KINDS = set(SESSION_HOST_RUNTIME_KINDS | PER_REQUEST_RUNTIME_KINDS)
+# A runtime status describes the *runtime*. How its work turned out is carried by the
+# request's final response, which is why there is no succeeded/failed/cancelled here:
+# a one-shot runtime becomes `terminated` however its work went.
+#
+# `lost` is a record-only status. It is assigned by the orchestrator to a runtime it
+# cannot or will not reconstruct; no live runtime ever holds it.
+#
+# `error` is a reserved placeholder for a recovery mechanism that does not exist yet.
+# Nothing assigns it and nothing branches on it — see refactor.md G4.
 RUNTIME_STATUSES = {
-    "created",
     "starting",
     "idle",
     "running",
-    "waiting",
-    "blocked",
-    "cancelling",
-    "succeeded",
-    "failed",
-    "cancelled",
+    "terminating",
+    "terminated",
     "lost",
+    "error",
 }
 
 
@@ -337,6 +353,8 @@ class MessageRecord:
     role: str
     content: str
     created_at: str
+    origin: str = "user"
+    kind: str = "message"
     name: str | None = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
@@ -344,6 +362,16 @@ class MessageRecord:
         """Convert the record into a plain serializable dictionary."""
 
         return asdict(self)
+
+    def __post_init__(self) -> None:
+        if self.role not in {"system", "user", "agent"}:
+            raise ValueError(f"Unsupported message role: {self.role}")
+        if self.kind not in {"message", "tool_result"}:
+            raise ValueError(f"Unsupported message kind: {self.kind}")
+        if self.kind == "tool_result" and self.role != "user":
+            raise ValueError("Tool-result messages must use the user role.")
+        if not self.origin.strip():
+            raise ValueError("Message origin must not be empty.")
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "MessageRecord":
@@ -389,6 +417,8 @@ class MessageRecord:
             role=str(payload["role"]),
             content=str(payload["content"]),
             created_at=str(payload["created_at"]),
+            origin=str(payload["origin"]),
+            kind=str(payload["kind"]),
             name=str(payload["name"]) if payload.get("name") is not None else None,
             tool_calls=tool_calls,
         )

@@ -83,7 +83,12 @@ class RuntimeModule(Protocol):
 
 
 class RuntimeOperationContext:
-    """Give a wrapped module controlled access to runtime services."""
+    """Give a wrapped module controlled access to runtime services.
+
+    The wrapper manufactures this; a module never builds its own. That is what makes
+    `conduit` trustworthy as routing identity: a module reaches other runtimes through
+    the conduit it is handed, and has nothing to name but the capability it wants.
+    """
 
     def __init__(
         self,
@@ -93,6 +98,7 @@ class RuntimeOperationContext:
         artifact_dir: Path,
         drain_instructions: Callable[[], tuple[RuntimeInstruction, ...]],
         requests: RuntimeRequestController,
+        conduit: Any = None,
     ) -> None:
         """Store operation-scoped control primitives."""
 
@@ -101,6 +107,9 @@ class RuntimeOperationContext:
         self.cancellation = cancellation
         self.artifact_dir = artifact_dir
         self.requests = requests
+        # Typed `Any` on purpose: `ports` imports this module, so naming
+        # `RuntimeConduit` here would close an import cycle.
+        self.conduit = conduit
         self._drain_instructions = drain_instructions
 
     def is_cancelled(self) -> bool:
@@ -122,7 +131,6 @@ class _RuntimeOperation:
     context: RuntimeOperationContext
     thread: threading.Thread
     lease: RuntimeLease | None = None
-    accepting_instructions: bool = True
 
 
 class RuntimeObject:
@@ -134,8 +142,11 @@ class RuntimeObject:
     lifecycle only.
     """
 
-    _ACTIVE_STATUSES = {"starting", "running", "waiting", "blocked", "cancelling"}
-    _TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "lost"}
+    # Statuses that imply a live worker should exist. `idle` is alive but has none.
+    _ACTIVE_STATUSES = {"starting", "running", "terminating"}
+    # `lost` is included because a record may carry it, but no transition below ever
+    # produces it — that is the record-only invariant (refactor.md G4).
+    _TERMINAL_STATUSES = {"terminated", "lost"}
 
     def __init__(
         self,
@@ -152,6 +163,7 @@ class RuntimeObject:
         runtime_lease: RuntimeLease | None = None,
         artifact_guard: RuntimeArtifactGuard | None = None,
         on_update: Callable[[RuntimeSnapshot], None] | None = None,
+        conduit: Any = None,
     ) -> None:
         """Register a persistent or one-shot wrapper around one module."""
 
@@ -163,6 +175,9 @@ class RuntimeObject:
             raise ValueError("max_requests must be at least 1.")
         self.record = record
         self.module = module
+        # This runtime's own conduit, bound to its identity by whoever created it.
+        # Every operation gets it; nothing else routes on this runtime's behalf.
+        self.conduit = conduit
         self._repository = repository
         self._temp_root = temp_root
         self._max_operations = max_operations
@@ -178,6 +193,7 @@ class RuntimeObject:
         self._instructions: deque[RuntimeInstruction] = deque()
         self._operations: dict[RuntimeOperationKey, _RuntimeOperation] = {}
         self.requests = RuntimeRequestController(max_requests)
+        self._on_inbox_pending: Callable[[str], None] | None = None
         self._closed = False
         self._detaching = False
         self._module_closed = False
@@ -200,7 +216,12 @@ class RuntimeObject:
                 # A normal worker removes itself and returns the persistent wrapper
                 # to idle before exiting. Reaching this branch means wrapper state
                 # and worker liveness diverged unexpectedly.
-                self._transition_locked("lost")
+                #
+                # The worker is gone, so the runtime has stopped; why it stopped is not
+                # the status's job. This is a natural `error` case once a recovery
+                # mechanism exists, but `error` is unassigned for now, and `lost` is
+                # record-only and must never be produced by a live runtime.
+                self._transition_locked("terminated")
             return self._snapshot_locked(worker_alive=alive)
 
     def active_operation_keys(self) -> tuple[RuntimeOperationKey, ...]:
@@ -324,6 +345,7 @@ class RuntimeObject:
                     artifact_dir=artifact_dir,
                     drain_instructions=self.drain_instructions,
                     requests=self.requests,
+                    conduit=self.conduit,
                 )
                 worker = threading.Thread(
                     target=self._run_operation,
@@ -363,17 +385,24 @@ class RuntimeObject:
         instruction: RuntimeInstruction,
         *,
         on_queued: Callable[[], None] | None = None,
+        notify: bool = True,
     ) -> None:
-        """Accept an instruction immediately for later module-safe application."""
+        """Accept an instruction into the runtime-level inbox, idle or busy.
 
+        Admission does not depend on a runtime being busy. Rejection is reserved for
+        capacity and lifecycle, never for busyness.
+
+        Every accepted package reports that the inbox has work, because what to do
+        about it is the receiver's policy, not this wrapper's: a single-operation agent
+        wakes only when idle, while a runtime that serves many operations at once may
+        start another immediately. Pass `notify=False` when returning a package that
+        could not be started — re-announcing it would spin.
+        """
+
+        wake = False
         with self._lock:
-            if self._closed:
+            if self._closed or self.record.status in self._TERMINAL_STATUSES:
                 raise RuntimeError(f"Runtime is closed: {self.runtime_id}")
-            if not any(
-                operation.accepting_instructions
-                for operation in self._operations.values()
-            ):
-                raise RuntimeError(f"Runtime is not accepting instructions: {self.runtime_id}")
             if len(self._instructions) >= self._max_instructions:
                 raise RuntimeMailboxFullError("instruction", self._max_instructions)
             self._instructions.append(instruction)
@@ -387,6 +416,35 @@ class RuntimeObject:
                     self._instructions.pop()
                     self._touch_locked()
                     raise
+            wake = notify
+        if wake:
+            self._notify_inbox_pending()
+
+    def set_inbox_pending_handler(
+        self,
+        handler: Callable[[str], None] | None,
+    ) -> None:
+        """Bind the callback that wakes this runtime when its inbox needs draining."""
+
+        with self._lock:
+            self._on_inbox_pending = handler
+
+    def _notify_inbox_pending(self) -> None:
+        """Report that queued inbox work exists with no worker to apply it.
+
+        Always called outside the wrapper lock: the handler starts an operation,
+        which takes the lock again.
+        """
+
+        handler = self._on_inbox_pending
+        if handler is None:
+            return
+        try:
+            handler(self.runtime_id)
+        except Exception:  # noqa: BLE001
+            # Waking is best-effort. A failure must not damage the runtime that was
+            # merely reporting queued work; the inbox stays queued for the next turn.
+            pass
 
     def drain_instructions(self) -> tuple[RuntimeInstruction, ...]:
         """Drain queued instructions in arrival order."""
@@ -435,7 +493,7 @@ class RuntimeObject:
             if self._closed or self.record.status in self._TERMINAL_STATUSES:
                 return
             self._closed = True
-            self._transition_locked("cancelling")
+            self._transition_locked("terminating")
             operations = tuple(self._operations.values())
             self.requests.cancel_all()
         for operation in operations:
@@ -443,7 +501,7 @@ class RuntimeObject:
             self._call_cancel_hook(operation.context, reason)
         if not operations:
             with self._lock:
-                self._transition_locked("cancelled")
+                self._transition_locked("terminated")
             self._close_module(reason)
 
     def detach(self, reason: str = "runtime detached") -> None:
@@ -498,35 +556,19 @@ class RuntimeObject:
     ) -> None:
         """Execute and supervise one operation worker."""
 
-        failed = False
         try:
             result = self.module.run(context, payload)
             with self._lock:
-                operation = self._operations.get(key)
-                if operation is not None:
-                    operation.accepting_instructions = False
                 if not self._persistent and not self._detaching:
-                    self._transition_locked(
-                        "cancelled"
-                        if context.cancellation.is_cancelled() or self._closed
-                        else "succeeded"
-                    )
+                    # A one-shot runtime that finishes is `terminated` however its work
+                    # went; success or failure travels in the request's final response.
+                    self._transition_locked("terminated")
             if not self._detaching:
                 on_result(result)
         except BaseException as exc:  # noqa: BLE001
-            failed = True
             with self._lock:
-                operation = self._operations.get(key)
-                if operation is not None:
-                    operation.accepting_instructions = False
                 if not self._persistent and not self._detaching:
-                    if context.cancellation.is_cancelled() or self._closed:
-                        terminal_status = "cancelled"
-                    elif isinstance(exc, RuntimeLostError):
-                        terminal_status = "lost"
-                    else:
-                        terminal_status = "failed"
-                    self._transition_locked(terminal_status)
+                    self._transition_locked("terminated")
             try:
                 if not self._detaching:
                     on_error(exc)
@@ -540,6 +582,7 @@ class RuntimeObject:
             self._artifact_guard.deactivate(context.artifact_dir)
             close_module = False
             transitioned = False
+            wake = False
             operation_lease: RuntimeLease | None = None
             with self._lock:
                 operation = self._operations.pop(key, None)
@@ -548,15 +591,12 @@ class RuntimeObject:
                     close_module = not self._operations
                 elif self._closed:
                     if not self._operations:
-                        self._transition_locked("cancelled")
+                        self._transition_locked("terminated")
                         transitioned = True
                         close_module = True
                 elif not self._persistent and not self._operations:
                     if self.record.status not in self._TERMINAL_STATUSES:
-                        if context.cancellation.is_cancelled():
-                            self._transition_locked("cancelled")
-                        else:
-                            self._transition_locked("failed" if failed else "succeeded")
+                        self._transition_locked("terminated")
                         transitioned = True
                     close_module = True
                 elif not self._operations:
@@ -565,12 +605,19 @@ class RuntimeObject:
                 else:
                     self._transition_locked("running")
                     transitioned = True
+                # Retiring an operation frees capacity, so anything still queued gets
+                # announced again. Deciding this under the same lock that retires the
+                # operation is what closes the handoff race: a package queued at any
+                # point either finds a live worker, or is seen here.
+                wake = bool(self._instructions)
                 if not transitioned:
                     self._notify_update_locked()
             if operation_lease is not None:
                 operation_lease.release()
             if close_module:
                 self._close_module("runtime stopped")
+            if wake:
+                self._notify_inbox_pending()
 
     def _call_cancel_hook(
         self,

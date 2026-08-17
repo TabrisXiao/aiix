@@ -23,16 +23,41 @@ from aiix.runtime.runtime_object import (
     RuntimeOperationKey,
 )
 from aiix.runtime.runtime_registry import RuntimeRegistry
+from aiix.runtime.runtime_completion import BackgroundResult, BackgroundResultSink
 from aiix.runtime.runtime_scheduler import RuntimeAdmissionError
 from aiix.runtime.tool_registry import ToolExecutionContext, ToolResult
 from aiix.storage.base import RuntimeRepository
 
 if TYPE_CHECKING:
     from aiix.orchestration.session_service import SessionService
-    from aiix.domain.models import MessageRecord
 
 SHELL_JOB_SCHEMA_VERSION = 1
 SHELL_JOB_TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "lost"}
+
+
+def _runtime_status_for_job(job_status: str) -> str:
+    """Project a job-manifest status onto the runtime status vocabulary.
+
+    These are deliberately different vocabularies: the manifest describes the *job*
+    and becomes the request's final response, while the runtime record describes the
+    *runtime*. A finished job leaves its runtime `terminated` however the work went;
+    only a job whose outcome is unknowable maps to the record-only `lost`.
+    """
+
+    return "lost" if job_status == "lost" else "terminated"
+_WINDOWS_TIMEOUT_STDIN_ERROR = (
+    "input redirection is not supported, exiting the process immediately."
+)
+_WINDOWS_TIMEOUT_COMMAND = re.compile(
+    r"(?<![A-Za-z0-9_.])timeout(?:\.exe)?(?=\s|$)",
+    re.IGNORECASE,
+)
+_WINDOWS_TIMEOUT_DIAGNOSTIC = (
+    "AIIX runs shell commands with noninteractive standard input. Windows "
+    "timeout.exe requires console input, so its 'Input redirection is not "
+    "supported' message refers to disabled stdin; it is not caused by stdout "
+    "redirection such as '> nul'. Use PowerShell Start-Sleep for delays."
+)
 _JOB_ID = re.compile(r"^runtime_job_[A-Za-z0-9_-]+$")
 
 
@@ -175,6 +200,24 @@ class ShellExecutionUnit:
         self.cancel_grace_seconds = max(0.25, cancel_grace_seconds)
         self._recoverable: dict[str, dict[str, Any]] = {}
         self._notification_lock = threading.RLock()
+        self._result_sink: BackgroundResultSink | None = None
+        self._queued_notifications: set[str] = set()
+
+    def set_result_sink(self, sink: BackgroundResultSink) -> None:
+        """Bind the conduit that reports finished job results to their requester."""
+
+        self._result_sink = sink
+        self.dispatch_pending_notifications()
+
+    def dispatch_pending_notifications(self) -> None:
+        """Queue every durable undelivered job completion once in this process."""
+
+        for path in sorted(self.jobs_root.glob("*/job.json")):
+            try:
+                manifest = self._read_manifest_path(path)
+            except ShellJobError:
+                continue
+            self._dispatch_completion(manifest)
 
     def prepare_startup_recovery(self) -> set[str]:
         """Reconcile manifests and return healthy job IDs for registry exemption."""
@@ -249,8 +292,12 @@ class ShellExecutionUnit:
             admission = runtime.start_operation(
                 RuntimeOperationKey(source_runtime_id, signature),
                 None,
-                on_result=lambda _result: None,
-                on_error=lambda _exc: None,
+                on_result=lambda _result, recovered_job_id=job_id: (
+                    self._dispatch_job_completion(recovered_job_id)
+                ),
+                on_error=lambda _exc, recovered_job_id=job_id: (
+                    self._dispatch_job_completion(recovered_job_id)
+                ),
                 thread_name=f"aiix-job-monitor-{job_id}",
                 admission_timeout=None,
             )
@@ -410,11 +457,22 @@ class ShellExecutionUnit:
 
         finished = threading.Event()
         runtime_error: list[str] = []
+        def monitor_completed(_result: object) -> None:
+            finished.set()
+            if detached:
+                self._dispatch_job_completion(job_id)
+
+        def monitor_failed(exc: BaseException) -> None:
+            runtime_error.append(str(exc))
+            finished.set()
+            if detached:
+                self._dispatch_job_completion(job_id)
+
         started = runtime.start_operation(
             RuntimeOperationKey(source_runtime_id, context.signature),
             None,
-            on_result=lambda _result: finished.set(),
-            on_error=lambda exc: (runtime_error.append(str(exc)), finished.set()),
+            on_result=monitor_completed,
+            on_error=monitor_failed,
             thread_name=f"aiix-job-monitor-{job_id}",
             admission_timeout=None,
         )
@@ -435,11 +493,8 @@ class ShellExecutionUnit:
                 return ToolResult(
                     tool_name="shell_command",
                     success=True,
-                    output={
-                        **snapshot,
-                        "mode": "job",
-                        "status_path": str(job_dir / "job.json"),
-                    },
+                    output=_agent_job_status(snapshot),
+                    yield_after_append=True,
                 )
             finally:
                 artifact_guard.deactivate(job_dir)
@@ -480,6 +535,10 @@ class ShellExecutionUnit:
             self._sync_terminal_runtime(manifest)
         stdout_tail, stdout_truncated = self._tail(job_id, "stdout", self.result_tail_bytes)
         stderr_tail, stderr_truncated = self._tail(job_id, "stderr", self.result_tail_bytes)
+        diagnostic = _failure_diagnostic(
+            command=str(manifest.get("command") or ""),
+            stderr=stderr_tail,
+        )
         return {
             "job_id": job_id,
             "runtime_id": job_id,
@@ -496,60 +555,76 @@ class ShellExecutionUnit:
             "stderr_tail": stderr_tail,
             "stdout_truncated": stdout_truncated,
             "stderr_truncated": stderr_truncated,
+            "diagnostic": diagnostic,
         }
 
-    def incorporate_pending_notifications(
-        self,
-        session_id: str,
-        runtime_id: str,
-    ) -> list["MessageRecord"]:
-        """Persist and acknowledge detached-job completions for one agent.
+    def _mark_notification_delivered(self, job_id: str, notification_id: str) -> None:
+        """Durably retire one notification so a restart never replays it.
 
-        Persistence intentionally happens before acknowledgement. If the
-        process stops between those writes, `save_message_once` recognizes the
-        deterministic information ID on retry and prevents a duplicate.
+        Submission happens before this write. If the process stops in between, the
+        notification stays `pending` and is re-submitted on the next start; the
+        deterministic `info_id` keeps the session's persistence idempotent, so the
+        transcript never gains a duplicate.
         """
 
-        created: list["MessageRecord"] = []
         with self._notification_lock:
-            for path in sorted(self.jobs_root.glob("*/job.json")):
-                try:
-                    manifest = self._read_manifest_path(path)
-                except ShellJobError:
-                    continue
-                notification = manifest.get("notification")
-                if (
-                    not isinstance(notification, dict)
-                    or notification.get("state") != "pending"
-                    or str(manifest.get("session_id")) != session_id
-                    or str(notification.get("target_runtime_id")) != runtime_id
-                ):
-                    continue
-                notification_id = str(notification.get("notification_id") or "")
-                if not notification_id:
-                    continue
-                record, was_created = self.session_service.save_message_once(
-                    session_id,
-                    runtime_id,
-                    info_id=notification_id,
-                    role="system",
-                    content=self._format_completion_notification(manifest),
-                )
-                if was_created:
-                    created.append(record)
+            try:
+                path = self._job_dir(job_id) / "job.json"
                 current = self._read_manifest_path(path)
-                current_notification = current.get("notification")
-                if (
-                    isinstance(current_notification, dict)
-                    and current_notification.get("notification_id") == notification_id
-                    and current_notification.get("state") == "pending"
-                ):
-                    current_notification["state"] = "delivered"
-                    current_notification["delivered_at"] = utc_now_iso()
-                    current["notification"] = current_notification
-                    current["updated_at"] = utc_now_iso()
-                    self._write_json(path, current)
-        return created
+            except ShellJobError:
+                return
+            notification = current.get("notification")
+            if (
+                not isinstance(notification, dict)
+                or notification.get("notification_id") != notification_id
+                or notification.get("state") != "pending"
+            ):
+                return
+            notification["state"] = "delivered"
+            notification["delivered_at"] = utc_now_iso()
+            current["notification"] = notification
+            current["updated_at"] = utc_now_iso()
+            self._write_json(path, current)
+
+    def _dispatch_job_completion(self, job_id: str) -> None:
+        """Load and queue one terminal manifest after its monitor settles."""
+
+        try:
+            self._dispatch_completion(self.load_manifest(job_id))
+        except ShellJobError:
+            return
+
+    def _dispatch_completion(self, manifest: dict[str, Any]) -> None:
+        """Report one durable pending completion as the request's final response."""
+
+        if self._result_sink is None:
+            return
+        notification = manifest.get("notification")
+        if (
+            not isinstance(notification, dict)
+            or notification.get("state") != "pending"
+        ):
+            return
+        notification_id = str(notification.get("notification_id") or "")
+        if not notification_id or notification_id in self._queued_notifications:
+            return
+        self._queued_notifications.add(notification_id)
+        try:
+            self._result_sink(
+                BackgroundResult(
+                    session_id=str(manifest["session_id"]),
+                    signature=str(manifest["signature"]),
+                    runtime_id=str(manifest["runtime_id"]),
+                    origin="tool",
+                    content=self._format_completion_notification(manifest),
+                    info_id=notification_id,
+                    success=str(manifest.get("status")) == "succeeded",
+                )
+            )
+        except Exception:
+            self._queued_notifications.discard(notification_id)
+            raise
+        self._mark_notification_delivered(str(manifest["job_id"]), notification_id)
 
     def wait_status(
         self,
@@ -566,6 +641,28 @@ class ShellExecutionUnit:
             if time.monotonic() >= deadline:
                 return snapshot
             time.sleep(min(self.monitor_interval_seconds, max(0.0, deadline - time.monotonic())))
+
+    def agent_status(self, job_id: str, *, session_id: str) -> dict[str, object]:
+        """Return a concise job snapshot suitable for model context."""
+
+        return _agent_job_status(self.status(job_id, session_id=session_id))
+
+    def wait_agent_status(
+        self,
+        job_id: str,
+        *,
+        session_id: str,
+        wait_seconds: float,
+    ) -> dict[str, object]:
+        """Wait for a job and return only agent-relevant state."""
+
+        return _agent_job_status(
+            self.wait_status(
+                job_id,
+                session_id=session_id,
+                wait_seconds=wait_seconds,
+            )
+        )
 
     def read(
         self,
@@ -599,13 +696,31 @@ class ShellExecutionUnit:
 
     def cancel(self, job_id: str, *, session_id: str) -> dict[str, object]:
         snapshot = self.status(job_id, session_id=session_id)
-        if snapshot["status"] not in SHELL_JOB_TERMINAL_STATUSES:
-            runtime = self.runtime_registry.get(job_id)
-            if runtime is not None:
-                self.runtime_registry.cancel_runtime(job_id, "shell job cancelled")
-            else:
-                self.request_cancel(job_id, "shell job cancelled")
-        return self.status(job_id, session_id=session_id)
+        if snapshot["status"] in SHELL_JOB_TERMINAL_STATUSES:
+            return _agent_cancel_status(snapshot, already_finished=True)
+
+        runtime = self.runtime_registry.get(job_id)
+        if runtime is not None:
+            self.runtime_registry.cancel_runtime(job_id, "shell job cancelled")
+        else:
+            self.request_cancel(job_id, "shell job cancelled")
+
+        deadline = time.monotonic() + self.cancel_grace_seconds + 2.0
+        while True:
+            snapshot = self.status(job_id, session_id=session_id)
+            if snapshot["status"] in SHELL_JOB_TERMINAL_STATUSES:
+                return _agent_cancel_status(snapshot, already_finished=False)
+            if time.monotonic() >= deadline:
+                raise ShellJobError(
+                    f"Could not confirm termination of shell job {job_id}; "
+                    f"current status is {snapshot['status']}."
+                )
+            time.sleep(
+                min(
+                    self.monitor_interval_seconds,
+                    max(0.0, deadline - time.monotonic()),
+                )
+            )
 
     def launch_supervisor(self, job_id: str) -> None:
         manifest = self.load_manifest(job_id)
@@ -720,11 +835,15 @@ class ShellExecutionUnit:
         error = None
         if status != "succeeded":
             error = str(manifest.get("error") or monitor_error or f"Shell job {status}.")
-            stderr_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-            if stderr_lines:
-                stderr_detail = stderr_lines[-1]
-                if stderr_detail not in error:
-                    error = f"{error} {stderr_detail[:500]}"
+            diagnostic = str(snapshot.get("diagnostic") or "")
+            if diagnostic:
+                error = f"{error} {diagnostic}"
+            else:
+                stderr_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+                if stderr_lines:
+                    stderr_detail = stderr_lines[-1]
+                    if stderr_detail not in error:
+                        error = f"{error} {stderr_detail[:500]}"
         return ToolResult(
             tool_name="shell_command",
             success=status == "succeeded",
@@ -876,6 +995,7 @@ class ShellExecutionUnit:
 
     def _sync_terminal_runtime(self, manifest: dict[str, Any]) -> None:
         runtime_id = str(manifest["runtime_id"])
+        status = _runtime_status_for_job(str(manifest["status"]))
         record = self.runtime_repository.load(runtime_id)
         if record is None:
             record = RuntimeRecord(
@@ -884,12 +1004,12 @@ class ShellExecutionUnit:
                 session_id=str(manifest["session_id"]),
                 parent_runtime_id=str(manifest["source_runtime_id"]),
                 signature=str(manifest["signature"]),
-                status=str(manifest["status"]),
+                status=status,
                 created_at=str(manifest.get("requested_at") or utc_now_iso()),
                 updated_at=str(manifest.get("updated_at") or utc_now_iso()),
             )
         else:
-            record.status = str(manifest["status"])
+            record.status = status
             record.updated_at = str(manifest.get("updated_at") or utc_now_iso())
         self.runtime_repository.save(record)
 
@@ -920,17 +1040,25 @@ class ShellExecutionUnit:
         job_id = str(manifest["job_id"])
         stdout_tail, stdout_truncated = self._tail(job_id, "stdout", self.result_tail_bytes)
         stderr_tail, stderr_truncated = self._tail(job_id, "stderr", self.result_tail_bytes)
-        payload = {
-            "event": "detached_shell_job_completed",
+        diagnostic = _failure_diagnostic(
+            command=str(manifest.get("command") or ""),
+            stderr=stderr_tail,
+        )
+        snapshot: dict[str, object] = {
             "job_id": job_id,
             "status": manifest.get("status"),
-            "return_code": manifest.get("return_code"),
-            "error": manifest.get("error"),
+            "updated_at": manifest.get("updated_at"),
             "finished_at": manifest.get("finished_at"),
+            "error": manifest.get("error"),
             "stdout_tail": stdout_tail,
             "stderr_tail": stderr_tail,
             "stdout_truncated": stdout_truncated,
             "stderr_truncated": stderr_truncated,
+            "diagnostic": diagnostic,
+        }
+        payload = {
+            "event": "detached_shell_job_completed",
+            **_agent_job_status(snapshot),
         }
         return "Detached shell job completion:\n" + json.dumps(
             payload, ensure_ascii=False, sort_keys=True
@@ -1030,6 +1158,78 @@ def _positive_int(value: object) -> int | None:
     except (TypeError, ValueError):
         return None
     return resolved if resolved > 0 else None
+
+
+def _agent_job_status(snapshot: dict[str, object]) -> dict[str, object]:
+    """Project an internal job snapshot into concise model-facing state."""
+
+    status = str(snapshot["status"])
+    updated_at = (
+        snapshot.get("finished_at")
+        if status in SHELL_JOB_TERMINAL_STATUSES and snapshot.get("finished_at")
+        else snapshot["updated_at"]
+    )
+    projected: dict[str, object] = {
+        "job_id": str(snapshot["job_id"]),
+        "status": status,
+        "updated_at": str(updated_at),
+    }
+    stdout_tail = str(snapshot.get("stdout_tail") or "")
+    if stdout_tail:
+        projected["stdout_tail"] = stdout_tail
+        if bool(snapshot.get("stdout_truncated")):
+            projected["stdout_truncated"] = True
+
+    error = str(snapshot.get("error") or "")
+    diagnostic = str(snapshot.get("diagnostic") or "")
+    stderr_tail = str(snapshot.get("stderr_tail") or "")
+    if error:
+        detail = diagnostic
+        if not detail:
+            stderr_lines = [line.strip() for line in stderr_tail.splitlines() if line.strip()]
+            detail = stderr_lines[-1] if stderr_lines else ""
+        if detail and detail not in error:
+            error = f"{error} {detail[:500]}"
+        projected["error"] = error
+    elif diagnostic:
+        projected["error"] = diagnostic
+    elif stderr_tail:
+        projected["stderr_tail"] = stderr_tail
+        if bool(snapshot.get("stderr_truncated")):
+            projected["stderr_truncated"] = True
+    return projected
+
+
+def _agent_cancel_status(
+    snapshot: dict[str, object],
+    *,
+    already_finished: bool,
+) -> dict[str, object]:
+    """Return the operation-specific result of one cancellation request."""
+
+    job_status = str(snapshot["status"])
+    if already_finished:
+        content = (
+            "terminated_already" if job_status == "cancelled" else "finished_already"
+        )
+    else:
+        content = "terminated" if job_status == "cancelled" else "finished_already"
+    return {
+        "job_id": str(snapshot["job_id"]),
+        "content": content,
+    }
+
+
+def _failure_diagnostic(*, command: str, stderr: str) -> str | None:
+    """Clarify known shell errors whose native wording hides the real cause."""
+
+    if (
+        os.name == "nt"
+        and _WINDOWS_TIMEOUT_STDIN_ERROR in stderr.casefold()
+        and _WINDOWS_TIMEOUT_COMMAND.search(command)
+    ):
+        return _WINDOWS_TIMEOUT_DIAGNOSTIC
+    return None
 
 
 def _optional_int(value: object) -> int | None:

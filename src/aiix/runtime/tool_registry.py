@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any
 
 from aiix.unit import AiixUnit
@@ -64,11 +64,38 @@ class ToolResult:
     return_code: int | None = None
     output: dict[str, object] = field(default_factory=dict)
     error: str | None = None
+    agent_payload: dict[str, object] | None = field(default=None, repr=False)
+    yield_after_append: bool = field(default=False, repr=False)
+    after_append: Callable[[], None] | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Convert the tool result into a plain serializable dictionary."""
 
-        return asdict(self)
+        return {
+            "tool_name": self.tool_name,
+            "success": self.success,
+            "return_code": self.return_code,
+            "output": dict(self.output),
+            "error": self.error,
+        }
+
+    def to_agent_dict(self) -> dict[str, object]:
+        """Return the concise result projection placed in model context."""
+
+        if self.agent_payload is not None:
+            return dict(self.agent_payload)
+
+        payload: dict[str, object] = {
+            "tool_name": self.tool_name,
+            "success": self.success,
+        }
+        if self.return_code is not None:
+            payload["return_code"] = self.return_code
+        if self.output:
+            payload["output"] = dict(self.output)
+        if self.error:
+            payload["error"] = self.error
+        return payload
 
 
 @dataclass(slots=True)
