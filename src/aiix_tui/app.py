@@ -912,7 +912,7 @@ class AiixApp(App[None], inherit_bindings=False):
             if mode == "interrupted":
                 suffix = f": {content}" if content else ""
                 self._system(f"run interrupted{suffix}")
-            else:
+            elif mode != "yielded" or content:
                 self._assistant(content)
             if not self._client.has_active_work():
                 self._end_run()

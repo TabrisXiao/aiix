@@ -90,6 +90,8 @@ def _seed_session(
                     "parent_id": None,
                 },
                 "role": "user",
+                "origin": "user",
+                "kind": "message",
                 "content": user_message,
                 "created_at": updated_at,
             }
@@ -101,13 +103,15 @@ def _seed_session(
                     "info_id": f"info_{session_id}_assistant",
                     "parent_id": f"info_{session_id}_user",
                 },
-                "role": "assistant",
+                "role": "agent",
+                "origin": "agent",
+                "kind": "message",
                 "content": assistant_message,
                 "created_at": updated_at,
             }
         )
     payload = {
-        "schema_version": 7,
+        "schema_version": 8,
         "session_id": session_id,
         "title": title,
         "status": "idle",
@@ -556,11 +560,11 @@ async def _run() -> None:
             visible_messages = [
                 (message["role"], message["content"])
                 for message in saved["agents"][saved["main_runtime_id"]]["messages"]
-                if message["role"] in {"user", "assistant"}
+                if message["origin"] in {"user", "agent"}
             ]
             assert visible_messages[-2:] == [
                 ("user", "continued after load"),
-                ("assistant", "Mock reply: continued after load"),
+                ("agent", "Mock reply: continued after load"),
             ]
 
         with tempfile.TemporaryDirectory() as command_workspace_text:
@@ -578,7 +582,7 @@ async def _run() -> None:
                     {
                         "command_call_id": "cmdtool_saved",
                         "source_runtime_id": "runtime_agent_main",
-                        "tool_name": "call_subagent",
+                        "tool_name": "start_subagent",
                         "arguments": {
                             "subagent_type": "coding_engineer",
                             "task_name": "saved task",
@@ -588,7 +592,7 @@ async def _run() -> None:
                         "requested_at": "2026-02-02T09:59:59+00:00",
                         "completed_at": "2026-02-02T10:00:00+00:00",
                         "result": {
-                            "tool_name": "call_subagent",
+                            "tool_name": "start_subagent",
                             "success": True,
                             "return_code": None,
                             "output": {"runtime_id": "runtime_subagent_saved"},
@@ -618,7 +622,9 @@ async def _run() -> None:
                                     "info_id": "info_saved_assistant",
                                     "parent_id": None,
                                 },
-                                "role": "assistant",
+                                "role": "agent",
+                                "origin": "agent",
+                                "kind": "message",
                                 "content": "",
                                 "created_at": "2026-02-02T09:59:59.200000+00:00",
                                 "tool_calls": [
@@ -637,7 +643,9 @@ async def _run() -> None:
                                     "info_id": "info_saved_result",
                                     "parent_id": "info_saved_shell",
                                 },
-                                "role": "tool",
+                                "role": "user",
+                                "origin": "tool",
+                                "kind": "tool_result",
                                 "name": "shell_command",
                                 "content": json.dumps(
                                     {
@@ -656,7 +664,9 @@ async def _run() -> None:
                                     "info_id": "info_saved_patch_assistant",
                                     "parent_id": "info_saved_result",
                                 },
-                                "role": "assistant",
+                                "role": "agent",
+                                "origin": "agent",
+                                "kind": "message",
                                 "content": "",
                                 "created_at": "2026-02-02T09:59:59.310000+00:00",
                                 "tool_calls": [
@@ -675,7 +685,9 @@ async def _run() -> None:
                                     "info_id": "info_saved_patch_result",
                                     "parent_id": "info_saved_patch",
                                 },
-                                "role": "tool",
+                                "role": "user",
+                                "origin": "tool",
+                                "kind": "tool_result",
                                 "name": "apply_patch",
                                 "content": json.dumps(
                                     {
@@ -713,7 +725,7 @@ async def _run() -> None:
                 await _wait_for(command_app, pilot, "coding_engineer done")
                 replayed = command_app._conversation_history()  # noqa: SLF001
                 assert (
-                    "you> /core.tool_call.call_subagent "
+                    "you> /core.tool_call.start_subagent "
                     '"coding_engineer" "saved task" "inspect saved state"'
                     in replayed
                 )

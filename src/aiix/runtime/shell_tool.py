@@ -151,9 +151,9 @@ def _build_job_handler(
             )
         try:
             if tool_name == SHELL_JOB_STATUS_NAME:
-                output = shell_execution.status(job_id, session_id=session_id)
+                output = shell_execution.agent_status(job_id, session_id=session_id)
             elif tool_name == SHELL_JOB_WAIT_NAME:
-                output = shell_execution.wait_status(
+                output = shell_execution.wait_agent_status(
                     job_id,
                     session_id=session_id,
                     wait_seconds=float(payload.get("wait_seconds", 30.0)),
@@ -168,8 +168,42 @@ def _build_job_handler(
                 )
             else:
                 output = shell_execution.cancel(job_id, session_id=session_id)
-            return ToolResult(tool_name=tool_name, success=True, output=output)
+            agent_payload = (
+                {
+                    "tool_name": tool_name,
+                    "result": "success",
+                    "output": dict(output),
+                }
+                if tool_name == SHELL_JOB_CANCEL_NAME
+                else None
+            )
+            return ToolResult(
+                tool_name=tool_name,
+                success=True,
+                output=output,
+                agent_payload=agent_payload,
+            )
         except (TypeError, ValueError, RuntimeError) as exc:
-            return ToolResult(tool_name=tool_name, success=False, error=str(exc))
+            output = (
+                {"job_id": job_id, "content": str(exc)}
+                if tool_name == SHELL_JOB_CANCEL_NAME
+                else {}
+            )
+            agent_payload = (
+                {
+                    "tool_name": tool_name,
+                    "result": "failed",
+                    "output": dict(output),
+                }
+                if tool_name == SHELL_JOB_CANCEL_NAME
+                else None
+            )
+            return ToolResult(
+                tool_name=tool_name,
+                success=False,
+                output=output,
+                error=str(exc),
+                agent_payload=agent_payload,
+            )
 
     return handle

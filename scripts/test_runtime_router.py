@@ -168,6 +168,32 @@ def main() -> int:
 
         agent.requests.plan("sig_result", {"tool": "shell"})
         agent.requests.mark_dispatched("sig_result")
+
+        # A non-final result routes like any other but leaves the request open, so a
+        # waiter must not be released by it.
+        partial_reply = router.route(
+            _message(
+                RuntimeMessageType.RESULT,
+                source=tool.runtime_id,
+                target=agent.runtime_id,
+                signature="sig_result",
+                payload=RuntimeResult(
+                    {"runtime_id": "runtime_job_1"},
+                    success=True,
+                    final=False,
+                ),
+            )
+        )
+        assert partial_reply.message_type is RuntimeMessageType.ACCEPTED
+        assert agent.requests.get("sig_result").status not in {
+            "succeeded",
+            "failed",
+            "cancelled",
+        }
+        assert agent.requests.get("sig_result").latest_partial == {
+            "runtime_id": "runtime_job_1"
+        }
+
         result_reply = router.route(
             _message(
                 RuntimeMessageType.RESULT,
@@ -240,7 +266,7 @@ def main() -> int:
             )
         )
         assert cancel_reply.message_type is RuntimeMessageType.ACCEPTED
-        assert _wait_until(lambda: job.check_status().status == "cancelled")
+        assert _wait_until(lambda: job.check_status().status == "terminated")
         assert job.wait(timeout=2.0)
         assert registry.remove_terminal(job.runtime_id)
 
@@ -255,7 +281,7 @@ def main() -> int:
         )
         assert stored_status.message_type is RuntimeMessageType.STATUS
         assert isinstance(stored_status.payload, RuntimeStatus)
-        assert stored_status.payload.value.status == "cancelled"
+        assert stored_status.payload.value.status == "terminated"
 
         registry.stop_all("test complete")
         print("runtime router control checks passed")

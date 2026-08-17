@@ -1,4 +1,4 @@
-"""Verify the canonical schema-v7 runtime-native session format."""
+"""Verify the canonical schema-v8 runtime-native session format."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ def main() -> int:
 
         session_path = root / "sessions" / f"{session.session_id}.json"
         raw = json.loads(session_path.read_text(encoding="utf-8"))
-        assert raw["schema_version"] == 7
+        assert raw["schema_version"] == 8
         assert "agents" in raw and raw["main_runtime_id"] == main_agent.runtime_id
         assert raw["command_tool_calls"][0]["command_call_id"] == (
             running_command.command_call_id
@@ -106,7 +106,7 @@ def main() -> int:
         (root / "sessions" / f"{unsupported_id}.json").write_text(
             json.dumps(
                 {
-                    "schema_version": 6,
+                    "schema_version": 7,
                     "session_id": unsupported_id,
                     "title": "discard me",
                     "status": "idle",
@@ -125,7 +125,7 @@ def main() -> int:
         app.stop()
 
         # Provider properties are derived from the current model catalog. A
-        # stale duplicated value in a schema-v7 session must not override it or
+        # stale duplicated value in a schema-v8 session must not override it or
         # resurrect the removed generic `openai` adapter alias.
         stale = json.loads(session_path.read_text(encoding="utf-8"))
         stale_main = stale["agents"][session.main_runtime_id]

@@ -69,7 +69,26 @@ class EventBus(AiixUnit):
         self._input: queue.Queue[Any]
         self._emergency: queue.Queue[Event]
         self._output: queue.Queue[Any]
+        self._recorder: Any = None
         self.start()
+
+    def set_recorder(self, recorder: Any) -> None:
+        """Attach a passive observer of everything crossing the bus.
+
+        The recorder is never consulted about delivery — it only watches. Both
+        directions pass through here, which is why the tap belongs on the bus rather
+        than on the outbound plane alone.
+        """
+
+        self._recorder = recorder
+
+    def _observe(self, direction: str, event: Any) -> None:
+        """Offer one event to the recorder without ever affecting delivery."""
+
+        recorder = self._recorder
+        if recorder is None or not isinstance(event, Event):
+            return
+        recorder.record(direction, event)
 
     def _on_start(self) -> None:
         """Create fresh communication planes."""
@@ -88,11 +107,13 @@ class EventBus(AiixUnit):
     def put_input(self, event: Event) -> None:
         """Push one normal inbound request onto the input plane."""
 
+        self._observe("in", event)
         self._input.put(event)
 
     def put_emergency(self, event: Event) -> None:
         """Push one high-priority inbound control event (interrupt / kill)."""
 
+        self._observe("in", event)
         self._emergency.put(event)
 
     def submit(self, event: Event) -> None:
@@ -150,6 +171,7 @@ class EventBus(AiixUnit):
     def emit(self, event: Event) -> None:
         """Push one outbound contract event onto the output plane."""
 
+        self._observe("out", event)
         self._output.put(event)
 
     def emit_notice(self, kind: str, payload: Any = None) -> None:

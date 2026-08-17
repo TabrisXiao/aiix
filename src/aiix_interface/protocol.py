@@ -188,7 +188,11 @@ def _first_agent_user_message(agent: dict[str, Any]) -> str | None:
     if not isinstance(messages, list):
         return None
     for message in messages:
-        if isinstance(message, dict) and message.get("role") == "user":
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "user"
+            and message.get("origin") == "user"
+        ):
             content = str(message.get("content") or "")
             return content or None
     return None
@@ -217,7 +221,8 @@ def _agent_has_final_response(agent: dict[str, Any]) -> bool:
         return False
     return any(
         isinstance(message, dict)
-        and message.get("role") == "assistant"
+        and message.get("role") == "agent"
+        and message.get("origin") == "agent"
         and not message.get("tool_calls")
         for message in messages
     )
@@ -261,7 +266,10 @@ def _subagent_parent_tool_signatures(
         if not isinstance(messages, list):
             continue
         for message in messages:
-            if not isinstance(message, dict) or message.get("role") != "tool":
+            if (
+                not isinstance(message, dict)
+                or message.get("kind") != "tool_result"
+            ):
                 continue
             result = _stored_tool_result(message.get("content"))
             output = result.get("output")
@@ -544,7 +552,7 @@ class InterfaceProtocol:
                     if isinstance(tool_calls, list):
                         message_content = str(message.get("content") or "")
                         if (
-                            str(message.get("role") or "") == "assistant"
+                            str(message.get("role") or "") == "agent"
                             and message_content
                             and tool_calls
                         ):
@@ -607,7 +615,7 @@ class InterfaceProtocol:
                                 )
                             )
                             sequence += 1
-                    if str(message.get("role") or "") != "tool":
+                    if str(message.get("kind") or "") != "tool_result":
                         continue
                     result = _stored_tool_result(message.get("content"))
                     raw_sys = message.get("sys")

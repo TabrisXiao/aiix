@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,8 @@ from aiix.config.prompt_collection import PromptCollection
 from aiix.config.session_config import SessionConfigManager
 from aiix.config.subagent_profiles import SubagentProfileRegistry
 from aiix.orchestration.session_service import SessionService
+from aiix.runtime.runtime_registry import RuntimeReconciliationReport
+from aiix.storage.base import RuntimeRepository
 from aiix.orchestration.workspace import default_core_config
 from aiix.runtime.agent import AgentRuntime
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
@@ -94,7 +97,7 @@ class ApplicationContext:
         failed = [
             snapshot
             for snapshot in active_snapshots
-            if snapshot.status in {"failed", "lost"}
+            if snapshot.status == "lost"
         ]
         agent_snapshots = [
             snapshot
@@ -104,7 +107,10 @@ class ApplicationContext:
         statuses["agent_runtime"] = {
             "status": (
                 "Bad"
-                if any(snapshot.status in {"failed", "lost"} for snapshot in agent_snapshots)
+                # A runtime status no longer encodes work failure, so `lost` is the only
+                # status that still means something went wrong. `error` joins it when
+                # the recovery mechanism lands (refactor.md G4).
+                if any(snapshot.status == "lost" for snapshot in agent_snapshots)
                 else "Good"
             ),
             "message": f"{len(agent_snapshots)} runtime-owned agent engine(s).",
@@ -176,6 +182,8 @@ def build_application(
     model_defaults: dict | None = None,
     shell_defaults: dict | None = None,
     runtime_defaults: dict | None = None,
+    recover_runtimes: bool = True,
+    conduit_factory: "Callable[[str], object] | None" = None,
 ) -> ApplicationContext:
     """Create the default application wiring for the local prototype.
 
@@ -185,6 +193,15 @@ def build_application(
     `tool_gateway` is mandatory: runtimes may advertise tools, but all execution
     must be routed through the owner supplied by the caller. The normal
     application path supplies the orchestrator's runtime gateway.
+
+    `conduit_factory` mints each runtime's port conduit, bound to its id. Omit it and
+    runtimes hold none, which suits a read-only build that never routes anything.
+
+    `recover_runtimes` must be False for a read-only build over a workspace that
+    another application may be using. Startup recovery *writes*: it marks runtimes it
+    cannot account for as lost and reports that loss to their parents. A diagnostic
+    that builds a throwaway application to read state would otherwise declare the live
+    application's runtimes dead.
     """
 
     env_data_root = os.getenv("AIIX_DATA_ROOT")
@@ -241,6 +258,7 @@ def build_application(
         storage.runtimes,
         storage.layout.temp_dir,
         scheduler=runtime_scheduler,
+        conduit_factory=conduit_factory,
     )
     shell_execution = ShellExecutionUnit(
         storage.layout.temp_dir,
@@ -271,12 +289,18 @@ def build_application(
             5.0,
         ),
     )
-    recoverable_jobs = shell_execution.prepare_startup_recovery()
-    runtime_reconciliation = runtime_registry.reconcile_startup(
-        recoverable_runtime_ids=recoverable_jobs,
-    )
-    session_service.record_runtime_reconciliation(runtime_reconciliation)
-    shell_execution.reattach_recovered_jobs()
+    if recover_runtimes:
+        recoverable_jobs = shell_execution.prepare_startup_recovery()
+        runtime_reconciliation = runtime_registry.reconcile_startup(
+            recoverable_runtime_ids=recoverable_jobs,
+        )
+        session_service.record_runtime_reconciliation(runtime_reconciliation)
+        shell_execution.reattach_recovered_jobs()
+        _close_orphaned_background_work(
+            runtime_reconciliation,
+            storage.runtimes,
+            session_service,
+        )
     retention_values = resolved_runtime_defaults.get("retention", {})
     runtime_retention = RuntimeRetentionManager(
         storage.runtimes,
@@ -291,7 +315,7 @@ def build_application(
     runtime_registry.subscribe(
         lambda snapshot: (
             runtime_retention.request_cleanup()
-            if snapshot.status in {"succeeded", "failed", "cancelled", "lost"}
+            if snapshot.status in {"terminated", "lost"}
             else None
         )
     )
@@ -353,7 +377,6 @@ def build_application(
             memory_service=None,
             tool_call_policy=shell_policy,
             tool_gateway=tool_gateway,
-            runtime_notification_ingestor=shell_execution.incorporate_pending_notifications,
         )
 
     subagent_service = SubagentService(
@@ -389,7 +412,6 @@ def build_application(
             memory_service=memory_service,
             tool_call_policy=shell_policy,
             tool_gateway=tool_gateway,
-            runtime_notification_ingestor=shell_execution.incorporate_pending_notifications,
         )
 
     return ApplicationContext(
@@ -440,6 +462,14 @@ def build_orchestrator(
         context = orchestrator.context if orchestrator is not None else None
         return context.runtime_registry.get(runtime_id) if context is not None else None
 
+    def for_runtime(runtime_id: str):
+        """Bind the port conduit to one runtime, once the orchestrator owns routing."""
+
+        orchestrator = orchestrator_holder.get("orchestrator")
+        if orchestrator is None:
+            return None
+        return orchestrator.io.for_runtime(runtime_id)
+
     tool_gateway = RuntimeToolGateway(shared_bus, resolve_runtime)
 
     def context_factory(workspace, core_config: dict) -> ApplicationContext:
@@ -459,11 +489,63 @@ def build_orchestrator(
             runtime_defaults=(
                 runtime_defaults if isinstance(runtime_defaults, dict) else None
             ),
+            conduit_factory=for_runtime,
         )
 
     orchestrator = Orchestrator(context_factory, shared_bus)
     orchestrator_holder["orchestrator"] = orchestrator
     return orchestrator, shared_bus
+
+
+def _close_orphaned_background_work(
+    report: "RuntimeReconciliationReport",
+    runtimes: "RuntimeRepository",
+    session_service: SessionService,
+) -> None:
+    """Tell each parent agent about background work that did not survive the restart.
+
+    A subagent runs in-process and never outlives its process; a shell job whose
+    supervisor or artifacts are gone is equally unrecoverable. Either way the parent
+    is left waiting on work that will never report, so it needs a final `lost`
+    outcome.
+
+    This *records* the loss without waking anyone. Waking here would fire an
+    unsolicited inference for every affected session at application start, including
+    sessions the user never opens. Writing straight to the transcript is safe at this
+    point precisely because it is startup: no agent runtime exists yet, so the append
+    cannot race a live turn. The agent sees it whenever that session next runs.
+
+    The deterministic information ID makes repeated restarts idempotent.
+    """
+
+    for entry in report.entries:
+        if entry.status != "lost" or entry.runtime_kind not in {"job", "subagent"}:
+            continue
+        record = runtimes.load(entry.runtime_id)
+        if record is None or not record.parent_runtime_id or not record.signature:
+            continue
+        payload = {
+            "runtime_id": entry.runtime_id,
+            "runtime_kind": entry.runtime_kind,
+            "result": "lost",
+            "content": (
+                "Tracking of this background work was lost before it reported a "
+                "result. Its outcome is unknown."
+            ),
+        }
+        try:
+            session_service.save_message_once(
+                record.session_id,
+                record.parent_runtime_id,
+                info_id=f"info_lost_{entry.runtime_id}",
+                role="user",
+                origin="subagent" if entry.runtime_kind == "subagent" else "tool",
+                content="Background work lost:\n"
+                + json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            )
+        except Exception:  # noqa: BLE001
+            # A missing parent agent or a conflicting ID must not stop startup.
+            continue
 
 
 def _positive_float(value: object, default: float) -> float:

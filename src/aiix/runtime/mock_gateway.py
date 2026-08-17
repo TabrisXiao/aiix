@@ -56,14 +56,20 @@ class MockModelGateway(AiixUnit):
         # gateway is shared by the major loop and the subagent loop, so it tells
         # them apart by the available tools and the system prompt.
         tool_names = {getattr(tool, "name", None) for tool in tools}
-        is_major_with_delegate = "call_subagent" in tool_names
+        is_major_with_delegate = "start_subagent" in tool_names
         is_subagent = bool(system_prompt) and "coding engineer" in system_prompt.lower()
 
         if is_subagent:
             return self._mock_subagent_turn(tool_messages)
 
-        if is_major_with_delegate and latest_user_text == "run subagent demo":
-            return self._mock_major_delegation_turn(tool_messages)
+        # Match anywhere in history, not just the newest user message: the subagent
+        # completion arrives as a role=user input, so it becomes the latest one on
+        # the follow-up turn while the original prompt stays earlier in the context.
+        delegation_requested = any(
+            "run subagent demo" in message.content for message in user_messages
+        )
+        if is_major_with_delegate and delegation_requested:
+            return self._mock_major_delegation_turn(messages, tool_messages)
 
         if latest_user_text in {"run mock stream tool", "what's my python version?"}:
             if not tool_messages:
@@ -184,11 +190,11 @@ class MockModelGateway(AiixUnit):
         )
         return ModelResponse(content=final_text, usage=self._build_mock_usage(final_text))
 
-    def _mock_major_delegation_turn(self, tool_messages) -> ModelResponse:
+    def _mock_major_delegation_turn(self, messages, tool_messages) -> ModelResponse:
         """Drive the major agent: delegate once, then answer from the summary."""
 
         already_delegated = any(
-            "call_subagent" in message.content for message in tool_messages
+            "start_subagent" in message.content for message in tool_messages
         )
         if not already_delegated:
             return ModelResponse(
@@ -196,7 +202,7 @@ class MockModelGateway(AiixUnit):
                 tool_calls=[
                     RequestedToolCall(
                         id="tool_delegate_1",
-                        name="call_subagent",
+                        name="start_subagent",
                         arguments={
                             "subagent_type": "coding_engineer",
                             "task_name": "inspect shell command policy",
@@ -210,12 +216,35 @@ class MockModelGateway(AiixUnit):
                 usage=self._build_mock_usage("This needs a codebase investigation; I'll delegate it."),
             )
 
-        task_result = self._extract_subagent_result(tool_messages[-1].content)
+        subagent_messages = [
+            message for message in messages if message.origin == "subagent"
+        ]
+        task_result = (
+            self._extract_subagent_completion(subagent_messages[-1].content)
+            if subagent_messages
+            else ""
+        )
         if task_result:
             final_text = f"Here is what I found. {task_result}"
             return ModelResponse(content=final_text, usage=self._build_mock_usage(final_text))
         final_text = "The subagent did not return a usable summary."
         return ModelResponse(content=final_text, usage=self._build_mock_usage(final_text))
+
+    @staticmethod
+    def _extract_subagent_completion(raw_content: str) -> str:
+        """Extract compact content from one runtime-origin completion message."""
+
+        # Locate the JSON body rather than counting prose lines: the projection
+        # layer may prepend an origin tag ahead of the completion envelope.
+        start = raw_content.find("{")
+        if start < 0:
+            return ""
+        try:
+            payload = json.loads(raw_content[start:])
+        except json.JSONDecodeError:
+            return ""
+        content = payload.get("content") if isinstance(payload, dict) else None
+        return str(content) if isinstance(content, str) else ""
 
     def _extract_subagent_result(self, raw_tool_content: str) -> str:
         """Extract the result field from one serialized delegate tool result."""

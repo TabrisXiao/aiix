@@ -166,6 +166,7 @@ design documentation:
 | Context assembly or memory | `docs/ACE.md` | `runtime/agentic_context_engineering.py`, `runtime/memory.py`, `inference_context.py`, `domain/inference.py` |
 | Delegation or subagent isolation | `docs/subagent.md` | `runtime/subagent.py`, `delegate_tool.py`, `config/subagent_profiles.*`, `scripts/test_subagent_context.py` |
 | Shell execution, durable jobs, safety, or structured edits | `thoughts.md`, `docs/subagent.md` sections 8 and 15 | `runtime/shell_execution.py`, `shell_job_runner.py`, `shell_tool.py`, `tool_policy.py`, `apply_patch_tool.py`, `scripts/test_shell_jobs.py` |
+| Surprising platform/provider/runtime exception | `docs/exception.md` | Verify the implementation and regression references in the matching `EXC-NNN` entry |
 | Shared command/input behavior | `docs/interface-protocol.md` | `aiix_interface/protocol.py`, `commands.py`, `gateway_client.py` |
 | Workspace config, model selection, frontend secrets | `docs/interface-protocol.md` sections 6-7 | `aiix_interface/config.py`, `default_config.json`, `secrets.py`, backend `orchestration/workspace.py` |
 | CLI behavior or rendering | `README.md` | `aiix_cli/app.py`, `renderer.py`, `clipboard.py` |
@@ -269,6 +270,7 @@ than expanding this file indefinitely:
 - TUI: `docs/tui.md`
 - Test commands: `docs/smoke-test.md`
 - Work status and known gaps: `docs/dev.md`
+- Cross-cutting special cases and misleading symptoms: `docs/exception.md`
 
 If documentation and implementation disagree, establish the intended behavior
 from the task and tests, make them consistent, and call out any unresolved design

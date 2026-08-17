@@ -39,6 +39,7 @@ class FilesystemLayout:
         self.memories_dir = root / "memories"
         self.runtimes_dir = root / "runtimes"
         self.temp_dir = root / "temp"
+        self.dev_act_records_dir = root / "dev_act_records"
 
     def ensure_exists(self) -> None:
         """Create the directory layout if it does not already exist."""
@@ -50,6 +51,7 @@ class FilesystemLayout:
             self.memories_dir,
             self.runtimes_dir,
             self.temp_dir,
+            self.dev_act_records_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
 
@@ -231,7 +233,7 @@ class FilesystemMemoryRepository(MemoryRepository):
 class FilesystemRuntimeRepository(RuntimeRepository):
     """Persist one lifecycle-only JSON record per runtime object."""
 
-    _TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "lost"}
+    _TERMINAL_STATUSES = {"terminated", "lost"}
 
     def __init__(self, layout: FilesystemLayout) -> None:
         """Store the shared filesystem layout helper."""

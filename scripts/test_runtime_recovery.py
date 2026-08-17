@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -91,7 +92,7 @@ def main() -> int:
                 child.runtime_id,
                 "subagent",
                 session.session_id,
-                "waiting",
+                "running",
                 parent_runtime_id=session.main_runtime_id,
                 signature="sig_subagent_recovery",
             )
@@ -163,6 +164,26 @@ def main() -> int:
         assert context.runtime_registry.get(job_runtime_id) is None
         assert context.runtime_registry.snapshot(child.runtime_id).status == "lost"
         assert context.runtime_registry.snapshot(job_runtime_id).status == "lost"
+
+        # Background work that did not survive the restart reports a final `lost`
+        # outcome into its parent's transcript, so the agent stops waiting on work
+        # that will never report. It is recorded without waking anyone: startup must
+        # not fire an unsolicited inference for every affected session.
+        parent_messages = context.session_service.list_messages(
+            session.session_id, session.main_runtime_id
+        )
+        lost_reports = [
+            message
+            for message in parent_messages
+            if "Background work lost" in message.content
+        ]
+        assert {
+            json.loads(message.content.split("\n", 1)[1])["runtime_id"]
+            for message in lost_reports
+        } == {child.runtime_id, job_runtime_id}
+        assert all(message.role == "user" for message in lost_reports)
+        assert main_runtime.check_status().status == "idle"
+        assert not main_runtime.check_status().pending_instructions
 
         # A stopped session stays stopped; recovery does not silently resurrect
         # its stable runtime hosts.

@@ -14,11 +14,16 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True, frozen=True)
 class AgentTurnPayload:
-    """Describe one frontend turn handled by a session-lifetime agent runtime."""
+    """Describe one session input handled by its lifetime agent runtime."""
 
     request: Any
     session_id: str
-    content: str
+    # `None` starts a drain-only turn: the runtime was woken because its inbox holds
+    # queued work, so the turn has no message of its own to append.
+    content: str | None
+    role: str = "user"
+    origin: str = "user"
+    info_id: str | None = None
 
 
 @dataclass(slots=True, frozen=True)

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from aiix.domain.models import RuntimeRecord
 from aiix.domain.protocol import new_message_id, utc_now_iso
@@ -54,10 +55,17 @@ class RuntimeRegistry:
         repository: RuntimeRepository,
         temp_root: Path,
         scheduler: RuntimeScheduler | None = None,
+        conduit_factory: Callable[[str], Any] | None = None,
     ) -> None:
-        """Store persistence and artifact roots used by owned runtimes."""
+        """Store persistence and artifact roots used by owned runtimes.
+
+        `conduit_factory` mints the port conduit each new runtime holds, bound to that
+        runtime's id. A registry built without one produces runtimes that cannot reach
+        anyone — correct for read-only compositions, which have nothing to reach.
+        """
 
         self._repository = repository
+        self._conduit_factory = conduit_factory
         self._temp_root = temp_root
         self.scheduler = scheduler or RuntimeScheduler()
         self.artifact_guard = RuntimeArtifactGuard()
@@ -65,6 +73,8 @@ class RuntimeRegistry:
         self._objects: dict[str, RuntimeObject] = {}
         self._creating: set[str] = set()
         self._subscribers: list[Callable[[RuntimeSnapshot], None]] = []
+        self._updates: queue.Queue[RuntimeSnapshot | None] = queue.Queue()
+        self._notifier: threading.Thread | None = None
         self._startup_reconciliation = RuntimeReconciliationReport(
             reconciled_at=utc_now_iso(),
             entries=(),
@@ -177,7 +187,7 @@ class RuntimeRegistry:
                 session_id=session_id,
                 parent_runtime_id=parent_runtime_id,
                 signature=signature,
-                status="created",
+                status="starting",
                 created_at=timestamp,
                 updated_at=timestamp,
             )
@@ -203,6 +213,11 @@ class RuntimeRegistry:
                 runtime_lease=runtime_lease,
                 artifact_guard=self.artifact_guard,
                 on_update=self._notify_subscribers,
+                conduit=(
+                    self._conduit_factory(resolved_id)
+                    if self._conduit_factory is not None
+                    else None
+                ),
             )
             with self._lock:
                 self._objects[resolved_id] = runtime
@@ -295,15 +310,48 @@ class RuntimeRegistry:
         return remove
 
     def _notify_subscribers(self, snapshot: RuntimeSnapshot) -> None:
-        """Fan out one immutable update without allowing observers to affect work."""
+        """Hand one immutable update to the notifier thread and return immediately.
+
+        Lifecycle updates are produced while a runtime holds its own lock, and
+        subscribers take locks of their own — the orchestrator's, to read watches.
+        Calling them inline therefore inverts lock order against any thread that
+        takes the orchestrator lock before touching a runtime, and deadlocks.
+
+        These updates are observational, so delivering them slightly later costs
+        nothing and removes the inversion entirely: no runtime ever blocks on
+        observer code.
+        """
+
+        self._ensure_notifier()
+        self._updates.put(snapshot)
+
+    def _ensure_notifier(self) -> None:
+        """Start the single notifier thread on first use."""
 
         with self._lock:
-            subscribers = tuple(self._subscribers)
-        for callback in subscribers:
-            try:
-                callback(snapshot)
-            except Exception:  # noqa: BLE001
-                pass
+            if self._notifier is not None and self._notifier.is_alive():
+                return
+            self._notifier = threading.Thread(
+                target=self._drain_updates,
+                name="aiix-runtime-updates",
+                daemon=True,
+            )
+            self._notifier.start()
+
+    def _drain_updates(self) -> None:
+        """Deliver queued lifecycle updates to subscribers off the producer thread."""
+
+        while True:
+            snapshot = self._updates.get()
+            if snapshot is None:
+                return
+            with self._lock:
+                subscribers = tuple(self._subscribers)
+            for callback in subscribers:
+                try:
+                    callback(snapshot)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def stop_session(self, session_id: str, reason: str = "session stopped") -> None:
         """Cancel and join every runtime owned for one session."""
@@ -387,12 +435,7 @@ class RuntimeRegistry:
             runtime = self._objects.get(runtime_id)
             if runtime is None:
                 return False
-            if runtime.check_status().status not in {
-                "succeeded",
-                "failed",
-                "cancelled",
-                "lost",
-            }:
+            if runtime.check_status().status not in {"terminated", "lost"}:
                 return False
             self._objects.pop(runtime_id, None)
             return True

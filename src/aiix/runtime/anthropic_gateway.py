@@ -232,7 +232,7 @@ class AnthropicModelGateway(AiixUnit):
                 )
             payload_messages.append({"role": "user", "content": message.content})
 
-        return payload_messages
+        return _merge_adjacent_roles(payload_messages)
 
     @staticmethod
     def _tool_to_anthropic_payload(tool: ToolDefinition) -> dict[str, Any]:
@@ -261,3 +261,27 @@ def _tool_result_is_error(content: str) -> bool:
     except (json.JSONDecodeError, TypeError):
         return False
     return isinstance(parsed, dict) and parsed.get("success") is False
+
+
+def _merge_adjacent_roles(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge neighboring equal roles for providers requiring alternation."""
+
+    merged: list[dict[str, Any]] = []
+    for message in messages:
+        if not merged or merged[-1].get("role") != message.get("role"):
+            merged.append(dict(message))
+            continue
+        previous = merged[-1]
+        left = previous.get("content")
+        right = message.get("content")
+        if isinstance(left, list) or isinstance(right, list):
+            left_blocks = left if isinstance(left, list) else ([{"type": "text", "text": str(left)}] if left else [])
+            right_blocks = right if isinstance(right, list) else ([{"type": "text", "text": str(right)}] if right else [])
+            previous["content"] = [*left_blocks, *right_blocks]
+        else:
+            previous["content"] = "\n\n".join(
+                part for part in (str(left or ""), str(right or "")) if part
+            )
+    return merged

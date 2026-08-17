@@ -114,12 +114,24 @@ def main() -> int:
 
             timeout_failure = app.exec_tool_registry.call(
                 SHELL_TOOL_NAME,
-                {"command": "timeout /t 1 > nul", "mode": "foreground"},
+                {
+                    "command": (
+                        "for /L %i in (1,1,2) do @echo %time% "
+                        "& timeout /t 1 > nul"
+                    ),
+                    "mode": "foreground",
+                },
                 _context(session, "sig_stdin_disabled_error"),
             )
             assert not timeout_failure.success
             assert "Input redirection is not supported" in str(
-                timeout_failure.error
+                timeout_failure.output["stderr"]
+            )
+            assert "noninteractive standard input" in str(timeout_failure.error)
+            assert "not caused by stdout redirection" in str(timeout_failure.error)
+            assert "PowerShell Start-Sleep" in str(timeout_failure.error)
+            assert "noninteractive standard input" in str(
+                timeout_failure.output["diagnostic"]
             )
 
         command = (
@@ -133,9 +145,20 @@ def main() -> int:
         )
         assert start.success, start.error
         job_id = str(start.output["job_id"])
-        assert job_id == start.output["runtime_id"]
-        assert start.output["mode"] == "job"
-        assert Path(str(start.output["status_path"])).is_file()
+        assert {"job_id", "status", "updated_at"} <= start.output.keys()
+        assert set(start.output) <= {
+            "job_id",
+            "status",
+            "updated_at",
+            "stdout_tail",
+            "stdout_truncated",
+            "stderr_tail",
+            "stderr_truncated",
+            "error",
+        }
+        assert start.output["status"] in {"starting", "running"}
+        assert "return_code" not in start.to_agent_dict()
+        assert "error" not in start.to_agent_dict()
         assert job_id in app.session_service.get_session(session.session_id).runtime_ids
         assert app.runtime_registry.get(job_id) is not None
 
@@ -150,6 +173,21 @@ def main() -> int:
                 ).output.get("stdout_tail", "")
             )
         ), "detached job did not persist/serve stdout"
+        concise_status = app.exec_tool_registry.call(
+            SHELL_JOB_STATUS_NAME,
+            {"job_id": job_id},
+            status_context,
+        )
+        assert concise_status.success
+        assert {"job_id", "status", "updated_at"} <= concise_status.output.keys()
+        assert not {
+            "runtime_id",
+            "return_code",
+            "finished_at",
+            "stdout_bytes",
+            "stderr_bytes",
+            "diagnostic",
+        } & concise_status.output.keys()
 
         # Clean AIIX shutdown detaches the monitor but leaves the supervisor and
         # command running. The durable RuntimeRecord remains nonterminal.
@@ -176,11 +214,21 @@ def main() -> int:
         assert waited.success, waited.error
         assert waited.output["status"] == "succeeded"
         assert "JOB_DONE" in str(waited.output["stdout_tail"])
+        finished_cancel = recovered_app.exec_tool_registry.call(
+            SHELL_JOB_CANCEL_NAME,
+            {"job_id": job_id},
+            _context(recovered_session, "sig_cancel_succeeded_job"),
+        )
+        assert finished_cancel.success
+        assert finished_cancel.output == {
+            "job_id": job_id,
+            "content": "finished_already",
+        }
         stored = recovered_app.storage.runtimes.load(job_id)
         assert _wait_until(
             lambda: (
                 (record := recovered_app.storage.runtimes.load(job_id)) is not None
-                and record.status == "succeeded"
+                and record.status == "terminated"
             )
         ), recovered_app.storage.runtimes.load(job_id)
         assert stored is not None
@@ -192,7 +240,7 @@ def main() -> int:
 
         # Required manifest reads retry a transient decode/sharing window rather
         # than reporting that an existing durable job disappeared.
-        manifest_path = Path(str(start.output["status_path"]))
+        manifest_path = app.shell_execution.jobs_root / job_id / "job.json"
         manifest_path.write_text("{", encoding="utf-8")
 
         def restore_manifest() -> None:
@@ -207,34 +255,29 @@ def main() -> int:
         retried_manifest = recovered_app.shell_execution.load_manifest(job_id)
         restorer.join(timeout=2.0)
         assert retried_manifest["job_id"] == job_id
-        delivered = recovered_app.shell_execution.incorporate_pending_notifications(
-            recovered_session.session_id,
-            recovered_session.main_runtime_id,
-        )
-        assert len(delivered) == 1
-        assert job_id in delivered[0].content
+        # A recovered completion is reported exactly once as the final response to the
+        # request that started the job, correlated by that request's signature.
+        submitted: list[object] = []
+        recovered_app.shell_execution.set_result_sink(submitted.append)
+        assert len(submitted) == 1
+        assert job_id in submitted[0].content
+        assert submitted[0].session_id == recovered_session.session_id
+        assert submitted[0].origin == "tool"
+        assert submitted[0].signature == manifest["signature"]
+        message_id = submitted[0].info_id
         assert (
             recovered_app.shell_execution.load_manifest(job_id)["notification"]["state"]
             == "delivered"
         )
-        message_id = delivered[0].sys.info_id
-        assert (
-            len(
-                [
-                    message
-                    for message in recovered_app.session_service.list_messages(
-                        recovered_session.session_id,
-                        recovered_session.main_runtime_id,
-                    )
-                    if message.sys.info_id == message_id
-                ]
-            )
-            == 1
-        )
 
-        # Recreate the crash window where the message was committed but the
-        # manifest acknowledgement was not. Retrying acknowledges without
-        # duplicating model context.
+        # Retiring the notification durably is what stops a restart from replaying
+        # every historical completion: re-scanning now submits nothing.
+        recovered_app.shell_execution.dispatch_pending_notifications()
+        assert len(submitted) == 1
+
+        # Recreate the crash window where submission happened but the manifest
+        # acknowledgement did not. A fresh process re-submits, and the deterministic
+        # info_id is what keeps the session transcript free of duplicates.
         manifest = recovered_app.shell_execution.load_manifest(job_id)
         manifest["notification"]["state"] = "pending"
         manifest["notification"]["delivered_at"] = None
@@ -242,23 +285,10 @@ def main() -> int:
             manifest_path,
             manifest,
         )
-        assert not recovered_app.shell_execution.incorporate_pending_notifications(
-            recovered_session.session_id,
-            recovered_session.main_runtime_id,
-        )
-        assert (
-            len(
-                [
-                    message
-                    for message in recovered_app.session_service.list_messages(
-                        recovered_session.session_id,
-                        recovered_session.main_runtime_id,
-                    )
-                    if message.sys.info_id == message_id
-                ]
-            )
-            == 1
-        )
+        recovered_app.shell_execution._queued_notifications.clear()  # noqa: SLF001
+        recovered_app.shell_execution.dispatch_pending_notifications()
+        assert len(submitted) == 2
+        assert submitted[1].info_id == message_id
 
         read = recovered_app.exec_tool_registry.call(
             SHELL_JOB_READ_NAME,
@@ -300,6 +330,18 @@ def main() -> int:
             _context(recovered_session, "sig_cancel_job"),
         )
         assert cancelled.success
+        assert cancelled.output == {
+            "job_id": cancel_job_id,
+            "content": "terminated",
+        }
+        assert cancelled.to_agent_dict() == {
+            "tool_name": SHELL_JOB_CANCEL_NAME,
+            "result": "success",
+            "output": {
+                "job_id": cancel_job_id,
+                "content": "terminated",
+            },
+        }
         cancelled_wait = recovered_app.exec_tool_registry.call(
             SHELL_JOB_WAIT_NAME,
             {"job_id": cancel_job_id, "wait_seconds": 10},
@@ -308,6 +350,16 @@ def main() -> int:
         assert cancelled_wait.success
         assert cancelled_wait.output["status"] == "cancelled"
         assert "interrupted" in str(cancelled_wait.output["error"]).lower()
+        cancelled_again = recovered_app.exec_tool_registry.call(
+            SHELL_JOB_CANCEL_NAME,
+            {"job_id": cancel_job_id},
+            _context(recovered_session, "sig_cancel_finished_job"),
+        )
+        assert cancelled_again.success
+        assert cancelled_again.output == {
+            "job_id": cancel_job_id,
+            "content": "terminated_already",
+        }
 
         limited = recovered_app.exec_tool_registry.call(
             SHELL_TOOL_NAME,
@@ -336,6 +388,19 @@ def main() -> int:
             _context(other, "sig_cross_session_job"),
         )
         assert not denied.success
+        denied_cancel = recovered_app.exec_tool_registry.call(
+            SHELL_JOB_CANCEL_NAME,
+            {"job_id": job_id},
+            _context(other, "sig_cross_session_cancel"),
+        )
+        assert not denied_cancel.success
+        assert denied_cancel.output["job_id"] == job_id
+        assert "does not belong" in str(denied_cancel.output["content"])
+        assert denied_cancel.to_agent_dict() == {
+            "tool_name": SHELL_JOB_CANCEL_NAME,
+            "result": "failed",
+            "output": dict(denied_cancel.output),
+        }
         assert "does not belong" in str(denied.error)
 
         recovered_app.stop()

@@ -588,7 +588,7 @@ class SessionService:
                 execution_status = (
                     "interrupted"
                     if entry.previous_status
-                    in {"starting", "running", "waiting", "blocked", "cancelling"}
+                    in {"starting", "running", "terminating"}
                     else "abandoned"
                 )
                 serialized = {
@@ -654,6 +654,8 @@ class SessionService:
         content: str,
         info_id: str | None = None,
         *,
+        origin: str | None = None,
+        kind: str = "message",
         parent_id: str | None = None,
         name: str | None = None,
         tool_calls: list[dict[str, object]] | None = None,
@@ -671,6 +673,8 @@ class SessionService:
                 {
                     "role": role,
                     "content": content,
+                    "origin": origin or role,
+                    "kind": kind,
                     "info_id": info_id,
                     "parent_id": parent_id,
                     "name": name,
@@ -704,6 +708,8 @@ class SessionService:
         info_id: str,
         role: str,
         content: str,
+        origin: str | None = None,
+        kind: str = "message",
         parent_id: str | None = None,
     ) -> tuple[MessageRecord, bool]:
         """Persist one deterministic backend message exactly once.
@@ -724,6 +730,8 @@ class SessionService:
                         agent.runtime_id != runtime_id
                         or message.role != role
                         or message.content != content
+                        or message.origin != (origin or role)
+                        or message.kind != kind
                     ):
                         raise ValueError(
                             f"Information ID '{info_id}' is already used by another message."
@@ -735,6 +743,8 @@ class SessionService:
                     {
                         "role": role,
                         "content": content,
+                        "origin": origin or role,
+                        "kind": kind,
                         "info_id": info_id,
                         "parent_id": parent_id,
                         "runtime_id": target.runtime_id,
@@ -809,6 +819,8 @@ class SessionService:
                 role=str(payload.get("role", "")),
                 content=str(payload.get("content", "")),
                 created_at=utc_now_iso(),
+                origin=str(payload.get("origin", "")),
+                kind=str(payload.get("kind", "message")),
                 name=str(raw_name) if raw_name is not None else None,
                 tool_calls=tool_calls,
             )
@@ -839,6 +851,7 @@ class SessionService:
             session_id=session_id,
             runtime_id=runtime_id,
             role="system",
+            origin="system",
             content=format_runtime_environment_heads_up(environment),
         )
 
