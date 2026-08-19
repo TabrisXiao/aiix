@@ -59,6 +59,9 @@ class InProcApp:
         """Start the loop, run the blocking handshake, then start the drainer."""
 
         self._loop.start()
+        # Same startup order a real frontend uses: a port of its own first, so the
+        # tests exercise the handshake path rather than the pre-handshake fallback.
+        self.client.attach()
         self.client.init_workspace()
         # Services exist only after the workspace is established.
         self.context = self.orchestrator.context

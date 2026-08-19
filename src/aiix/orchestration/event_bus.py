@@ -179,6 +179,16 @@ class EventBus(AiixUnit):
 
         self._output.put(RenderNotice(kind=kind, payload=payload))
 
+    def emit_port_package(self, interface_id: str, package: dict[str, Any]) -> None:
+        """Deliver one port package addressed to an attached frontend.
+
+        The transitional carrier for D2/D3: the frontend is already a port target, but
+        the output plane is still how bytes reach it. When the plane goes, only this
+        method changes -- senders address the interface by id either way.
+        """
+
+        self.emit_notice("port", {"interface_id": interface_id, "package": package})
+
     def emit_request_trace(self, event: Event) -> None:
         """Push an outgoing request for a frontend trace/inspector view."""
 

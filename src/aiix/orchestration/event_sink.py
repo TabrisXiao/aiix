@@ -16,6 +16,8 @@ which the chunks arrive.
 
 from __future__ import annotations
 
+from typing import Callable
+
 from aiix.orchestration.event_bus import EventBus
 from aiix.orchestration.event_contract import (
     AgentInference,
@@ -46,23 +48,35 @@ from aiix.orchestration.tool_confirmation import ToolConfirmationBroker
 
 
 class GatewayEventSink(RuntimeEventSink):
-    """Push runtime events onto the shared `EventBus` output plane."""
+    """Carry runtime events out to the frontend, correlated to one request."""
 
     def __init__(
         self,
-        bus: EventBus,
+        bus: EventBus | None,
         request_id: str | None,
         source: Source = Source.ORCHESTRATOR,
         confirmation_broker: ToolConfirmationBroker | None = None,
         cancellation: CancellationToken | None = None,
+        publish: "Callable[[Event], None] | None" = None,
     ) -> None:
-        """Store the originating request correlation and the event bus."""
+        """Store the originating request correlation and where events go.
+
+        `publish` is the Orchestrator's outbound route, which addresses each attached
+        frontend by its interface port. Given one, this sink uses it, so run events
+        take the same route as everything else outbound — and `bus` may then be None,
+        because nothing here needs it. Without a publisher it writes to the bus
+        directly, which is the pre-handshake path.
+        """
+
+        if bus is None and publish is None:
+            raise ValueError("A gateway event sink needs a bus or a publisher.")
 
         self._bus = bus
         self._request_id = request_id
         self._source = source
         self._confirmation_broker = confirmation_broker
         self._cancellation = cancellation
+        self._publish = publish
 
     @property
     def request_id(self) -> str | None:
@@ -78,18 +92,20 @@ class GatewayEventSink(RuntimeEventSink):
         turn_signature: str | None = None,
         source: Source | None = None,
     ) -> None:
-        """Push one event with request correlation onto the output plane."""
+        """Send one event with request correlation to the attached frontends."""
 
-        self._bus.emit(
-            Event(
-                type=event_type,
-                source=source or self._source,
-                payload=payload,
-                request_id=self._request_id,
-                session_id=session_id,
-                turn_signature=turn_signature,
-            )
+        event = Event(
+            type=event_type,
+            source=source or self._source,
+            payload=payload,
+            request_id=self._request_id,
+            session_id=session_id,
+            turn_signature=turn_signature,
         )
+        if self._publish is not None:
+            self._publish(event)
+            return
+        self._bus.emit(event)
     def on_run_status(
         self, session_id: str, runtime_id: str, turn_signature: str, status: str
     ) -> None:

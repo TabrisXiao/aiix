@@ -12,7 +12,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from aiix.bootstrap import build_application  # noqa: E402
+from aiix.bootstrap import build_orchestrator  # noqa: E402
+from aiix.orchestration.event_contract import (  # noqa: E402
+    Event,
+    EventType,
+    Source,
+    WorkspaceInit,
+)
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.shell_tool import (  # noqa: E402
     SHELL_JOB_CANCEL_NAME,
@@ -21,11 +27,21 @@ from aiix.runtime.shell_tool import (  # noqa: E402
     SHELL_JOB_WAIT_NAME,
     SHELL_TOOL_NAME,
 )
-from aiix.runtime.tool_gateway import DisabledToolGateway  # noqa: E402
 from aiix.runtime.tool_registry import ToolExecutionContext  # noqa: E402
 
 
-def _context(session, signature: str) -> ToolExecutionContext:
+def _context(session, signature: str, app=None) -> ToolExecutionContext:
+    """Build the context a tool sees, including the conduit the real caller passes.
+
+    The conduit matters: a detached job is started by creating a job runtime through
+    it and sending the work by id. Omitting it here would silently exercise a
+    different path than production takes.
+    """
+
+    conduit = None
+    if app is not None:
+        tool_runtime = app.runtime_registry.get(session.tool_runtime_id)
+        conduit = tool_runtime.conduit if tool_runtime is not None else None
     return ToolExecutionContext(
         signature=signature,
         session_id=session.session_id,
@@ -33,6 +49,7 @@ def _context(session, signature: str) -> ToolExecutionContext:
         workspace=session.agents[session.main_runtime_id].workspace,
         runtime_id=session.tool_runtime_id,
         source_runtime_id=session.main_runtime_id,
+        conduit=conduit,
     )
 
 
@@ -45,18 +62,55 @@ def _wait_until(predicate, timeout: float = 10.0) -> bool:
     return False
 
 
+def _build_over(root: Path):
+    """Build a real orchestrator over `root`; return its bus, loop, and context.
+
+    Not `build_application` directly: only the orchestrator can mint port conduits,
+    and without one every runtime holds `conduit=None`, so a detached job would fall
+    back to a path production never takes. The test has to exercise what ships.
+    """
+
+    orchestrator, bus = build_orchestrator(model_gateway=MockModelGateway())
+    loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
+    loop.start()
+    bus.submit(
+        Event(
+            type=EventType.WORKSPACE_INIT,
+            source=Source.FRONTEND,
+            payload=WorkspaceInit(path=str(root)),
+        )
+    )
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        item = bus.poll_output(timeout=0.1)
+        if isinstance(item, Event) and item.type is EventType.WORKSPACE_STATUS:
+            break
+    else:
+        raise AssertionError("workspace never initialized")
+    context = orchestrator.context
+    assert context is not None, "workspace init did not produce a context"
+    return orchestrator, bus, loop, context
+
+
+def _session_with_runtimes(orchestrator, context, name: str, root: Path):
+    """Create a session *and* its host runtimes, the way the orchestrator would.
+
+    `create_session` only writes the session record. Workspace init rehydrates hosts
+    for sessions that already exist, so one created afterwards has none -- and without
+    a tool runtime there is no conduit, which is what a detached job needs to ask for
+    a job runtime.
+    """
+
+    session = context.session_service.create_session(name, workspace=str(root))
+    orchestrator._ensure_session_runtimes(session.session_id)  # noqa: SLF001
+    return context.session_service.get_session(session.session_id)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
-        app = build_application(
-            data_root=root,
-            model_gateway=MockModelGateway(),
-            tool_gateway=DisabledToolGateway(),
-        )
-        session = app.session_service.create_session(
-            "durable jobs",
-            workspace=str(root),
-        )
+        orchestrator, orchestrator_bus, loop, app = _build_over(root)
+        session = _session_with_runtimes(orchestrator, app, "durable jobs", root)
         definitions = {
             definition.name: definition
             for definition in app.exec_tool_registry.list_definitions()
@@ -79,7 +133,7 @@ def main() -> int:
         foreground = app.exec_tool_registry.call(
             SHELL_TOOL_NAME,
             {"command": foreground_command, "mode": "foreground"},
-            _context(session, "sig_foreground_job"),
+            _context(session, "sig_foreground_job", app),
         )
         foreground_elapsed = time.monotonic() - foreground_started_at
         assert foreground.success, foreground.error
@@ -141,7 +195,7 @@ def main() -> int:
         start = app.exec_tool_registry.call(
             SHELL_TOOL_NAME,
             {"command": command, "mode": "job"},
-            _context(session, "sig_detached_job"),
+            _context(session, "sig_detached_job", app),
         )
         assert start.success, start.error
         job_id = str(start.output["job_id"])
@@ -191,13 +245,16 @@ def main() -> int:
 
         # Clean AIIX shutdown detaches the monitor but leaves the supervisor and
         # command running. The durable RuntimeRecord remains nonterminal.
+        orchestrator_bus.close_input()
+        loop.join(timeout=5.0)
         app.stop()
 
-        recovered_app = build_application(
-            data_root=root,
-            model_gateway=MockModelGateway(),
-            tool_gateway=DisabledToolGateway(),
-        )
+        (
+            recovered_orchestrator,
+            recovered_bus,
+            recovered_loop,
+            recovered_app,
+        ) = _build_over(root)
         recovered_session = recovered_app.session_service.get_session(session.session_id)
         report_ids = {
             entry.runtime_id
@@ -236,7 +293,11 @@ def main() -> int:
         manifest = recovered_app.shell_execution.load_manifest(job_id)
         notification = manifest.get("notification")
         assert isinstance(notification, dict)
-        assert notification["state"] == "pending"
+        # What matters here is that recovery created a durable notice at all -- the
+        # completion is owed to the requester. Its state is a race under a live
+        # orchestrator, which owns the result sink and pays the debt as soon as it
+        # sees it; delivery is asserted on its own further down.
+        assert notification["state"] in {"pending", "delivered"}, notification
 
         # Required manifest reads retry a transient decode/sharing window rather
         # than reporting that an existing durable job disappeared.
@@ -257,34 +318,48 @@ def main() -> int:
         assert retried_manifest["job_id"] == job_id
         # A recovered completion is reported exactly once as the final response to the
         # request that started the job, correlated by that request's signature.
+        # Under a live orchestrator the completion has already been delivered: the
+        # orchestrator owns the result sink from workspace init and reported it to the
+        # requesting agent. That is the shipped path, so assert it happened rather than
+        # intercepting ahead of it.
+        # Delivery is asynchronous: the job monitor dispatches the completion on its
+        # own thread once the supervisor settles, so wait for it rather than assuming
+        # it landed before this line.
+        assert _wait_until(
+            lambda: recovered_app.shell_execution.load_manifest(job_id)["notification"][
+                "state"
+            ]
+            == "delivered"
+        ), recovered_app.shell_execution.load_manifest(job_id)["notification"]
+
+        # Re-arm the durable notice to inspect the submission itself. Re-arming is also
+        # exactly the crash window this design guards: submission happened, the
+        # acknowledgement did not, and a fresh process re-submits.
         submitted: list[object] = []
+        manifest = recovered_app.shell_execution.load_manifest(job_id)
+        manifest["notification"]["state"] = "pending"
+        manifest["notification"]["delivered_at"] = None
+        recovered_app.shell_execution._write_json(manifest_path, manifest)  # noqa: SLF001
+        recovered_app.shell_execution._queued_notifications.clear()  # noqa: SLF001
         recovered_app.shell_execution.set_result_sink(submitted.append)
-        assert len(submitted) == 1
+        assert len(submitted) == 1, submitted
         assert job_id in submitted[0].content
         assert submitted[0].session_id == recovered_session.session_id
         assert submitted[0].origin == "tool"
         assert submitted[0].signature == manifest["signature"]
         message_id = submitted[0].info_id
-        assert (
-            recovered_app.shell_execution.load_manifest(job_id)["notification"]["state"]
-            == "delivered"
-        )
 
         # Retiring the notification durably is what stops a restart from replaying
         # every historical completion: re-scanning now submits nothing.
         recovered_app.shell_execution.dispatch_pending_notifications()
         assert len(submitted) == 1
 
-        # Recreate the crash window where submission happened but the manifest
-        # acknowledgement did not. A fresh process re-submits, and the deterministic
-        # info_id is what keeps the session transcript free of duplicates.
+        # Replay the crash window once more. The deterministic info_id is what keeps
+        # the session transcript free of duplicates across the re-submission.
         manifest = recovered_app.shell_execution.load_manifest(job_id)
         manifest["notification"]["state"] = "pending"
         manifest["notification"]["delivered_at"] = None
-        recovered_app.shell_execution._write_json(  # noqa: SLF001
-            manifest_path,
-            manifest,
-        )
+        recovered_app.shell_execution._write_json(manifest_path, manifest)  # noqa: SLF001
         recovered_app.shell_execution._queued_notifications.clear()  # noqa: SLF001
         recovered_app.shell_execution.dispatch_pending_notifications()
         assert len(submitted) == 2
@@ -320,7 +395,7 @@ def main() -> int:
         second = recovered_app.exec_tool_registry.call(
             SHELL_TOOL_NAME,
             {"command": cancel_command, "mode": "job"},
-            _context(recovered_session, "sig_cancel_target"),
+            _context(recovered_session, "sig_cancel_target", recovered_app),
         )
         assert second.success
         cancel_job_id = str(second.output["job_id"])
@@ -368,7 +443,7 @@ def main() -> int:
                 "mode": "job",
                 "max_runtime_seconds": 0.25,
             },
-            _context(recovered_session, "sig_limited_job"),
+            _context(recovered_session, "sig_limited_job", recovered_app),
         )
         assert limited.success
         limited_wait = recovered_app.exec_tool_registry.call(
@@ -403,6 +478,8 @@ def main() -> int:
         }
         assert "does not belong" in str(denied.error)
 
+        recovered_bus.close_input()
+        recovered_loop.join(timeout=5.0)
         recovered_app.stop()
 
     print("durable detached shell job checks passed")

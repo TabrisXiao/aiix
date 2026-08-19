@@ -20,6 +20,20 @@ SESSION_HOST_RUNTIME_KINDS = frozenset({"agent", "standby_tool"})
 PER_REQUEST_RUNTIME_KINDS = frozenset({"subagent", "job"})
 
 RUNTIME_KINDS = set(SESSION_HOST_RUNTIME_KINDS | PER_REQUEST_RUNTIME_KINDS)
+
+# Per-request kinds that a restart may reattach to, rather than declare lost.
+#
+# A `job` qualifies because its work lives in an external OS process: the supervisor
+# is spawned detached and keeps running when aiix exits, so reattaching is only
+# resuming a watch on something still happening. Whether a given job actually
+# qualifies is a further question its own durable state answers -- the supervisor PID
+# must still exist and its heartbeat must be fresh.
+#
+# A `subagent` does not qualify and must never be added here. Its work was in-process
+# inference; nothing survived the exit to reattach to, so "reviving" one would re-run
+# the model and repeat every tool effect the original had already committed. A
+# subagent that did not finish is lost, and lost is the honest answer.
+REVIVABLE_RUNTIME_KINDS = frozenset({"job"})
 # A runtime status describes the *runtime*. How its work turned out is carried by the
 # request's final response, which is why there is no succeeded/failed/cancelled here:
 # a one-shot runtime becomes `terminated` however its work went.

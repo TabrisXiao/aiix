@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from aiix.domain.models import RuntimeRecord
+from aiix.domain.models import SESSION_HOST_RUNTIME_KINDS, RuntimeRecord
 from aiix.domain.protocol import new_message_id, utc_now_iso
 from aiix.runtime.runtime_object import RuntimeModule, RuntimeObject, RuntimeSnapshot
 from aiix.runtime.runtime_retention import RuntimeArtifactGuard
@@ -95,10 +95,18 @@ class RuntimeRegistry:
         """Persist orphaned in-process runtimes as lost before new admission.
 
         A newly constructed registry has no live executors. Every nonterminal
-        lifecycle record therefore belongs to a prior process. Stable agent and
-        standby-tool hosts are marked lost first and may then be rehydrated as
-        fresh idle wrappers by the orchestrator. One-shot subagents and jobs stay
-        lost because replaying their work could repeat provider or tool effects.
+        lifecycle record therefore belongs to a prior process, so the default answer
+        is `lost`.
+
+        Two things escape that default, and they escape it differently. Session hosts
+        are marked lost here and then rehydrated as fresh idle wrappers by the
+        orchestrator -- nothing of the old one is resumed, a new one takes its place.
+        A `REVIVABLE_RUNTIME_KINDS` runtime whose external work is still running is
+        exempted *before* this pass, via `recoverable_runtime_ids`, because there is
+        something real to reattach to.
+
+        Everything else stays lost, subagents emphatically so: their work was
+        in-process inference, and replaying it would repeat provider and tool effects.
         """
 
         with self._lock:
@@ -125,7 +133,7 @@ class RuntimeRegistry:
                         status="lost",
                         action=(
                             "reset_host"
-                            if record.runtime_kind in {"agent", "standby_tool"}
+                            if record.runtime_kind in SESSION_HOST_RUNTIME_KINDS
                             else "mark_lost"
                         ),
                         reconciled_at=timestamp,
