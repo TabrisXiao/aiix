@@ -70,7 +70,9 @@ class SubagentStart:
     runtime_id: str | None = None
     status: str = "failed"
     error: str | None = None
-    release: Callable[[], None] | None = field(default=None, repr=False)
+    # No `release` callable: the parent releases the subagent by sending it a
+    # `proceed` package, addressed by `runtime_id`. A callable handed across runtimes
+    # is exactly what a port replaces.
 
 
 class SubagentService:
@@ -95,11 +97,54 @@ class SubagentService:
         self._profile_registry = profile_registry
         self._runtime_registry = runtime_registry
         self._result_sink: BackgroundResultSink | None = None
+        self._event_sink_factory: Callable[[str | None], RuntimeEventSink] | None = None
+        # One gate per waiting subagent, released when its `proceed` package arrives.
+        self._start_gates: dict[str, threading.Event] = {}
+        self._gates_lock = threading.Lock()
+
+    def _release_on_proceed(self, runtime_id: str) -> None:
+        """Drain one subagent's inbox and let it run when the parent says so.
+
+        The parent commits its transcript first, then sends `proceed`. Without that
+        ordering a fast subagent could report completion before anything recorded that
+        it started, leaving a result whose cause is not in the transcript.
+        """
+
+        from aiix.orchestration.ports import read_package
+
+        runtime = self._runtime_registry.get(runtime_id)
+        if runtime is None:
+            return
+        for instruction in runtime.drain_instructions():
+            name, _data = read_package(instruction.payload)
+            if name != "proceed":
+                raise NotImplementedError(
+                    f"Subagent runtime has no handler for package '{name}'."
+                )
+            with self._gates_lock:
+                gate = self._start_gates.pop(runtime_id, None)
+            if gate is not None:
+                gate.set()
 
     def set_result_sink(self, sink: BackgroundResultSink) -> None:
         """Bind the orchestrator-owned conduit for reporting final results."""
 
         self._result_sink = sink
+
+    def set_event_sink_factory(
+        self,
+        factory: Callable[[str | None], RuntimeEventSink],
+    ) -> None:
+        """Bind how a subagent builds the sink it reports its own events through.
+
+        A subagent used to be handed the *parent's* live sink. That made the parent's
+        in-process object part of the subagent's interface, which is precisely what
+        cannot travel in a package. It now builds its own from the Orchestrator,
+        correlated to the same originating request, so the two are equivalent to a
+        reader while the coupling is gone.
+        """
+
+        self._event_sink_factory = factory
 
     def available_types(self) -> list[SubagentProfile]:
         """Return the configured subagent profiles for tool-schema generation."""
@@ -113,7 +158,6 @@ class SubagentService:
         task: str,
         context_hints: str | None,
         session_config: dict[str, object] | None,
-        event_sink: RuntimeEventSink | None,
         parent_session_id: str,
         source_runtime_id: str,
         parent_turn_signature: str,
@@ -124,7 +168,13 @@ class SubagentService:
     ) -> SubagentStart:
         """Start one delegated subagent and return without waiting for completion."""
 
-        active_event_sink = event_sink or NullRuntimeEventSink()
+        # The subagent's own sink, built from the Orchestrator and correlated to the
+        # request that asked for it — not the parent's object handed down.
+        active_event_sink: RuntimeEventSink = (
+            self._event_sink_factory(request_id)
+            if self._event_sink_factory is not None
+            else NullRuntimeEventSink()
+        )
         try:
             profile = self._profile_registry.get_profile(subagent_type)
         except Exception as exc:  # noqa: BLE001
@@ -143,6 +193,8 @@ class SubagentService:
         subagent_config = self._build_subagent_config(profile, session_config)
         task_text = self._compose_task(task, context_hints)
         start_gate = threading.Event()
+        with self._gates_lock:
+            self._start_gates[runtime_id] = start_gate
 
         def _event_info(**overrides: object) -> SubagentEventInfo:
             base = {
@@ -163,6 +215,9 @@ class SubagentService:
         ) -> SubagentResult:
             """Run and parse the isolated agent inside its one-shot wrapper."""
 
+            # Wait for the parent to say it has committed. The signal crosses runtimes
+            # as a `proceed` package; this Event is only how the arrival reaches this
+            # thread, which is a detail inside one runtime rather than an interface.
             start_gate.wait()
             if runtime_context.is_cancelled():
                 raise RuntimeError(
@@ -207,6 +262,7 @@ class SubagentService:
                 persistent=False,
                 admission_timeout=None,
             )
+            runtime.set_inbox_pending_handler(self._release_on_proceed)
         except RuntimeAdmissionError as exc:
             agent_engine.stop()
             try:
@@ -332,7 +388,6 @@ class SubagentService:
             success=True,
             runtime_id=runtime_id,
             status="running",
-            release=start_gate.set,
         )
 
     def _submit_completion(

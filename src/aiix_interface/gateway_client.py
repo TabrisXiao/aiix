@@ -41,6 +41,7 @@ from aiix.orchestration.event_contract import (
     SecretSet,
     SecretStatusRequest,
     ToolConfirm,
+    InterfaceAttach,
     SessionCreate,
     SessionConfigUpdate,
     SessionResume,
@@ -49,6 +50,7 @@ from aiix.orchestration.event_contract import (
 )
 
 from aiix.orchestration.event_bus import EventBus
+from aiix.orchestration.ports import ORCHESTRATOR_TARGET
 
 from aiix_interface.config import InterfaceConfig
 from aiix_interface.secrets import (
@@ -90,6 +92,12 @@ class GatewayClient:
         else:
             self._secret_store = InMemorySecretStore()
         self._session_id: str | None = None
+        # The port identity the orchestrator assigns at `attach()`. Empty until then,
+        # which is the pre-handshake path where outbound traffic uses the plane.
+        self._interface_id: str = ""
+        # A port back to the orchestrator, taken once attached. None means "submit
+        # directly" — either not attached yet, or no orchestrator to hold a port to.
+        self._orchestrator_port: Any | None = None
 
     # -- Configuration ----------------------------------------------------------
 
@@ -222,6 +230,45 @@ class GatewayClient:
         except Exception as exc:  # noqa: BLE001
             raise InterfaceError(f"Could not execute agent tool: {exc}") from exc
         return dict(result)
+
+    @property
+    def interface_id(self) -> str:
+        """Return the port identity the orchestrator assigned, or "" before attaching."""
+
+        return self._interface_id
+
+    def attach(self) -> str:
+        """Ask the orchestrator for a port of this frontend's own (blocking).
+
+        The first startup step, before `init_workspace`: a frontend needs somewhere to
+        receive replies before it can meaningfully ask for anything else, which is why
+        the orchestrator answers this without a workspace.
+
+        The request carries no identity. One this frontend chose would be one it could
+        forge, so the orchestrator assigns it — exactly as it does for a runtime.
+
+        Attaching is not required. A frontend that skips it still works: the
+        orchestrator has nobody to address and writes to the output plane instead. That
+        is what keeps older frontends running while this moves over.
+        """
+
+        events = self._request_blocking(
+            self._build_event(EventType.INTERFACE_ATTACH, InterfaceAttach()),
+            stop_when=lambda event: event.type
+            in {EventType.INTERFACE_ATTACHED, EventType.ERROR},
+        )
+        attached = self._find(events, EventType.INTERFACE_ATTACHED)
+        self._interface_id = str(getattr(attached.payload, "interface_id", "") or "")
+        # Having been given an identity, take a port back to the orchestrator and use
+        # it from here on. Sends are then addressed and observable as port traffic,
+        # rather than appearing on a plane with no stated sender.
+        io = getattr(self._core_tool_service, "io", None)
+        if io is not None and self._interface_id:
+            self._orchestrator_port = io.get_port(
+                ORCHESTRATOR_TARGET,
+                self._interface_id,
+            )
+        return self._interface_id
 
     def init_workspace(self, path: str | None = None) -> dict[str, Any]:
         """Establish the orchestrator's workspace (blocking; first startup step).
@@ -630,8 +677,27 @@ class GatewayClient:
         if not self._session_id:
             raise InterfaceError("No active session exists.")
         event = self._build_event(event_type, payload, session_id=self._session_id)
-        self._bus.submit(event)
+        self._send(event)
         return str(event.request_id)
+
+    def _send(self, event: Event) -> None:
+        """Send one request to the orchestrator.
+
+        Through this frontend's port once it has attached, so inbound traffic is
+        *addressed* rather than written to a shared plane. The plane still carries the
+        bytes underneath; what has moved is who the frontend is talking to.
+
+        Before attaching — or in a composition with no orchestrator to hold a port to —
+        it submits directly, which is the path a frontend that never handshakes takes.
+        """
+
+        port = self._orchestrator_port
+        if port is None:
+            self._bus.submit(event)
+            return
+        outcome = port.send({"name": "event", "data": {"event": event}})
+        if outcome != "accepted":
+            raise InterfaceError(f"The orchestrator did not accept the request: {outcome}")
 
     def _build_event(
         self,
@@ -666,7 +732,7 @@ class GatewayClient:
         """
 
         self._bus.emit_request_trace(request)
-        self._bus.submit(request)
+        self._send(request)
 
         wait_timeout = self._config.request_timeout if timeout is None else timeout
         deadline = time.monotonic() + wait_timeout

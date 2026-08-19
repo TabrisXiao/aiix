@@ -1,0 +1,195 @@
+"""Verify background starts yield and completions resume the session agent."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from aiix.bootstrap import build_orchestrator  # noqa: E402
+from aiix.domain.protocol import new_message_id  # noqa: E402
+from aiix.orchestration.event_contract import (  # noqa: E402
+    Event,
+    EventType,
+    RunMessage,
+    SessionCreate,
+    Source,
+    WorkspaceInit,
+)
+from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall  # noqa: E402
+
+
+class AsyncJobGateway:
+    """Start one detached command, then answer only after its runtime input."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def complete_context(self, context):
+        self.calls += 1
+        completions = [
+            message
+            for message in context.messages
+            if message.origin == "tool"
+            and message.kind == "message"
+            and "Detached shell job completion" in message.content
+        ]
+        if completions:
+            assert "ASYNC_JOB_DONE" in completions[-1].content
+            return ModelResponse(content="Observed the asynchronous shell-job completion.")
+
+        command = (
+            f'"{sys.executable}" -c "import time; time.sleep(0.4); '
+            "print('ASYNC_JOB_DONE')\""
+        )
+        return ModelResponse(
+            content="Starting the background command.",
+            tool_calls=[
+                RequestedToolCall(
+                    id="sig_async_job",
+                    name="shell_command",
+                    arguments={"command": command, "mode": "job"},
+                )
+            ],
+        )
+
+
+def _submit(bus, event_type, payload, session_id=None) -> str:
+    request_id = new_message_id("req")
+    bus.submit(
+        Event(
+            type=event_type,
+            source=Source.FRONTEND,
+            payload=payload,
+            request_id=request_id,
+            session_id=session_id,
+        )
+    )
+    return request_id
+
+
+def _wait(bus, predicate, timeout: float = 15.0) -> list[Event]:
+    events: list[Event] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        item = bus.poll_output(timeout=0.1)
+        if isinstance(item, Event):
+            events.append(item)
+            if predicate(item):
+                return events
+    raise AssertionError("Timed out waiting for asynchronous runtime input.")
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        gateway = AsyncJobGateway()
+        orchestrator, bus = build_orchestrator(model_gateway=gateway)
+        loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
+        loop.start()
+        try:
+            _submit(bus, EventType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
+            _wait(bus, lambda event: event.type is EventType.WORKSPACE_STATUS)
+            _submit(
+                bus,
+                EventType.SESSION_CREATE,
+                SessionCreate(session_config={"agent_category": "general_assistant"}),
+            )
+            created = _wait(bus, lambda event: event.type is EventType.SESSION_STATUS)
+            session_id = next(
+                event.session_id
+                for event in created
+                if event.type is EventType.ACCEPTED and event.session_id
+            )
+
+            original_request_id = _submit(
+                bus,
+                EventType.RUN_MESSAGE,
+                RunMessage(content="run async job demo"),
+                session_id,
+            )
+            _wait(
+                bus,
+                lambda event: (
+                    event.request_id == original_request_id
+                    and event.type is EventType.RUN_RESPONSE
+                    and event.payload.mode == "yielded"
+                ),
+            )
+            assert gateway.calls == 1, "job start incorrectly triggered immediate inference"
+
+            final_events = _wait(
+                bus,
+                lambda event: (
+                    event.type is EventType.RUN_RESPONSE
+                    and event.payload.mode == "final"
+                ),
+            )
+            final = next(
+                event
+                for event in final_events
+                if event.type is EventType.RUN_RESPONSE
+            )
+            assert final.request_id != original_request_id
+            assert final.payload.content == "Observed the asynchronous shell-job completion."
+            assert gateway.calls == 2
+
+            context = orchestrator.context
+            assert context is not None
+            session = context.session_service.get_session(session_id)
+            messages = session.agents[session.main_runtime_id].messages
+            # Six, not five: the job runtime now reports its own start as a
+            # non-final update before the tool acknowledgement and the completion.
+            # It is a STATUS_UPDATE, so it lands in the transcript without costing an
+            # inference -- `gateway.calls == 2` above is what pins that down.
+            assert [message.role for message in messages[-6:]] == [
+                "user",
+                "agent",
+                "user",
+                "user",
+                "user",
+                "agent",
+            ]
+            assert [message.origin for message in messages[-6:]] == [
+                "user",
+                "agent",
+                "tool",
+                "tool",
+                "tool",
+                "agent",
+            ]
+            started = next(
+                message
+                for message in messages
+                if "detached_shell_job_started" in message.content
+            )
+            assert started.origin == "tool"
+            completion = next(
+                message
+                for message in messages
+                if message.origin == "tool"
+                and message.kind == "message"
+                and "Detached shell job completion" in message.content
+            )
+            assert "ASYNC_JOB_DONE" in completion.content
+
+            # The acknowledgement left the request open; the completion closed it.
+            # Without that, an agent would sit waiting on work that already finished
+            # and nothing could tell that background work had been orphaned.
+            main_runtime = context.runtime_registry.get(session.main_runtime_id)
+            assert main_runtime is not None
+            assert main_runtime.check_status().pending_requests == 0
+        finally:
+            bus.close_input()
+            loop.join(timeout=5.0)
+
+    print("asynchronous shell-job input checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
