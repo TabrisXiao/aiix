@@ -996,6 +996,19 @@ class Orchestrator(AiixUnit):
             self._on_runtime_updated
         )
         try:
+            # Recovery, then rehydration, in that order and in one place. Reconciling
+            # refuses to run once any runtime exists, so it has to precede the hosts;
+            # and reattached jobs report to parents that must exist, so the hosts have
+            # to precede any traffic. This is the only composition that owns runtimes,
+            # which is why it is the only one that recovers.
+            from aiix.bootstrap import recover_startup_runtimes
+
+            recover_startup_runtimes(
+                shell_execution=context.shell_execution,
+                runtime_registry=context.runtime_registry,
+                runtimes=context.storage.runtimes,
+                session_service=context.session_service,
+            )
             self._rehydrate_session_hosts()
         except Exception as exc:  # noqa: BLE001
             context.stop()

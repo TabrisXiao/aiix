@@ -193,7 +193,6 @@ def build_application(
     model_defaults: dict | None = None,
     shell_defaults: dict | None = None,
     runtime_defaults: dict | None = None,
-    recover_runtimes: bool = True,
     conduit_factory: "Callable[[str], object] | None" = None,
     event_publisher: "Callable[[object], None] | None" = None,
 ) -> ApplicationContext:
@@ -209,11 +208,11 @@ def build_application(
     `conduit_factory` mints each runtime's port conduit, bound to its id. Omit it and
     runtimes hold none, which suits a read-only build that never routes anything.
 
-    `recover_runtimes` must be False for a read-only build over a workspace that
-    another application may be using. Startup recovery *writes*: it marks runtimes it
-    cannot account for as lost and reports that loss to their parents. A diagnostic
-    that builds a throwaway application to read state would otherwise declare the live
-    application's runtimes dead.
+    Building an application never recovers runtimes. Recovery *writes* — it marks
+    runtimes it cannot account for as lost and reports that loss to their parents — so
+    a diagnostic that builds a throwaway application over a live workspace must not
+    trigger it. It is the Orchestrator that recovers, once, at workspace init, because
+    that is the only composition that owns runtimes in the first place.
     """
 
     env_data_root = os.getenv("AIIX_DATA_ROOT")
@@ -301,13 +300,6 @@ def build_application(
             5.0,
         ),
     )
-    if recover_runtimes:
-        _recover_startup_runtimes(
-            shell_execution=shell_execution,
-            runtime_registry=runtime_registry,
-            runtimes=storage.runtimes,
-            session_service=session_service,
-        )
     retention_values = resolved_runtime_defaults.get("retention", {})
     runtime_retention = RuntimeRetentionManager(
         storage.runtimes,
@@ -550,7 +542,7 @@ def build_orchestrator(
     return orchestrator, shared_bus
 
 
-def _recover_startup_runtimes(
+def recover_startup_runtimes(
     *,
     shell_execution: "ShellExecutionUnit",
     runtime_registry: RuntimeRegistry,

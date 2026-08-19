@@ -185,6 +185,22 @@ def main() -> int:
         assert main_runtime.check_status().status == "idle"
         assert not main_runtime.check_status().pending_instructions
 
+        # Building an application does not recover. A read-only diagnostic build over
+        # a live workspace used to need `recover_runtimes=False` to avoid declaring
+        # the running application's runtimes lost; now there is no flag to forget,
+        # because only the Orchestrator recovers.
+        observer = build_application(
+            data_root=root,
+            model_gateway=MockModelGateway(),
+            tool_gateway=DisabledToolGateway(),
+        )
+        try:
+            assert observer.runtime_registry.startup_reconciliation.count == 0, (
+                "building an application must not reconcile runtimes"
+            )
+        finally:
+            observer.stop()
+
         # A stopped session stays stopped; recovery does not silently resurrect
         # its stable runtime hosts.
         assert context.runtime_registry.get(stopped.main_runtime_id) is None
