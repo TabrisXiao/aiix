@@ -101,6 +101,7 @@ class GatewayEventSink(RuntimeEventSink):
             request_id=self._request_id,
             session_id=session_id,
             turn_signature=turn_signature,
+            final=event_type.closes_request,
         )
         if self._publish is not None:
             self._publish(event)

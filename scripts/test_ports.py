@@ -343,6 +343,26 @@ def main() -> int:
             assert io.get_port(interface_id).status() == PORT_INVALID
             assert app.orchestrator.detach_interface(interface_id) is False
             print("interface handshake, delivery, and boundary: ok")
+            # Every outbound event says whether it closed its request, so a consumer
+            # asks rather than memorising which types are terminal. A list like that
+            # is wrong the moment a type is added, and silently: the request never
+            # clears and the frontend waits forever.
+            with app._lock:  # noqa: SLF001
+                observed = list(app.events)
+            marked = [event for event in observed if event.final is not None]
+            assert marked, "no outbound event carried a final mark"
+            closers = {event.type for event in marked if event.final}
+            openers = {event.type for event in marked if not event.final}
+            # A result closes; the handshake that opens a request does not.
+            assert EventType.ACCEPTED in openers, sorted(t.value for t in openers)
+            assert EventType.ACCEPTED not in closers
+            for event_type in closers:
+                assert event_type.closes_request or event_type in {
+                    EventType.RUNTIME_CONTROL,
+                    EventType.AGENT_INSTRUCTION,
+                }, event_type
+            print("outbound events carry a final mark: ok")
+
 
             # A second session's runtime carries a conduit bound to *that* session, so
             # the same `get_any_port("standby_tool")` call resolves somewhere else.

@@ -60,8 +60,6 @@ from aiix_interface.secrets import (
     resolve_secret_store,
 )
 
-# Terminal event types for an in-flight chat request.
-_CHAT_TERMINALS = {EventType.RUN_RESPONSE, EventType.BUSY, EventType.ERROR}
 
 
 class InterfaceError(RuntimeError):
@@ -650,11 +648,14 @@ class GatewayClient:
 
         if not isinstance(event.request_id, str):
             return
+        # The event says whether it closed its request. Asking it beats keeping a list
+        # of which types happen to be terminal — such a list is wrong the moment a
+        # type is added, and silently so: the request just never clears.
         instruction_terminal = (
             event.type is EventType.AGENT_INSTRUCTION
             and getattr(event.payload, "status", None) in {"applied", "rejected"}
         )
-        if event.type in _CHAT_TERMINALS or instruction_terminal:
+        if event.final or instruction_terminal:
             with self._inflight_lock:
                 self._inflight.discard(event.request_id)
 

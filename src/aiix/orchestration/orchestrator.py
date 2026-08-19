@@ -582,8 +582,14 @@ class Orchestrator(AiixUnit):
         payload,
         session_id: str | None = None,
         turn_signature: str | None = None,
+        final: bool | None = None,
     ) -> None:
-        """Emit one outbound event correlated to the originating request."""
+        """Emit one outbound event correlated to the originating request.
+
+        `final` says whether this closes the request. Left unset it comes from the
+        type, which is right for everything whose answer does not depend on which
+        reply it is — `RUNTIME_CONTROL` being the one that does.
+        """
 
         self._publish(
             Event(
@@ -593,6 +599,7 @@ class Orchestrator(AiixUnit):
                 request_id=request.request_id,
                 session_id=session_id or request.session_id,
                 turn_signature=turn_signature or request.turn_signature,
+                final=event_type.closes_request if final is None else final,
             )
         )
 
@@ -1172,6 +1179,8 @@ class Orchestrator(AiixUnit):
                 message=("Cancellation requested." if accepted else _runtime_route_message(reply)),
             ),
             session_id=session_id,
+            # Cancellation is answered once and this is the answer.
+            final=True,
         )
 
     def _handle_runtime_instruction(self, request: Event) -> None:
@@ -1258,6 +1267,8 @@ class Orchestrator(AiixUnit):
                 message="Instruction queued.",
             ),
             session_id=session_id,
+            # Not the answer: `applied` or `rejected` follows and closes this.
+            final=False,
         )
 
     def _handle_runtime_subscribe(self, request: Event) -> None:
