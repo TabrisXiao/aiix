@@ -409,10 +409,7 @@ class ShellExecutionUnit:
         # transcript (`_close_orphaned_background_work`). Parented to the tool runtime
         # that notice would land where nothing reads it, and the agent would wait on a
         # request that can never close.
-        runtime = self.runtime_registry.get(job_id)
-        if runtime is not None and runtime.record.parent_runtime_id != source_runtime_id:
-            runtime.record.parent_runtime_id = source_runtime_id
-            self.runtime_repository.save(runtime.record)
+        self.runtime_registry.reparent(job_id, source_runtime_id)
 
         job_dir = self.store.job_dir(job_id)
         self.runtime_registry.artifact_guard.activate(job_dir)

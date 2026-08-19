@@ -146,6 +146,25 @@ class RuntimeRegistry:
             self._startup_reconciliation = report
             return report
 
+    def reparent(self, runtime_id: str, parent_runtime_id: str) -> None:
+        """Record which runtime one piece of work reports to.
+
+        `parent_runtime_id` means the runtime that is waiting, not the one that called
+        the constructor. Work is created through the conduit of whichever runtime
+        happened to be executing, but the requester is usually someone else — and
+        startup reconciliation writes a lost-work notice into the *parent's*
+        transcript, so getting this wrong files that notice where nothing reads it.
+        """
+
+        if not runtime_id or not parent_runtime_id:
+            return
+        runtime = self.get(runtime_id)
+        record = runtime.record if runtime is not None else self._repository.load(runtime_id)
+        if record is None or record.parent_runtime_id == parent_runtime_id:
+            return
+        record.parent_runtime_id = parent_runtime_id
+        self._repository.save(record)
+
     def create(
         self,
         *,
