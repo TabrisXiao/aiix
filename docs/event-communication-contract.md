@@ -728,7 +728,14 @@ Frontend behavior:
 - do not assume the backend process is dead
 - if `recoverable` is true, the frontend may allow retry or continue interaction
 
-### 7.2.1 `signal.busy`
+### 7.2.1 `signal.busy` — **REMOVED**
+
+> **Superseded.** There is no `signal.busy` type. Refusal is a `signal.accepted`
+> carrying `status: "busy"` (with `active_signature` when a run is in progress), and
+> it is marked `final` because nothing follows it. Modelling a refusal as its own type
+> made every consumer learn two shapes for one thing — the handshake. See `G10` in
+> `refactor.md` and the "Outbound events say whether they close a request" section of
+> `updates.md`. The description below is kept for the wire history only.
 
 Meaning:
 

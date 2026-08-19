@@ -65,7 +65,6 @@ class EventType(Enum):
 
     # -- outbound signals: handshake (exactly one first reply per request) --
     ACCEPTED = "signal.accepted"
-    BUSY = "signal.busy"
     ERROR = "signal.error"
     # -- outbound signals: status / lifecycle / progress indicators --
     WORKSPACE_STATUS = "signal.workspace.status"
@@ -286,21 +285,20 @@ class ToolExec(Payload):
 
 @dataclass(slots=True, frozen=True)
 class Accepted(Payload):
-    """The request was accepted and will be processed."""
+    """The handshake for one request: whether it was taken up, and if not, why.
+
+    `status` is `accepted` or `busy`. There is no separate busy *type*: refusing a
+    request is one of the answers the handshake can give, not a different kind of
+    event, and modelling it as a type meant every consumer had to learn two shapes for
+    one thing. A `busy` handshake is final — nothing further follows it.
+
+    `active_signature` names the run already in progress, when there is one.
+    """
 
     request_type: str
     summary: str = "Request accepted."
     status: str = "accepted"
-
-
-@dataclass(slots=True, frozen=True)
-class Busy(Payload):
-    """The target session already has an active run, so the turn did not start."""
-
-    request_type: str
-    summary: str = "The session is busy with an active run."
     active_signature: str | None = None
-    status: str = "busy"
 
 
 @dataclass(slots=True, frozen=True)
@@ -581,7 +579,6 @@ class StreamChunk(Payload):
 _CLOSING_EVENT_TYPES = frozenset(
     {
         # Refusals and failures end a request as surely as a result does.
-        EventType.BUSY,
         EventType.ERROR,
         # Results.
         EventType.WORKSPACE_STATUS,
