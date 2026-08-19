@@ -928,7 +928,11 @@ class AiixApp(App[None], inherit_bindings=False):
                 else:
                     self._assistant(content)
             return
-        if event.type is EventType.BUSY:
+        # A refusal is a handshake with `status="busy"`, not a type of its own.
+        if (
+            event.type is EventType.ACCEPTED
+            and getattr(event.payload, "status", None) == "busy"
+        ):
             self._system("the previous message is still running; use /stop to interrupt it")
             return
         if event.type is EventType.ERROR:

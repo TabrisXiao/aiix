@@ -282,7 +282,11 @@ class CliRenderer:
 
         payload = event.payload
 
-        if event.type is EventType.BUSY:
+        # A refusal is a handshake with `status="busy"`, not a type of its own.
+        if (
+            event.type is EventType.ACCEPTED
+            and getattr(payload, "status", None) == "busy"
+        ):
             self._write_system_message(
                 "sys> the previous message is still running; wait for it to finish or type /stop."
             )
@@ -416,7 +420,7 @@ class CliRenderer:
             self._flush_pending_request(request_id)
         self._emit_trace_line(label)
 
-    _HANDSHAKE_TYPES = frozenset({EventType.ACCEPTED, EventType.BUSY, EventType.ERROR})
+    _HANDSHAKE_TYPES = frozenset({EventType.ACCEPTED, EventType.ERROR})
 
     def _flush_pending_request(self, request_id: str) -> None:
         """Emit a buffered request that never got its handshake, on its own line."""
