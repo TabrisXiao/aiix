@@ -784,6 +784,9 @@ class AiixApp(App[None], inherit_bindings=False):
                 daemon=True,
             )
             self._orchestrator_thread.start()
+            # A port of its own first, so replies arrive there rather than on the
+            # shared plane.
+            self._client.attach()
             self._client.init_workspace()
             self._client.check_status()
             restored: dict[str, Any] | None = None

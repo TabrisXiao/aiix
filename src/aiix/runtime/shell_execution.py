@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from aiix.domain.models import RuntimeRecord
+from aiix.domain.models import REVIVABLE_RUNTIME_KINDS, RuntimeRecord
 from aiix.domain.protocol import new_message_id, utc_now_iso
 from aiix.runtime.runtime_object import (
     RuntimeLostError,
@@ -24,12 +24,16 @@ from aiix.runtime.runtime_object import (
 )
 from aiix.runtime.runtime_registry import RuntimeRegistry
 from aiix.runtime.runtime_completion import BackgroundResult, BackgroundResultSink
+from aiix.runtime.agent_update import AgentUpdateType
+from aiix.runtime.runtime_request import RequestResponse, RequestStage
 from aiix.runtime.runtime_scheduler import RuntimeAdmissionError
+from aiix.runtime.shell_job_store import ShellJobStore, process_exists
 from aiix.runtime.tool_registry import ToolExecutionContext, ToolResult
 from aiix.storage.base import RuntimeRepository
 
 if TYPE_CHECKING:
     from aiix.orchestration.session_service import SessionService
+    from aiix.runtime.runtime_object import RuntimeObject
 
 SHELL_JOB_SCHEMA_VERSION = 1
 SHELL_JOB_TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "lost"}
@@ -97,9 +101,19 @@ class ShellJobModule:
         self.launch_error: str | None = None
         self.last_manifest: dict[str, Any] | None = None
         self._detach_requested = threading.Event()
+        self._reported_start = False
 
     def run(self, context: RuntimeOperationContext, payload: object) -> dict[str, Any]:
-        _ = payload
+        # A job runtime created through `conduit.create_runtime("job")` exists before its
+        # work is known, so the spec arrives here in the package. A reattached or
+        # service-created job already has its manifest on disk and passes nothing.
+        if isinstance(payload, dict) and payload:
+            try:
+                self.execution.prepare_job_from_spec(self.job_id, payload)
+            except Exception as exc:  # noqa: BLE001
+                self.launch_error = str(exc)
+                self.launched.set()
+                raise
         try:
             if self.launch_new:
                 self.execution.launch_supervisor(self.job_id)
@@ -128,6 +142,12 @@ class ShellJobModule:
                 *SHELL_JOB_TERMINAL_STATUSES,
             }:
                 self.launched.set()
+                # Report the start once, and only for a detached job: a foreground
+                # caller is still blocked on the result and learns nothing from being
+                # told the thing it is waiting for has begun.
+                if self.survive_shutdown and not self._reported_start:
+                    self._reported_start = True
+                    self.execution.report_job_started(self.job_id, context.conduit)
             if self.emit_stream is not None:
                 stdout_offset = self.execution.emit_new_output(
                     self.job_id, "stdout", stdout_offset, self.emit_stream
@@ -184,24 +204,297 @@ class ShellExecutionUnit:
         default_max_runtime_seconds: float | None = None,
         cancel_grace_seconds: float = 5.0,
     ) -> None:
-        self.jobs_root = (temp_root / "jobs").resolve()
-        self.jobs_root.mkdir(parents=True, exist_ok=True)
+        # Durable state lives in the store, not here. This unit runs jobs; the store
+        # remembers them, and outlives any runtime that ran one.
+        self.store = ShellJobStore(
+            temp_root,
+            runtime_repository,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            stale_after_seconds=stale_after_seconds,
+            result_tail_bytes=result_tail_bytes,
+        )
         self.runtime_registry = runtime_registry
         self.runtime_repository = runtime_repository
         self.session_service = session_service
         self.monitor_interval_seconds = max(0.05, monitor_interval_seconds)
-        self.heartbeat_interval_seconds = max(0.25, heartbeat_interval_seconds)
-        self.stale_after_seconds = max(
-            self.heartbeat_interval_seconds * 2,
-            stale_after_seconds,
-        )
-        self.result_tail_bytes = max(1024, result_tail_bytes)
         self.default_max_runtime_seconds = default_max_runtime_seconds
         self.cancel_grace_seconds = max(0.25, cancel_grace_seconds)
         self._recoverable: dict[str, dict[str, Any]] = {}
-        self._notification_lock = threading.RLock()
         self._result_sink: BackgroundResultSink | None = None
         self._queued_notifications: set[str] = set()
+
+    # -- Durable state, owned by the store -------------------------------------
+
+    @property
+    def jobs_root(self) -> Path:
+        """Return the spool root. The store owns the layout."""
+
+        return self.store.jobs_root
+
+    @property
+    def heartbeat_interval_seconds(self) -> float:
+        """Return the heartbeat cadence a supervisor is expected to keep."""
+
+        return self.store.heartbeat_interval_seconds
+
+    @property
+    def stale_after_seconds(self) -> float:
+        """Return how long a silent supervisor may go before it counts as gone."""
+
+        return self.store.stale_after_seconds
+
+    @property
+    def result_tail_bytes(self) -> int:
+        """Return the bounded output tail size kept for results."""
+
+        return self.store.result_tail_bytes
+
+    def load_manifest(self, job_id: str) -> dict[str, Any]:
+        """Return one validated manifest by job id."""
+
+        return self.store.load_manifest(job_id)
+
+    def _read_manifest_path(self, path: Path) -> dict[str, Any]:
+        return self.store.read_manifest_path(path)
+
+    def _job_dir(self, job_id: str) -> Path:
+        return self.store.job_dir(job_id)
+
+    def _require_session_job(self, job_id: str, session_id: str) -> dict[str, Any]:
+        return self.store.require_session_job(job_id, session_id)
+
+    def _mark_lost(self, manifest: dict[str, Any], error: str) -> None:
+        self.store.mark_lost(manifest, error)
+
+    def _mark_cancelled(self, manifest: dict[str, Any], error: str) -> None:
+        self.store.mark_cancelled(manifest, error)
+
+    def _sync_terminal_runtime(self, manifest: dict[str, Any]) -> None:
+        self.store.sync_terminal_runtime(manifest)
+
+    def _mark_notification_delivered(self, job_id: str, notification_id: str) -> None:
+        self.store.mark_notification_delivered(job_id, notification_id)
+
+    def _tail(self, job_id: str, channel: str, limit: int) -> tuple[str, bool]:
+        return self.store.tail(job_id, channel, limit)
+
+    @staticmethod
+    def _persist_completion_notification(manifest: dict[str, Any]) -> None:
+        ShellJobStore.persist_completion_notification(manifest)
+
+    @staticmethod
+    def _read_json_optional(path: Path) -> dict[str, Any] | None:
+        return ShellJobStore.read_json_optional(path)
+
+    @staticmethod
+    def _read_json_required(path: Path) -> dict[str, Any]:
+        return ShellJobStore.read_json_required(path)
+
+    @staticmethod
+    def _write_json(path: Path, payload: dict[str, Any]) -> None:
+        ShellJobStore.write_json(path, payload)
+
+    def report_job_started(self, job_id: str, conduit: Any) -> None:
+        """Report that one detached job is running, as a non-final update.
+
+        The producer side of `RequestStage.UPDATE`. The requester's open request
+        stays open -- the work has not finished, it has only begun -- and the agent
+        records where its request stands without spending a model call on it, which
+        is what `STATUS_UPDATE` means.
+
+        Sent through the job runtime's *own* conduit, so the reporting runtime is
+        the one that did the work. Failure here is not fatal: a missed start notice
+        costs the agent a status line, while the close report is what actually
+        resolves the request.
+        """
+
+        from aiix.orchestration.ports import build_package
+
+        if conduit is None:
+            return
+        try:
+            manifest = self.load_manifest(job_id)
+        except ShellJobError:
+            return
+        signature = str(manifest.get("signature") or "")
+        target = str(
+            manifest.get("notification_target_runtime_id")
+            or manifest.get("source_runtime_id")
+            or ""
+        )
+        if not signature or not target:
+            return
+        response = RequestResponse(
+            signature_id=signature,
+            stage=RequestStage.UPDATE,
+            reporter_signature_id=job_id,
+            content={
+                "text": (
+                    "Shell job started: "
+                    + json.dumps(
+                        {
+                            "event": "detached_shell_job_started",
+                            "job_id": job_id,
+                            "status": str(manifest.get("status") or "running"),
+                            "command": str(manifest.get("command") or ""),
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                ),
+                "success": True,
+            },
+        )
+        conduit.get_port(target).send(
+            build_package(
+                "update",
+                **response.to_dict(),
+                type=AgentUpdateType.STATUS_UPDATE.value,
+                role="user",
+                origin="tool",
+                info_id=f"info_job_started_{job_id.removeprefix('runtime_job_')}",
+            )
+        )
+
+    def prepare_job_from_spec(self, job_id: str, spec: dict[str, Any]) -> None:
+        """Write the durable manifest and spool for one package-delivered job.
+
+        The equivalent of what `execute_shell` does inline before starting its
+        monitor, but driven by a package instead of a method call. Everything the
+        supervisor needs to be reattached after a restart is written here, because
+        after this returns the job may outlive the process that started it.
+        """
+
+        session_id = str(spec.get("session_id") or "")
+        source_runtime_id = str(spec.get("source_runtime_id") or "")
+        command = str(spec.get("command") or "")
+        if not session_id or not source_runtime_id or not command.strip():
+            raise ShellJobError("Shell job spec is missing required correlation.")
+        timestamp = utc_now_iso()
+        manifest = {
+            "schema_version": SHELL_JOB_SCHEMA_VERSION,
+            "job_id": job_id,
+            "runtime_id": job_id,
+            "session_id": session_id,
+            "source_runtime_id": source_runtime_id,
+            "notification_target_runtime_id": str(
+                spec.get("notification_target_runtime_id") or source_runtime_id
+            ),
+            "turn_signature": str(spec.get("turn_signature") or ""),
+            "signature": str(spec.get("signature") or ""),
+            "command": command,
+            "working_directory": str(spec.get("working_directory") or ""),
+            "detached": True,
+            "status": "queued",
+            "requested_at": timestamp,
+            "started_at": None,
+            "updated_at": timestamp,
+            "heartbeat_at": None,
+            "finished_at": None,
+            "supervisor_pid": None,
+            "command_pid": None,
+            "return_code": None,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "error": None,
+            "notification": None,
+            "heartbeat_interval_seconds": self.heartbeat_interval_seconds,
+            "result_tail_bytes": self.result_tail_bytes,
+            "max_runtime_seconds": spec.get("max_runtime_seconds"),
+        }
+        # `parent_runtime_id` means "the runtime this work reports to", not "whoever
+        # called the constructor". Creation happens through the *tool* runtime's
+        # conduit, but the requester waiting on this signature is the agent, and
+        # startup reconciliation writes a lost-work notice into the parent's
+        # transcript (`_close_orphaned_background_work`). Parented to the tool runtime
+        # that notice would land where nothing reads it, and the agent would wait on a
+        # request that can never close.
+        runtime = self.runtime_registry.get(job_id)
+        if runtime is not None and runtime.record.parent_runtime_id != source_runtime_id:
+            runtime.record.parent_runtime_id = source_runtime_id
+            self.runtime_repository.save(runtime.record)
+
+        job_dir = self.store.job_dir(job_id)
+        self.runtime_registry.artifact_guard.activate(job_dir)
+        self.session_service.register_runtime(session_id, job_id)
+        job_dir.mkdir(parents=False, exist_ok=False)
+        (job_dir / "stdout.log").touch()
+        (job_dir / "stderr.log").touch()
+        self.store.write_manifest(manifest)
+
+    def create_job_runtime(
+        self,
+        session_id: str,
+        source_runtime_id: str,
+    ) -> "RuntimeObject | None":
+        """Mint one fresh job runtime, ready to be sent its work as a package.
+
+        This is what `get_any_port("job")` resolves to. The runtime is created *before*
+        the work is known — a job runtime carries exactly one job, so there is nothing
+        to hand back and nothing to reuse. The command, working directory and limits
+        arrive afterwards in a `shell_job` package, which is what lets the Orchestrator
+        own creation without knowing what a shell job is.
+        """
+
+        job_id = new_message_id("runtime_job")
+        module = ShellJobModule(self, job_id, launch_new=True, detached=True)
+        try:
+            runtime = self.runtime_registry.create(
+                runtime_kind="job",
+                session_id=session_id,
+                runtime_id=job_id,
+                parent_runtime_id=source_runtime_id,
+                module=module,
+                persistent=False,
+                admission_timeout=None,
+            )
+        except RuntimeAdmissionError:
+            return None
+        runtime.set_inbox_pending_handler(self._drain_job_inbox)
+        return runtime
+
+    def _drain_job_inbox(self, runtime_id: str) -> None:
+        """Start the single operation one job runtime exists to run.
+
+        A job runtime takes one package. Anything queued behind it is returned
+        without re-announcing the inbox, because re-announcing what cannot start
+        would spin.
+        """
+
+        from aiix.orchestration.ports import read_package
+
+        runtime = self.runtime_registry.get(runtime_id)
+        if runtime is None:
+            return
+        for instruction in runtime.drain_instructions():
+            name, spec = read_package(instruction.payload)
+            if name and name != "shell_job":
+                raise NotImplementedError(
+                    f"Job runtime has no handler for package '{name}'."
+                )
+            if not name:
+                continue
+            started = runtime.start_operation(
+                RuntimeOperationKey(
+                    str(spec.get("source_runtime_id") or ""),
+                    str(spec.get("signature") or instruction.signature),
+                ),
+                dict(spec),
+                on_result=lambda _result, job=runtime_id: (
+                    self._dispatch_job_completion(job)
+                ),
+                on_error=lambda _exc, job=runtime_id: (
+                    self._dispatch_job_completion(job)
+                ),
+                thread_name=f"aiix-job-monitor-{runtime_id}",
+                admission_timeout=None,
+            )
+            if not started:
+                try:
+                    runtime.queue_instruction(instruction, notify=False)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
 
     def set_result_sink(self, sink: BackgroundResultSink) -> None:
         """Bind the conduit that reports finished job results to their requester."""
@@ -220,8 +513,23 @@ class ShellExecutionUnit:
             self._dispatch_completion(manifest)
 
     def prepare_startup_recovery(self) -> set[str]:
-        """Reconcile manifests and return healthy job IDs for registry exemption."""
+        """Sort every stored job into revived, deliver-then-drop, or lost.
 
+        Three outcomes, not two, and the middle one is easy to miss: a job that
+        *finished* while aiix was not running is neither alive nor lost. It still owes
+        its requester a close report, so its completion notice is persisted and its
+        runtime record synced to terminated before it is dropped from consideration.
+
+        The returned set is an exemption list handed to `reconcile_startup`, which
+        would otherwise mark every nonterminal record from a prior process as lost.
+        Only a revivable kind can appear in it, and only when its own durable state
+        says the external work is genuinely still running.
+        """
+
+        if "job" not in REVIVABLE_RUNTIME_KINDS:
+            # Revivability is declared in one place. If jobs stop being revivable,
+            # this pass must not quietly keep reattaching them.
+            return set()
         self._recoverable.clear()
         for manifest_path in sorted(self.jobs_root.glob("*/job.json")):
             try:
@@ -247,16 +555,10 @@ class ShellExecutionUnit:
                     self._write_json(manifest_path, manifest)
                     self._sync_terminal_runtime(manifest)
                     continue
-                supervisor_pid = _positive_int(manifest.get("supervisor_pid"))
-                heartbeat = _parse_timestamp(manifest.get("heartbeat_at"))
-                healthy = (
-                    supervisor_pid is not None
-                    and _process_exists(supervisor_pid)
-                    and heartbeat is not None
-                    and (datetime.now(timezone.utc) - heartbeat).total_seconds()
-                    <= self.stale_after_seconds
-                )
-                if healthy:
+                # One definition of "still alive", in the store, next to the durable
+                # state it reads. Both halves are required: a live PID with a stale
+                # heartbeat is a process that stopped doing the work.
+                if self.store.supervisor_is_healthy(manifest):
                     self._recoverable[job_id] = manifest
                     continue
                 self._mark_lost(manifest, "Shell supervisor stopped unexpectedly.")
@@ -304,6 +606,85 @@ class ShellExecutionUnit:
             if not admission:
                 runtime.request_cancel(admission.message)
                 self._mark_lost(manifest, admission.message)
+
+    def _start_job_through_port(
+        self,
+        *,
+        conduit: Any,
+        context: ToolExecutionContext,
+        session_id: str,
+        source_runtime_id: str,
+        notification_target_runtime_id: str,
+        command: str,
+        cwd: Path,
+        max_runtime_seconds: float | None,
+    ) -> ToolResult:
+        """Start one detached job by creating its runtime and sending it the work.
+
+        Two steps, deliberately separate. Creation is explicit because a job runtime
+        carries exactly one job, so there is nothing to share and asking for "any" of
+        them would hand this work to a runtime already running something else. The
+        identity that comes back is then addressed with `get_port`, which resolves
+        rather than creates — so every later reference to this job is free.
+
+        Anything that fails after creation cancels the runtime by the id we were
+        given. That is the whole reason creation is named rather than implicit: there
+        is no anonymous runtime left behind to discover later.
+        """
+
+        from aiix.orchestration.ports import PORT_ACCEPTED, build_package
+
+        job_id = conduit.create_runtime("job")
+        if not job_id:
+            return ToolResult(
+                tool_name="shell_command",
+                success=False,
+                error="No job runtime could be created.",
+            )
+        runtime = self.runtime_registry.get(job_id)
+        if runtime is None:
+            return ToolResult(
+                tool_name="shell_command",
+                success=False,
+                error="The created job runtime is unavailable.",
+            )
+        outcome = conduit.get_port(job_id).send(
+            build_package(
+                "shell_job",
+                signature=context.signature,
+                session_id=session_id,
+                source_runtime_id=source_runtime_id,
+                notification_target_runtime_id=notification_target_runtime_id,
+                turn_signature=context.turn_signature or "",
+                command=command,
+                working_directory=str(cwd),
+                max_runtime_seconds=max_runtime_seconds,
+            )
+        )
+        if outcome != PORT_ACCEPTED:
+            self.runtime_registry.cancel_runtime(job_id, f"shell job {outcome}")
+            return ToolResult(
+                tool_name="shell_command",
+                success=False,
+                error=f"Shell job was not accepted: {outcome}",
+            )
+        module = runtime.module
+        launched = isinstance(module, ShellJobModule) and module.launched.wait(
+            timeout=10.0
+        )
+        if not launched or getattr(module, "launch_error", None):
+            error = (
+                getattr(module, "launch_error", None)
+                or "Shell job supervisor could not start."
+            )
+            self.runtime_registry.cancel_runtime(job_id, error)
+            return ToolResult(tool_name="shell_command", success=False, error=error)
+        return ToolResult(
+            tool_name="shell_command",
+            success=True,
+            output=_agent_job_status(self.status(job_id, session_id=session_id)),
+            yield_after_append=True,
+        )
 
     def execute_shell(
         self,
@@ -382,13 +763,43 @@ class ShellExecutionUnit:
                 success=False,
                 error="max_runtime_seconds must be greater than zero.",
             )
+        # A detached job gets a runtime of its own, reached through the conduit.
+        # Foreground stays here in the standby tool runtime: the two are peers, one
+        # serving many calls and one carrying a single background job.
+        if detached:
+            # A detached job needs a runtime of its own, and only the Orchestrator
+            # creates runtimes. Without a conduit there is no way to ask for one, and
+            # no fallback: creating it here would be exactly the direct construction
+            # that G5/G6 removed.
+            if context.conduit is None:
+                return ToolResult(
+                    tool_name="shell_command",
+                    success=False,
+                    error=(
+                        "A detached shell job requires a port conduit; this "
+                        "composition cannot create runtimes."
+                    ),
+                )
+            return self._start_job_through_port(
+                conduit=context.conduit,
+                context=context,
+                session_id=session_id,
+                source_runtime_id=source_runtime_id,
+                notification_target_runtime_id=notification_target_runtime_id,
+                command=command,
+                cwd=cwd,
+                max_runtime_seconds=max_runtime_seconds,
+            )
+
+        # Foreground only from here: it runs inside the standby tool runtime that
+        # called the tool, and the caller blocks on its result.
         job_id = new_message_id("runtime_job")
         module = ShellJobModule(
             self,
             job_id,
             launch_new=True,
-            detached=detached,
-            emit_stream=None if detached else context.emit_stream,
+            detached=False,
+            emit_stream=context.emit_stream,
         )
         try:
             runtime = self.runtime_registry.create(
@@ -418,7 +829,9 @@ class ShellExecutionUnit:
             "signature": context.signature,
             "command": command,
             "working_directory": str(cwd),
-            "detached": detached,
+            # Always false here: the detached path never reaches this manifest, it
+            # writes its own in `prepare_job_from_spec`.
+            "detached": False,
             "status": "queued",
             "requested_at": utc_now_iso(),
             "started_at": None,
@@ -457,16 +870,15 @@ class ShellExecutionUnit:
 
         finished = threading.Event()
         runtime_error: list[str] = []
+        # No completion dispatch here: a foreground caller is blocked on the result
+        # and receives it directly. Reporting is the job runtime's concern, and a job
+        # runtime only exists for the detached path.
         def monitor_completed(_result: object) -> None:
             finished.set()
-            if detached:
-                self._dispatch_job_completion(job_id)
 
         def monitor_failed(exc: BaseException) -> None:
             runtime_error.append(str(exc))
             finished.set()
-            if detached:
-                self._dispatch_job_completion(job_id)
 
         started = runtime.start_operation(
             RuntimeOperationKey(source_runtime_id, context.signature),
@@ -486,18 +898,6 @@ class ShellExecutionUnit:
             self.runtime_registry.cancel_runtime(job_id, error)
             artifact_guard.deactivate(job_dir)
             return ToolResult(tool_name="shell_command", success=False, error=error)
-
-        if detached:
-            try:
-                snapshot = self.status(job_id, session_id=session_id)
-                return ToolResult(
-                    tool_name="shell_command",
-                    success=True,
-                    output=_agent_job_status(snapshot),
-                    yield_after_append=True,
-                )
-            finally:
-                artifact_guard.deactivate(job_dir)
 
         remove_cancel = (
             context.cancellation.add_callback(
@@ -557,34 +957,6 @@ class ShellExecutionUnit:
             "stderr_truncated": stderr_truncated,
             "diagnostic": diagnostic,
         }
-
-    def _mark_notification_delivered(self, job_id: str, notification_id: str) -> None:
-        """Durably retire one notification so a restart never replays it.
-
-        Submission happens before this write. If the process stops in between, the
-        notification stays `pending` and is re-submitted on the next start; the
-        deterministic `info_id` keeps the session's persistence idempotent, so the
-        transcript never gains a duplicate.
-        """
-
-        with self._notification_lock:
-            try:
-                path = self._job_dir(job_id) / "job.json"
-                current = self._read_manifest_path(path)
-            except ShellJobError:
-                return
-            notification = current.get("notification")
-            if (
-                not isinstance(notification, dict)
-                or notification.get("notification_id") != notification_id
-                or notification.get("state") != "pending"
-            ):
-                return
-            notification["state"] = "delivered"
-            notification["delivered_at"] = utc_now_iso()
-            current["notification"] = notification
-            current["updated_at"] = utc_now_iso()
-            self._write_json(path, current)
 
     def _dispatch_job_completion(self, job_id: str) -> None:
         """Load and queue one terminal manifest after its monitor settles."""
@@ -756,9 +1128,6 @@ class ShellExecutionUnit:
         job_dir = self._job_dir(job_id)
         (job_dir / "cancel.request").write_text(reason + "\n", encoding="utf-8")
 
-    def load_manifest(self, job_id: str) -> dict[str, Any]:
-        return self._read_manifest_path(self._job_dir(job_id) / "job.json")
-
     def reconcile_live_health(self, manifest: dict[str, Any]) -> dict[str, Any]:
         """Turn an expired supervisor heartbeat into a durable lost outcome."""
 
@@ -913,127 +1282,6 @@ class ShellExecutionUnit:
                 return
             time.sleep(self.monitor_interval_seconds)
 
-    def _require_session_job(self, job_id: str, session_id: str) -> dict[str, Any]:
-        manifest = self.load_manifest(job_id)
-        if str(manifest["session_id"]) != session_id:
-            raise ShellJobError("Shell job does not belong to the active session.")
-        return manifest
-
-    def _read_manifest_path(self, path: Path) -> dict[str, Any]:
-        resolved = path.resolve()
-        if resolved.parent.parent != self.jobs_root:
-            raise ShellJobError("Shell job path escapes the jobs root.")
-        payload = self._read_json_required(resolved)
-        if int(payload.get("schema_version", 0)) != SHELL_JOB_SCHEMA_VERSION:
-            raise ShellJobError("Unsupported shell job schema version.")
-        job_id = str(payload.get("job_id", ""))
-        if not _JOB_ID.fullmatch(job_id) or resolved.parent.name != job_id:
-            raise ShellJobError("Invalid shell job identity.")
-        if str(payload.get("runtime_id")) != job_id:
-            raise ShellJobError("Shell job runtime identity does not match job_id.")
-        if str(payload.get("status")) not in {
-            "queued",
-            "starting",
-            "running",
-            "cancelling",
-            *SHELL_JOB_TERMINAL_STATUSES,
-        }:
-            raise ShellJobError("Invalid shell job status.")
-        return payload
-
-    def _job_dir(self, job_id: str) -> Path:
-        if not _JOB_ID.fullmatch(job_id):
-            raise ShellJobError("Invalid shell job ID.")
-        path = (self.jobs_root / job_id).resolve()
-        if path.parent != self.jobs_root:
-            raise ShellJobError("Shell job path escapes the jobs root.")
-        return path
-
-    def _mark_lost(self, manifest: dict[str, Any], error: str) -> None:
-        timestamp = utc_now_iso()
-        manifest.update(
-            {
-                "status": "lost",
-                "error": error,
-                "finished_at": timestamp,
-                "updated_at": timestamp,
-            }
-        )
-        self._persist_completion_notification(manifest)
-        self._write_json(self._job_dir(str(manifest["job_id"])) / "job.json", manifest)
-
-    def _mark_cancelled(self, manifest: dict[str, Any], error: str) -> None:
-        timestamp = utc_now_iso()
-        job_id = str(manifest["job_id"])
-        manifest.update(
-            {
-                "status": "cancelled",
-                "error": error,
-                "finished_at": timestamp,
-                "updated_at": timestamp,
-            }
-        )
-        self._persist_completion_notification(manifest)
-        job_dir = self._job_dir(job_id)
-        self._write_json(job_dir / "job.json", manifest)
-        self._write_json(
-            job_dir / "result.json",
-            {
-                "job_id": job_id,
-                "runtime_id": job_id,
-                "status": "cancelled",
-                "return_code": manifest.get("return_code"),
-                "requested_at": manifest.get("requested_at"),
-                "started_at": manifest.get("started_at"),
-                "finished_at": timestamp,
-                "duration_seconds": None,
-                "stdout_bytes": (job_dir / "stdout.log").stat().st_size,
-                "stderr_bytes": (job_dir / "stderr.log").stat().st_size,
-                "error": error,
-            },
-        )
-
-    def _sync_terminal_runtime(self, manifest: dict[str, Any]) -> None:
-        runtime_id = str(manifest["runtime_id"])
-        status = _runtime_status_for_job(str(manifest["status"]))
-        record = self.runtime_repository.load(runtime_id)
-        if record is None:
-            record = RuntimeRecord(
-                runtime_id=runtime_id,
-                runtime_kind="job",
-                session_id=str(manifest["session_id"]),
-                parent_runtime_id=str(manifest["source_runtime_id"]),
-                signature=str(manifest["signature"]),
-                status=status,
-                created_at=str(manifest.get("requested_at") or utc_now_iso()),
-                updated_at=str(manifest.get("updated_at") or utc_now_iso()),
-            )
-        else:
-            record.status = status
-            record.updated_at = str(manifest.get("updated_at") or utc_now_iso())
-        self.runtime_repository.save(record)
-
-    @staticmethod
-    def _persist_completion_notification(manifest: dict[str, Any]) -> None:
-        """Add a durable pending notice only for accepted detached jobs."""
-
-        if not bool(manifest.get("detached")):
-            return
-        existing = manifest.get("notification")
-        if isinstance(existing, dict) and existing.get("notification_id"):
-            return
-        job_id = str(manifest["job_id"])
-        manifest["notification"] = {
-            "notification_id": f"info_job_completion_{job_id.removeprefix('runtime_job_')}",
-            "state": "pending",
-            "target_runtime_id": str(
-                manifest.get("notification_target_runtime_id")
-                or manifest["source_runtime_id"]
-            ),
-            "created_at": str(manifest.get("finished_at") or utc_now_iso()),
-            "delivered_at": None,
-        }
-
     def _format_completion_notification(self, manifest: dict[str, Any]) -> str:
         """Build bounded backend context for one detached job completion."""
 
@@ -1063,70 +1311,6 @@ class ShellExecutionUnit:
         return "Detached shell job completion:\n" + json.dumps(
             payload, ensure_ascii=False, sort_keys=True
         )
-
-    def _tail(self, job_id: str, channel: str, limit: int) -> tuple[str, bool]:
-        path = self._job_dir(job_id) / f"{channel}.log"
-        size = path.stat().st_size
-        with path.open("rb") as handle:
-            handle.seek(max(0, size - limit))
-            data = handle.read(limit)
-        return data.decode("utf-8", errors="replace"), size > limit
-
-    @staticmethod
-    def _read_json_optional(path: Path) -> dict[str, Any] | None:
-        try:
-            with path.open("r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-        except (OSError, json.JSONDecodeError):
-            return None
-        return payload if isinstance(payload, dict) else None
-
-    @staticmethod
-    def _read_json_required(path: Path) -> dict[str, Any]:
-        """Read required JSON through short atomic-replace sharing races.
-
-        Windows can briefly deny a reader while another process replaces the
-        manifest. A decode failure is also retryable because older or external
-        filesystems may expose a short write window. Neither condition means the
-        durable job disappeared.
-        """
-
-        last_error: OSError | json.JSONDecodeError | None = None
-        saw_existing_file = False
-        for attempt in range(20):
-            try:
-                with path.open("r", encoding="utf-8") as handle:
-                    payload = json.load(handle)
-                if not isinstance(payload, dict):
-                    raise ShellJobError(
-                        f"Shell job manifest must contain an object: {path.parent.name}"
-                    )
-                return payload
-            except FileNotFoundError as exc:
-                last_error = exc
-            except (OSError, json.JSONDecodeError) as exc:
-                saw_existing_file = True
-                last_error = exc
-            if attempt < 19:
-                time.sleep(0.02)
-
-        job_id = path.parent.name
-        if not saw_existing_file and isinstance(last_error, FileNotFoundError):
-            raise ShellJobError(f"Shell job manifest was not found: {job_id}") from last_error
-        detail = str(last_error) if last_error is not None else "unknown read failure"
-        raise ShellJobError(
-            f"Shell job manifest could not be read: {job_id}: {detail}"
-        ) from last_error
-
-    @staticmethod
-    def _write_json(path: Path, payload: dict[str, Any]) -> None:
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        _replace_with_retry(temporary, path)
 
 
 def _parse_timestamp(value: object) -> datetime | None:
@@ -1240,11 +1424,14 @@ def _optional_int(value: object) -> int | None:
 
 
 def _process_exists(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    """Return whether a process with this PID is running. See `shell_job_store`.
+
+    Delegates because the Windows answer is subtle: `os.kill(pid, 0)` sends a real
+    Ctrl+C there rather than probing, and this is called on supervisors we are trying
+    to keep alive.
+    """
+
+    return process_exists(pid)
 
 
 def _terminate_pid_tree(pid: int) -> None:

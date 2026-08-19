@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from aiix.config.agent_profiles import AgentProfileRegistry
 from aiix.config.models import ModelCatalog
@@ -15,6 +15,12 @@ from aiix.config.prompt_collection import PromptCollection
 from aiix.config.session_config import SessionConfigManager
 from aiix.config.subagent_profiles import SubagentProfileRegistry
 from aiix.orchestration.session_service import SessionService
+from aiix.orchestration.tool_confirmation import ToolConfirmationBroker
+from aiix.orchestration.turn_helpers import (
+    _main_agent,
+    _session_updated_payload,
+    _should_run_initial_triage,
+)
 from aiix.runtime.runtime_registry import RuntimeReconciliationReport
 from aiix.storage.base import RuntimeRepository
 from aiix.orchestration.workspace import default_core_config
@@ -74,6 +80,11 @@ class ApplicationContext:
     runtime_scheduler: RuntimeScheduler
     runtime_retention: RuntimeRetentionManager
     shell_execution: ShellExecutionUnit
+    # How one agent turn runs. None in a composition with no outbound route, which is
+    # what a read-only diagnostic build is: it can read state but cannot run a turn.
+    agent_turn_executor: Any | None = None
+    # The single broker a confirmation-required tool call waits on.
+    confirmation_broker: Any | None = None
 
     def unit_statuses(self) -> dict[str, dict[str, str]]:
         """Return health for the workspace-bound backend units."""
@@ -184,6 +195,7 @@ def build_application(
     runtime_defaults: dict | None = None,
     recover_runtimes: bool = True,
     conduit_factory: "Callable[[str], object] | None" = None,
+    event_publisher: "Callable[[object], None] | None" = None,
 ) -> ApplicationContext:
     """Create the default application wiring for the local prototype.
 
@@ -290,16 +302,11 @@ def build_application(
         ),
     )
     if recover_runtimes:
-        recoverable_jobs = shell_execution.prepare_startup_recovery()
-        runtime_reconciliation = runtime_registry.reconcile_startup(
-            recoverable_runtime_ids=recoverable_jobs,
-        )
-        session_service.record_runtime_reconciliation(runtime_reconciliation)
-        shell_execution.reattach_recovered_jobs()
-        _close_orphaned_background_work(
-            runtime_reconciliation,
-            storage.runtimes,
-            session_service,
+        _recover_startup_runtimes(
+            shell_execution=shell_execution,
+            runtime_registry=runtime_registry,
+            runtimes=storage.runtimes,
+            session_service=session_service,
         )
     retention_values = resolved_runtime_defaults.get("retention", {})
     runtime_retention = RuntimeRetentionManager(
@@ -414,7 +421,38 @@ def build_application(
             tool_gateway=tool_gateway,
         )
 
+    # Turn execution belongs to the context, not the Orchestrator: an
+    # `AgentRuntimeModule` is built with it, so whoever creates agent runtimes needs
+    # one. Keeping it on the Orchestrator is what stopped startup recovery from
+    # rehydrating session hosts, which runs at this layer.
+    # One broker, held by the context. Two would silently break confirmation: the
+    # turn's sink would wait on one while the frontend's reply resolved the other.
+    confirmation_broker = ToolConfirmationBroker(session_service)
+    agent_turn_executor = None
+    if event_publisher is not None:
+        from aiix.orchestration.agent_turn import AgentTurnExecutor
+
+        def _agent_runtime_id_for(target_session_id: str) -> str | None:
+            try:
+                return session_service.get_session(target_session_id).main_runtime_id
+            except Exception:  # noqa: BLE001
+                return None
+
+        agent_turn_executor = AgentTurnExecutor(
+            session_service=session_service,
+            triage_service=triage_service,
+            runtime_registry=runtime_registry,
+            publish=event_publisher,
+            confirmation_broker=confirmation_broker,
+            agent_runtime_id_for=_agent_runtime_id_for,
+            should_run_initial_triage=_should_run_initial_triage,
+            session_updated_payload=_session_updated_payload,
+            main_agent=_main_agent,
+        )
+
     return ApplicationContext(
+        agent_turn_executor=agent_turn_executor,
+        confirmation_broker=confirmation_broker,
         storage=storage,
         secret_store=secret_store,
         config_manager=config_manager,
@@ -470,6 +508,20 @@ def build_orchestrator(
             return None
         return orchestrator.io.for_runtime(runtime_id)
 
+    def publish_event(event) -> None:
+        """Send one outbound event through the orchestrator's own route.
+
+        Deferred through the holder for the same reason `for_runtime` is: the context
+        is built by the orchestrator's own factory, so the orchestrator does not exist
+        yet when this closure is made.
+        """
+
+        orchestrator = orchestrator_holder.get("orchestrator")
+        if orchestrator is None:
+            shared_bus.emit(event)
+            return
+        orchestrator._publish(event)  # noqa: SLF001
+
     tool_gateway = RuntimeToolGateway(shared_bus, resolve_runtime)
 
     def context_factory(workspace, core_config: dict) -> ApplicationContext:
@@ -490,11 +542,49 @@ def build_orchestrator(
                 runtime_defaults if isinstance(runtime_defaults, dict) else None
             ),
             conduit_factory=for_runtime,
+            event_publisher=publish_event,
         )
 
     orchestrator = Orchestrator(context_factory, shared_bus)
     orchestrator_holder["orchestrator"] = orchestrator
     return orchestrator, shared_bus
+
+
+def _recover_startup_runtimes(
+    *,
+    shell_execution: "ShellExecutionUnit",
+    runtime_registry: RuntimeRegistry,
+    runtimes: "RuntimeRepository",
+    session_service: SessionService,
+) -> None:
+    """Reconcile every runtime left behind by a previous process, in order.
+
+    The order is the whole content of this function, and none of it is arbitrary:
+
+    1. **Ask what is still alive first.** Each revivable kind inspects its own durable
+       state and returns the work whose external process genuinely survived. This must
+       precede reconciliation, which would otherwise declare it lost.
+    2. **Reconcile the record list**, exempting those. Everything else nonterminal
+       belongs to a dead process and becomes `lost`. This must happen before any
+       runtime is created -- `reconcile_startup` enforces that itself.
+    3. **Record the reconciliation** so the session history shows what was repaired.
+    4. **Reattach** the survivors, recreating monitors for processes still running.
+    5. **Report the losses** to the runtimes that were waiting on them, so an agent is
+       not left holding a request that can never close.
+
+    Session *hosts* are deliberately not rehydrated here. Recreating an agent runtime
+    needs the orchestrator's turn executor, which does not exist at this layer, so the
+    Orchestrator does it immediately after this returns -- and after, not before,
+    because step 2 refuses to run once any runtime exists.
+    """
+
+    recoverable = shell_execution.prepare_startup_recovery()
+    reconciliation = runtime_registry.reconcile_startup(
+        recoverable_runtime_ids=recoverable,
+    )
+    session_service.record_runtime_reconciliation(reconciliation)
+    shell_execution.reattach_recovered_jobs()
+    _close_orphaned_background_work(reconciliation, runtimes, session_service)
 
 
 def _close_orphaned_background_work(

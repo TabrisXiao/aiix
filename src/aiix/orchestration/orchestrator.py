@@ -28,7 +28,7 @@ import json
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from aiix.config.session_config import SessionConfigurationError
 from aiix.domain.models import (
@@ -46,6 +46,7 @@ from aiix.orchestration.event_contract import (
     Error,
     Event,
     EventType,
+    InterfaceAttached,
     RunMessage,
     RunResponse,
     RuntimeCancelRequest,
@@ -71,10 +72,17 @@ from aiix.orchestration.event_contract import (
     WorkspaceStatus,
 )
 from aiix.orchestration.event_sink import GatewayEventSink
+from aiix.orchestration.turn_helpers import (
+    _main_agent,
+    _session_updated_payload,
+    _should_run_initial_triage,
+)
 from aiix.orchestration.tool_confirmation import ToolConfirmationBroker
 from aiix.orchestration.activity_recorder import ActivityRecorder
 from aiix.orchestration.ports import (
     PORT_ACCEPTED,
+    ORCHESTRATOR_TARGET,
+    InterfaceEndpoint,
     OrchestratorIO,
     RuntimeConduit,
     build_package,
@@ -125,6 +133,30 @@ from aiix.unit import AiixUnit
 
 if TYPE_CHECKING:
     from aiix.bootstrap import ApplicationContext
+
+
+def _describe(value: Any) -> Any:
+    """Return a JSON-safe view of one package payload.
+
+    Package data is not guaranteed serialisable — a `tool_exec` carries a whole
+    `Event` — and an observer must never fail on the traffic it is watching. Anything
+    that can describe itself does; anything else degrades to its repr rather than
+    taking the record down with it.
+    """
+
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(key): _describe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_describe(item) for item in value]
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        try:
+            return _describe(to_dict())
+        except Exception:  # noqa: BLE001
+            pass
+    return repr(value)
 
 
 class RuntimeToolGateway:
@@ -239,8 +271,19 @@ class Orchestrator(AiixUnit):
             resolve=self._resolve_port_target,
             find_by_kind=self._find_runtime_by_kind,
             observe=self._observe_port_send,
+            create_of_kind=self.create_runtime_of_kind,
         )
         self._runtime_registry: RuntimeRegistry | None = None
+        # Frontends that completed the handshake, by the id they are addressed with.
+        # Workspace-scoped, not session-scoped: a frontend outlives any one session.
+        self._interfaces: dict[str, InterfaceEndpoint] = {}
+        self._frontend_interface_id: str | None = None
+        # The Orchestrator's own address, so inbound traffic is addressed rather than
+        # written to a plane.
+        self._self_endpoint = InterfaceEndpoint(
+            ORCHESTRATOR_TARGET,
+            self._deliver_to_self,
+        )
         # How each per-request runtime kind is minted. Registered during workspace
         # composition; empty until then, which is why a port to one is None before it.
         self._runtime_factories: dict[
@@ -455,7 +498,7 @@ class Orchestrator(AiixUnit):
         """
 
         if self._stream_activity:
-            self._bus.emit(event)
+            self._publish(event)
         try:
             self._dispatch(event)
         except Exception as exc:  # noqa: BLE001
@@ -488,6 +531,11 @@ class Orchestrator(AiixUnit):
             return
         if event.type is EventType.STATUS_CHECK:
             self._handle_status_check(event)
+            return
+        # Answered before the workspace exists: a frontend needs a port to receive
+        # replies on before it can meaningfully ask for anything else.
+        if event.type is EventType.INTERFACE_ATTACH:
+            self._handle_interface_attach(event)
             return
 
         if self._ctx is None:
@@ -537,7 +585,7 @@ class Orchestrator(AiixUnit):
     ) -> None:
         """Emit one outbound event correlated to the originating request."""
 
-        self._bus.emit(
+        self._publish(
             Event(
                 type=event_type,
                 source=Source.ORCHESTRATOR,
@@ -576,10 +624,138 @@ class Orchestrator(AiixUnit):
 
     # -- Workspace init ---------------------------------------------------------
 
-    def _resolve_port_target(self, target_id: str) -> "RuntimeObject | None":
-        """Resolve one port target. Only the Orchestrator may turn an ID into a runtime."""
+    def _handle_interface_attach(self, request: Event) -> None:
+        """Assign one requesting frontend its own port and tell it the identity.
 
-        if self._runtime_registry is None or not target_id:
+        The reply is emitted *after* the attachment exists, so it travels through the
+        port it is announcing — the first thing the frontend receives on its own port
+        is the id of that port.
+        """
+
+        interface_id = self.attach_interface()
+        self._accept(request, "Interface attached.")
+        self._reply(
+            request,
+            EventType.INTERFACE_ATTACHED,
+            InterfaceAttached(interface_id=interface_id),
+        )
+
+    def _turn_executor(self):
+        """Return the context's turn executor.
+
+        Creating an agent runtime needs one, and the context owns it — which is what
+        lets anything that can build a context also rehydrate session hosts, rather
+        than only the Orchestrator.
+        """
+
+        executor = getattr(self._ctx, "agent_turn_executor", None)
+        if executor is None:
+            raise RuntimeError(
+                "This application context cannot run agent turns: it was built "
+                "without an outbound route."
+            )
+        return executor
+
+    def _publish(self, event: Event) -> None:
+        """Send one outbound event to every attached frontend, through its port.
+
+        Frontend traffic takes the same route as runtime traffic, which is the point:
+        one conduit means one place that sees everything, so the activity tap covers
+        the edge as well as the middle.
+
+        With no interface attached there is nobody to address, so the event goes
+        straight to the plane. That is the pre-handshake case, not a fallback to keep
+        around: once every frontend attaches, the plane has no other writer.
+        """
+
+        with self._lock:
+            targets = list(self._interfaces)
+        if not targets:
+            self._bus.emit(event)
+            return
+        for interface_id in targets:
+            self.io.get_port(interface_id).send(build_package("event", event=event))
+
+    def _deliver_to_self(self, _target_id: str, package: dict) -> None:
+        """Accept one package addressed to the Orchestrator.
+
+        Transitional in the same way `_deliver_to_frontend` is, and in the same
+        direction: a frontend now *addresses* the Orchestrator instead of writing to a
+        plane, while the plane is still what carries the bytes. An `event` package is
+        unwrapped and submitted; when the plane goes, this is where the Orchestrator's
+        own inbox takes its place.
+        """
+
+        name, data = read_package(package)
+        event = data.get("event")
+        if name == "event" and isinstance(event, Event):
+            self._bus.submit(event)
+            return
+        raise NotImplementedError(
+            f"Orchestrator has no handler for package '{name or '(unnamed)'}'."
+        )
+
+    def _deliver_to_frontend(self, interface_id: str, package: dict) -> None:
+        """Hand one package to the frontend that is attached today.
+
+        Transitional: an `event` package is unwrapped and emitted on the output plane,
+        because that is still the shape a frontend reads. Addressing has already moved
+        to ports; only the carrier is still the old one, and this is the single place
+        that changes when the plane goes (`G10`).
+        """
+
+        name, data = read_package(package)
+        event = data.get("event")
+        if name == "event" and isinstance(event, Event):
+            self._bus.emit(event)
+            return
+        self._bus.emit_port_package(interface_id, package)
+
+    def attach_interface(self) -> str:
+        """Assign one frontend its own port and return the id to address it by.
+
+        The handshake. A frontend asks to participate, gets an identity, and from then
+        on is a target like any other -- which is what lets the whole system speak one
+        protocol instead of keeping a separate event vocabulary for the edge.
+
+        Only the Orchestrator holds ports to interfaces. Runtimes do not address the
+        frontend; the Orchestrator observes their traffic and broadcasts it here.
+        """
+
+        interface_id = new_message_id("interface")
+        with self._lock:
+            self._interfaces[interface_id] = InterfaceEndpoint(
+                interface_id,
+                self._deliver_to_frontend,
+            )
+        return interface_id
+
+    def detach_interface(self, interface_id: str) -> bool:
+        """Release one attached frontend. A port to it then reports `invalid`."""
+
+        with self._lock:
+            return self._interfaces.pop(interface_id, None) is not None
+
+    def _resolve_port_target(self, target_id: str) -> "RuntimeObject | None":
+        """Resolve one port target. Only the Orchestrator may turn an ID into a target.
+
+        Interfaces resolve here alongside runtimes, so `io.get_port` reaches either.
+        A *runtime's* conduit is narrower and rejects interfaces — see
+        `_port_within_session`.
+        """
+
+        if not target_id:
+            return None
+        if target_id == ORCHESTRATOR_TARGET:
+            # Always reachable, and not in `_interfaces`: a frontend must be able to
+            # name the Orchestrator before it has been told anything, which is the
+            # opposite of an assigned interface id.
+            return self._self_endpoint  # type: ignore[return-value]
+        with self._lock:
+            endpoint = self._interfaces.get(target_id)
+        if endpoint is not None:
+            return endpoint  # type: ignore[return-value]
+        if self._runtime_registry is None:
             return None
         return self._runtime_registry.get(target_id)
 
@@ -588,17 +764,23 @@ class Orchestrator(AiixUnit):
         runtime_kind: str,
         source_runtime_id: str,
     ) -> "RuntimeObject | None":
-        """Return a runtime serving one kind, creating it when that is what the kind means.
+        """Return a runtime serving one kind: prefer idle, else any, else create.
 
         The session is derived from the *asking* runtime's own record, never from an
         argument: a caller that could name the session could reach into another one.
 
-        Cardinality decides what "any runtime of that kind" resolves to. A session host
-        is shared, so the session's own is returned and created if absent. A per-request
-        kind is *minted*: handing back a live job or subagent would deliver new work to
-        a runtime already carrying someone else's. This is where "the Orchestrator
-        creates a runtime because none can receive the request" becomes literal
-        (refactor.md G6).
+        The order is what makes this safe to call speculatively. Preferring an idle
+        runtime spreads work rather than piling it on one; falling back to a busy one
+        is still correct, because a runtime accepts into its inbox whether idle or
+        busy; and creating only when the kind has no runtime at all is where "the
+        Orchestrator creates a runtime because none can receive the request" (G6)
+        applies. Asking does not mint — so acquiring a port has no side effect and
+        nothing orphans when the caller changes its mind.
+
+        A kind whose runtime carries exactly one piece of work is a poor fit for this
+        door at all: the fallback would hand a second job to a runtime already running
+        one. Those callers should ask for creation explicitly and address the result by
+        id — see `create_runtime_of_kind`.
         """
 
         if self._runtime_registry is None or not source_runtime_id:
@@ -617,15 +799,49 @@ class Orchestrator(AiixUnit):
                 )
             except Exception:  # noqa: BLE001
                 return None
-        if runtime_kind in PER_REQUEST_RUNTIME_KINDS:
-            factory = self._runtime_factories.get(runtime_kind)
-            if factory is None:
-                return None
+        existing = [
+            runtime
+            for runtime in self._runtime_registry.list_session(session_id)
+            if runtime.record.runtime_kind == runtime_kind
+        ]
+        for runtime in existing:
             try:
-                return factory(session_id, source_runtime_id)
+                if runtime.check_status().status == "idle":
+                    return runtime
             except Exception:  # noqa: BLE001
-                return None
-        return None
+                continue
+        if existing:
+            return existing[0]
+        return self.create_runtime_of_kind(runtime_kind, source_runtime_id)
+
+    def create_runtime_of_kind(
+        self,
+        runtime_kind: str,
+        source_runtime_id: str,
+    ) -> "RuntimeObject | None":
+        """Create one runtime of a kind on behalf of the runtime that asked.
+
+        The explicit door. A caller whose work needs a runtime of its own — a shell
+        job, where one runtime carries exactly one job — asks for creation, takes the
+        returned identity, and addresses it by id from then on. Creation is a decision
+        the caller makes once; acquiring a port to the result is then free and
+        repeatable.
+
+        The session comes from the asking runtime's record, as everywhere else.
+        """
+
+        if self._runtime_registry is None or not source_runtime_id:
+            return None
+        source = self._runtime_registry.get(source_runtime_id)
+        if source is None or not source.record.session_id:
+            return None
+        factory = self._runtime_factories.get(runtime_kind)
+        if factory is None:
+            return None
+        try:
+            return factory(source.record.session_id, source_runtime_id)
+        except Exception:  # noqa: BLE001
+            return None
 
     def register_runtime_factory(
         self,
@@ -645,17 +861,26 @@ class Orchestrator(AiixUnit):
             )
         self._runtime_factories[runtime_kind] = factory
 
-    def _observe_port_send(self, target_id: str, package: dict) -> None:
+    def _observe_port_send(
+        self,
+        source_id: str,
+        target_id: str,
+        package: dict,
+    ) -> None:
         """Record one port send so developer mode sees runtime-to-runtime traffic.
 
         Ports are the reason the Orchestrator can watch everything: this traffic never
         touches the event bus, so without this tap it would be invisible.
+
+        The whole package is recorded, not just its topic. A log saying `tool_exec`
+        without the tool, arguments or signature says an exchange happened but not
+        what it was — which is no use for the thing developer mode exists to answer.
         """
 
         recorder = self._activity_recorder
         if recorder is None:
             return
-        name, _data = read_package(package)
+        name, data = read_package(package)
         recorder.record(
             "port",
             Event(
@@ -663,7 +888,16 @@ class Orchestrator(AiixUnit):
                 source=Source.ORCHESTRATOR,
                 payload=RuntimeInstructionRequest(
                     runtime_id=target_id,
-                    content=name,
+                    content=json.dumps(
+                        {
+                            "from": source_id,
+                            "to": target_id,
+                            "name": name,
+                            "data": _describe(data),
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
                 ),
             ),
         )
@@ -671,19 +905,28 @@ class Orchestrator(AiixUnit):
     def _start_activity_recorder(self, workspace: "Workspace") -> None:
         """Begin recording bus traffic when developer mode is on.
 
-        `develop_mode` lives in the workspace `config.json` that the frontend already
-        uses to turn on its protocol trace. Reading the same key here keeps one switch
-        for one intent rather than two that can disagree.
+        Two switches, in precedence order. `core.develop_mode` is the orchestrator's
+        own: it records runtime-to-runtime traffic regardless of what any frontend
+        wants, which is what lets recording be turned on for a backend nobody is
+        attached to. `cli.develop_mode` is the frontend's protocol trace, and is
+        honoured as a fallback so a config that only sets it keeps working — turning
+        on the frontend trace has always implied wanting the backend record too.
         """
 
         try:
             raw = json.loads(
                 (Path(workspace.root) / "config.json").read_text(encoding="utf-8")
             )
-            cli_section = raw.get("cli") if isinstance(raw, dict) else None
+            sections = raw if isinstance(raw, dict) else {}
+            core_section = sections.get("core")
             enabled = bool(
-                isinstance(cli_section, dict) and cli_section.get("develop_mode")
+                isinstance(core_section, dict) and core_section.get("develop_mode")
             )
+            if not enabled:
+                cli_section = sections.get("cli")
+                enabled = bool(
+                    isinstance(cli_section, dict) and cli_section.get("develop_mode")
+                )
         except Exception:  # noqa: BLE001
             enabled = False
         if not enabled:
@@ -726,8 +969,29 @@ class Orchestrator(AiixUnit):
         self._runtime_registry = context.runtime_registry
         self._runtime_router = RuntimeRouter(context.runtime_registry)
         context.subagent_service.set_result_sink(self._submit_background_result)
+        # A subagent builds its own sink rather than borrowing the parent's live
+        # object, correlated to the request that asked for it. Everything it emits
+        # then travels the same outbound route as everything else.
+        context.subagent_service.set_event_sink_factory(
+            lambda request_id: GatewayEventSink(
+                self._bus,
+                request_id,
+                publish=self._publish,
+            )
+        )
         context.shell_execution.set_result_sink(self._submit_background_result)
-        self._confirmation_broker = ToolConfirmationBroker(context.session_service)
+        # Runtimes are created by the Orchestrator, not by whoever wants one. A
+        # caller asks its conduit — `create_runtime(kind)` for work needing a runtime
+        # of its own, `get_any_port(kind)` for a shared capability — and these decide
+        # what it gets (refactor.md G6).
+        self.register_runtime_factory("job", context.shell_execution.create_job_runtime)
+        # No attachment here: a frontend asks for its own port with
+        # `request.interface.attach`. Until one does, `_publish` has nobody to address
+        # and writes to the plane, which is what keeps a frontend that never
+        # handshakes working.
+        # The context's broker, not a second one: a confirmation waited on here
+        # and resolved there would never meet.
+        self._confirmation_broker = context.confirmation_broker
         self._runtime_subscription_remove = context.runtime_registry.subscribe(
             self._on_runtime_updated
         )
@@ -1081,7 +1345,7 @@ class Orchestrator(AiixUnit):
             )
         if not watched:
             return
-        self._bus.emit(
+        self._publish(
             Event(
                 type=EventType.RUNTIME_UPDATED,
                 source=Source.ORCHESTRATOR,
@@ -1383,7 +1647,7 @@ class Orchestrator(AiixUnit):
                 runtime_id=main_runtime_id,
                 module=AgentRuntimeModule(
                     self._ctx.main_agent_runtime_factory(),
-                    self._execute_agent_turn,
+                    self._turn_executor(),
                 ),
                 max_operations=1,
             )
@@ -1426,7 +1690,11 @@ class Orchestrator(AiixUnit):
         for instruction in runtime.drain_instructions():
             name, data = read_package(instruction.payload)
             request = data.get("request")
-            if name != "tool_exec" or not isinstance(request, Event):
+            if name and name != "tool_exec":
+                raise NotImplementedError(
+                    f"Standby tool runtime has no handler for package '{name}'."
+                )
+            if not isinstance(request, Event):
                 continue
             if not self._handle_tool_exec(request):
                 try:
@@ -1807,150 +2075,6 @@ class Orchestrator(AiixUnit):
                 code=("RUNTIME_OVERLOADED" if started.retryable else "BUSY"),
             )
 
-    def _execute_agent_turn(
-        self,
-        agent_engine: AgentRuntime,
-        runtime_context: RuntimeOperationContext,
-        payload: AgentTurnPayload,
-    ) -> None:
-        """Run one conversation turn to completion on a worker thread.
-
-        The session config is whatever was stored at session creation; this path
-        never overrides it, so the runtime just runs the message against it.
-        """
-
-        request = payload.request
-        session_id = payload.session_id
-        content = payload.content
-        sink = GatewayEventSink(
-            self._bus,
-            request.request_id,
-            confirmation_broker=self._confirmation_broker,
-            cancellation=runtime_context.cancellation,
-        )
-        recovery_started = False
-        recovery_status = "failed"
-        result = None
-        try:
-            session = self._ctx.session_service.get_session(session_id)
-            self._ctx.session_service.begin_turn_recovery(
-                session_id,
-                runtime_context.runtime_id,
-                runtime_context.key.signature,
-                request.request_id,
-            )
-            recovery_started = True
-            if payload.origin == "user" and _should_run_initial_triage(session):
-                self._run_initial_triage(session_id, content, sink)
-
-            result = agent_engine.run_message(
-                session_id=session_id,
-                user_message=content,
-                event_sink=sink,
-                cancellation=runtime_context.cancellation,
-                request_id=request.request_id,
-                runtime_id=runtime_context.runtime_id,
-                turn_signature=runtime_context.key.signature,
-                instruction_source=runtime_context.drain_instructions,
-                instruction_applied=self._emit_instruction_applied,
-                instruction_rejected=self._emit_instruction_rejected,
-                request_controller=runtime_context.requests,
-                conduit=runtime_context.conduit,
-                input_role=payload.role,
-                input_origin=payload.origin,
-                input_info_id=payload.info_id,
-            )
-
-            updated_session = self._ctx.session_service.get_session(result.session_id)
-            if result.status == "interrupted":
-                recovery_status = "interrupted"
-                # The runtime already emitted the interrupted run status while
-                # unwinding; close out the request so a client waiting on this turn
-                # does not hang.
-                sink.emit(
-                    EventType.SESSION_UPDATED,
-                    _session_updated_payload(updated_session, result.session_metadata),
-                    result.session_id,
-                )
-                sink.emit(
-                    EventType.RUN_RESPONSE,
-                    RunResponse(content=result.response_text, mode="interrupted"),
-                    result.session_id,
-                    result.turn_signature,
-                )
-                return
-
-            if result.status == "yielded":
-                recovery_status = "completed"
-                sink.emit(
-                    EventType.SESSION_UPDATED,
-                    _session_updated_payload(updated_session, result.session_metadata),
-                    result.session_id,
-                )
-                sink.emit(
-                    EventType.RUN_RESPONSE,
-                    RunResponse(content="", mode="yielded"),
-                    result.session_id,
-                    result.turn_signature,
-                )
-                return
-
-            recovery_status = "completed"
-            sink.emit(
-                EventType.SESSION_UPDATED,
-                _session_updated_payload(updated_session, result.session_metadata),
-                result.session_id,
-            )
-            sink.emit(
-                EventType.RUN_RESPONSE,
-                RunResponse(content=result.response_text),
-                result.session_id,
-                result.turn_signature,
-            )
-        except (SessionConfigurationError, RuntimeError) as exc:
-            self._reject(request, str(exc), code="REQUEST_FAILED")
-        except Exception as exc:  # noqa: BLE001
-            self._reject(request, str(exc), code="REQUEST_FAILED")
-        finally:
-            if recovery_started:
-                try:
-                    self._ctx.session_service.finish_turn_recovery(
-                        session_id,
-                        runtime_context.key.signature,
-                        recovery_status,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-            # An instruction accepted after the agent's last safe checkpoint cannot
-            # silently remain in the frontend's in-flight set once this turn is
-            # terminal — but only a frontend-originated one has a caller waiting.
-            # Anything else (a runtime reporting through a port) belongs to the inbox:
-            # re-queuing it wakes a fresh turn instead of discarding the report.
-            requeue: list[RuntimeInstruction] = []
-            for instruction in runtime_context.drain_instructions():
-                _name, data = read_package(instruction.payload)
-                if isinstance(data.get("request"), Event):
-                    self._emit_instruction_rejected(instruction)
-                else:
-                    requeue.append(instruction)
-            owner = (
-                self._runtime_registry.get(runtime_context.runtime_id)
-                if self._runtime_registry is not None
-                else None
-            )
-            for instruction in requeue:
-                if owner is None:
-                    break
-                try:
-                    owner.queue_instruction(instruction)
-                except Exception:  # noqa: BLE001
-                    pass
-            if result is not None:
-                for callback in result.after_yield:
-                    callback()
-
-    # -- Tool execution (inversion) ---------------------------------------------
-
     def _handle_tool_exec(self, request: Event) -> bool:
         """Start one signed tool request on the session's Standby Tool Runtime.
 
@@ -2066,7 +2190,7 @@ class Orchestrator(AiixUnit):
 
         # A fresh sink bound to the parent request correlates stream chunks (and any
         # nested subagent events) back to the originating run.
-        sink = GatewayEventSink(self._bus, request.request_id)
+        sink = GatewayEventSink(self._bus, request.request_id, publish=self._publish)
         session_config: dict[str, object] | None = None
         try:
             session_config = self._ctx.session_service.get_agent_config(
@@ -2101,6 +2225,10 @@ class Orchestrator(AiixUnit):
             request_id=request.request_id,
             runtime_id=runtime_context.runtime_id,
             source_runtime_id=runtime_context.key.source_runtime_id,
+            # The tool runtime's own conduit. A tool that starts background work
+            # routes through this, so it can reach a capability without ever naming
+            # a session or holding a registry.
+            conduit=runtime_context.conduit,
         )
         try:
             return self._exec_tools.call(payload.tool_name, payload.arguments, context)
@@ -2110,101 +2238,6 @@ class Orchestrator(AiixUnit):
                 success=False,
                 error=str(exc),
             )
-
-    def _emit_instruction_applied(self, instruction: RuntimeInstruction) -> None:
-        """Complete the frontend lifecycle for one applied agent instruction."""
-
-        self._emit_instruction_status(instruction, "applied")
-
-    def _emit_instruction_rejected(self, instruction: RuntimeInstruction) -> None:
-        """Close one instruction lifecycle when its active turn is interrupted."""
-
-        self._emit_instruction_status(instruction, "rejected")
-
-    def _emit_instruction_status(
-        self,
-        instruction: RuntimeInstruction,
-        status: str,
-    ) -> None:
-        """Emit one terminal frontend instruction lifecycle state."""
-
-        _name, payload = read_package(instruction.payload)
-        request = payload.get("request")
-        if not isinstance(request, Event) or not request.session_id:
-            return
-        if bool(payload.get("runtime_control")):
-            runtime_id = str(payload.get("runtime_id") or "")
-            self._reply(
-                request,
-                EventType.RUNTIME_CONTROL,
-                RuntimeControl(
-                    action="instruction",
-                    runtime_id=runtime_id,
-                    status=status,
-                    message=f"Instruction {status}.",
-                ),
-                session_id=request.session_id,
-            )
-            return
-        runtime = self._session_runtime(request.session_id, "agent")
-        self._reply(
-            request,
-            EventType.AGENT_INSTRUCTION,
-            AgentInstruction(status=status, runtime_id=runtime.runtime_id),
-            session_id=request.session_id,
-        )
-
-    def _run_initial_triage(self, session_id: str, content: str, sink: GatewayEventSink) -> None:
-        """Classify a new session and emit the resulting metadata update."""
-
-        session = self._ctx.session_service.get_session(session_id)
-        main_agent = _main_agent(session)
-        triage_decision = self._ctx.triage_service.triage_first_message(
-            user_message=content,
-            session_config=self._ctx.session_service.get_agent_config(
-                session_id,
-                main_agent.runtime_id,
-            ),
-        )
-        session = self._ctx.session_service.apply_triage_result(
-            session_id=session_id,
-            title=triage_decision.session_title,
-            triage_config={
-                "agent_category": triage_decision.category,
-                "instruction_names": triage_decision.instruction_names,
-            },
-        )
-        sink.emit(
-            EventType.SESSION_UPDATED,
-            _session_updated_payload(session, session.session_metadata, title_source="triage"),
-            session_id,
-        )
-
-    # -- Helpers ----------------------------------------------------------------
-
-def _session_updated_payload(
-    session,
-    session_metadata: dict | None = None,
-    title_source: str = "backend",
-) -> SessionUpdated:
-    """Build the session-updated indicator from a session record."""
-
-    main_agent = _main_agent(session)
-    config = main_agent.config if isinstance(main_agent.config, dict) else {}
-    category = config.get("agent_category")
-    names = config.get("instruction_names")
-    return SessionUpdated(
-        title=session.title,
-        title_source=title_source,
-        agent_category=category if isinstance(category, str) and category else None,
-        instruction_names=(
-            tuple(item for item in names if isinstance(item, str))
-            if isinstance(names, list)
-            else ()
-        ),
-        session_metadata=dict(session_metadata) if session_metadata else None,
-        model=main_agent.model or None,
-    )
 
 
 def _runtime_state(state: RuntimeSnapshot | RuntimeRecord) -> RuntimeState:
@@ -2241,30 +2274,6 @@ def _runtime_route_message(reply) -> str:
         return "Runtime router is unavailable."
     message = getattr(reply.payload, "message", None)
     return str(message or "Runtime request was rejected.")
-
-def _should_run_initial_triage(session) -> bool:
-    """Return whether the orchestrator should classify the session before first run.
-
-    Triage runs only once per session. The decision is made purely from the session's
-    stored config: if it already carries an agent category — set explicitly at
-    `SESSION_CREATE` or written by a prior triage — the session is already classified
-    and triage is skipped. (There is no per-message config to consult, since
-    `RUN_MESSAGE` carries only content.)
-    """
-
-    session_config = _main_agent(session).config
-    if isinstance(session_config, dict):
-        existing_category = session_config.get("agent_category")
-        if isinstance(existing_category, str) and existing_category.strip():
-            return False
-
-    return True
-
-
-def _main_agent(session):
-    """Return the session's designated user-facing agent."""
-
-    return session.agents[session.main_runtime_id]
 
 
 def _last_turn_status(agent) -> str | None:

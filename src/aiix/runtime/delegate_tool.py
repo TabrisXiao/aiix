@@ -95,6 +95,19 @@ def build_delegate_tool(
 
         resolved_task_name = task_name.strip()
 
+        # A subagent waits to be released, and the release travels as a package. With
+        # no conduit there is no way to send it, so the subagent would wait forever.
+        # Refuse at the start rather than deadlock one that has already been created.
+        if context.conduit is None:
+            return ToolResult(
+                tool_name=DELEGATE_TOOL_NAME,
+                success=False,
+                error=(
+                    "Delegation requires a port conduit; this composition cannot "
+                    "release a subagent once started."
+                ),
+            )
+
         context_hints = payload.get("context_hints")
         if not isinstance(context_hints, str):
             context_hints = None
@@ -105,7 +118,6 @@ def build_delegate_tool(
             task=task,
             context_hints=context_hints,
             session_config=context.session_config,
-            event_sink=context.event_sink,
             parent_session_id=context.session_id or "",
             source_runtime_id=context.source_runtime_id or "",
             parent_turn_signature=context.turn_signature or "",
@@ -125,6 +137,24 @@ def build_delegate_tool(
                 },
                 error=result.error or "Could not start subagent.",
             )
+        def release() -> None:
+            """Tell the subagent the parent has committed, so it may run.
+
+            Sent as a package rather than invoked as a callable the service handed
+            back: the two runtimes reach each other through a port, and nothing else.
+            Called after the tool result is appended, which is the ordering the
+            subagent is waiting for — a result whose cause is not yet in the
+            transcript is a result nobody can account for.
+            """
+
+            from aiix.orchestration.ports import build_package
+
+            if not runtime_id:
+                return
+            context.conduit.get_port(runtime_id).send(
+                build_package("proceed", signature=context.signature)
+            )
+
         return ToolResult(
             tool_name=DELEGATE_TOOL_NAME,
             success=True,
@@ -135,7 +165,7 @@ def build_delegate_tool(
                 "status": result.status,
             },
             yield_after_append=True,
-            after_append=result.release,
+            after_append=release,
         )
 
     return definition, handler

@@ -53,6 +53,12 @@ class ToolExecutionContext:
     # Runtime routing identity for coordination tools that create child work.
     runtime_id: str | None = None
     source_runtime_id: str | None = None
+    # The executing runtime's own port conduit, handed down from its operation
+    # context. A tool that needs to reach another runtime — a shell job, a subagent —
+    # asks this for a port rather than being given a registry to search. Typed loosely
+    # for the same reason as the fields above: naming `RuntimeConduit` here would
+    # close an import cycle.
+    conduit: Any | None = None
 
 
 @dataclass(slots=True)

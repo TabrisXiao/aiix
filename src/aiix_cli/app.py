@@ -220,7 +220,10 @@ def _serve(
     stop_event = threading.Event()
     printer: threading.Thread | None = None
     try:
-        # Establish the workspace first: the orchestrator has no services until it
+        # Ask for a port before anything else: replies should arrive on this
+        # frontend's own port, including the reply to the workspace request below.
+        client.attach()
+        # Then establish the workspace: the orchestrator has no services until it
         # succeeds, and stops outright if it fails.
         client.init_workspace()
         client.check_status()

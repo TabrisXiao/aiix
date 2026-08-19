@@ -37,6 +37,12 @@ from aiix.runtime.usage_cost_plugin import UsageSnapshot
 from aiix.unit import AiixUnit
 
 
+# The package names an agent runtime implements. `session_input` is new input to
+# reason about; `update` is a report on work this agent asked another runtime to do.
+# Anything else is a gap, and is raised rather than guessed at.
+_AGENT_PACKAGE_NAMES = frozenset({"session_input", "update"})
+
+
 @dataclass(slots=True)
 class AgentRunResult:
     """Summarize the result of one agent runtime loop."""
@@ -430,6 +436,15 @@ class AgentRuntime(AiixUnit):
                 # `name` selects the handler this runtime should apply — `session_input`
                 # for new input, `update` for a report on work this agent requested.
                 package_name, raw_payload = read_package(instruction.payload)
+                # An agent handles each package name deliberately. A name it does not
+                # know is not something to skip quietly: silently dropping a package
+                # loses work whose sender believes it was delivered, and treating it
+                # as generic text applies it under a policy nobody chose. Fail where
+                # the gap is, not somewhere downstream.
+                if package_name and package_name not in _AGENT_PACKAGE_NAMES:
+                    raise NotImplementedError(
+                        f"Agent runtime has no handler for package '{package_name}'."
+                    )
                 # An `update` is a report about a request this agent filed, so its data
                 # is a RequestResponse. Anything else carries its text directly.
                 response = (
@@ -470,7 +485,16 @@ class AgentRuntime(AiixUnit):
                 # An update reaching this agent is marked with how to treat it. Ordinary
                 # session input carries no mark and is always worth a turn; a reporting
                 # runtime picks from the agent's vocabulary instead.
-                update_type = AgentUpdateType.parse(raw_payload.get("type"))
+                # Absent is legitimate: ordinary session input carries no mark and
+                # is always worth a turn. *Present but unrecognised* is not -- it means
+                # a sender chose a policy this agent does not implement, and guessing
+                # either way silently picks a behaviour on its behalf.
+                raw_type = raw_payload.get("type")
+                update_type = AgentUpdateType.parse(raw_type)
+                if raw_type is not None and update_type is None:
+                    raise NotImplementedError(
+                        f"Agent runtime has no handler for update type '{raw_type}'."
+                    )
                 if update_type is None or update_type.warrants_inference:
                     inference_worthy = True
 
@@ -794,9 +818,15 @@ class AgentRuntime(AiixUnit):
                 )
                 yielding = any(result.yield_after_append for result in tool_results)
                 if yielding:
-                    # A background runtime may have completed while this tool turn
-                    # was committing; its input is already queued as an instruction.
-                    if not apply_pending_instructions():
+                    # A background runtime may have reported while this tool turn was
+                    # committing; its input is already queued as an instruction. Drain
+                    # it, then decide on the same basis a drain-only turn uses: keep
+                    # going only if something arrived that is *worth* a model call.
+                    # Asking merely whether anything arrived would spend an inference
+                    # on a status update explicitly marked as not warranting one, and
+                    # would do so purely because of when it landed.
+                    applied_at_yield = apply_pending_instructions()
+                    if not (applied_at_yield and inference_worthy):
                         active_event_sink.on_run_status(
                             session_id,
                             resolved_runtime_id,
