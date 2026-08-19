@@ -76,12 +76,13 @@ def build_session_canonical_contexts(
     if not normalized_session_id:
         raise ValueError("The session id must not be empty.")
 
-    # Read-only: this builds a throwaway application over a workspace the real one may
-    # still be using. Startup recovery would mark its live runtimes lost.
+    # Read-only: a throwaway application over a workspace the real one may still be
+    # using. Safe by construction now — building an application does not recover
+    # runtimes, so there is no way for this to declare the live application's runtimes
+    # lost. It used to need `recover_runtimes=False` to say so.
     application = build_application(
         data_root=resolved_workspace,
         tool_gateway=DisabledToolGateway(),
-        recover_runtimes=False,
     )
     try:
         session = application.session_service.get_session(normalized_session_id)
