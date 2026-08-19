@@ -66,6 +66,7 @@ class AgentTurnExecutor:
         event_type: EventType,
         payload: Any,
         session_id: str | None = None,
+        final: bool | None = None,
     ) -> None:
         """Publish one outbound event correlated to the originating request."""
 
@@ -77,6 +78,7 @@ class AgentTurnExecutor:
                 request_id=request.request_id,
                 session_id=session_id or request.session_id,
                 turn_signature=request.turn_signature,
+                final=event_type.closes_request if final is None else final,
             )
         )
 
@@ -126,6 +128,8 @@ class AgentTurnExecutor:
                     message=f"Instruction {status}.",
                 ),
                 session_id=request.session_id,
+                # `applied` and `rejected` are both the end of this instruction.
+                final=True,
             )
             return
         runtime_id = (
@@ -140,6 +144,7 @@ class AgentTurnExecutor:
             EventType.AGENT_INSTRUCTION,
             AgentInstruction(status=status, runtime_id=runtime_id),
             session_id=request.session_id,
+            final=True,
         )
 
     def _run_initial_triage(

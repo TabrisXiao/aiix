@@ -100,6 +100,21 @@ class EventType(Enum):
     STREAM_CHUNK = "stream.chunk"
 
     @property
+    def closes_request(self) -> bool:
+        """Return whether an event of this type ends the request it answers.
+
+        The default answer for a type, used when an emitter does not state one. Most
+        types are unambiguous: a result closes, progress does not. `RUNTIME_CONTROL`
+        is the exception — it reports both `queued` and `applied` for one request — so
+        its emitters say which they mean rather than relying on this.
+
+        `signal.accepted` is deliberately *not* final: it is the handshake that opens
+        a request, not an answer to it.
+        """
+
+        return self in _CLOSING_EVENT_TYPES
+
+    @property
     def is_emergency(self) -> bool:
         """Return whether this type must ride the bus's emergency plane."""
 
@@ -561,6 +576,29 @@ class StreamChunk(Payload):
     runtime_id: str = ""
 
 
+# The outbound types that end the request they answer. Everything not listed is
+# progress: it tells the requester where its work stands and leaves the request open.
+_CLOSING_EVENT_TYPES = frozenset(
+    {
+        # Refusals and failures end a request as surely as a result does.
+        EventType.BUSY,
+        EventType.ERROR,
+        # Results.
+        EventType.WORKSPACE_STATUS,
+        EventType.BACKEND_STATUS,
+        EventType.SECRET_STATUS,
+        EventType.SESSION_STATUS,
+        EventType.SESSION_CATALOG,
+        EventType.SESSION_RESUMED,
+        EventType.RUN_RESPONSE,
+        EventType.INTERFACE_ATTACHED,
+        EventType.RUNTIME_CATALOG,
+        EventType.RUNTIME_STATUS,
+        EventType.RUNTIME_SUBSCRIPTION,
+    }
+)
+
+
 # -- The envelope -------------------------------------------------------------
 
 
@@ -574,6 +612,11 @@ class Event:
     request_id: str | None = None
     session_id: str | None = None
     turn_signature: str | None = None
+    # Whether this outbound event closes the request it answers (`G10`). Progress is
+    # non-final; a result is final. Consumers ask this instead of memorising which
+    # types happen to be terminal — a list that is wrong the moment one is added.
+    # `None` on inbound events, which close nothing.
+    final: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a minimal serializable view for tracing, `--raw`, or a wire bridge.
@@ -592,6 +635,8 @@ class Event:
             payload["request_id"] = self.request_id
         if self.session_id is not None:
             payload["session_id"] = self.session_id
+        if self.final is not None:
+            payload["final"] = self.final
         if self.turn_signature is not None:
             payload["turn_signature"] = self.turn_signature
         return payload
