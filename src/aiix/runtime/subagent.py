@@ -102,30 +102,6 @@ class SubagentService:
         self._start_gates: dict[str, threading.Event] = {}
         self._gates_lock = threading.Lock()
 
-    def _release_on_proceed(self, runtime_id: str) -> None:
-        """Drain one subagent's inbox and let it run when the parent says so.
-
-        The parent commits its transcript first, then sends `proceed`. Without that
-        ordering a fast subagent could report completion before anything recorded that
-        it started, leaving a result whose cause is not in the transcript.
-        """
-
-        from aiix.orchestration.ports import read_package
-
-        runtime = self._runtime_registry.get(runtime_id)
-        if runtime is None:
-            return
-        for instruction in runtime.drain_instructions():
-            name, _data = read_package(instruction.payload)
-            if name != "proceed":
-                raise NotImplementedError(
-                    f"Subagent runtime has no handler for package '{name}'."
-                )
-            with self._gates_lock:
-                gate = self._start_gates.pop(runtime_id, None)
-            if gate is not None:
-                gate.set()
-
     def set_result_sink(self, sink: BackgroundResultSink) -> None:
         """Bind the orchestrator-owned conduit for reporting final results."""
 
@@ -151,138 +127,156 @@ class SubagentService:
 
         return self._profile_registry.list_profiles()
 
-    def start(
+    def create_subagent_runtime(
         self,
-        subagent_type: str,
-        task_name: str,
-        task: str,
-        context_hints: str | None,
-        session_config: dict[str, object] | None,
-        parent_session_id: str,
+        session_id: str,
         source_runtime_id: str,
-        parent_turn_signature: str,
-        parent_tool_signature: str,
-        request_id: str | None = None,
-        origin_command_call_id: str | None = None,
-        parent_runtime_id: str | None = None,
-    ) -> SubagentStart:
-        """Start one delegated subagent and return without waiting for completion."""
+    ) -> "RuntimeObject | None":
+        """Mint one fresh subagent runtime, ready to be sent its task as a package.
 
-        # The subagent's own sink, built from the Orchestrator and correlated to the
-        # request that asked for it — not the parent's object handed down.
-        active_event_sink: RuntimeEventSink = (
+        This is what `create_runtime("subagent")` resolves to. The runtime is created
+        before its task is known, which is possible because the engine is
+        task-independent: the profile, config and prompt all arrive in the package.
+        """
+
+        runtime_id = new_message_id("runtime_subagent")
+        engine = self._runtime_factory()
+        try:
+            runtime = self._runtime_registry.create(
+                runtime_kind="subagent",
+                session_id=session_id,
+                runtime_id=runtime_id,
+                parent_runtime_id=source_runtime_id,
+                signature=new_message_id("sig_subagent"),
+                module=SubagentRuntimeModule(engine, self._run_task),
+                persistent=False,
+                admission_timeout=None,
+            )
+        except RuntimeAdmissionError:
+            engine.stop()
+            return None
+        runtime.set_inbox_pending_handler(self._drain_subagent_inbox)
+        return runtime
+
+    def _drain_subagent_inbox(self, runtime_id: str) -> None:
+        """Apply what arrives for one subagent: its task, then its release.
+
+        Two names, and the order between them matters rather than the order they
+        arrive in. `subagent_task` starts the operation; `proceed` opens the gate the
+        operation is waiting behind. A `proceed` that arrives first simply sets a gate
+        nobody is waiting on yet, which is why the gate is created at task time and the
+        release is idempotent.
+        """
+
+        from aiix.orchestration.ports import read_package
+
+        runtime = self._runtime_registry.get(runtime_id)
+        if runtime is None:
+            return
+        for instruction in runtime.drain_instructions():
+            name, data = read_package(instruction.payload)
+            if name == "proceed":
+                self._release_gate(runtime_id)
+                continue
+            if name != "subagent_task":
+                raise NotImplementedError(
+                    f"Subagent runtime has no handler for package '{name}'."
+                )
+            self._begin_task(runtime, dict(data))
+
+    def _release_gate(self, runtime_id: str) -> None:
+        """Let one waiting subagent run, or record that it may when it starts."""
+
+        with self._gates_lock:
+            gate = self._start_gates.setdefault(runtime_id, threading.Event())
+        gate.set()
+
+    def _begin_task(self, runtime, spec: dict[str, object]) -> None:
+        """Set up and start the one operation this subagent runtime exists to run.
+
+        Everything that can fail here — an unknown profile, agent creation, admission —
+        fails *after* the runtime exists, so it is reported the way any other
+        background failure is: as a completion carrying the error. A `send` returns
+        admission, never an outcome, so there is no caller left holding a return value
+        to put it in.
+        """
+
+        runtime_id = runtime.runtime_id
+        parent_session_id = str(spec.get("parent_session_id") or "")
+        parent_tool_signature = str(spec.get("parent_tool_signature") or "")
+        task_name = str(spec.get("task_name") or "")
+        subagent_type = str(spec.get("subagent_type") or "")
+        request_id = spec.get("request_id")
+        request_id = str(request_id) if isinstance(request_id, str) else None
+
+        sink: RuntimeEventSink = (
             self._event_sink_factory(request_id)
             if self._event_sink_factory is not None
             else NullRuntimeEventSink()
         )
-        try:
-            profile = self._profile_registry.get_profile(subagent_type)
-        except Exception as exc:  # noqa: BLE001
-            return SubagentStart(
-                subagent_type=subagent_type,
-                success=False,
-                error=str(exc),
-            )
 
-        signature = new_message_id("sig_subagent")
-        runtime_id = new_message_id("runtime_subagent")
-        agent_engine = self._runtime_factory()
-
-        # A fresh agent inside the parent session carries its own prompt chain,
-        # model settings, transcript, run history, and environment heads-up.
-        subagent_config = self._build_subagent_config(profile, session_config)
-        task_text = self._compose_task(task, context_hints)
-        start_gate = threading.Event()
-        with self._gates_lock:
-            self._start_gates[runtime_id] = start_gate
-
-        def _event_info(**overrides: object) -> SubagentEventInfo:
+        def event_info(**overrides: object) -> SubagentEventInfo:
             base = {
                 "parent_session_id": parent_session_id,
-                "parent_turn_signature": parent_turn_signature,
+                "parent_turn_signature": str(spec.get("parent_turn_signature") or ""),
                 "parent_tool_signature": parent_tool_signature,
                 "subagent_runtime_id": runtime_id,
-                "subagent_type": profile.subagent_type,
+                "subagent_type": subagent_type,
                 "task_name": task_name,
             }
             base.update(overrides)
             return SubagentEventInfo(**base)  # type: ignore[arg-type]
 
-        def execute_subagent(
-            engine: AgentRuntime,
-            runtime_context: RuntimeOperationContext,
-            _payload: object,
-        ) -> SubagentResult:
-            """Run and parse the isolated agent inside its one-shot wrapper."""
+        def report_failure(message: str) -> None:
+            """Report a start failure the same way a run failure is reported."""
 
-            # Wait for the parent to say it has committed. The signal crosses runtimes
-            # as a `proceed` package; this Event is only how the arrival reaches this
-            # thread, which is a detail inside one runtime rather than an interface.
-            start_gate.wait()
-            if runtime_context.is_cancelled():
-                raise RuntimeError(
-                    "Subagent was cancelled before its parent context committed."
-                )
-            run_result = engine.run_message(
-                session_id=parent_session_id,
-                user_message=task_text,
-                event_sink=active_event_sink,
-                cancellation=runtime_context.cancellation,
-                request_id=request_id,
-                runtime_id=runtime_context.runtime_id,
-                turn_signature=runtime_context.key.signature,
-                request_controller=runtime_context.requests,
-                conduit=runtime_context.conduit,
-            )
-            if run_result.status != "completed":
-                raise RuntimeError(f"Subagent run ended with status: {run_result.status}")
-            critical_steps, result, references, confidence = self._parse_final_answer(
-                run_result.response_text
-            )
-            return SubagentResult(
-                subagent_type=profile.subagent_type,
-                success=True,
-                result=result[: profile.summary_budget],
-                runtime_id=runtime_id,
-                critical_steps=critical_steps,
-                references=references,
-                confidence=confidence,
-                tool_calls=run_result.tool_call_count,
-            )
-
-        start_error: str | None = None
-        try:
-            runtime = self._runtime_registry.create(
-                runtime_kind="subagent",
-                session_id=parent_session_id,
-                runtime_id=runtime_id,
-                parent_runtime_id=parent_runtime_id,
-                signature=signature,
-                module=SubagentRuntimeModule(agent_engine, execute_subagent),
-                persistent=False,
-                admission_timeout=None,
-            )
-            runtime.set_inbox_pending_handler(self._release_on_proceed)
-        except RuntimeAdmissionError as exc:
-            agent_engine.stop()
             try:
-                active_event_sink.on_subagent_failed(
-                    _event_info(error=exc.admission.message)
-                )
+                sink.on_subagent_failed(event_info(error=message))
             except Exception:  # noqa: BLE001
                 pass
-            return SubagentStart(
-                subagent_type=profile.subagent_type,
-                success=False,
-                runtime_id=runtime_id,
-                error=exc.admission.message,
+            self._submit_completion(
+                parent_session_id,
+                runtime_id,
+                subagent_type,
+                task_name,
+                SubagentResult(
+                    subagent_type=subagent_type,
+                    success=False,
+                    result="",
+                    runtime_id=runtime_id,
+                    error=message,
+                ),
+                parent_tool_signature,
             )
+            self._runtime_registry.cancel_runtime(runtime_id, message)
+
+        # `parent_runtime_id` means "the runtime this work reports to", not whoever
+        # created it. Creation goes through the *tool* runtime's conduit, but the
+        # requester waiting on this delegation is the agent. Same rule as shell jobs:
+        # startup reconciliation writes a lost-work notice into the parent's
+        # transcript, and parented to the tool runtime it lands where nothing reads it.
+        reports_to = str(
+            spec.get("parent_runtime_id") or spec.get("source_runtime_id") or ""
+        )
+        self._runtime_registry.reparent(runtime.runtime_id, reports_to)
+
+        try:
+            profile = self._profile_registry.get_profile(subagent_type)
+        except Exception as exc:  # noqa: BLE001
+            report_failure(str(exc))
+            return
+
+        session_config = spec.get("session_config")
+        origin_command_call_id = spec.get("origin_command_call_id")
         try:
             agent = self._session_service.create_agent(
                 parent_session_id,
                 agent_type=profile.subagent_type,
-                agent_config=subagent_config,
-                parent_runtime_id=source_runtime_id,
+                agent_config=self._build_subagent_config(
+                    profile,
+                    session_config if isinstance(session_config, dict) else None,
+                ),
+                parent_runtime_id=str(spec.get("source_runtime_id") or ""),
                 task_name=task_name,
                 runtime_id=runtime_id,
                 metadata=(
@@ -296,16 +290,26 @@ class SubagentService:
                     else {}
                 ),
             )
-        except BaseException:
-            runtime.request_cancel("subagent agent creation failed")
-            self._runtime_registry.remove_terminal(runtime_id)
-            raise
+        except BaseException as exc:  # noqa: BLE001
+            report_failure(f"Subagent agent creation failed: {exc}")
+            return
+
+        # The gate the operation waits behind. Created here rather than at `create`
+        # time so a `proceed` that raced ahead has somewhere to land.
+        with self._gates_lock:
+            self._start_gates.setdefault(runtime_id, threading.Event())
+
+        task_spec = dict(spec)
+        task_spec["profile"] = profile
+        task_spec["runtime_id"] = runtime_id
+        task_spec["sink"] = sink
+
         def complete(result: SubagentResult) -> None:
             """Submit the terminal result as a fresh main-agent request."""
 
             try:
-                active_event_sink.on_subagent_completed(
-                    _event_info(
+                sink.on_subagent_completed(
+                    event_info(
                         tool_calls=result.tool_calls,
                         reference_count=len(result.references),
                         confidence=result.confidence,
@@ -333,7 +337,7 @@ class SubagentService:
                 error=str(exc),
             )
             try:
-                active_event_sink.on_subagent_failed(_event_info(error=str(exc)))
+                sink.on_subagent_failed(event_info(error=str(exc)))
             except Exception:  # noqa: BLE001
                 pass
             self._submit_completion(
@@ -344,17 +348,22 @@ class SubagentService:
                 result,
                 parent_tool_signature,
             )
+
         try:
             started = runtime.start_operation(
                 RuntimeOperationKey(
-                    source_runtime_id=parent_runtime_id or "runtime_parent_unknown",
-                    signature=signature,
+                    source_runtime_id=str(
+                        spec.get("parent_runtime_id")
+                        or spec.get("source_runtime_id")
+                        or "runtime_parent_unknown"
+                    ),
+                    signature=str(spec.get("signature") or runtime.record.signature or ""),
                 ),
-                None,
+                task_spec,
                 on_result=complete,
                 on_error=fail,
-                before_start=lambda: active_event_sink.on_subagent_started(
-                    _event_info(task=task)
+                before_start=lambda: sink.on_subagent_started(
+                    event_info(task=str(spec.get("task") or ""))
                 ),
                 thread_name=f"aiix-subagent-{runtime_id}",
                 resource_claims=(
@@ -364,15 +373,13 @@ class SubagentService:
             )
         except Exception as exc:  # noqa: BLE001
             runtime.request_cancel("subagent start failed")
-            start_error = str(exc)
-            started = False
+            report_failure(str(exc))
+            return
         if not started:
-            return SubagentStart(
-                subagent_type=profile.subagent_type,
-                success=False,
-                runtime_id=runtime_id,
-                error=start_error or getattr(started, "message", "Subagent start failed."),
+            report_failure(
+                getattr(started, "message", None) or "Subagent start failed."
             )
+            return
 
         def remove_when_terminal() -> None:
             runtime.wait()
@@ -383,12 +390,147 @@ class SubagentService:
             name=f"aiix-subagent-cleanup-{runtime_id}",
             daemon=True,
         ).start()
+
+    def _run_task(
+        self,
+        engine: AgentRuntime,
+        runtime_context: RuntimeOperationContext,
+        spec: object,
+    ) -> SubagentResult:
+        """Run and parse the isolated agent inside its one-shot wrapper."""
+
+        assert isinstance(spec, dict)
+        profile = spec["profile"]
+        runtime_id = str(spec["runtime_id"])
+        sink = spec["sink"]
+        parent_session_id = str(spec.get("parent_session_id") or "")
+        request_id = spec.get("request_id")
+
+        with self._gates_lock:
+            gate = self._start_gates.setdefault(runtime_id, threading.Event())
+        # Wait for the parent to say it has committed. The signal crosses runtimes as
+        # a `proceed` package; this Event is only how the arrival reaches this thread,
+        # which is a detail inside one runtime rather than an interface.
+        gate.wait()
+        with self._gates_lock:
+            self._start_gates.pop(runtime_id, None)
+
+        if runtime_context.is_cancelled():
+            raise RuntimeError(
+                "Subagent was cancelled before its parent context committed."
+            )
+        run_result = engine.run_message(
+            session_id=parent_session_id,
+            user_message=self._compose_task(
+                str(spec.get("task") or ""),
+                spec.get("context_hints") if isinstance(spec.get("context_hints"), str) else None,
+            ),
+            event_sink=sink,
+            cancellation=runtime_context.cancellation,
+            request_id=str(request_id) if isinstance(request_id, str) else None,
+            runtime_id=runtime_context.runtime_id,
+            turn_signature=runtime_context.key.signature,
+            request_controller=runtime_context.requests,
+            conduit=runtime_context.conduit,
+        )
+        if run_result.status != "completed":
+            raise RuntimeError(f"Subagent run ended with status: {run_result.status}")
+        critical_steps, result, references, confidence = self._parse_final_answer(
+            run_result.response_text
+        )
+        return SubagentResult(
+            subagent_type=profile.subagent_type,
+            success=True,
+            result=result[: profile.summary_budget],
+            runtime_id=runtime_id,
+            critical_steps=critical_steps,
+            references=references,
+            confidence=confidence,
+            tool_calls=run_result.tool_call_count,
+        )
+
+    def start(
+        self,
+        conduit: Any,
+        subagent_type: str,
+        task_name: str,
+        task: str,
+        context_hints: str | None,
+        session_config: dict[str, object] | None,
+        parent_session_id: str,
+        source_runtime_id: str,
+        parent_turn_signature: str,
+        parent_tool_signature: str,
+        request_id: str | None = None,
+        origin_command_call_id: str | None = None,
+        parent_runtime_id: str | None = None,
+    ) -> SubagentStart:
+        """Create one subagent runtime and send it its task.
+
+        Two steps, as for shell jobs: the Orchestrator creates, and the work travels
+        as a package. Only the *request* is validated here — an unknown subagent type
+        is a bad ask and is worth answering immediately. Everything after creation is
+        the subagent's own to report, because `send` returns admission and never an
+        outcome.
+        """
+
+        from aiix.orchestration.ports import PORT_ACCEPTED, build_package
+
+        if conduit is None:
+            return SubagentStart(
+                subagent_type=subagent_type,
+                success=False,
+                error="Delegation requires a port conduit.",
+            )
+        try:
+            profile = self._profile_registry.get_profile(subagent_type)
+        except Exception as exc:  # noqa: BLE001
+            return SubagentStart(
+                subagent_type=subagent_type,
+                success=False,
+                error=str(exc),
+            )
+
+        runtime_id = conduit.create_runtime("subagent")
+        if not runtime_id:
+            return SubagentStart(
+                subagent_type=profile.subagent_type,
+                success=False,
+                error="No subagent runtime could be created.",
+            )
+        outcome = conduit.get_port(runtime_id).send(
+            build_package(
+                "subagent_task",
+                subagent_type=profile.subagent_type,
+                task_name=task_name,
+                task=task,
+                context_hints=context_hints,
+                session_config=session_config,
+                parent_session_id=parent_session_id,
+                source_runtime_id=source_runtime_id,
+                parent_turn_signature=parent_turn_signature,
+                parent_tool_signature=parent_tool_signature,
+                request_id=request_id,
+                origin_command_call_id=origin_command_call_id,
+                parent_runtime_id=parent_runtime_id,
+                signature=parent_tool_signature,
+            )
+        )
+        if outcome != PORT_ACCEPTED:
+            self._runtime_registry.cancel_runtime(runtime_id, f"subagent {outcome}")
+            return SubagentStart(
+                subagent_type=profile.subagent_type,
+                success=False,
+                runtime_id=runtime_id,
+                error=f"Subagent task was not accepted: {outcome}",
+            )
         return SubagentStart(
             subagent_type=profile.subagent_type,
             success=True,
             runtime_id=runtime_id,
             status="running",
         )
+
 
     def _submit_completion(
         self,
