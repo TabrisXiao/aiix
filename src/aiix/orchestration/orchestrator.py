@@ -42,7 +42,6 @@ from aiix.orchestration.event_contract import (
     Accepted,
     AgentInstruction,
     BackendStatus,
-    Busy,
     Error,
     Event,
     EventType,
@@ -1473,9 +1472,15 @@ class Orchestrator(AiixUnit):
         if self.has_active_run(session_id):
             self._reply(
                 request,
-                EventType.BUSY,
-                Busy(request_type=request.type.value),
+                EventType.ACCEPTED,
+                Accepted(
+                    request_type=request.type.value,
+                    summary="The session is busy with an active run.",
+                    status="busy",
+                ),
                 session_id=session_id,
+                # A refusal is the whole answer; nothing follows it.
+                final=True,
             )
             return
         try:
@@ -1536,14 +1541,17 @@ class Orchestrator(AiixUnit):
         if self.has_active_run(session_id):
             self._reply(
                 request,
-                EventType.BUSY,
-                Busy(
+                EventType.ACCEPTED,
+                Accepted(
                     request_type=request.type.value,
+                    summary="The session is busy with an active run.",
+                    status="busy",
                     active_signature=_active_signature(
                         self._session_runtime(session_id, "agent")
                     ),
                 ),
                 session_id=session_id,
+                final=True,
             )
             return
         session = self._ctx.session_service.update_session_config(
@@ -1984,9 +1992,15 @@ class Orchestrator(AiixUnit):
         if direct_tool_call_active:
             self._reply(
                 request,
-                EventType.BUSY,
-                Busy(request_type=request.type.value),
+                EventType.ACCEPTED,
+                Accepted(
+                    request_type=request.type.value,
+                    summary="The session is busy with an active run.",
+                    status="busy",
+                ),
                 session_id=session_id,
+                # A refusal is the whole answer; nothing follows it.
+                final=True,
             )
             return
 

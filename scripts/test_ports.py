@@ -363,6 +363,13 @@ def main() -> int:
                 }, event_type
             print("outbound events carry a final mark: ok")
 
+            # Refusal is a handshake status, not a type of its own. There is no
+            # `signal.busy`: a consumer that had to know two shapes for "your request
+            # was received" now knows one.
+            assert not hasattr(EventType, "BUSY")
+            assert "signal.busy" not in {member.value for member in EventType}
+
+
 
             # A second session's runtime carries a conduit bound to *that* session, so
             # the same `get_any_port("standby_tool")` call resolves somewhere else.
