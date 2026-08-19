@@ -218,6 +218,37 @@ def main() -> int:
                 time.sleep(0.05)
             print("detached job created and sent by id: ok")
 
+            # Subagents take the same two steps: create, then send the task by id.
+            # Failures *after* creation are asynchronous -- `send` returns admission,
+            # never an outcome -- so the parent learns by receiving a completion
+            # carrying the error. Without that it waits forever on work that never ran.
+            subagents = app.context.subagent_service
+            reported: list[object] = []
+            subagents.set_result_sink(reported.append)
+            doomed_id = job_tool_runtime.conduit.create_runtime("subagent")
+            assert doomed_id, "no subagent runtime was created"
+            assert job_tool_runtime.conduit.get_port(doomed_id).send(
+                build_package(
+                    "subagent_task",
+                    subagent_type="no_such_profile",
+                    task_name="doomed",
+                    task="this cannot run",
+                    parent_session_id=job_session.session_id,
+                    source_runtime_id=job_session.main_runtime_id,
+                    parent_turn_signature="turn_doomed",
+                    parent_tool_signature="sig_doomed",
+                    parent_runtime_id=job_session.main_runtime_id,
+                    signature="sig_doomed",
+                )
+            ) == PORT_ACCEPTED
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not reported:
+                time.sleep(0.05)
+            assert reported, "a failed subagent reported nothing back"
+            assert reported[0].signature == "sig_doomed", reported[0].signature
+            assert reported[0].success is False
+            print("subagent start failure is reported, not swallowed: ok")
+
             # A runtime that receives a package it has no handler for raises rather
             # than dropping it. Dropping loses work whose sender was told "accepted";
             # treating it as something else applies it under a policy nobody chose.

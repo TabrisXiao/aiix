@@ -991,6 +991,10 @@ class Orchestrator(AiixUnit):
         # of its own, `get_any_port(kind)` for a shared capability — and these decide
         # what it gets (refactor.md G6).
         self.register_runtime_factory("job", context.shell_execution.create_job_runtime)
+        self.register_runtime_factory(
+            "subagent",
+            context.subagent_service.create_subagent_runtime,
+        )
         # No attachment here: a frontend asks for its own port with
         # `request.interface.attach`. Until one does, `_publish` has nobody to address
         # and writes to the plane, which is what keeps a frontend that never

@@ -113,6 +113,7 @@ def build_delegate_tool(
             context_hints = None
 
         result = subagent_service.start(
+            conduit=context.conduit,
             subagent_type=subagent_type.strip(),
             task_name=resolved_task_name,
             task=task,
