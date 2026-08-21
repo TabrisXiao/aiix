@@ -59,6 +59,11 @@ class ToolExecutionContext:
     # for the same reason as the fields above: naming `RuntimeConduit` here would
     # close an import cycle.
     conduit: Any | None = None
+    # The executing runtime's own request controller. A tool that asks another runtime
+    # something files the request here and waits on it, so a query follows the same
+    # request/update path as every other cross-runtime exchange rather than reaching
+    # into the other runtime's object. Typed loosely for the same reason as `conduit`.
+    requests: Any | None = None
 
 
 @dataclass(slots=True)

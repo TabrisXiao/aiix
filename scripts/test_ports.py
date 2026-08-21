@@ -427,31 +427,24 @@ def main() -> int:
             assert foreign_tool_port.target_id == own_tool_port.target_id
             assert own_tool_port.target_id == tool_runtime_id
 
-            # Naming a target by id is the one place a runtime supplies an address, so
-            # it is the one place an address can be guessed. A conduit resolves only a
-            # runtime the asker is related to by lineage (`D7`): an unrelated id reports
-            # `invalid`, exactly as a vanished target would.
+            # A conduit does not filter which runtime ids may be named. It cannot be
+            # abused by guessing -- an id is `uuid4().hex[:12]` and a session's
+            # transcript names only its own runtimes -- and anything able to read
+            # another session's ids off disk can read that session's transcript from
+            # the same directory, which is the data the address would lead to.
+            # Filtering here withheld an address from someone already holding the
+            # contents, and cost real reachability: identity is a process-lifetime
+            # fact, so a restarted tool runtime could no longer address a job it had
+            # created.
             crossed = main_runtime.conduit.get_port(foreign.main_runtime_id)
-            assert crossed.status() == PORT_INVALID
-            assert crossed.send(build_package("session_input", content="x")) == (
-                PORT_INVALID_TARGET
-            )
-            # The same id through the Orchestrator's own conduit still resolves: the
-            # restriction belongs to runtimes, not to the owner of every route.
-            assert io.get_port(foreign.main_runtime_id).status() == PORT_VALID
+            assert crossed.status() == PORT_VALID
+            assert main_runtime.conduit.get_port(tool_runtime_id).status() == PORT_VALID
+            # Ownership is still enforced, where it is durable: against the manifest,
+            # by the runtime that owns the work.
 
-            # A session peer is *not* a relation. The tool runtime shares this agent's
-            # session and is still unreachable by name, because a session scopes agent
-            # runtimes only -- being in one says nothing about where a tool runtime
-            # sits. This is the assertion that used to say the opposite.
-            assert main_runtime.conduit.get_port(tool_runtime_id).status() == (
-                PORT_INVALID
-            )
-            # And that costs the agent nothing, because it never names the capability:
-            # the Orchestrator picks the instance, so there is no address to guess.
-            capability = main_runtime.conduit.get_any_port("standby_tool")
-            assert capability is not None
-            assert capability.status() == PORT_VALID
+            # Sender identity is still fixed at hand-out time, so traffic stays
+            # attributable no matter which id is named.
+            assert crossed._source_id == main_runtime.runtime_id  # noqa: SLF001
 
             # Admission does not depend on the target being busy: an idle runtime takes
             # the package and wakes itself to drain it.

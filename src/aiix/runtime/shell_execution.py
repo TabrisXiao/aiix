@@ -455,11 +455,16 @@ class ShellExecutionUnit:
         return runtime
 
     def _drain_job_inbox(self, runtime_id: str) -> None:
-        """Start the single operation one job runtime exists to run.
+        """Start the single operation one job runtime exists to run, and answer asks.
 
-        A job runtime takes one package. Anything queued behind it is returned
-        without re-announcing the inbox, because re-announcing what cannot start
-        would spin.
+        A job runtime takes one package of *work*. Anything queued behind it is
+        returned without re-announcing the inbox, because re-announcing what cannot
+        start would spin.
+
+        A `shell_job_query` is not work. It is a read of state this runtime already
+        owns, so it is answered inline and never consumes the one operation slot —
+        otherwise asking a running job how it is going could not be answered until it
+        had finished, which is the opposite of the question.
         """
 
         from aiix.orchestration.ports import read_package
@@ -469,6 +474,9 @@ class ShellExecutionUnit:
             return
         for instruction in runtime.drain_instructions():
             name, spec = read_package(instruction.payload)
+            if name == "shell_job_query":
+                self._answer_job_query(runtime, runtime_id, spec)
+                continue
             if name and name != "shell_job":
                 raise NotImplementedError(
                     f"Job runtime has no handler for package '{name}'."
@@ -505,6 +513,78 @@ class ShellExecutionUnit:
                 except Exception:  # noqa: BLE001
                     pass
                 return
+
+    def _answer_job_query(
+        self,
+        runtime: Any,
+        runtime_id: str,
+        spec: dict[str, Any],
+    ) -> None:
+        """Answer one question about this job, back through the asker's port.
+
+        The asker filed a request and is waiting on it, so the answer travels as an
+        `update` carrying that signature — the same request/update path a job's own
+        start report takes. Nothing reaches into anyone's object, and nothing polls a
+        file on someone else's behalf: the runtime that owns the state reports it.
+
+        Failure is reported the same way, because the asker is blocked either way. A
+        query that cannot be answered and says nothing is a hang.
+        """
+
+        from aiix.orchestration.ports import build_package
+        from aiix.runtime.runtime_request import RequestResponse, RequestStage
+
+        signature_id = str(spec.get("signature_id") or spec.get("signature") or "")
+        asker = str(spec.get("source_runtime_id") or "")
+        conduit = getattr(runtime, "conduit", None)
+        if not signature_id or not asker or conduit is None:
+            return
+        action = str(spec.get("action") or "status")
+        try:
+            payload = self._run_job_query(runtime_id, action, spec)
+            content = {"ok": True, "output": payload}
+        except Exception as exc:  # noqa: BLE001
+            content = {"ok": False, "error": str(exc)}
+        conduit.get_port(asker).send(
+            build_package(
+                "update",
+                **RequestResponse(
+                    signature_id=signature_id,
+                    stage=RequestStage.CLOSE,
+                    reporter_signature_id=runtime_id,
+                    content=content,
+                ).to_dict(),
+            )
+        )
+
+    def _run_job_query(
+        self,
+        job_id: str,
+        action: str,
+        spec: dict[str, Any],
+    ) -> dict[str, object]:
+        """Read the state this job owns, for one query action."""
+
+        session_id = str(spec.get("session_id") or "")
+        if action == "status":
+            return self.agent_status(job_id, session_id=session_id)
+        if action == "wait":
+            return self.wait_agent_status(
+                job_id,
+                session_id=session_id,
+                wait_seconds=float(spec.get("wait_seconds") or 30.0),
+            )
+        if action == "read":
+            return self.read(
+                job_id,
+                session_id=session_id,
+                channel=str(spec.get("channel") or ""),
+                offset=int(spec.get("offset") or 0),
+                limit=int(spec.get("limit") or 32768),
+            )
+        if action == "cancel":
+            return self.cancel(job_id, session_id=session_id)
+        raise NotImplementedError(f"Job runtime has no query action '{action}'.")
 
     def set_result_sink(self, sink: BackgroundResultSink) -> None:
         """Bind the conduit that reports finished job results to their requester."""
@@ -605,6 +685,12 @@ class ShellExecutionUnit:
                 persistent=False,
                 admission_timeout=None,
             )
+            # Every job runtime drains its own inbox. Only the factory path used to
+            # install this, which was invisible while nothing addressed a job after
+            # creation -- a reattached or foreground-started job accepted packages and
+            # never looked at them, so the sender was told `accepted` and waited on an
+            # answer that could not come.
+            runtime.set_inbox_pending_handler(self._drain_job_inbox)
             admission = runtime.start_operation(
                 RuntimeOperationKey(source_runtime_id, signature),
                 None,
@@ -831,6 +917,12 @@ class ShellExecutionUnit:
                 persistent=False,
                 admission_timeout=None,
             )
+            # Every job runtime drains its own inbox. Only the factory path used to
+            # install this, which was invisible while nothing addressed a job after
+            # creation -- a reattached or foreground-started job accepted packages and
+            # never looked at them, so the sender was told `accepted` and waited on an
+            # answer that could not come.
+            runtime.set_inbox_pending_handler(self._drain_job_inbox)
         except RuntimeAdmissionError as exc:
             return ToolResult(
                 tool_name="shell_command",

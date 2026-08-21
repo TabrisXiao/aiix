@@ -182,9 +182,18 @@ class RuntimeRegistry:
         if record.parent_runtime_id != parent_runtime_id:
             record.parent_runtime_id = parent_runtime_id
             changed = True
-        if session_id and record.session_id != session_id:
+        # Bound once, never moved. Work learns its session when its spec arrives, so
+        # filling an empty field is expected -- but a runtime that could *change*
+        # session could carry its history into another one, and anything reasoning
+        # about "whose work is this" would be reasoning about a moving answer.
+        if session_id and not record.session_id:
             record.session_id = session_id
             changed = True
+        elif session_id and record.session_id != session_id:
+            raise ValueError(
+                f"Runtime {runtime_id} belongs to session {record.session_id}; "
+                f"it cannot be rebound to {session_id}."
+            )
         if not changed:
             return
         self._repository.save(record)

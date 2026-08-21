@@ -319,58 +319,36 @@ class OrchestratorIO:
         runtime = self._create_of_kind(runtime_kind, source_runtime_id)
         return runtime.runtime_id if runtime is not None else None
 
-    def _port_to_related(self, source_runtime_id: str, target_id: str) -> Port:
-        """Return a port that resolves only a target the asking runtime is related to.
+    def _port_for_runtime(self, source_runtime_id: str, target_id: str) -> Port:
+        """Return a port one runtime holds to another, named by id.
 
-        Naming a target by id is the one place a runtime supplies an address, so it is
-        the one place an address can be guessed. A target it has no relation to
-        resolves to nothing, which the port reports as `invalid` — the same answer a
-        caller gets for a target that no longer exists, and the same conclusion
-        follows: it cannot be reached.
+        **No lineage or session filter.** There was one, and it did not earn its place.
 
-        **Relation is lineage** (`D7`): a runtime may address the runtime it reports
-        to, the runtimes that report to it, and the runtimes it created — or that
-        created it. Session used to serve as this boundary, but a session scopes agent
-        runtimes only, so it cannot describe where a job or a tool runtime sits.
+        It cannot be reached by guessing: a runtime id is `uuid4().hex[:12]`, and a
+        session's transcript only ever names that session's own runtimes. The only way
+        to hold another session's id is to read it off disk — and anything that can read
+        `runtimes/*.json` can read `sessions/*.json`, which is the transcript itself.
+        A filter here withholds an address from someone already holding the data the
+        address leads to.
 
-        This does not put the shared tool runtime out of reach. The boundary applies to
-        *naming*, and a capability is not named: `get_any_port(kind)` has the
-        Orchestrator pick the instance, so there is no address to guess and no check to
-        make. `create_runtime(kind)` makes the caller the parent, so addressing the
-        result afterwards passes by construction. The three doors already separate "the
-        Orchestrator chose" from "the caller named"; the boundary belongs on the second.
+        What it cost was concrete. Identity is a process-lifetime fact: the shared tool
+        runtime is recreated with a new id on every start, so after a restart it could
+        no longer address a job it had created — reported as `invalid`, indistinguishable
+        from "gone". Ownership that matters is checked where it is durable, against the
+        manifest (`require_session_job`), and that check survives restarts.
+
+        One thing this *does* still refuse: an **interface**. That is not isolation
+        between peers, it is a different rule — only the Orchestrator holds interface
+        ports, so a runtime cannot write to the user's screen without passing through
+        the one place that can watch what is said. An interface endpoint carries no
+        `record`, which is exactly what distinguishes it here.
         """
 
         def resolve() -> RuntimeObject | None:
             target = self._resolve(target_id)
-            source = self._resolve(source_runtime_id)
-            if target is None or source is None:
+            if target is None or getattr(target, "record", None) is None:
                 return None
-            # A target with no record is not a runtime -- an interface endpoint, say.
-            # A runtime does not address the frontend directly: the Orchestrator
-            # observes runtime traffic and broadcasts it there. Leaving this open would
-            # let any runtime write to the user's screen without passing through
-            # anything that can watch what is being said.
-            source_record = getattr(source, "record", None)
-            target_record = getattr(target, "record", None)
-            if source_record is None or target_record is None:
-                return None
-            # Two relations, not one, because this codebase deliberately separates
-            # them. `parent_runtime_id` is *who the work reports to* and gets
-            # re-pointed once the reporter is known; `created_by_runtime_id` is who
-            # called `create_runtime` and never moves. A subagent is created by a tool
-            # runtime, re-parented to the agent, and only then told to proceed — so a
-            # check on parentage alone revokes the creator's port halfway through its
-            # own handshake.
-            source_id = source_record.runtime_id
-            target_id_ = target_record.runtime_id
-            related = (
-                source_record.parent_runtime_id == target_id_
-                or target_record.parent_runtime_id == source_id
-                or target_record.created_by_runtime_id == source_id
-                or source_record.created_by_runtime_id == target_id_
-            )
-            return target if related else None
+            return target
 
         return Port(target_id, resolve, self._observe, source_runtime_id)
 
@@ -398,14 +376,15 @@ class RuntimeConduit:
         return self._runtime_id
 
     def get_port(self, target_id: str) -> Port:
-        """Return a port to one runtime this conduit's runtime is related to.
+        """Return a port to one runtime, named by id.
 
-        Unlike the Orchestrator's own `get_port`, this is scoped: a target that is
-        neither this runtime's parent nor one of its children resolves to nothing and
-        the port reports `invalid`.
+        The sender identity is still fixed at hand-out time, so traffic is attributable
+        and a runtime cannot ask for a capability as though it belonged to another
+        session. What it does *not* do is filter which ids may be named — see
+        `_port_for_runtime` for why that filter was removed.
         """
 
-        return self._io._port_to_related(self._runtime_id, target_id)
+        return self._io._port_for_runtime(self._runtime_id, target_id)
 
     def get_any_port(self, runtime_kind: str) -> Port | None:
         """Return a port to a runtime of one kind: idle first, else any, else created.
