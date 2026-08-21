@@ -82,11 +82,33 @@ class FilesystemLayout:
                 time.sleep(0.02)
 
     def read_json(self, path: Path) -> dict[str, Any] | None:
-        """Read one JSON payload from disk if the file exists."""
+        """Read one JSON payload from disk if the file exists.
+
+        Retries `PermissionError` for the same reason `write_json` does, from the other
+        side of the same race. On Windows a file cannot be opened while `os.replace` is
+        swapping it, so a reader that happens to arrive mid-swap is denied — not because
+        anything is wrong, but because the write is momentarily in progress. The writer
+        already backs off and retries; a reader that does not simply fails, which is
+        what surfaced as intermittent "contention" in `test_interface_input`.
+
+        The bound matches `write_json`'s: a denial that outlasts it is a real
+        permission problem and should be raised, not waited on.
+        """
 
         if not path.exists():
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
+        for attempt in range(20):
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.02)
+            except FileNotFoundError:
+                # The path existed a moment ago; a concurrent replace can make the
+                # window between `exists()` and the open observable.
+                return None
+        return None
 
     def list_json_files(self, directory: Path) -> list[Path]:
         """Return JSON files from a directory in a stable order."""
