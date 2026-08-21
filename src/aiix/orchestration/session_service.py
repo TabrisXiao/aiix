@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from functools import wraps
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -35,6 +36,39 @@ class AgentNotFoundError(RuntimeError):
     """Raised when a requested agent does not exist inside a session."""
 
 
+def _serialised(method):
+    """Serialise one session read-modify-write against concurrent agents.
+
+    A session record is loaded fresh from disk on every `get_session`, mutated, and
+    saved back **whole**. Two agents in one session that read the same version, change
+    different parts of it, and save will therefore have the later write silently
+    discard the earlier one — no error, just an update that is gone, and an agent
+    carrying on against state that no longer says what it believes.
+
+    This is not a cross-session concern: sessions are separate files. It is the
+    multi-agent case *inside* one session, where a parent and its subagents share a
+    record and run at the same time by design.
+
+    The lock is an `RLock`, so a decorated method may call another one. It must be held
+    across the **load** as well as the save: wrapping only the mutation leaves exactly
+    the window that loses the update.
+
+    Four methods take the same lock inline instead of through this decorator —
+    `set_pending_tool_interaction`, `clear_pending_tool_interaction`,
+    `begin_turn_recovery`, `finish_turn_recovery`. They were already correct and are
+    left as they are; grepping for `@_serialised` alone will therefore under-report.
+    **Every method that saves a session record holds this lock across its load**, and a
+    new one must too.
+    """
+
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._message_lock:
+            return method(self, *args, **kwargs)
+
+    return guarded
+
+
 class SessionService:
     """Own session lifecycle rules for the backend.
 
@@ -59,6 +93,7 @@ class SessionService:
         self._recover_active_turns()
         self._recover_pending_tool_interactions()
 
+    @_serialised
     def create_session(
         self,
         title: str,
@@ -109,6 +144,7 @@ class SessionService:
             raise SessionNotFoundError(f"Unknown session: {session_id}")
         return session
 
+    @_serialised
     def create_agent(
         self,
         session_id: str,
@@ -184,6 +220,7 @@ class SessionService:
 
         return self._effective_agent_config(self.get_agent(session_id, runtime_id))
 
+    @_serialised
     def update_agent_config(
         self,
         session_id: str,
@@ -237,6 +274,7 @@ class SessionService:
         self._storage.sessions.save(session)
         return agent
 
+    @_serialised
     def update_agent_metadata(
         self,
         session_id: str,
@@ -262,6 +300,7 @@ class SessionService:
         self._storage.sessions.save(session)
         return agent
 
+    @_serialised
     def start_command_tool_call(
         self,
         session_id: str,
@@ -298,6 +337,7 @@ class SessionService:
         self._storage.sessions.save(session)
         return record
 
+    @_serialised
     def finish_command_tool_call(
         self,
         session_id: str,
@@ -355,6 +395,7 @@ class SessionService:
 
         return self._storage.sessions.list_all()
 
+    @_serialised
     def touch_session(self, session_id: str, status: str | None = None) -> SessionRecord:
         """Update a session timestamp and optionally adjust its status."""
 
@@ -365,6 +406,7 @@ class SessionService:
         self._storage.sessions.save(session)
         return session
 
+    @_serialised
     def update_session_config(
         self,
         session_id: str,
@@ -387,6 +429,7 @@ class SessionService:
         self._storage.sessions.save(session)
         return session
 
+    @_serialised
     def update_session_title(self, session_id: str, title: str) -> SessionRecord:
         """Update the stored title for one session."""
 
@@ -396,6 +439,7 @@ class SessionService:
         self._storage.sessions.save(session)
         return session
 
+    @_serialised
     def apply_triage_result(
         self,
         session_id: str,
@@ -429,6 +473,7 @@ class SessionService:
             self._find_agent(session, session.main_runtime_id)
         )
 
+    @_serialised
     def update_recovery_payload(self, session_id: str, payload: dict[str, object]) -> SessionRecord:
         """Replace the stored recovery payload for one session."""
 
@@ -602,6 +647,7 @@ class SessionService:
             self._storage.sessions.save(session)
             return session
 
+    @_serialised
     def register_runtime(self, session_id: str, runtime_id: str) -> SessionRecord:
         """Register a newly created non-agent runtime in its owning session."""
 
@@ -615,6 +661,7 @@ class SessionService:
         self._storage.sessions.save(session)
         return session
 
+    @_serialised
     def record_runtime_reconciliation(
         self,
         report: "RuntimeReconciliationReport",
@@ -678,6 +725,7 @@ class SessionService:
         session = self.get_session(session_id)
         return dict(session.session_metadata)
 
+    @_serialised
     def update_session_metadata(
         self,
         session_id: str,

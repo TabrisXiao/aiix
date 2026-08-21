@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import tempfile
 from pathlib import Path
 
@@ -14,6 +15,93 @@ from aiix.bootstrap import build_application  # noqa: E402
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.tool_gateway import DisabledToolGateway  # noqa: E402
 
+
+def _test_concurrent_agents_do_not_clobber_each_other() -> None:
+    """Two agents writing to one session must both survive.
+
+    This is the multi-agent failure mode. A session record is loaded fresh from disk
+    on every `get_session`, mutated, and saved back **whole** — so two agents in one
+    session that read the same version, change different parts of it, and save will
+    have the later write silently discard the earlier one. Nothing errors; the update
+    is simply gone, and whichever agent lost it carries on against state that no
+    longer says what it believes.
+
+    Cross-session is not the risk: sessions are separate files. The risk is *inside*
+    one session, where a parent agent and its subagents share a record and run at the
+    same time by design.
+
+    Written to fail against the unserialised version: with enough concurrent writers
+    the lost update is reliable, not a rare interleaving.
+    """
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        app = build_application(
+            data_root=root,
+            model_gateway=MockModelGateway(),
+            tool_gateway=DisabledToolGateway(),
+        )
+        workspace = root / "concurrent-workspace"
+        workspace.mkdir()
+        session = app.session_service.create_session(
+            "concurrent agents",
+            workspace=str(workspace),
+        )
+        session_id = session.session_id
+
+        # One agent per writer, so each has its own slot on the shared record and a
+        # lost update is unambiguous rather than a merge question.
+        writers = 8
+        runtime_ids = [session.main_runtime_id]
+        for index in range(writers - 1):
+            agent = app.session_service.create_agent(
+                session_id,
+                agent_type="general_assistant",
+                agent_config=dict(session.agents[session.main_runtime_id].config),
+                parent_runtime_id=session.main_runtime_id,
+                task_name=f"writer {index}",
+            )
+            runtime_ids.append(agent.runtime_id)
+
+        start = threading.Barrier(writers)
+        errors: list[BaseException] = []
+
+        def write(runtime_id: str, index: int) -> None:
+            try:
+                start.wait(timeout=10)
+                for round_number in range(10):
+                    app.session_service.update_agent_metadata(
+                        session_id,
+                        runtime_id,
+                        {"writer": index, "round": round_number},
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=write, args=(runtime_id, index), daemon=True)
+            for index, runtime_id in enumerate(runtime_ids)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not errors, errors
+
+        stored = app.session_service.get_session(session_id)
+        missing = [
+            runtime_id
+            for index, runtime_id in enumerate(runtime_ids)
+            if stored.agents[runtime_id].metadata.get("writer") != index
+        ]
+        assert not missing, (
+            "these agents' updates were overwritten by a concurrent writer: "
+            f"{missing}"
+        )
+        # And no agent was lost from the record entirely.
+        assert set(runtime_ids) <= set(stored.agents), set(runtime_ids) - set(stored.agents)
+
+    print("concurrent agents do not clobber each other: ok")
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -149,6 +237,8 @@ def main() -> int:
         assert recovered.command_tool_calls[0].result is not None
         assert recovered.command_tool_calls[0].result["success"] is False
         recovered_app.stop()
+
+    _test_concurrent_agents_do_not_clobber_each_other()
 
     print("multi-agent session schema test passed")
     return 0
