@@ -25,9 +25,10 @@ Findings are numbered `G*`, decisions `D*`. A `DECIDED` entry is closed to
 re-litigation; reopen one only with a reason recorded here.
 
 **Where the refactor stands.** Every `G*`/`D*` entry is built, resolved, withdrawn, or
-explicitly deferred — **except `G11`**, which is the one thing still genuinely open and
-is low severity: no audit has been done of whether start/terminate is uniform across
-runtime kinds.
+explicitly deferred. `G11` is now audited: start is uniform, terminate is implicit for
+one-shot kinds, and the audit surfaced one open decision — whether a one-shot runtime
+that never receives work should be reaped by a sweep, or whether per-site disposal
+remains the only guarantee.
 
 Some entries turned out not to be work at all, and are recorded in place rather than
 deleted, because their one-line summaries read as actionable and would be picked up
@@ -1787,7 +1788,62 @@ a tool-surface change the model sees.
 
 ---
 
-## G11. `RuntimeObject` start/terminate not audited — **unverified**
+## G11. `RuntimeObject` start/terminate — **AUDITED; one gap, one trap**
+
+### Start is uniform in mechanism, deliberate in its differences
+
+Every kind goes through `RuntimeRegistry.create`: scheduler admission, durable record,
+conduit minted at creation, module wrapped. They differ in four parameters, and each
+difference is principled rather than incidental:
+
+| kind | `max_operations` | `persistent` | `admission_timeout` | inbox handler |
+| --- | --- | --- | --- | --- |
+| `agent` | 1 | True | default | `_wake_runtime` |
+| `standby_tool` | 8 | True | default | `_drain_tool_inbox` |
+| `job` | 1 | **False** | `None` | `_drain_job_inbox` |
+| `subagent` | 1 | **False** | `None` | `_drain_subagent_inbox` |
+
+### Terminate is uniform for persistent kinds and *implicit* for one-shots
+
+A persistent runtime is terminated by someone deciding to: `stop_session`, `stop_all`,
+`cancel_runtime`. A one-shot terminates **by finishing** — `_run_operation` transitions
+it to `terminated` when its single operation ends, however that went, because success or
+failure travels in the request's final response rather than in the status.
+
+### The gap: a one-shot runtime has no lifecycle backstop
+
+Termination depends entirely on an operation *running and ending*. A one-shot that never
+starts one never terminates, and **nothing reaps it** — retention prunes only records
+already in a terminal state. It holds a scheduler slot against `max_active_runtimes` and
+a live record indefinitely.
+
+The only thing standing between that and a leak is discipline at each creation site:
+every create-then-send path cancels the runtime by id when `send` does not return
+`accepted` (`subagent.py`, and four sites in `shell_execution.py`). That is correct as
+far as it goes — but **`accepted` means "queued", not "will run"**. Any defect between
+queueing and starting leaks the runtime, and the caller has no way to notice.
+
+Not hypothetical: until this session, two of three job-creation paths never installed an
+inbox handler, so a reattached or foreground-started job accepted its work package and
+never started it. The runtime would have sat non-terminal forever. The bug was found
+because a *query* went unanswered, not because anything noticed the leak.
+
+**Open decision:** whether to add a backstop — a sweep that terminates one-shot runtimes
+left non-terminal with no operation past some age — or to keep relying on per-site
+disposal. A sweep is the only thing that would have caught the handler bug on its own; it
+is also a timer-based rule of the kind this design has otherwise avoided.
+
+### The trap: `admission_timeout=None` does not mean "no timeout"
+
+It means *use `limits.admission_timeout_seconds`* (`_wait_for_capacity` resolves `None`
+to the configured default). Every per-request creation passes `None` and is therefore
+**bounded**, which is the opposite of what the name suggests. Worth knowing before
+someone "fixes" an apparent unbounded wait, or copies the parameter expecting it to
+block forever.
+
+---
+
+## G11 (original finding, kept as history) — **AUDITED above**
 
 **Severity: low.**
 
