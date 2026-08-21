@@ -40,7 +40,6 @@ class AgentTurnExecutor:
         triage_service: Any,
         runtime_registry: Any,
         publish: Callable[[Event], None],
-        confirmation_broker: Any | None = None,
         agent_runtime_id_for: Callable[[str], str | None] | None = None,
         should_run_initial_triage: Callable[[Any], bool] | None = None,
         session_updated_payload: Callable[..., Any] | None = None,
@@ -52,7 +51,6 @@ class AgentTurnExecutor:
         self._triage_service = triage_service
         self._runtime_registry = runtime_registry
         self._publish = publish
-        self._confirmation_broker = confirmation_broker
         self._agent_runtime_id_for = agent_runtime_id_for
         self._should_run_initial_triage = should_run_initial_triage or (lambda _s: False)
         self._session_updated_payload = session_updated_payload
@@ -203,7 +201,6 @@ class AgentTurnExecutor:
         content = payload.content
         sink = GatewayEventSink(
             request.request_id,
-            confirmation_broker=self._confirmation_broker,
             cancellation=runtime_context.cancellation,
             publish=self._publish,
         )

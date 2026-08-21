@@ -38,12 +38,10 @@ from aiix.orchestration.event_contract import (
 from aiix.runtime.agent import (
     RuntimeEventSink,
     SubagentEventInfo,
-    ToolApprovalDecision,
     ToolCallRequest,
 )
 from aiix.runtime.tool_registry import ToolResult
 from aiix.runtime.cancellation import CancellationToken
-from aiix.orchestration.tool_confirmation import ToolConfirmationBroker
 
 
 class GatewayEventSink(RuntimeEventSink):
@@ -53,7 +51,6 @@ class GatewayEventSink(RuntimeEventSink):
         self,
         request_id: str | None,
         source: Source = Source.ORCHESTRATOR,
-        confirmation_broker: ToolConfirmationBroker | None = None,
         cancellation: CancellationToken | None = None,
         publish: "Callable[[Event], None] | None" = None,
     ) -> None:
@@ -70,7 +67,6 @@ class GatewayEventSink(RuntimeEventSink):
 
         self._request_id = request_id
         self._source = source
-        self._confirmation_broker = confirmation_broker
         self._cancellation = cancellation
         self._publish = publish
 
@@ -151,12 +147,12 @@ class GatewayEventSink(RuntimeEventSink):
         )
 
     def on_tool_call_requested(self, request: ToolCallRequest) -> None:
-        """Emit one indicator describing the model's requested tool call."""
+        """Emit one indicator describing the model's requested tool call.
 
-        if request.requires_confirmation:
-            if self._confirmation_broker is None:
-                raise RuntimeError("No backend tool-confirmation broker is available.")
-            self._confirmation_broker.register(request)
+        For a confirmation-required call this event *is* the ask. The agent has already
+        opened the matching request on its own controller, so nothing here tracks who
+        is waiting — the requester does.
+        """
 
         self.emit(
             EventType.TOOL_CALL_REQUESTED,
@@ -171,26 +167,6 @@ class GatewayEventSink(RuntimeEventSink):
             request.session_id,
             request.turn_signature,
         )
-
-    def await_tool_confirmation(self, request: ToolCallRequest) -> ToolApprovalDecision:
-        """Pause the worker while the dispatch loop remains free to accept a reply."""
-
-        if self._confirmation_broker is None:
-            return ToolApprovalDecision(False, "No confirmation handler is available.")
-        self.on_run_status(
-            request.session_id,
-            request.runtime_id,
-            request.turn_signature,
-            "waiting_instruction",
-        )
-        decision = self._confirmation_broker.wait(request, self._cancellation)
-        self.on_run_status(
-            request.session_id,
-            request.runtime_id,
-            request.turn_signature,
-            "running",
-        )
-        return decision
 
     def on_tool_started(self, request: ToolCallRequest) -> None:
         """Emit one indicator describing a tool execution start."""
