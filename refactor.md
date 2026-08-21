@@ -1787,6 +1787,41 @@ a tool-surface change the model sees.
 
 ---
 
+## G12. Concurrent writes to durable state — **AUDITED; one bug, fixed**
+
+A session record is loaded fresh on every `get_session`, mutated, and saved back
+*whole*. Fourteen mutators did that without holding `_message_lock`, so two agents in
+one session could read the same version, change different parts, and have the later
+write silently discard the earlier one. **Measured before fixing: eight agents writing
+concurrently, seven lost every update.** Not a rare interleaving.
+
+This is the multi-agent failure mode, and it is *not* cross-session — sessions are
+separate files. It is inside one session, where a parent and its subagents share a
+record and run at the same time by design. Fixed by `@_serialised`, holding the existing
+`RLock` across the whole load-mutate-save; covering the **load** is the part that
+matters, and the test catches a version that does not.
+
+Having found one instance, the other durable objects were checked for the same shape:
+
+**Runtime records — not the same bug, one low-severity residual.** A live runtime
+mutates and saves `self.record`, a single shared object, under its own lock; concurrent
+writers therefore *converge* rather than clobber. `RuntimeRegistry.reparent` mutates that
+same object without taking the runtime's lock, so a save can serialise a half-updated
+object — memory stays correct and the next save repairs the file, but a crash in that
+window could persist a record missing one field.
+
+Deliberately not fixed: taking the runtime's lock from inside the registry inverts the
+documented lock order (runtime lock → orchestrator lock), which has already produced one
+deadlock in this refactor. Worth doing carefully, not casually.
+
+**Job manifests — not affected.** `job.json` has exactly one writer per phase. The
+supervisor owns it while it lives and is the one that sets `cancelling`; aiix signals
+cancellation through a separate `cancel.request` sentinel and only writes the manifest
+once the supervisor is gone. The protocol is cross-process and correct, which no
+in-process lock could have made it.
+
+---
+
 ## G11. `RuntimeObject` start/terminate — **AUDITED; one gap, one trap**
 
 ### Start is uniform in mechanism, deliberate in its differences
