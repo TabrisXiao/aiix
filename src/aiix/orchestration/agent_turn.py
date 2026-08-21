@@ -202,7 +202,6 @@ class AgentTurnExecutor:
         session_id = payload.session_id
         content = payload.content
         sink = GatewayEventSink(
-            None,
             request.request_id,
             confirmation_broker=self._confirmation_broker,
             cancellation=runtime_context.cancellation,

@@ -22,6 +22,7 @@ from aiix.orchestration.event_contract import (  # noqa: E402
     WorkspaceInit,
 )
 from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall  # noqa: E402
+from aiix_interface import InterfaceInbox  # noqa: E402
 
 
 class AsyncJobGateway:
@@ -73,11 +74,11 @@ def _submit(bus, event_type, payload, session_id=None) -> str:
     return request_id
 
 
-def _wait(bus, predicate, timeout: float = 15.0) -> list[Event]:
+def _wait(inbox, predicate, timeout: float = 15.0) -> list[Event]:
     events: list[Event] = []
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        item = bus.poll_output(timeout=0.1)
+        item = inbox.poll(timeout=0.1)
         if isinstance(item, Event):
             events.append(item)
             if predicate(item):
@@ -89,17 +90,21 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         gateway = AsyncJobGateway()
         orchestrator, bus = build_orchestrator(model_gateway=gateway)
+        # Outbound traffic is addressed to an attached frontend, so the test has to be
+        # one: without a port there is nobody to publish to and nothing to observe.
+        inbox = InterfaceInbox()
+        orchestrator.attach_interface(inbox.deliver)
         loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
         loop.start()
         try:
             _submit(bus, EventType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
-            _wait(bus, lambda event: event.type is EventType.WORKSPACE_STATUS)
+            _wait(inbox, lambda event: event.type is EventType.WORKSPACE_STATUS)
             _submit(
                 bus,
                 EventType.SESSION_CREATE,
                 SessionCreate(session_config={"agent_category": "general_assistant"}),
             )
-            created = _wait(bus, lambda event: event.type is EventType.SESSION_STATUS)
+            created = _wait(inbox, lambda event: event.type is EventType.SESSION_STATUS)
             session_id = next(
                 event.session_id
                 for event in created
@@ -112,8 +117,7 @@ def main() -> int:
                 RunMessage(content="run async job demo"),
                 session_id,
             )
-            _wait(
-                bus,
+            _wait(inbox,
                 lambda event: (
                     event.request_id == original_request_id
                     and event.type is EventType.RUN_RESPONSE
@@ -122,8 +126,7 @@ def main() -> int:
             )
             assert gateway.calls == 1, "job start incorrectly triggered immediate inference"
 
-            final_events = _wait(
-                bus,
+            final_events = _wait(inbox,
                 lambda event: (
                     event.type is EventType.RUN_RESPONSE
                     and event.payload.mode == "final"

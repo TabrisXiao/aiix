@@ -26,7 +26,7 @@ class RuntimeReconciliationEntry:
 
     runtime_id: str
     runtime_kind: str
-    session_id: str
+    session_id: str | None
     previous_status: str
     status: str
     action: str
@@ -146,30 +146,54 @@ class RuntimeRegistry:
             self._startup_reconciliation = report
             return report
 
-    def reparent(self, runtime_id: str, parent_runtime_id: str) -> None:
-        """Record which runtime one piece of work reports to.
+    def reparent(
+        self,
+        runtime_id: str,
+        parent_runtime_id: str,
+        session_id: str | None = None,
+    ) -> None:
+        """Record which runtime one piece of work reports to, and whose session it is.
 
         `parent_runtime_id` means the runtime that is waiting, not the one that called
         the constructor. Work is created through the conduit of whichever runtime
         happened to be executing, but the requester is usually someone else — and
         startup reconciliation writes a lost-work notice into the *parent's*
         transcript, so getting this wrong files that notice where nothing reads it.
+
+        `session_id` binds the same way and for the same reason. A runtime is created
+        through the conduit of whoever was executing, and that runtime may belong to no
+        session at all — the shared tool runtime does not (`D7`). Work that *is*
+        session-scoped therefore learns its session from its own spec, at the moment it
+        learns its reporter.
+
+        `created_by_runtime_id` is deliberately left alone. The creator holds a port to
+        what it created and may still have work to send it — a subagent is created by a
+        tool runtime, re-parented to the agent, and only *then* told to proceed. Moving
+        both would revoke that port halfway through the handshake.
         """
 
         if not runtime_id or not parent_runtime_id:
             return
         runtime = self.get(runtime_id)
         record = runtime.record if runtime is not None else self._repository.load(runtime_id)
-        if record is None or record.parent_runtime_id == parent_runtime_id:
+        if record is None:
             return
-        record.parent_runtime_id = parent_runtime_id
+        changed = False
+        if record.parent_runtime_id != parent_runtime_id:
+            record.parent_runtime_id = parent_runtime_id
+            changed = True
+        if session_id and record.session_id != session_id:
+            record.session_id = session_id
+            changed = True
+        if not changed:
+            return
         self._repository.save(record)
 
     def create(
         self,
         *,
         runtime_kind: str,
-        session_id: str,
+        session_id: str | None,
         module: RuntimeModule,
         runtime_id: str | None = None,
         parent_runtime_id: str | None = None,
@@ -213,6 +237,10 @@ class RuntimeRegistry:
                 runtime_kind=runtime_kind,
                 session_id=session_id,
                 parent_runtime_id=parent_runtime_id,
+                # At creation the creator *is* the parent. `reparent` moves the parent
+                # to whoever the work reports to; this stays put, because it is what a
+                # caller's port to the runtime it created is checked against.
+                created_by_runtime_id=parent_runtime_id,
                 signature=signature,
                 status="starting",
                 created_at=timestamp,
@@ -272,8 +300,39 @@ class RuntimeRegistry:
             return runtime.check_status()
         return self._repository.load(runtime_id)
 
+    def owning_session_id(self, runtime_id: str) -> str | None:
+        """Return the session whose work one runtime is doing, or None.
+
+        A runtime that carries a session answers for itself. One that does not — a job,
+        since `D7` — belongs to whoever it reports to, so the answer is its nearest
+        ancestor's. The orchestrator's shared tool runtime has no ancestor and no
+        session: it is nobody's, and None is the honest answer.
+
+        Used wherever a session-scoped decision is made about a runtime that may not
+        have one: routing permission, lifecycle projection. Both used to read
+        `session_id` directly and silently stopped matching when it became `None`.
+        """
+
+        seen: set[str] = set()
+        current: str | None = runtime_id
+        while current and current not in seen:
+            seen.add(current)
+            state = self.snapshot(current)
+            if state is None:
+                return None
+            if state.session_id:
+                return state.session_id
+            current = state.parent_runtime_id
+        return None
+
     def list_session(self, session_id: str) -> tuple[RuntimeObject, ...]:
-        """Return active wrappers belonging to one session."""
+        """Return active wrappers the session itself scopes.
+
+        Agent kinds only, now that a session scopes agent runtimes and nothing else
+        (`D7`). A job or the shared tool runtime carries no session and will not appear
+        here however much of the session's work it is doing — use `list_session_tree`
+        for everything the session's runtimes own.
+        """
 
         with self._lock:
             return tuple(
@@ -281,6 +340,42 @@ class RuntimeRegistry:
                 for runtime in self._objects.values()
                 if runtime.record.session_id == session_id
             )
+
+    def list_session_tree(self, session_id: str) -> tuple[RuntimeObject, ...]:
+        """Return the session's runtimes and everything they own, transitively.
+
+        A session no longer names its jobs, so they have to be *reached* instead:
+        start from what the session scopes and follow ownership outward. Both relations
+        count, because they answer different questions and a runtime can be attached by
+        either — `parent_runtime_id` is who the work reports to, and
+        `created_by_runtime_id` is who called it into being.
+
+        This is what teardown needs. Filtering by session id alone would leave a
+        session's detached jobs running with nobody left to report to.
+        """
+
+        with self._lock:
+            everything = list(self._objects.values())
+        owned = {
+            runtime.runtime_id
+            for runtime in everything
+            if runtime.record.session_id == session_id
+        }
+        # A tree of any realistic depth closes in a couple of passes; the bound is
+        # simply the point past which nothing new can be reachable.
+        for _ in range(len(everything)):
+            grown = {
+                runtime.runtime_id
+                for runtime in everything
+                if runtime.record.parent_runtime_id in owned
+                or runtime.record.created_by_runtime_id in owned
+            }
+            if grown <= owned:
+                break
+            owned |= grown
+        return tuple(
+            runtime for runtime in everything if runtime.runtime_id in owned
+        )
 
     def protected_runtime_ids(self) -> set[str]:
         """Return live and currently-creating IDs that retention must preserve."""
@@ -381,9 +476,13 @@ class RuntimeRegistry:
                     pass
 
     def stop_session(self, session_id: str, reason: str = "session stopped") -> None:
-        """Cancel and join every runtime owned for one session."""
+        """Cancel and join every runtime the session owns, directly or through one.
 
-        runtimes = self.list_session(session_id)
+        The tree, not the session id: a job carries no session (`D7`), so stopping by
+        id alone would leave it running with nobody to report to.
+        """
+
+        runtimes = self.list_session_tree(session_id)
         for runtime in runtimes:
             runtime.request_cancel(reason)
         for runtime in runtimes:

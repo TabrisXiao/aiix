@@ -9,12 +9,21 @@ concern.
 Two request styles:
 
 - **Non-blocking** (`send_message`, `interrupt_run`, `stop_session`, `set_secret`):
-  the request is enqueued and the reply renders later as an event on the output
-  plane. This is the normal interactive path.
+  the request is sent and the reply renders later, when the frontend's consumer
+  reads it off this client's inbox. This is the normal interactive path.
 - **Blocking** (`check_status`, `create_session`, `refresh_secret_status`): the
-  client puts the request and then drains the output plane itself until the
-  matching reply arrives. These are used only during **startup**, before the
-  frontend's output-draining printer is running — never concurrently with it.
+  client sends the request and then drains its own inbox until the matching reply
+  arrives. These are used only during **startup**, before the frontend's renderer
+  is draining that inbox — never concurrently with it.
+
+The inbox is this client's own, not a shared plane: it is the far end of the port
+the orchestrator was handed at `attach()`.
+
+**Every request leaves through `_send`**, which addresses the orchestrator by port once
+attached. There is no second inbound route: a request that went straight to the bus
+would carry no sender, and would be invisible to the port tap developer mode records
+through. The one exception is the unattached case, where `_send` submits directly
+because there is no port to hold — a composition with no orchestrator to attach to.
 
 A plain protocol message becomes a `request.run.message`; interface and terminal
 commands never touch the agent runtime.
@@ -41,7 +50,6 @@ from aiix.orchestration.event_contract import (
     SecretSet,
     SecretStatusRequest,
     ToolConfirm,
-    InterfaceAttach,
     SessionCreate,
     SessionConfigUpdate,
     SessionResume,
@@ -53,6 +61,7 @@ from aiix.orchestration.event_bus import EventBus
 from aiix.orchestration.ports import ORCHESTRATOR_TARGET
 
 from aiix_interface.config import InterfaceConfig
+from aiix_interface.inbox import InterfaceInbox
 from aiix_interface.secrets import (
     InMemorySecretStore,
     SecretStore,
@@ -90,8 +99,11 @@ class GatewayClient:
         else:
             self._secret_store = InMemorySecretStore()
         self._session_id: str | None = None
-        # The port identity the orchestrator assigns at `attach()`. Empty until then,
-        # which is the pre-handshake path where outbound traffic uses the plane.
+        # Where replies land. It exists before `attach()` because attaching is how
+        # the orchestrator is *given* it: a frontend has to be able to receive before
+        # it can be told the identity it will be addressed by.
+        self._inbox = InterfaceInbox()
+        # The port identity the orchestrator assigns at `attach()`. Empty until then.
         self._interface_id: str = ""
         # A port back to the orchestrator, taken once attached. None means "submit
         # directly" — either not attached yet, or no orchestrator to hold a port to.
@@ -104,6 +116,12 @@ class GatewayClient:
         """Return the shared event bus this client feeds and the frontend drains."""
 
         return self._bus
+
+    @property
+    def inbox(self) -> InterfaceInbox:
+        """Return this frontend's own receive queue, which its renderer drains."""
+
+        return self._inbox
 
     @property
     def config(self) -> InterfaceConfig:
@@ -165,7 +183,7 @@ class GatewayClient:
             backend["credential_name"]
         )
         self._config.api_key = available_key
-        self._bus.put_input(
+        self._send(
             self._build_event(
                 EventType.SESSION_CONFIG_UPDATE,
                 SessionConfigUpdate(session_config={"model": model}),
@@ -173,7 +191,7 @@ class GatewayClient:
             )
         )
         if available_key:
-            self._bus.put_input(
+            self._send(
                 self._build_event(
                     EventType.SECRET_SET,
                     SecretSet(value=available_key, secret_name=backend["credential_name"]),
@@ -236,37 +254,65 @@ class GatewayClient:
         return self._interface_id
 
     def attach(self) -> str:
-        """Ask the orchestrator for a port of this frontend's own (blocking).
+        """Hand the orchestrator this frontend's inbox and take back its identity.
 
-        The first startup step, before `init_workspace`: a frontend needs somewhere to
-        receive replies before it can meaningfully ask for anything else, which is why
-        the orchestrator answers this without a workspace.
+        The first startup step, before `init_workspace`, and the one exchange that is
+        not a request: creating a conduit cannot travel over the conduit it creates.
+        A frontend needs somewhere to receive replies before it can meaningfully ask
+        for anything, so it gives the orchestrator `inbox.deliver` — where to reach it
+        — and is given back the id it will be addressed by from now on.
 
-        The request carries no identity. One this frontend chose would be one it could
-        forge, so the orchestrator assigns it — exactly as it does for a runtime.
+        The frontend still names nothing. An identity it chose would be one it could
+        forge, so the orchestrator assigns it, exactly as it does for a runtime. The
+        `info.interface.attached` announcement follows through the new port, and
+        reading it here is what proves that port delivers before startup goes on.
 
-        Attaching is not required. A frontend that skips it still works: the
-        orchestrator has nobody to address and writes to the output plane instead. That
-        is what keeps older frontends running while this moves over.
+        Attaching is required. Without a port the orchestrator has nobody to address
+        and every reply is dropped.
         """
 
-        events = self._request_blocking(
-            self._build_event(EventType.INTERFACE_ATTACH, InterfaceAttach()),
-            stop_when=lambda event: event.type
-            in {EventType.INTERFACE_ATTACHED, EventType.ERROR},
-        )
-        attached = self._find(events, EventType.INTERFACE_ATTACHED)
-        self._interface_id = str(getattr(attached.payload, "interface_id", "") or "")
+        attach = getattr(self._core_tool_service, "attach_interface", None)
+        if attach is None:
+            raise InterfaceError("This composition has no orchestrator to attach to.")
+        interface_id = str(attach(self._inbox.deliver) or "")
+        if not interface_id:
+            raise InterfaceError("The orchestrator did not assign an interface id.")
+
+        announced = self._await_attached(interface_id)
+        self._interface_id = announced
         # Having been given an identity, take a port back to the orchestrator and use
-        # it from here on. Sends are then addressed and observable as port traffic,
-        # rather than appearing on a plane with no stated sender.
+        # it from here on, so sends are addressed and carry a stated sender.
         io = getattr(self._core_tool_service, "io", None)
-        if io is not None and self._interface_id:
+        if io is not None:
             self._orchestrator_port = io.get_port(
                 ORCHESTRATOR_TARGET,
                 self._interface_id,
             )
         return self._interface_id
+
+    def _await_attached(self, interface_id: str) -> str:
+        """Read the attach announcement off the new port and confirm it matches.
+
+        Delivery is synchronous, so the announcement is normally already queued. The
+        wait exists so a port that does not deliver fails loudly here rather than as a
+        silent absence of output later.
+        """
+
+        deadline = time.monotonic() + self._config.request_timeout
+        while time.monotonic() < deadline:
+            item = self._inbox.poll(timeout=deadline - time.monotonic())
+            if not isinstance(item, Event):
+                continue
+            if item.type is not EventType.INTERFACE_ATTACHED:
+                continue
+            announced = str(getattr(item.payload, "interface_id", "") or "")
+            if announced != interface_id:
+                raise InterfaceError(
+                    "The orchestrator announced a different interface id "
+                    f"({announced!r}) than it assigned ({interface_id!r})."
+                )
+            return announced
+        raise InterfaceError("The assigned interface port never delivered its id.")
 
     def init_workspace(self, path: str | None = None) -> dict[str, Any]:
         """Establish the orchestrator's workspace (blocking; first startup step).
@@ -372,7 +418,7 @@ class GatewayClient:
             )
             self._config.api_key = available_key
             if available_key:
-                self._bus.put_input(
+                self._send(
                     self._build_event(
                         EventType.SECRET_SET,
                         SecretSet(
@@ -428,15 +474,20 @@ class GatewayClient:
         # fire before the orchestrator has even registered the run.
         with self._inflight_lock:
             self._inflight.add(request_id)
-        self._bus.put_input(event)
+        self._send(event)
         return request_id
 
     def interrupt_run(self) -> None:
-        """Ask the orchestrator to interrupt the active run (emergency plane)."""
+        """Ask the orchestrator to interrupt the active run.
+
+        Sent through the port like every other request. It still preempts queued input:
+        `EventBus.submit` routes by `event.type.is_emergency`, so the plane an event
+        lands on is a property of the event, not of which method enqueued it.
+        """
 
         if not self._session_id:
             return
-        self._bus.put_emergency(
+        self._send(
             self._build_event(EventType.RUN_STOP, Empty(), session_id=self._session_id)
         )
 
@@ -455,7 +506,7 @@ class GatewayClient:
             ToolConfirm(signature=signature, decision=decision, message=message),
             session_id=self._session_id,
         )
-        self._bus.put_input(event)
+        self._send(event)
         return str(event.request_id)
 
     def list_runtimes(self) -> str:
@@ -515,7 +566,7 @@ class GatewayClient:
 
         if not self._session_id:
             return
-        self._bus.put_input(
+        self._send(
             self._build_event(EventType.SESSION_STOP, Empty(), session_id=self._session_id)
         )
 
@@ -529,7 +580,7 @@ class GatewayClient:
 
         The vault write is synchronous and local; the orchestrator seeding is sent
         as a fire-and-forget request whose `signal.secret.status` renders through the
-        output plane. The returned status reflects the local vault outcome.
+        frontend's inbox. The returned status reflects the local vault outcome.
         """
 
         name = secret_name or self._config.credential_name
@@ -542,7 +593,7 @@ class GatewayClient:
         if name == self._config.credential_name:
             self._config.api_key = normalized or None
 
-        self._bus.put_input(
+        self._send(
             self._build_event(
                 EventType.SECRET_SET, SecretSet(value=value, secret_name=name)
             )
@@ -643,7 +694,7 @@ class GatewayClient:
 
         The frontend's single output consumer (the printer) calls this for each
         contract event, so run-completion tracking stays consistent with what the
-        user actually sees, without the client also draining the output plane.
+        user actually sees, without the client also draining the inbox.
         """
 
         if not isinstance(event.request_id, str):
@@ -726,25 +777,25 @@ class GatewayClient:
         stop_when: Callable[[Event], bool],
         timeout: float | None = None,
     ) -> list[Event]:
-        """Send one request and drain the output plane until its reply arrives.
+        """Send one request and drain this client's inbox until its reply arrives.
 
-        Startup-only: this consumes the output plane directly, so it must not run
-        while the frontend's printer is also draining it.
+        Startup-only: this consumes the inbox directly, so it must not run while the
+        frontend's renderer is also draining it.
         """
 
-        self._bus.emit_request_trace(request)
+        self._inbox.note_request(request)
         self._send(request)
 
         wait_timeout = self._config.request_timeout if timeout is None else timeout
         deadline = time.monotonic() + wait_timeout
         replies: list[Event] = []
         while time.monotonic() < deadline:
-            item = self._bus.poll_output(timeout=deadline - time.monotonic())
+            item = self._inbox.poll(timeout=deadline - time.monotonic())
             if item is None:
                 continue
             if not isinstance(item, Event):
                 # Startup is quiet; ignore frontend-local chrome (e.g. the trace of
-                # the request we just emitted).
+                # the request we just noted).
                 continue
             if item.request_id != request.request_id:
                 continue

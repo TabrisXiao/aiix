@@ -21,12 +21,12 @@ from aiix_interface import EventBus, GatewayClient, InterfaceConfig, InterfacePr
 from aiix_interface.secrets import InMemorySecretStore
 
 
-def _wait_for_backend_model(bus, orchestrator, session_id: str, expected: str) -> None:
+def _wait_for_backend_model(inbox, orchestrator, session_id: str, expected: str) -> None:
     """Wait until one asynchronous model update is durably applied."""
 
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
-        item = bus.poll_output(timeout=0.05)
+        item = inbox.poll(timeout=0.05)
         if (
             isinstance(item, Event)
             and item.type is EventType.SESSION_UPDATED
@@ -87,9 +87,16 @@ def main() -> int:
             orchestrator, _ = build_orchestrator(bus=bus)
             thread = threading.Thread(target=orchestrator.run_forever, daemon=True)
             thread.start()
-            client = GatewayClient(config, bus, secret_store=InMemorySecretStore())
+            client = GatewayClient(
+                config,
+                bus,
+                secret_store=InMemorySecretStore(),
+                core_tool_service=orchestrator,
+            )
             protocol = InterfaceProtocol(client)
 
+            # A port of its own first: replies have nowhere else to go.
+            client.attach()
             client.init_workspace()
             client.check_status()
             client.create_session()
@@ -111,7 +118,7 @@ def main() -> int:
             assert selected.data["adapter_type"] == "openai_response"
             assert selected.data["credential_name"] == "openai_api_key"
             _wait_for_backend_model(
-                bus,
+                client.inbox,
                 orchestrator,
                 client.session_id,
                 "gpt-5.6-luna",
@@ -123,7 +130,7 @@ def main() -> int:
             assert selected.data["adapter_type"] == "openai_response"
             assert selected.data["credential_name"] == "openai_api_key"
             _wait_for_backend_model(
-                bus,
+                client.inbox,
                 orchestrator,
                 client.session_id,
                 "gpt-5.6-sol",
@@ -135,7 +142,7 @@ def main() -> int:
             assert selected.data["adapter_type"] == "anthropic"
             assert selected.data["credential_name"] == "claude_api_key"
             _wait_for_backend_model(
-                bus,
+                client.inbox,
                 orchestrator,
                 client.session_id,
                 "claude-sonnet-4-6",
@@ -169,7 +176,7 @@ def main() -> int:
             deadline = time.monotonic() + 2
             model_error = None
             while time.monotonic() < deadline:
-                item = bus.poll_output(timeout=0.05)
+                item = client.inbox.poll(timeout=0.05)
                 if (
                     isinstance(item, Event)
                     and item.type is EventType.ERROR

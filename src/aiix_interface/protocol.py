@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from aiix.domain.protocol import new_message_id
-from aiix.orchestration.event_bus import RenderNotice
+from aiix_interface.inbox import RenderNotice
 from aiix.orchestration.event_contract import (
     AgentMessage,
     Event,
@@ -369,7 +369,7 @@ class InterfaceProtocol:
         return response
 
     def filter_output_item(self, item: Any) -> Any | None:
-        """Apply shared presentation policy to one output-plane item.
+        """Apply shared presentation policy to one inbox item.
 
         Tool lifecycle events remain visible so frontends can report running,
         finished, and failed calls. Only the high-volume stdout/stderr stream
@@ -1021,9 +1021,9 @@ class InterfaceProtocol:
                     pass
 
     def _emit_response(self, response: InterfaceResponse) -> None:
-        """Emit one frontend-local response on the shared output plane."""
+        """Queue one frontend-local response in this frontend's own inbox."""
 
-        self._client.bus.emit_response(response.to_dict())
+        self._client.inbox.note_response(response.to_dict())
 
     def _dispatch(self, parsed: ParsedInput) -> InterfaceResponse:
         """Execute one parsed input through the correct protocol path."""

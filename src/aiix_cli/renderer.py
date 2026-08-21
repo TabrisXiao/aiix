@@ -1,7 +1,7 @@
 """Terminal presentation for the native CLI frontend.
 
 `CliRenderer` is the presentation half of the CLI: it turns contract `Event`s and
-frontend-local `RenderNotice` chrome drained from the `EventBus` output plane into
+frontend-local `RenderNotice` chrome drained from the frontend's own inbox into
 terminal text. It holds no transport, correlation, or run state — the session loop
 that drives it lives in `aiix_cli.app`.
 """
@@ -128,7 +128,7 @@ class CliRenderer:
     # -- IO item rendering ------------------------------------------------------
 
     def render_item(self, item) -> None:
-        """Render one output-plane item: a contract `Event` or frontend chrome.
+        """Render one inbox item: a contract `Event` or frontend chrome.
 
         Contract events drive the formatters directly off `event.type` and the
         typed `event.payload.*` fields — there is no dict conversion in the render
@@ -180,7 +180,7 @@ class CliRenderer:
         """Log, show activity for, and present one incoming control event.
 
         When `stream_activity` is on, the orchestrator echoes each inbound request
-        onto the output plane, so `event` here can be a `request.*` (a trace anchor)
+        back to the frontend, so `event` here can be a `request.*` (a trace anchor)
         as well as a `signal.*` / `info.*`.
         """
 

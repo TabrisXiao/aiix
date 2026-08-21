@@ -11,6 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_application, build_orchestrator  # noqa: E402
+from aiix_interface import InterfaceInbox  # noqa: E402
 from aiix.domain.models import RuntimeRecord  # noqa: E402
 from aiix.domain.protocol import utc_now_iso  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
@@ -81,14 +82,6 @@ def main() -> int:
         )
         crashed_app.storage.runtimes.save(
             _record(
-                session.tool_runtime_id,
-                "standby_tool",
-                session.session_id,
-                "idle",
-            )
-        )
-        crashed_app.storage.runtimes.save(
-            _record(
                 child.runtime_id,
                 "subagent",
                 session.session_id,
@@ -118,20 +111,16 @@ def main() -> int:
                 "running",
             )
         )
-        crashed_app.storage.runtimes.save(
-            _record(
-                stopped.tool_runtime_id,
-                "standby_tool",
-                stopped.session_id,
-                "idle",
-            )
-        )
 
         # No live RuntimeObject owns these records, which simulates an unclean
         # process exit without needing to leave test threads behind.
         crashed_app.stop()
 
         orchestrator, bus = build_orchestrator(model_gateway=MockModelGateway())
+        # Attach before the request: readiness is published to whoever is attached at
+        # the time, so a frontend that arrives afterwards has already missed it.
+        inbox = InterfaceInbox()
+        orchestrator.attach_interface(inbox.deliver)
         orchestrator.handle(
             Event(
                 type=EventType.WORKSPACE_INIT,
@@ -144,22 +133,21 @@ def main() -> int:
         assert context is not None
         report = context.runtime_registry.startup_reconciliation
         entries = {entry.runtime_id: entry for entry in report.entries}
+        # No tool runtimes here: one per orchestrator, created after reconciliation
+        # and owned by no session (`D7`), so nothing of that kind is ever orphaned by
+        # a session crash.
         assert set(entries) == {
             session.main_runtime_id,
-            session.tool_runtime_id,
             child.runtime_id,
             job_runtime_id,
             stopped.main_runtime_id,
-            stopped.tool_runtime_id,
         }
         assert entries[session.main_runtime_id].previous_status == "running"
         assert entries[session.main_runtime_id].action == "reset_host"
         assert entries[child.runtime_id].action == "mark_lost"
 
         main_runtime = context.runtime_registry.get(session.main_runtime_id)
-        tool_runtime = context.runtime_registry.get(session.tool_runtime_id)
         assert main_runtime is not None and main_runtime.check_status().status == "idle"
-        assert tool_runtime is not None and tool_runtime.check_status().status == "idle"
         assert context.runtime_registry.get(child.runtime_id) is None
         assert context.runtime_registry.get(job_runtime_id) is None
         assert context.runtime_registry.snapshot(child.runtime_id).status == "lost"
@@ -204,7 +192,6 @@ def main() -> int:
         # A stopped session stays stopped; recovery does not silently resurrect
         # its stable runtime hosts.
         assert context.runtime_registry.get(stopped.main_runtime_id) is None
-        assert context.runtime_registry.get(stopped.tool_runtime_id) is None
         assert context.runtime_registry.snapshot(stopped.main_runtime_id).status == "lost"
 
         recovered = context.session_service.get_session(session.session_id)
@@ -214,7 +201,6 @@ def main() -> int:
         }
         assert recovered_ids == {
             session.main_runtime_id,
-            session.tool_runtime_id,
             child.runtime_id,
             job_runtime_id,
         }
@@ -237,8 +223,9 @@ def main() -> int:
         # Workspace readiness is emitted only after reconciliation and host
         # rehydration both finish.
         output_types: list[EventType] = []
-        while (event := bus.poll_output(timeout=0.01)) is not None:
-            output_types.append(event.type)
+        while (event := inbox.poll(timeout=0.01)) is not None:
+            if isinstance(event, Event):
+                output_types.append(event.type)
         assert EventType.ACCEPTED in output_types
         assert EventType.WORKSPACE_STATUS in output_types
 

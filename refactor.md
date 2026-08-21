@@ -1,14 +1,28 @@
 # aiix refactor keeper
 
-A running record of divergences between the intended runtime architecture and the
-current implementation. Items here are **recorded, not scheduled** — nothing in this
-file is being fixed as it is written.
+**The authoritative record for this refactor. Read it before changing the runtime or
+communication model.** It supersedes older text in `docs/` wherever they disagree.
 
-Each item carries a confidence marker:
+Branch `dev/0.1.0`. The model being built: runtimes talk only through the Orchestrator,
+using **ports**; requests are tracked by the requesting runtime; background work reports
+back rather than being polled.
+
+This file holds the *decisions* and the reasoning that produced them. Its companion,
+**`updates.md`**, holds what has actually changed in the code and why, item by item —
+read that before touching ports, runtime kinds, requests, shell jobs, subagents, the
+interface, turn execution, startup recovery, the output plane, or developer mode.
+
+The file began as a list of divergences to record rather than schedule. It is no longer
+only that: many entries have since been built. Each carries its confidence marker, and
+those that have landed say so.
 
 - **confirmed** — traced in code, evidence cited
 - **decision** — not a defect; an architectural choice that needs to be made
 - **unverified** — suspected, needs tracing before acting
+- **BUILT** — decided *and* implemented; `updates.md` carries the implementation notes
+
+Findings are numbered `G*`, decisions `D*`. A `DECIDED` entry is closed to
+re-litigation; reopen one only with a reason recorded here.
 
 ---
 
@@ -18,9 +32,10 @@ Every component (agent, subagent, shell executor, future modules) runs
 independently, thread-like. Each is wrapped in a `RuntimeObject` that provides the
 thread-like behavior and is the only channel to the outside.
 
-`RuntimeObject`s **never talk to each other directly**. All messages and requests go
-to the Orchestrator over the event bus; the Orchestrator dispatches to the correct
-target.
+`RuntimeObject`s **never talk to each other directly**. A runtime holds no reference to
+another; it asks the Orchestrator for a *port* and sends packages through it, so every
+send passes through Orchestrator-owned code (`D4`). The event bus is not that conduit —
+it carries inbound traffic into the Orchestrator, and nothing else.
 
 There are two kinds of participant, and they are not the same thing:
 
@@ -33,7 +48,7 @@ There are two kinds of participant, and they are not the same thing:
 A `RuntimeObject` must provide:
 
 1. start / terminate
-2. status: `idle`, `busy`, `error`
+2. status — the vocabulary was settled at 7 values by `G4`, not the three sketched here
 3. send and receive information to/from the Orchestrator, using the event contract
    so the Orchestrator can parse and route it
 4. scheduling tools so a runtime can order its own requests
@@ -406,13 +421,17 @@ to the contract.
    the agent's parallel tool loop, which plans independent groups with no dependencies
    ([agent.py](src/aiix/runtime/agent.py)) — so the behaviour change lands before its
    first consumer rather than under one.
-2. **How many responses are retained?** Keeping every non-final response is
-   unbounded. Recommended: retain the latest non-final plus the final, unless a
-   consumer needs full history.
-3. **Where does `stream.chunk` sit?** Tool stdout/stderr already has its own plane
-   for volume reasons. Streaming output should probably stay there rather than being
-   modelled as a sequence of non-final responses — but the boundary should be stated
-   explicitly so it is not decided twice.
+2. **How many responses are retained? — ANSWERED by `G10`.** Non-final responses are
+   **delivered, not accumulated**: the controller tracks a request's open/closed state
+   and retains only the latest non-final response for inspection. Each is handed to the
+   receiver as it arrives and is not buffered. The subscription and streaming cases are
+   what force this — an unbounded subscription would otherwise grow without limit.
+3. **Where does `stream.chunk` sit? — ANSWERED by `G10`.** It is **a stream attached to
+   a request**, keyed by the request, with its own ordering guarantees — not a sequence
+   of tracked non-final responses. Per-response bookkeeping on the hottest path is the
+   wrong cost, and "keep the latest" is exactly wrong for a stream where order and
+   completeness are the point. Ordering now comes from the receiving frontend's own
+   inbox having a single consumer (`D3`), not from a shared plane.
 
 ---
 
@@ -574,10 +593,12 @@ to a field on the request.
 
 ---
 
-## D2. The interface is a port, not a runtime — **DECIDED**
+## D2. The interface is a port, not a runtime — **DECIDED, BUILT**
 
 **Superseded an earlier decision in this file that made the frontend a runtime.** That
-is withdrawn.
+is withdrawn (see the withdrawal note under `G10`).
+
+Built, except for the tool-confirmation simplification below, which is still open.
 
 The interface gets an **ID so it can be addressed**, and nothing more. Think of it as a
 port: an endpoint messages are routed to, not an object the Orchestrator owns, starts,
@@ -595,7 +616,7 @@ communication and leave its shape open. The one caution: it should not carry the
 `runtime_` prefix, since that would imply exactly the runtime-ness this decision
 rejects.
 
-### The tool-confirmation simplification still holds
+### The tool-confirmation simplification still holds — **NOT YET BUILT**
 
 This does **not** depend on the interface being a runtime — only on it being
 addressable.
@@ -611,6 +632,12 @@ and later a final response carrying the decision. The pending entry lives with t
 *requester* per D1, so the port itself tracks nothing. The broker's reason for existing
 dissolves and `request.tool.confirm` stops being a special inbound event.
 
+This was bundled with the output-plane deletion and should not have been: it never
+depended on the carrier. The outbound ask already travels by port like everything else,
+so this is its own change. Until it lands there is **exactly one** `ToolConfirmationBroker`,
+held by the context — two of them silently break confirmation, because the turn's sink
+waits on one while the frontend's reply resolves the other and the tool call hangs.
+
 ### Port lifecycle is still needed — but it is not runtime lifecycle
 
 A port opens and closes. That is not a status vocabulary, but the Orchestrator must
@@ -621,14 +648,242 @@ open requests.
 This was previously going to come free from runtime termination. It now needs an
 explicit port-close hook.
 
-### Multiple interfaces
+**Built.** `attach_interface(deliver)` / `detach_interface(id)` exist, and a port to a
+detached interface reports `invalid` — the same answer a departed runtime gives, and the
+same conclusion follows.
 
-Distinct IDs allow several interfaces (CLI, TUI, a future web client) to attach at
-once. See D3 for routing.
+Detaching now also **rejects every pending tool confirmation, once the last frontend is
+gone**. That is the D1 half that actually matters here. Most requests correlated to a
+departing port block nobody, so dropping the correlation is enough; confirmation is the
+exception, because a *runtime* is blocked on a human decision. With nobody attached the
+decision can never arrive, and the agent waits forever — the same unbounded wait an
+undeliverable response used to cause, and just as invisible: the turn simply never ends.
+A rejection is a bad answer; no answer is worse.
+
+While another frontend remains attached the confirmation stays pending, deliberately: it
+is addressed to whoever can answer it, not to whoever asked.
+
+Pinned by `_test_last_frontend_leaving_releases_a_paused_agent`, which checks the
+*runtime* rather than the client — a detached frontend is addressed by nobody and would
+observe nothing either way. Reverting the rescue makes it fail in ten seconds with a
+clear message; it was written the other way first, and a regression **hung the run for
+five minutes** instead of failing, so the teardown is in a `finally`.
+
+### Multiple interfaces — **BUILT**
+
+Distinct IDs allow several interfaces (CLI, TUI, a future web client) to attach at once,
+and each receives on its own inbox, so one cannot steal or interleave another's traffic.
+See D3 for routing and the ordering guarantee.
 
 ---
 
-## D5. The session context is the only request book — **DECIDED**
+## D6. Attaching is a direct call, not a request — **DECIDED, BUILT**
+
+Raised while deleting the output plane, which is what forced it. The handshake was
+`request.interface.attach` → `info.interface.attached`, and it only worked because
+both directions rode one shared plane: the frontend sent the request and drained the
+plane for its own id. With the plane gone the reply has to go *somewhere*, and the
+only somewhere is a channel the frontend already holds — which the Orchestrator has no
+way of knowing about until the frontend tells it.
+
+**Decision: `Orchestrator.attach_interface(deliver)` is a direct call.** It takes the
+frontend's receive channel, registers the endpoint, and returns the assigned id.
+Creating a conduit cannot travel over the conduit it creates; this is the same
+reasoning that makes `ORCHESTRATOR_TARGET` a fixed string rather than an assigned id.
+`request.interface.attach` and the `InterfaceAttach` payload leave `EventType`.
+
+**`info.interface.attached` stays** and is sent through the new port immediately
+after registration, so the first thing a frontend receives on its own port is still
+the id of that port — and delivering it is what proves the port works before startup
+relies on it. It is an announcement, not a reply.
+
+Two alternatives were rejected:
+
+- **Put the channel in the `InterfaceAttach` payload.** Keeps both event types, at the
+  cost of a live Python callable inside a typed `Event` — the one thing the bus is
+  documented never to carry, because it could not cross a process boundary. A wire
+  bridge would have to special-case the only event that cannot be serialised.
+- **Drop both event types.** Smallest surface, but it discards the round trip that
+  proves the new port delivers, leaving a broken port to show up later as an absence
+  of output rather than as a failure at startup.
+
+This does not weaken D2's rule that a frontend cannot name its own identity. It
+supplies only *where to reach it*; the Orchestrator still assigns the id, exactly as it
+does for a runtime.
+
+---
+
+## D7. A session scopes agent runtimes only — **DECIDED, BUILT**
+
+Five rulings, from the architect, that narrow what a session is. The first two are the
+statement; 3–5 under "Resolved" settle how it lands.
+
+1. **No port is ever attached to a session.** Interfaces are workspace-scoped. A
+   frontend outlives any one session, so "the ports attached to this session" is not a
+   set that exists. This withdraws the second bullet of `D3`'s routing rule.
+2. **A session is a scope for *agent* runtimes, and for nothing else.** It is not the
+   scope that owns a shell job, a tool runtime, or any other non-agent runtime.
+
+Ruling 1 is settled and needs no further work beyond `D3`. Ruling 2 collides with three
+mechanisms that currently use `session_id` on **every** `RuntimeRecord`, whatever its
+kind, and each needs a replacement before it can be honoured.
+
+### What session_id does today for non-agent runtimes
+
+- **Teardown.** `stop_session` cancels and joins every runtime whose record carries the
+  session id ([runtime_registry.py:383](src/aiix/runtime/runtime_registry.py:383), via
+  `list_session`). Without session on a job record, nothing collects a session's jobs
+  when it stops.
+- **The addressing boundary.** `_port_within_session` resolves a target only when both
+  ends are runtimes sharing a session
+  ([ports.py](src/aiix/orchestration/ports.py)). It is the one thing stopping a runtime
+  from naming a target it was never given. Remove session from non-agent runtimes and
+  this check has nothing to compare.
+- **Capability resolution.** `get_any_port(kind)` and `create_runtime_of_kind` both
+  derive the session from the *asking* runtime's record, deliberately and never from an
+  argument, because a caller that could name the session could reach into another one
+  ([orchestrator.py:844](src/aiix/orchestration/orchestrator.py:844)).
+
+There is also a direct contradiction in the kind table: `standby_tool` sits in
+`SESSION_HOST_RUNTIME_KINDS` — "exactly one of each per session"
+([models.py:14](src/aiix/domain/models.py:14)) — which is a non-agent runtime scoped by
+session, precisely what ruling 2 forbids.
+
+### The available replacement
+
+`parent_runtime_id` is already on every `RuntimeRecord` and already means "the runtime
+this work reports to". Ownership is therefore already recorded, and an ownership tree
+rooted at an agent could carry all three jobs above: teardown walks the tree, addressing
+is permitted between a runtime and its owner or descendants, and capability resolution
+asks the owning agent rather than the session.
+
+The kind table then falls out along the same line, because `subagent` **is** an agent:
+session scopes `agent` and `subagent`, and nothing else. `session.agents` being a map of
+agents rather than of runtimes already points this way. `job` is scoped to the agent that
+owns it; `standby_tool` is scoped to neither — see ruling 5.
+
+### Resolved
+
+3. **`session_id` leaves `RuntimeRecord` for non-agent kinds entirely.** Not kept as
+   provenance. Teardown, addressing, and capability resolution must therefore all move
+   off session before a job or tool record can lose the field — this is one change, not
+   a migration with a compatible middle.
+4. **Parentage is the boundary: a runtime may address the runtime it reports to and the
+   runtimes it created.** `parent_runtime_id` already records it.
+5. **`standby_tool` is one per *orchestrator*, by default** — not per session, and not
+   per agent. It is not a session host and not an agent-owned runtime; it is
+   orchestrator-level infrastructure with a configurable default cardinality.
+
+### Why 4 and 5 do not contradict each other
+
+An orchestrator-owned tool runtime has no parent, so a parentage boundary would appear
+to put it out of every agent's reach. It does not, because the boundary applies to
+**naming**, not to reaching:
+
+- `get_any_port(kind)` resolves *by kind* and the Orchestrator picks the instance. The
+  caller never supplies an address, so there is nothing to guess and no check needed —
+  `_find_for` deliberately routes through the *unscoped* `OrchestratorIO.get_port`
+  today, and that is already correct under the new rule.
+- `get_port(id)` is the one door where a runtime supplies an address. This is where the
+  parentage check belongs, replacing `_port_within_session`.
+- `create_runtime(kind)` makes the caller the parent, so addressing the result
+  afterwards passes the check by construction.
+
+The three doors already separate "the Orchestrator chose" from "the caller named". The
+boundary was attached to the wrong one.
+
+### "Created" is not "parent" — a correction found in the building
+
+Ruling 4 says a runtime may address *the runtime it reports to and the runtimes it
+created*. Implemented as a check on `parent_runtime_id` alone, it broke the subagent
+flow outright — and the reason is a distinction this codebase already made deliberately.
+
+`parent_runtime_id` means **the runtime this work reports to**, and it is *re-pointed*
+once the reporter is known: a subagent is created through the **tool** runtime's
+conduit, then re-parented to the **agent** waiting on it. The handshake is create →
+send the task → re-parent → send `proceed`. A boundary checking parentage revokes the
+creator's port at the re-parent, so `proceed` is refused and the subagent never runs.
+The suite caught it as a timeout, not as a permission error, which is what made it look
+like a hang.
+
+So the record now carries **`created_by_runtime_id`** as well: set at creation, never
+moved by `reparent`. One field cannot serve both — addressing needs the creator (a
+capability it was handed), reporting needs the reporter.
+
+**The boundary is therefore lineage, not parentage**, and symmetric in both relations:
+a runtime may address the runtime it reports to, the runtimes that report to it, and
+the runtimes it created or that created it.
+
+### Work this implies
+
+- `SESSION_HOST_RUNTIME_KINDS` loses `standby_tool` and becomes agent-only. `agent` and
+  `subagent` are the session-scoped kinds; `standby_tool` and `job` are not.
+- `_find_runtime_by_kind` stops deriving a session
+  ([orchestrator.py:805](src/aiix/orchestration/orchestrator.py:805)) and resolves
+  `standby_tool` to the orchestrator's singleton, minting it if absent.
+- `create_runtime_of_kind` stops gating on `source.record.session_id`
+  ([orchestrator.py:850](src/aiix/orchestration/orchestrator.py:850)).
+- ~~`_port_within_session` becomes a parentage check.~~ **BUILT** as `_port_to_related`,
+  a *lineage* check — see the correction above. A session peer is no longer a relation:
+  an agent cannot name the tool runtime by id, and does not need to, because it reaches
+  it through `get_any_port("standby_tool")` where the Orchestrator picks the instance.
+- **BUILT:** per-operation session attribution. `RuntimeObject.start_operation` takes the
+  session the *work* belongs to, defaulting to the runtime's own. The scheduler enforces
+  `max_active_operations_per_session` off `record.session_id`; a runtime shared across
+  sessions has none, so without this every session's operations would share one bucket
+  and the per-session cap would silently become a global one, letting a busy session
+  starve the rest. Tool execution was already session-agnostic — it reads the session off
+  the request — so only admission needed telling.
+- `stop_session` can no longer collect a session's non-agent runtimes by session id; it
+  walks the ownership tree from the session's agents instead.
+- `RuntimeRecord.session_id` stops being required for all kinds — a schema change, so
+  the startup reconciliation report and any stored records need a read path that
+  tolerates its absence.
+
+### What it cost, and what it broke on the way
+
+Four things were wired to `session_id` that had nothing to do with scoping, and each
+failed *silently* rather than loudly — which is the pattern worth remembering here: a
+session comparison against `None` does not raise, it simply never matches.
+
+1. **The router refused the tool runtime's own replies.** `_validate_source` compared
+   the source's session against the message's; the shared tool runtime has none, so
+   every result it returned was rejected as "cross-session routing". The result was
+   dropped, the requester stayed in `await_response`, and the suite **hung**. It took a
+   `faulthandler` dump to find, because the failure surfaced as no output at all.
+   A source with no session is not cross-session — it is session-agnostic.
+
+2. **The router refused messages *to* a job**, for the mirror-image reason. Permission
+   now follows the **owning** session — `RuntimeRegistry.owning_session_id` walks to the
+   nearest ancestor that has one — rather than a bare field read.
+
+3. **Lifecycle projections stopped.** A subscription watches a session; a job no longer
+   carries one, so `signal.runtime.updated` matched nothing and the frontend was told
+   nothing. Same `owning_session_id` walk fixes it.
+
+4. **The first update still went missing after that**, because a job was re-parented
+   *inside* its own operation — by which time it had already announced `running` while
+   still pointing at the sessionless tool runtime. Binding the reporter now happens when
+   the spec arrives, before the work starts.
+
+**A dropped response now cancels the request it answers.** `_deliver_runtime_response`
+returned a `bool` nobody read, so an undeliverable reply left the requester blocked
+forever. An unbounded wait is worse than a bad outcome; it now cancels, and
+`await_response` raises.
+
+**Per-operation session attribution earns its keep here.** Jobs are created sessionless,
+so the scheduler is told the session of the *work* at `start_operation`.
+
+### Data
+
+No compatibility path, by decision: `SESSION_SCHEMA_VERSION` 8 → 9, and stale
+`~/.aiix/sessions` + `runtimes` were removed rather than migrated. `memories/`,
+`profiles/` and `config.json` were left alone — they are unrelated to this schema and
+not reconstructible.
+
+---
+
+## D5. The session context is the only request book — **DECIDED, BUILT**
 
 A request needs no response, and nothing "closes" it. How a runtime handles a request
 is decided case by case. For an agent requesting background work:
@@ -732,7 +987,7 @@ use (which job finished), not an address.
 
 ---
 
-## D4. Ports are the communication primitive — **DECIDED** (source: `communication_system.md`)
+## D4. Ports are the communication primitive — **DECIDED, BUILT** (source: `communication_system.md`)
 
 Runtimes communicate by asking the Orchestrator for a **port** to a target. A port is a
 pipe, not an object the sender owns:
@@ -815,16 +1070,18 @@ book keeper interprets it — `data.final`, passed through to
 `RuntimeRequestController.respond(final=…)`. Transport stays dumb; the receiving
 runtime still decides what the fact means. This preserves everything already built.
 
-### Open questions
+### Open questions — **ALL RESOLVED**
 
-1. **`port.send` outcomes.** The draft lists `accepted | unknown_data`. Capacity and
-   lifecycle rejection must also be representable — a full inbox, a closed target —
-   or backpressure disappears. Proposed:
-   `accepted | rejected | invalid_target | unknown_data`.
-2. **What `name` denotes.** The draft uses it inconsistently — `"request"` in one
-   example, `"shell_job"` in others. Reads as *topic/handler*, with initial-vs-update
-   distinguished by whether the signature is already known. Needs confirming, since it
-   is the field every receiver dispatches on.
+1. **`port.send` outcomes — RESOLVED.** The draft listed `accepted | unknown_data`.
+   Capacity and lifecycle rejection also had to be representable — a full inbox, a
+   closed target — or backpressure disappears. Built as
+   `accepted | rejected | invalid_target | unknown_data`, admission only, never an
+   outcome.
+2. **What `name` denotes — RESOLVED.** It is the *topic the receiving runtime
+   dispatches on*, not a request/update distinction: initial-vs-update is already
+   carried by whether the signature is known. Names in use: `session_input`, `update`,
+   `tool_exec`, `shell_job`, `subagent_task`, `proceed`, `event`. A receiver **raises**
+   on a name it has no handler for, so a name and its handler land in one change.
 3. The source draft ends mid-sentence ("in case runtime module is"), presumably
    "busy" — which matches the runtime-level inbox already built.
 
@@ -836,31 +1093,35 @@ event bus today and should move to the port layer, where the draft places it.
 
 ---
 
-## D3. Targeted port delivery; developer mode records to JSON — **DECIDED**
+## D3. Targeted port delivery; developer mode records to JSON — **DECIDED, BUILT**
 
 Messages are delivered to the **port they are addressed to**.
+
+Built in three passes: the output plane deletion gave each frontend its own inbox,
+`D3a` gave inbound a single route and the recorder full coverage of it, and `D3b` made a
+response go to the port that asked.
 
 Developer mode is an Orchestrator-level activity recorder that writes directly into the
 workspace. It does **not** use the queue or the ports, and there is **no toggle
 request** — it is controlled by config, and the destination is derived from the
 workspace rather than supplied by a caller.
 
-**Consequence: the output plane can be deleted outright.** An earlier version of this
-decision kept the output bus alive as a developer-mode tap. Recording straight to disk
-removes that reason, so nothing needs `emit` / `poll_output` / `drain_output`
-([event_bus.py:148-196](src/aiix/orchestration/event_bus.py:148)) once ports carry
-delivery. The bus keeps only its inbound planes.
+**Consequence: the output plane can be deleted outright — BUILT.** An earlier version of
+this decision kept the output bus alive as a developer-mode tap. Recording straight to
+disk removed that reason, so nothing needed `emit` / `poll_output` / `drain_output` once
+ports carried delivery. They are gone; the bus keeps only its inbound planes, and each
+frontend receives on its own `InterfaceInbox` (`src/aiix_interface/inbox.py`).
 
-### Correction to the premise: today is not broadcast
+### Correction to the premise: today was not broadcast
 
-The output plane is a single `queue.Queue` drained by `poll_output` / `drain_output`
-([event_bus.py:71,180](src/aiix/orchestration/event_bus.py:180)). `get()` removes the
-item, so it is **single-consumer**, not fan-out — every event lands in one undirected
-queue that one frontend drains.
+The output plane was a single `queue.Queue` drained by `poll_output` / `drain_output`.
+`get()` removes the item, so it was **single-consumer**, not fan-out — every event
+landed in one undirected queue that one frontend drained.
 
-The practical consequence: **multiple interfaces cannot work today at all.** Two
-frontends draining the same queue would steal each other's events. Port addressing is
-what makes multi-interface possible, not merely tidier.
+The practical consequence: **multiple interfaces could not work at all.** Two frontends
+draining the same queue would steal each other's events. Port addressing is what makes
+multi-interface possible, not merely tidier — and with one inbox per attached frontend
+that is now structurally true rather than aspirational.
 
 ### The recorder must be passive, never an alternative path
 
@@ -938,6 +1199,64 @@ loses one line, not the file), streamable, and each line independently parseable
 decisions. The old output plane was outbound-only, so this is not that plane behind a
 flag.
 
+**The intent is total: turn the mode on and everything the Orchestrator can see is
+copied to disk.** That follows from ports — the Orchestrator owns every route, so it can
+observe every hop, and the port tap exists precisely because that traffic never touches
+the bus and would otherwise be invisible.
+
+### Coverage: what "all activity" actually captures — **1–4 BUILT (D3a); 5 open**
+
+The tap is in the right place. The claim that everything passes it was **not true**, and
+the gaps were not obvious from reading the recorder. Items 1–4 are now closed:
+
+1. ~~**Not everything goes through a port.**~~ **FIXED.** Seven `GatewayClient` methods
+   wrote straight to the bus rather than through the port the frontend attached with.
+   All now use `_send`. `interrupt_run` included: the emergency plane is chosen by
+   `event.type.is_emergency` inside `submit`, so the plane an event lands on is a
+   property of the event, not of which method enqueued it — routing it through the port
+   keeps the preemption and gains a stated sender.
+
+2. ~~**`EventBus.submit` skips the recorder.**~~ **FIXED.** `submit` now observes like
+   `put_input` and `put_emergency`, so an inbound event produces an `in` record whichever
+   route it took. A port-routed one produces a `port` record as well — the same pairing
+   outbound has, where `out` says what was said and `port` says who it was handed to.
+
+3. ~~**Failed sends leave no trace.**~~ **FIXED.** `Port._record` is reached on every
+   path, including the two early returns. Refusals name both ends and carry the package,
+   like every other port record.
+
+4. ~~**The outcome is never recorded.**~~ **FIXED.** Every port record carries an
+   `outcome`. It is written **before** delivery as `sent`, deliberately: delivery can be
+   synchronous and a woken worker can emit immediately, so recording afterwards would let
+   a reply appear in the log ahead of the message that caused it. A send that then fails
+   adds a second record carrying the refusal.
+
+5. ~~**One real second conduit.**~~ **FIXED.** `RuntimeRouter` delivered
+   `INSTRUCTION_SEND` by calling `target.queue_instruction` directly, not through a
+   port, so that hop was unobserved. Both callers were Orchestrator-side and already
+   built a `session_input` package; they now send it through a port, and the router's
+   delivery path — the enum member, the payload, the `before_delivery` hook — is gone.
+   **The router queries and controls; it no longer delivers.** Its ordering guarantee
+   moved to `Port.send(..., on_queued=...)`, which runs the callback once the package is
+   in the inbox and before the target is woken. Three other direct `queue_instruction`
+   calls
+   ([agent_turn.py:330](src/aiix/orchestration/agent_turn.py:330),
+   [orchestrator.py:1744](src/aiix/orchestration/orchestrator.py:1744),
+   [shell_execution.py:491](src/aiix/runtime/shell_execution.py:491)) are **benign** —
+   each re-queues a package into the inbox it came from, already recorded on arrival.
+   Recording those again would double-count something that never moved.
+
+Closing 1 and 2 together is what makes the rule statable as one sentence: **one route
+in, one tap on it.** With 5 closed as well, **ports are the only conduit that delivers a
+package**, which is what makes the developer-mode guarantee statable at all.
+
+Pinned by three tests in `test_activity_recorder.py`, each checked against a reverted
+implementation before being trusted: `_test_refused_sends_are_recorded`,
+`_test_every_inbound_route_is_recorded`, and `_test_the_frontend_has_one_inbound_route`.
+The third was **vacuous on its first writing** — startup requests already went by port,
+so "some port record from the frontend exists" passed with or without the change. It now
+pins the interactive `request.run.message` by its own `request_id`.
+
 ### Required: redaction
 
 A blanket recorder captures `request.secret.set`, whose payload carries the raw
@@ -955,26 +1274,76 @@ Writing each event synchronously would put disk latency into dispatch. Use a buf
 writer on its own thread so recording can never slow or stall the Orchestrator, and so
 a slow or full disk degrades the recording rather than the system.
 
-### Routing rule
+### Routing rule — **REVISED by D7; BUILT**
+
+Originally stated as two bullets:
 
 - **Request responses** → the originating port only.
-- **Session-scoped events** → every port attached to that session.
+- ~~**Session-scoped events** → every port attached to that session.~~ **WITHDRAWN.**
 
-### `RenderNotice` should leave the bus entirely
+The second bullet assumed a port can be attached to a session. `D7` settles that it
+cannot: **no port is ever attached to a session.** Interfaces are workspace-scoped on
+purpose — a frontend outlives any one session — and the code already says so
+([orchestrator.py:277](src/aiix/orchestration/orchestrator.py:277)). So the rule reduces
+to its first bullet: **a response goes to the port that asked, and nothing else is
+targeted.** Events with no originating request stay broadcast to every attached
+interface, because there is no narrower set they could belong to.
 
-`RenderNotice` is explicitly *not* part of the contract — it is "the frontend talking to
-its own renderer" ([event_bus.py:44-56](src/aiix/orchestration/event_bus.py:44)). It
-rides the output queue only so the single consumer keeps it ordered with real events.
+**How it works.** `RuntimeInstruction` carries a `source`, stamped by `Port` from the
+identity it was bound to at hand-out time — never read out of the package, since a sender
+that could write its own name there could write someone else's. `InterfaceEndpoint`
+passes it to the delivery callback, so `_deliver_to_self` learns who sent each inbound
+event and records `request_id → interface_id`. `_publish` then addresses the origin when
+it knows one and broadcasts when it does not.
 
-Once each interface has its own port and its own renderer, frontend-local chrome is
-purely local and does not belong on the bus at all. Remove it as part of this work.
+That keeps `D2`'s rule intact: the identity comes from the routing layer, so a frontend
+still cannot name itself.
 
-### Ordering
+**The map is bounded from both ends.** An entry is dropped when the request closes — the
+same signal the requester uses to stop waiting — and again when its interface detaches,
+because **a request whose frontend leaves never closes**. Either alone leaks: closing
+alone leaves the departed frontend's open requests pinned forever, and detaching alone
+leaves every completed request's entry behind. Forgetting happens *after* delivery of the
+closing event, or the close itself would broadcast.
 
-The output queue's single consumer is what currently preserves stream-chunk order
-([event_contract.py:526-540](src/aiix/orchestration/event_contract.py:526)). Per-port
-delivery must preserve ordering **per port** — straightforward with one queue per port,
-but it must be explicit rather than inherited by accident.
+**Not done here:** telling a runtime still working on a request that nobody is waiting.
+`D1` calls for a synthesized final response; today the work continues and closes into a
+dropped reply. Recorded under `D2`'s port-lifecycle section.
+
+### `RenderNotice` should leave the bus entirely — **BUILT**
+
+`RenderNotice` is explicitly *not* part of the contract — it is the frontend talking to
+its own renderer. It rode the output queue only so the single consumer kept it ordered
+with real events.
+
+Now that each interface has its own port and its own renderer, frontend-local chrome is
+purely local and lives beside the inbox in `aiix_interface`. It still shares the inbox
+queue, which keeps chrome ordered against real events — the only property the bus was
+ever providing it.
+
+### Ordering — **BUILT**
+
+The output queue's single consumer was what preserved stream-chunk order — true by
+accident, and only while exactly one frontend existed. Per-port delivery preserves
+ordering **per port**, one queue per attached frontend, which makes it structural rather
+than inherited. `test_ports` checks the other half by absence: a package addressed to one
+interface does not appear in another's inbox.
+
+### The inbox is where the envelope stops
+
+`InterfaceInbox.deliver` unwraps an `event` package into the `Event` every consumer
+already reads, so the renderer, `filter_output_item`, the TUI and the test harness were
+untouched by the carrier change. A package that is *not* an `event` becomes
+`RenderNotice(kind="port")` rather than being dropped: a frontend that cannot parse
+something should still be able to show that it arrived.
+
+### The recorder's outbound tap moved off the bus
+
+It lived on `EventBus.emit`, which no longer exists. `Orchestrator._publish` is now the
+only place outbound traffic passes, so `_record_outbound` sits there, and it records
+*before* delivery — a backend nobody is attached to still records what it would have
+said. The bus keeps the inbound tap alone. An outbound event therefore records twice:
+`out` for what was said, `port` for the hop that carried it to a particular frontend.
 
 ### Existing hook
 
@@ -984,7 +1353,38 @@ by `src/aiix_cli/app.py`), so the flag has a home.
 
 ---
 
-## G8. Open requests are transient; the work they track is durable — **confirmed**
+## G8. Open requests are transient; the work they track is durable — **BUILT**
+
+### Status: the substance is built; the "one walk" is not, and may not be worth it
+
+Every constraint this finding names is **already respected** — by four cooperating
+steps rather than by one pass:
+
+| Constraint | Where it lives |
+| --- | --- |
+| Three outcomes: revived / *deliver-then-drop* / lost | `ShellExecutionUnit.prepare_startup_recovery` |
+| Revivability is per kind | `REVIVABLE_RUNTIME_KINDS`, checked before the manifest walk |
+| Hosts before per-request runtimes | `reconcile_startup` **raises** if any runtime exists |
+| The list says *what*, not *how* | each kind reads its own durable spec |
+
+What was actually missing was a **test**. The middle outcome — a job that finished while
+aiix was not running is neither alive nor lost, and still owes its close report — had no
+coverage at all, in a codebase whose own method note says an untested path is unproven.
+`_test_job_finished_while_down_is_delivered_not_lost` now pins it, and was checked
+against three separate reversions: the finished job falling through to `lost`, the
+completion notice not being written, and the record not being synced to `terminated`.
+All three are caught.
+
+**What remains is structural**: collapsing the manifest walk, the record walk and the
+session walk into one. The stated prerequisite is moving `_drain_tool_inbox` off the
+Orchestrator, which reaches tool dispatch — and `D7` just demonstrated what that class
+of change costs, with four separate silent breakages and one deadlock that took a thread
+dump to find. The gain is that the ordering constraints would be expressed once instead
+of in four comments. That is a real readability win and **not** a correctness one.
+
+Recorded as a deliberate stop, not an oversight: **do the unification when something
+needs it** — a new revivable kind, or recovery logic that has to branch per kind in more
+than one place. Until then the four steps are correct, ordered, and now tested.
 
 **Severity: high.** Not previously recorded. Blocks D1.
 
@@ -1070,7 +1470,7 @@ Check frontend handling when removing it: CLI and TUI both branch on this today.
 
 ---
 
-## G10. Remove `signal` / `info`; one request/response system — **DECIDED**
+## G10. Remove `signal` / `info`; one request/response system — **DECIDED, MOSTLY BUILT**
 
 **Severity: high. Largest single change in this file.**
 
@@ -1151,10 +1551,12 @@ Rule: the controller tracks a request's open/closed state and retains only the l
 non-final response for inspection. Each non-final response is handed to the receiver as
 it arrives and is not buffered.
 
-### DECIDED: the frontend registers as a runtime
+### ~~DECIDED: the frontend registers as a runtime~~ — **WITHDRAWN**
 
-The frontend is a participant, so it registers with the Orchestrator as a runtime with
-its own distinguishable ID. See D2.
+Superseded by `D2`: the frontend is a **port**, not a runtime. It gets an ID so it can be
+addressed, and nothing more — no `RUNTIME_KINDS` entry, no runtime status, no
+`RuntimeObject`, no `RuntimeRecord`. Read `D2` for what having an ID does and does not
+imply; this paragraph is kept only so the reversal is visible rather than silent.
 
 ### Consumers to adapt
 
@@ -1162,12 +1564,26 @@ its own distinguishable ID. See D2.
 and the handshake events (`accepted` / `busy` / `error`) — see G9, which this
 decision largely subsumes.
 
+### Status
+
+**Built:** the final/non-final distinction is *carried* rather than inferred — every
+outbound event states whether it closes its request, `signal.busy` is folded into the
+handshake as `accepted` with `status: "busy"`, and the carrier is gone (the frontend
+receives on its own inbox, addressed by port). That is the substance of this finding.
+
+**Left:** renaming `signal.*` / `info.*`. It is cosmetic next to the above — the
+semantics already ride on `final` — and it is churn across the CLI, TUI and client. Best
+done when a real out-of-process bridge makes those strings a serialised contract rather
+than internal labels. **Do not pick this up merely because it is the last unticked box.**
+
 ---
 
-## G5. Convert `ShellExecution` and `SubagentService` into runtimes — **DECIDED**
+## G5. Convert `ShellExecution` and `SubagentService` into runtimes — **DECIDED, BUILT**
 
 `ShellExecution` and `SubagentService` become `RuntimeObject`s rather than services
-that construct them. Each reaches everything else through the Orchestrator instead of
+that construct them. Built: `subagent` and `job` are both `PER_REQUEST_RUNTIME_KINDS`
+([models.py:20](src/aiix/domain/models.py:20)), created through the explicit door and
+addressed by id. Each reaches everything else through the Orchestrator instead of
 holding `session_service` / `runtime_registry` references directly.
 
 Note the interaction with D1: once these are runtimes, "the Orchestrator creates a

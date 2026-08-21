@@ -23,9 +23,9 @@ from aiix.orchestration.ports import (  # noqa: E402
     read_package,
 )
 from aiix.orchestration.event_contract import (  # noqa: E402
+    Empty,
     Event,
     EventType,
-    InterfaceAttach,
     Source,
 )
 from aiix.runtime.agent_update import AgentUpdateType  # noqa: E402
@@ -36,7 +36,7 @@ from aiix.runtime.runtime_request import (  # noqa: E402
     RequestResponse,
     RequestStage,
 )
-from aiix_interface import InterfaceConfig  # noqa: E402
+from aiix_interface import InterfaceConfig, InterfaceInbox, RenderNotice  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
 
@@ -103,9 +103,13 @@ def main() -> int:
             main_runtime = app.context.runtime_registry.get(session.main_runtime_id)
             assert main_runtime.conduit is not None
             assert main_runtime.conduit.runtime_id == session.main_runtime_id
-            tool_runtime = app.context.runtime_registry.get(session.tool_runtime_id)
+            tool_runtime_id = app.orchestrator.tool_runtime_id
+            assert tool_runtime_id, "the orchestrator has no tool runtime"
+            tool_runtime = app.context.runtime_registry.get(tool_runtime_id)
             assert tool_runtime.conduit is not None
-            assert tool_runtime.conduit.runtime_id == session.tool_runtime_id
+            assert tool_runtime.conduit.runtime_id == tool_runtime_id
+            # It belongs to the orchestrator, not to a session (`D7`).
+            assert tool_runtime.record.session_id is None
 
             # Asking for a capability never mints: the same ask twice resolves to the
             # same runtime, so acquiring a port has no side effect and a caller that
@@ -126,7 +130,9 @@ def main() -> int:
             created = app.context.runtime_registry.get(job_id)
             assert created is not None
             assert created.record.runtime_kind == "job"
-            assert created.record.session_id == session_id
+            # A job is not session-scoped (`D7`): it belongs to the agent it
+            # reports to, and that agent belongs to the session.
+            assert created.record.session_id is None
             # And a port to it is free and repeatable, because it resolves rather
             # than creates.
             assert main_runtime.conduit.get_port(job_id).status() == PORT_VALID
@@ -152,21 +158,20 @@ def main() -> int:
             job_session = app.context.session_service.create_session("port shell job")
             app.orchestrator._ensure_session_runtimes(job_session.session_id)  # noqa: SLF001
             job_session = app.context.session_service.get_session(job_session.session_id)
-            job_tool_runtime = app.context.runtime_registry.get(
-                job_session.tool_runtime_id
-            )
+            # The same shared tool runtime serves this second session too.
+            job_tool_runtime = app.context.runtime_registry.get(tool_runtime_id)
             job_context = ToolExecutionContext(
                 signature="sig_port_shell_job",
                 session_id=job_session.session_id,
                 turn_signature="turn_port_shell_job",
                 workspace=job_session.agents[job_session.main_runtime_id].workspace,
-                runtime_id=job_session.tool_runtime_id,
+                runtime_id=tool_runtime_id,
                 source_runtime_id=job_session.main_runtime_id,
                 conduit=job_tool_runtime.conduit,
             )
             before_jobs = {
                 runtime.runtime_id
-                for runtime in app.context.runtime_registry.list_session(
+                for runtime in app.context.runtime_registry.list_session_tree(
                     job_session.session_id
                 )
                 if runtime.record.runtime_kind == "job"
@@ -183,7 +188,7 @@ def main() -> int:
             assert started.success, started.error
             after_jobs = {
                 runtime.runtime_id
-                for runtime in app.context.runtime_registry.list_session(
+                for runtime in app.context.runtime_registry.list_session_tree(
                     job_session.session_id
                 )
                 if runtime.record.runtime_kind == "job"
@@ -272,9 +277,7 @@ def main() -> int:
                 notify=False,
             )
             try:
-                app.orchestrator._drain_tool_inbox(  # noqa: SLF001
-                    job_session.tool_runtime_id
-                )
+                app.orchestrator._drain_tool_inbox(tool_runtime_id)  # noqa: SLF001
             except NotImplementedError as exc:
                 assert "not_a_tool_exec" in str(exc), exc
             else:
@@ -307,57 +310,57 @@ def main() -> int:
             else:
                 raise AssertionError("orchestrator silently dropped an unknown package")
 
-            # The handshake as a frontend actually performs it: it *asks* for a port.
-            # The reply is emitted after the attachment exists, so the first thing the
-            # frontend receives on its own port is the id of that port.
-            attach_request = Event(
-                type=EventType.INTERFACE_ATTACH,
-                source=Source.FRONTEND,
-                payload=InterfaceAttach(),
-            )
-            app.bus.submit(attach_request)
-            # Read what the harness drained, rather than polling the plane: its
-            # background drainer is the frontend here, and racing it loses.
-            assert app.wait_for(
-                lambda event: event.type is EventType.INTERFACE_ATTACHED
-            ), "the frontend never received its interface id"
-            with app._lock:  # noqa: SLF001
-                attached_id = next(
-                    event.payload.interface_id
-                    for event in app.events
-                    if event.type is EventType.INTERFACE_ATTACHED
-                )
-            assert attached_id
+            # The handshake as a frontend actually performs it: it hands over an inbox
+            # and is given back the id it will be addressed by. It cannot itself be a
+            # request -- creating a conduit cannot travel over the conduit it creates,
+            # so a frontend has to be able to receive before it can be told anything.
+            first_inbox = InterfaceInbox()
+            attached_id = app.orchestrator.attach_interface(first_inbox.deliver)
+            assert isinstance(attached_id, str) and attached_id
             assert io.get_port(attached_id).status() == PORT_VALID
-            assert app.orchestrator.detach_interface(attached_id) is True
+            # The first thing to arrive on the new port is the id of that port, which
+            # is what proves the port delivers before startup relies on it.
+            announced = first_inbox.poll(timeout=5.0)
+            assert isinstance(announced, Event), announced
+            assert announced.type is EventType.INTERFACE_ATTACHED
+            assert announced.payload.interface_id == attached_id
 
-            # A frontend cannot name its own identity: the request carries none, and
-            # asking twice yields two distinct ports rather than reusing one.
-            interface_id = app.orchestrator.attach_interface()
+            # A frontend cannot name its own identity: it supplies only where to reach
+            # it, and attaching twice yields two distinct ports rather than one reused.
+            second_inbox = InterfaceInbox()
+            interface_id = app.orchestrator.attach_interface(second_inbox.deliver)
             assert isinstance(interface_id, str) and interface_id
+            assert interface_id != attached_id
             interface_port = io.get_port(interface_id)
             assert interface_port.status() == PORT_VALID
             assert interface_port.send(
                 build_package("update", content="INTERFACE_MARKER", info_id="info_if")
             ) == PORT_ACCEPTED
 
-            # It arrives on the frontend's delivery channel addressed to that id.
+            # It arrives on that frontend's own inbox. A package the frontend has no
+            # handler for is surfaced rather than dropped, so one that never parsed is
+            # still visible as having arrived.
             delivered = None
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline and delivered is None:
-                item = app.bus.poll_output(block=False)
-                if (
-                    item is not None
-                    and getattr(item, "kind", None) == "port"
-                    and item.payload.get("interface_id") == interface_id
-                ):
+                item = second_inbox.poll(timeout=0.1)
+                if isinstance(item, RenderNotice) and item.kind == "port":
+                    assert item.payload["interface_id"] == interface_id
                     delivered = item.payload["package"]
-                if item is None:
-                    time.sleep(0.02)
             assert delivered is not None, "interface port delivered nothing"
             name, data = read_package(delivered)
             assert name == "update"
             assert data["content"] == "INTERFACE_MARKER"
+
+            # And it arrives *only* there. Delivery is per port, so a package addressed
+            # to one frontend does not reach another -- the property a shared output
+            # plane could not have had, and the reason this is checked by absence.
+            assert not any(
+                isinstance(item, RenderNotice) and item.kind == "port"
+                for item in first_inbox.drain()
+            ), "a package addressed to one interface reached another"
+            # Dispose of the one this check needed; `interface_id` is retired below.
+            assert app.orchestrator.detach_interface(attached_id) is True
 
             # A runtime cannot address the frontend. Only the Orchestrator holds ports
             # to interfaces -- it observes runtime traffic and broadcasts it there. If
@@ -378,6 +381,15 @@ def main() -> int:
             # asks rather than memorising which types are terminal. A list like that
             # is wrong the moment a type is added, and silently: the request never
             # clears and the frontend waits forever.
+            #
+            # One ordinary request, sent while the drainer is running, so both halves
+            # of a handshake are observed: startup's requests were answered before the
+            # drainer existed and never reach `app.events`.
+            catalog_request = app.client.list_runtimes()
+            assert app.wait_for(
+                lambda event: event.request_id == catalog_request
+                and event.type is EventType.RUNTIME_CATALOG
+            ), "the runtime catalog request was never answered"
             with app._lock:  # noqa: SLF001
                 observed = list(app.events)
             marked = [event for event in observed if event.final is not None]
@@ -402,22 +414,23 @@ def main() -> int:
 
 
 
-            # A second session's runtime carries a conduit bound to *that* session, so
-            # the same `get_any_port("standby_tool")` call resolves somewhere else.
-            # Nothing a caller can say changes which session it lands in.
+            # There is one tool runtime for the whole orchestrator (`D7`), so two
+            # sessions asking for the same capability land on the same instance. This
+            # assertion used to say the opposite -- a tool runtime per session -- which
+            # is the thing ruling 5 removed.
             foreign = app.context.session_service.create_session("foreign ports")
             app.orchestrator._ensure_session_runtimes(foreign.session_id)  # noqa: SLF001
             foreign_runtime = app.context.runtime_registry.get(foreign.main_runtime_id)
             foreign_tool_port = foreign_runtime.conduit.get_any_port("standby_tool")
             own_tool_port = main_runtime.conduit.get_any_port("standby_tool")
             assert foreign_tool_port is not None and own_tool_port is not None
-            assert foreign_tool_port.target_id != own_tool_port.target_id
-            assert own_tool_port.target_id == session.tool_runtime_id
+            assert foreign_tool_port.target_id == own_tool_port.target_id
+            assert own_tool_port.target_id == tool_runtime_id
 
             # Naming a target by id is the one place a runtime supplies an address, so
-            # it is the one place an address can be guessed. A conduit refuses to
-            # resolve across sessions: reaching a known-good id from the wrong session
-            # reports `invalid`, exactly as a vanished target would.
+            # it is the one place an address can be guessed. A conduit resolves only a
+            # runtime the asker is related to by lineage (`D7`): an unrelated id reports
+            # `invalid`, exactly as a vanished target would.
             crossed = main_runtime.conduit.get_port(foreign.main_runtime_id)
             assert crossed.status() == PORT_INVALID
             assert crossed.send(build_package("session_input", content="x")) == (
@@ -426,10 +439,19 @@ def main() -> int:
             # The same id through the Orchestrator's own conduit still resolves: the
             # restriction belongs to runtimes, not to the owner of every route.
             assert io.get_port(foreign.main_runtime_id).status() == PORT_VALID
-            # Reaching a peer inside the same session stays valid.
-            assert main_runtime.conduit.get_port(session.tool_runtime_id).status() == (
-                PORT_VALID
+
+            # A session peer is *not* a relation. The tool runtime shares this agent's
+            # session and is still unreachable by name, because a session scopes agent
+            # runtimes only -- being in one says nothing about where a tool runtime
+            # sits. This is the assertion that used to say the opposite.
+            assert main_runtime.conduit.get_port(tool_runtime_id).status() == (
+                PORT_INVALID
             )
+            # And that costs the agent nothing, because it never names the capability:
+            # the Orchestrator picks the instance, so there is no address to guess.
+            capability = main_runtime.conduit.get_any_port("standby_tool")
+            assert capability is not None
+            assert capability.status() == PORT_VALID
 
             # Admission does not depend on the target being busy: an idle runtime takes
             # the package and wakes itself to drain it.
@@ -460,6 +482,126 @@ def main() -> int:
                 time.sleep(0.05)
             assert _delivered(), "a port send must reach the target's transcript"
             print("port acquisition, admission, and delivery: ok")
+
+            # `on_queued` runs once the package is in the inbox and *before* the target
+            # is woken. The return value cannot serve for that: waking happens before
+            # `send` returns, so by then the receiver may already have acted. This is
+            # what lets a caller emit a request's handshake ahead of any reply to it.
+            main_port = app.orchestrator.io.get_port(session.main_runtime_id)
+            order: list[str] = []
+            assert main_port.send(
+                build_package(
+                    "session_input",
+                    content="ON_QUEUED_MARKER",
+                    signature="sig_on_queued",
+                ),
+                on_queued=lambda: order.append("queued"),
+            ) == PORT_ACCEPTED
+            assert order == ["queued"], order
+
+            # And it is a gate, not a notification: raising from it takes the package
+            # back out, so nothing is delivered under a handshake that never landed.
+            def _refuse() -> None:
+                raise RuntimeError("handshake failed")
+
+            before = app.orchestrator.io.get_port(
+                session.main_runtime_id
+            ).status()
+            try:
+                main_port.send(
+                    build_package(
+                        "session_input",
+                        content="NEVER_DELIVERED_MARKER",
+                        signature="sig_rolled_back",
+                    ),
+                    on_queued=_refuse,
+                )
+            except RuntimeError as exc:
+                assert "handshake failed" in str(exc), exc
+            else:
+                raise AssertionError("a raising on_queued must not be swallowed")
+            assert app.orchestrator.io.get_port(session.main_runtime_id).status() == before
+
+            time.sleep(0.5)
+            rolled_back = any(
+                "NEVER_DELIVERED_MARKER" in message.content
+                for message in app.context.session_service.list_messages(
+                    session_id, session.main_runtime_id
+                )
+            )
+            assert not rolled_back, "a rolled-back package must not reach the target"
+            print("on_queued gates delivery and rolls back: ok")
+
+            # A response goes to the port that asked, and to no other. Two frontends
+            # attach; only the one that sent the request hears the answer. Checked by
+            # absence as well as presence -- with a single frontend attached, targeted
+            # and broadcast are indistinguishable, which is how this went unnoticed
+            # while the inbox work landed.
+            asker, bystander = InterfaceInbox(), InterfaceInbox()
+            asker_id = app.orchestrator.attach_interface(asker.deliver)
+            bystander_id = app.orchestrator.attach_interface(bystander.deliver)
+            asker.drain()
+            bystander.drain()
+
+            probe_id = "req_targeted_probe"
+            assert app.orchestrator.io.get_port(
+                ORCHESTRATOR_TARGET, asker_id
+            ).send(
+                build_package(
+                    "event",
+                    event=Event(
+                        type=EventType.STATUS_CHECK,
+                        source=Source.FRONTEND,
+                        payload=Empty(),
+                        request_id=probe_id,
+                    ),
+                )
+            ) == PORT_ACCEPTED
+
+            deadline = time.monotonic() + 5.0
+            answered: list[Event] = []
+            while time.monotonic() < deadline and not answered:
+                item = asker.poll(timeout=0.1)
+                if isinstance(item, Event) and item.request_id == probe_id:
+                    answered.append(item)
+            assert answered, "the asking port never received its answer"
+            assert not any(
+                isinstance(item, Event) and item.request_id == probe_id
+                for item in bystander.drain()
+            ), "a response reached a port that did not ask"
+
+            # The correlation is dropped once the request closes. Without this the map
+            # grows one entry per request for the life of the process -- invisible
+            # until it is not.
+            with app.orchestrator._lock:  # noqa: SLF001
+                origins = dict(app.orchestrator._request_origins)  # noqa: SLF001
+            assert probe_id not in origins, origins
+            assert app.orchestrator.detach_interface(asker_id) is True
+            assert app.orchestrator.detach_interface(bystander_id) is True
+
+            # Closing is not enough on its own: a request whose frontend leaves never
+            # closes, so detaching has to take its entries too. That needs an origin
+            # that is still *open*, which a completed request cannot provide -- asking
+            # after a close would pass whether or not detach cleaned anything up.
+            departing = InterfaceInbox()
+            departing_id = app.orchestrator.attach_interface(departing.deliver)
+            app.orchestrator._remember_origin(  # noqa: SLF001
+                Event(
+                    type=EventType.STATUS_CHECK,
+                    source=Source.FRONTEND,
+                    payload=Empty(),
+                    request_id="req_never_closes",
+                ),
+                departing_id,
+            )
+            with app.orchestrator._lock:  # noqa: SLF001
+                open_origins = dict(app.orchestrator._request_origins)  # noqa: SLF001
+            assert open_origins.get("req_never_closes") == departing_id, open_origins
+            assert app.orchestrator.detach_interface(departing_id) is True
+            with app.orchestrator._lock:  # noqa: SLF001
+                remaining = dict(app.orchestrator._request_origins)  # noqa: SLF001
+            assert "req_never_closes" not in remaining, remaining
+            print("a response goes only to the port that asked: ok")
 
             # A status update is recorded but must not cost a model call: the agent
             # applies it to context and stops, rather than inferring about a job that
@@ -593,7 +735,7 @@ def main() -> int:
                 "standby_tool"
             )
             assert tool_port is not None
-            assert tool_port.target_id == session.tool_runtime_id
+            assert tool_port.target_id == tool_runtime_id
             assert tool_port.target_id != session.main_runtime_id
 
             observed: list[str] = []

@@ -1,25 +1,23 @@
-"""The event bus every part of the orchestration layer communicates through.
+"""The inbound event queues the orchestration layer is driven by.
 
-`EventBus` is the single seam the orchestration layer talks through — with its own
-subsystems (the runtime, tool executors) and with the frontend. It carries typed
-`Event` objects (see `event_contract`) in **both** directions:
+`EventBus` carries typed `Event` objects (see `event_contract`) **into** the
+Orchestrator, on two planes:
 
 - **input plane** — normal inbound requests: frontend user turns *and* the runtime's
   `request.tool.exec`. FIFO.
 - **emergency plane** — highest-priority inbound control (`request.run.stop`).
   `read_next` drains emergency **before** input on every tick, so a stop always
   preempts a queued message.
-- **output plane** — outbound signals, info, and stream chunks, pushed by the
-  orchestrator and drained by the frontend's single renderer.
+
+There is no outbound plane. Replies are addressed to an interface port and land in
+that frontend's own inbox (`aiix_interface.InterfaceInbox`), which is what makes
+ordering a per-port property and lets several frontends attach without sharing one
+queue. `Orchestrator._publish` is the only writer of outbound traffic, and the
+recorder's outbound tap lives there for the same reason.
 
 Events ride the bus as objects, never as dicts: there is no serialization hop
 in-process. A wire bridge (for a separate-process UI) is the only thing that would
 convert to/from JSON, at the boundary.
-
-The output plane also carries `RenderNotice` items — frontend-local chrome that
-never crossed the orchestration boundary (see
-`docs/event-communication-contract.md` §3.1). They share the queue so the single
-consumer keeps everything in order, but they are not part of the contract.
 
 `queue.Queue` is thread-safe, so no extra locking is needed here.
 """
@@ -27,7 +25,6 @@ consumer keeps everything in order, but they are not part of the contract.
 from __future__ import annotations
 
 import queue
-from dataclasses import dataclass
 from typing import Any
 
 from aiix.orchestration.event_contract import Event
@@ -41,43 +38,24 @@ _INPUT_EOF = object()
 _EMERGENCY_POLL_INTERVAL = 0.05
 
 
-@dataclass(slots=True)
-class RenderNotice:
-    """One frontend-local render item on the output plane.
-
-    Not part of the event contract — this is the frontend talking to its own
-    renderer. `kind` tells it how to present `payload`:
-
-    - `request`  — an outgoing `Event` the frontend chose to trace
-    - `input`    — replayed input rendered like its live origin
-    - `response` — an `InterfaceResponse.to_dict()` from `handle_input`
-    - `system`   — chrome text
-    - `closed`   — the orchestration loop closed unexpectedly
-    """
-
-    kind: str
-    payload: Any = None
-
-
 class EventBus(AiixUnit):
-    """Own the inbound (input + emergency) and outbound (output) event queues."""
+    """Own the inbound input and emergency event queues."""
 
     def __init__(self) -> None:
-        """Create empty input, emergency, and output queues."""
+        """Create empty input and emergency queues."""
 
         super().__init__()
         self._input: queue.Queue[Any]
         self._emergency: queue.Queue[Event]
-        self._output: queue.Queue[Any]
         self._recorder: Any = None
         self.start()
 
     def set_recorder(self, recorder: Any) -> None:
-        """Attach a passive observer of everything crossing the bus.
+        """Attach a passive observer of the inbound traffic crossing the bus.
 
-        The recorder is never consulted about delivery — it only watches. Both
-        directions pass through here, which is why the tap belongs on the bus rather
-        than on the outbound plane alone.
+        The recorder is never consulted about delivery — it only watches. Outbound
+        traffic is tapped in `Orchestrator._publish`, which is the only place it
+        passes now that each frontend receives on its own inbox.
         """
 
         self._recorder = recorder
@@ -95,7 +73,6 @@ class EventBus(AiixUnit):
 
         self._input = queue.Queue()
         self._emergency = queue.Queue()
-        self._output = queue.Queue()
 
     def _on_stop(self) -> None:
         """Wake and end the input consumer."""
@@ -117,8 +94,19 @@ class EventBus(AiixUnit):
         self._emergency.put(event)
 
     def submit(self, event: Event) -> None:
-        """Route one inbound event to the plane its type calls for."""
+        """Route one inbound event to the plane its type calls for.
 
+        Observed like `put_input` and `put_emergency`. It was not, and that made a
+        record's direction depend on which method a caller happened to use rather than
+        on what the traffic was: an event arriving by port lands here, one arriving
+        directly lands there, and only the second was recorded. Every inbound event now
+        produces an `in` record whichever route it took, and a port-routed one produces
+        a `port` record as well — the hop that carried it, naming both ends. That is the
+        same pairing outbound has, where `out` says what was said and `port` says who it
+        was handed to.
+        """
+
+        self._observe("in", event)
         if event.type.is_emergency:
             self._emergency.put(event)
         else:
@@ -166,63 +154,6 @@ class EventBus(AiixUnit):
                 continue
             return None if item is _INPUT_EOF else item
 
-    # -- Outbound: the orchestrator emits, a frontend consumes ------------------
-
-    def emit(self, event: Event) -> None:
-        """Push one outbound contract event onto the output plane."""
-
-        self._observe("out", event)
-        self._output.put(event)
-
-    def emit_notice(self, kind: str, payload: Any = None) -> None:
-        """Push one frontend-local render item onto the output plane."""
-
-        self._output.put(RenderNotice(kind=kind, payload=payload))
-
-    def emit_port_package(self, interface_id: str, package: dict[str, Any]) -> None:
-        """Deliver one port package addressed to an attached frontend.
-
-        The transitional carrier for D2/D3: the frontend is already a port target, but
-        the output plane is still how bytes reach it. When the plane goes, only this
-        method changes -- senders address the interface by id either way.
-        """
-
-        self.emit_notice("port", {"interface_id": interface_id, "package": package})
-
-    def emit_request_trace(self, event: Event) -> None:
-        """Push an outgoing request for a frontend trace/inspector view."""
-
-        self.emit_notice("request", event)
-
-    def emit_response(self, response: dict[str, Any]) -> None:
-        """Push one frontend-side `InterfaceResponse` result (already `to_dict()`)."""
-
-        self.emit_notice("response", response)
-
-    def emit_system(self, text: str) -> None:
-        """Push one frontend chrome line."""
-
-        self.emit_notice("system", text)
-
-    def emit_closed(self) -> None:
-        """Push the orchestration-closed notice."""
-
-        self.emit_notice("closed")
-
-    def poll_output(self, block: bool = True, timeout: float | None = None):
-        """Return the next output item (`Event` or `RenderNotice`), or None."""
-
-        try:
-            return self._output.get(block=block, timeout=timeout)
-        except queue.Empty:
-            return None
-
-    def drain_output(self) -> list[Any]:
-        """Return all currently queued output items without blocking."""
-
-        items: list[Any] = []
-        while True:
-            try:
-                items.append(self._output.get_nowait())
-            except queue.Empty:
-                return items
+    # Outbound traffic does not pass through here. Every reply is addressed to an
+    # interface port and delivered into that frontend's own inbox, so there is no
+    # outbound queue to push to and nothing for a second consumer to race for.
