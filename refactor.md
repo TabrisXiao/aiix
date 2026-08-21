@@ -853,6 +853,44 @@ capability it was handed), reporting needs the reporter.
 a runtime may address the runtime it reports to, the runtimes that report to it, and
 the runtimes it created or that created it.
 
+### The boundary that was not one
+
+`_port_within_session` was a **session** check, and when `D7` removed session as the
+scoping concept it was replaced with a *lineage* check — like for like, without asking
+whether the check had been earning its place. It had not.
+
+**What it was supposed to stop:** a runtime naming a target it was never given. Walk
+that through and it does not survive:
+
+- Ids cannot be guessed — `uuid4().hex[:12]`, and a session's transcript names only its
+  own runtimes.
+- The only way to hold another session's id is to read it off disk. But anything that
+  can read `runtimes/*.json` can read `sessions/*.json` in the same directory — the
+  transcript itself. A filter here withholds an *address* from something already
+  holding the *data* the address leads to.
+- Measured, the worst outcome of a cross-session send was a wasted turn: the package
+  has no handler there, the victim's runtime returns to idle. Not the cross-session
+  write the original session check prevented, which required `session_input`.
+
+**What it cost was concrete.** Identity is a process-lifetime fact. The shared tool
+runtime is recreated with a new id on every start, so after a restart it could no longer
+address a job it had created — reported as `invalid`, indistinguishable from "gone". The
+same applies to any book-based alternative: `D5` makes open requests transient, so the
+requester's controller is empty after a restart too. Every identity-based guard has this
+property; only durable ownership does not.
+
+**What remains.** Ownership is checked where it is durable — `require_session_job`,
+against the manifest, which survives restarts and is what actually stops a model reaching
+another session's job. A runtime still cannot address an **interface**: that is not peer
+isolation but the rule that only the Orchestrator writes to the user's screen, and it is
+kept. Sender identity is still fixed at hand-out time, so traffic stays attributable
+whatever id is named.
+
+The real isolation question this exposed is unrelated to ports: the shell tool has **no
+working-directory confinement** — `working_directory` is model-supplied and nothing
+checks it against the workspace. Recorded here because it was found here; it deserves its
+own decision rather than being folded into the conduit.
+
 ### Work this implies
 
 - `SESSION_HOST_RUNTIME_KINDS` loses `standby_tool` and becomes agent-only. `agent` and
@@ -862,10 +900,10 @@ the runtimes it created or that created it.
   `standby_tool` to the orchestrator's singleton, minting it if absent.
 - `create_runtime_of_kind` stops gating on `source.record.session_id`
   ([orchestrator.py:850](src/aiix/orchestration/orchestrator.py:850)).
-- ~~`_port_within_session` becomes a parentage check.~~ **BUILT** as `_port_to_related`,
-  a *lineage* check — see the correction above. A session peer is no longer a relation:
-  an agent cannot name the tool runtime by id, and does not need to, because it reaches
-  it through `get_any_port("standby_tool")` where the Orchestrator picks the instance.
+- ~~`_port_within_session` becomes a parentage check.~~ **WITHDRAWN — there is no
+  filter.** A lineage check was built and then removed; see "The boundary that was not
+  one" below. `RuntimeConduit.get_port` now resolves any runtime, refusing only
+  *interfaces*, which is a different rule and still stands.
 - **BUILT:** per-operation session attribution. `RuntimeObject.start_operation` takes the
   session the *work* belongs to, defaulting to the runtime's own. The scheduler enforces
   `max_active_operations_per_session` off `record.session_id`; a runtime shared across
@@ -1471,7 +1509,40 @@ the same reconciliation pass, so the final response has something to resolve. Th
 pass already reads `session_id`, `source_runtime_id` and `signature` from the
 manifest.
 
-### "Queries need no side table" — **WITHDRAWN; the premise does not hold**
+### Queries follow the request/update workflow — **BUILT**
+
+A job query used to call `ShellExecutionUnit` directly: the tool closed over the object
+and read a durable manifest on its own thread, to answer for state a different runtime
+owns. That is the one thing ports exist to prevent, and it is why the item below reads
+as though nothing needed doing.
+
+It is now an ordinary request. The tool plans a signature, sends `shell_job_query` to
+the job's port, and waits; the job answers inline — a query is a read of state it owns,
+not work, so it never consumes the one operation slot a job runtime has — and reports
+back as an `update` carrying the requester's signature, which the requester applies to
+its own book. Exactly the path a job's own start report takes.
+
+**A live job is asked; a departed one is read.** A job runtime is one-shot, so an
+unreachable port means the job finished and was retired. Nobody is left to ask, and the
+durable record is the only thing still holding the outcome — which the requester was
+already told once, as the close report in its transcript. Routing does not remove that
+read; it confines it to the case where addressing is impossible.
+
+Three defects surfaced only because the query started routing, having been invisible
+while nothing ever addressed a job after creation:
+
+- **Two of three job-creation paths never installed an inbox handler.** A reattached or
+  foreground-started job accepted packages and never looked at them, so a sender was
+  told `accepted` and waited on an answer that could not come.
+- **`await_response` was unbounded.** `accepted` says the package reached an inbox, never
+  that an answer is coming. A job dying between the two would have hung the tool call
+  forever. Now bounded by `wait_seconds` plus room to reply.
+- **The routed path was untested.** Every query in the suite took the fallback, because
+  the test helper supplied a conduit but no controller. Fixed, and now pinned by removal:
+  with the unrouted read made to raise, a query against a *running* job must still
+  succeed.
+
+### "Queries need no side table" — **superseded by the above**
 
 The last open item on this finding read: *`shell_job_status` on a finished job is
 redundant — the close report is already in the transcript, and that is the record — so

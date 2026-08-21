@@ -45,11 +45,15 @@ def _context(session, signature: str, orchestrator=None) -> ToolExecutionContext
     """
 
     conduit = None
+    requests = None
     tool_runtime_id = None
     if orchestrator is not None:
         tool_runtime_id = orchestrator.tool_runtime_id
         tool_runtime = orchestrator.context.runtime_registry.get(tool_runtime_id)
         conduit = tool_runtime.conduit if tool_runtime is not None else None
+        # Both, or the query silently takes the unrouted fallback and the test proves
+        # nothing about the path production actually uses.
+        requests = tool_runtime.requests if tool_runtime is not None else None
     return ToolExecutionContext(
         signature=signature,
         session_id=session.session_id,
@@ -58,6 +62,7 @@ def _context(session, signature: str, orchestrator=None) -> ToolExecutionContext
         runtime_id=tool_runtime_id or "",
         source_runtime_id=session.main_runtime_id,
         conduit=conduit,
+        requests=requests,
     )
 
 
@@ -288,7 +293,7 @@ def main() -> int:
             multiline = app.exec_tool_registry.call(
                 SHELL_TOOL_NAME,
                 {"command": multiline_command, "mode": "foreground"},
-                _context(session, "sig_multiline_foreground_job"),
+                _context(session, "sig_multiline_foreground_job", orchestrator),
             )
             multiline_elapsed = time.monotonic() - multiline_started_at
             assert multiline.success, multiline.error
@@ -307,7 +312,7 @@ def main() -> int:
                     ),
                     "mode": "foreground",
                 },
-                _context(session, "sig_stdin_disabled_error"),
+                _context(session, "sig_stdin_disabled_error", orchestrator),
             )
             assert not timeout_failure.success
             assert "Input redirection is not supported" in str(
@@ -348,7 +353,7 @@ def main() -> int:
         assert job_id in app.session_service.get_session(session.session_id).runtime_ids
         assert app.runtime_registry.get(job_id) is not None
 
-        status_context = _context(session, "sig_status_job")
+        status_context = _context(session, "sig_status_job", orchestrator)
         assert _wait_until(
             lambda: "JOB_START"
             in str(
@@ -398,15 +403,55 @@ def main() -> int:
         waited = recovered_app.exec_tool_registry.call(
             SHELL_JOB_WAIT_NAME,
             {"job_id": job_id, "wait_seconds": 10},
-            _context(recovered_session, "sig_wait_job"),
+            _context(recovered_session, "sig_wait_job", recovered_orchestrator),
         )
         assert waited.success, waited.error
         assert waited.output["status"] == "succeeded"
         assert "JOB_DONE" in str(waited.output["stdout_tail"])
+
+        # A *live* job is asked, not read. Proven by removing the other option: with
+        # the unrouted read made to raise, a query against a running job must still
+        # succeed -- which it can only do by addressing the job runtime and receiving
+        # its update. Without this, routing could silently stop happening and every
+        # assertion above would still pass, because the fallback returns the same
+        # answer.
+        live = recovered_app.exec_tool_registry.call(
+            SHELL_TOOL_NAME,
+            {
+                "command": f'"{sys.executable}" -c "import time; time.sleep(20)"',
+                "mode": "job",
+            },
+            _context(recovered_session, "sig_routed_probe", recovered_orchestrator),
+        )
+        assert live.success, live.error
+        live_job_id = str(live.output["job_id"])
+        import aiix.runtime.shell_tool as _shell_tool
+
+        def _no_unrouted_read(*_args, **_kwargs):
+            raise AssertionError("the query took the unrouted read, not the port")
+
+        _saved_read = _shell_tool._read_job_directly
+        _shell_tool._read_job_directly = _no_unrouted_read
+        try:
+            routed = recovered_app.exec_tool_registry.call(
+                SHELL_JOB_STATUS_NAME,
+                {"job_id": live_job_id},
+                _context(recovered_session, "sig_routed_status", recovered_orchestrator),
+            )
+            assert routed.success, routed.error
+            assert routed.output["job_id"] == live_job_id
+        finally:
+            _shell_tool._read_job_directly = _saved_read
+        recovered_app.exec_tool_registry.call(
+            SHELL_JOB_CANCEL_NAME,
+            {"job_id": live_job_id},
+            _context(recovered_session, "sig_routed_cleanup", recovered_orchestrator),
+        )
+        print("a live job is asked through its port, not read: ok")
         finished_cancel = recovered_app.exec_tool_registry.call(
             SHELL_JOB_CANCEL_NAME,
             {"job_id": job_id},
-            _context(recovered_session, "sig_cancel_succeeded_job"),
+            _context(recovered_session, "sig_cancel_succeeded_job", recovered_orchestrator),
         )
         assert finished_cancel.success
         assert finished_cancel.output == {
@@ -500,7 +545,7 @@ def main() -> int:
         read = recovered_app.exec_tool_registry.call(
             SHELL_JOB_READ_NAME,
             {"job_id": job_id, "channel": "stdout", "offset": 0, "limit": 8},
-            _context(recovered_session, "sig_read_job"),
+            _context(recovered_session, "sig_read_job", recovered_orchestrator),
         )
         assert read.success
         assert read.output["content"] == "JOB_STAR"
@@ -513,7 +558,7 @@ def main() -> int:
                 "offset": read.output["next_offset"],
                 "limit": 65536,
             },
-            _context(recovered_session, "sig_read_job_rest"),
+            _context(recovered_session, "sig_read_job_rest", recovered_orchestrator),
         )
         assert "JOB_START" in (
             str(read.output["content"]) + str(read_rest.output["content"])
@@ -534,7 +579,7 @@ def main() -> int:
         cancelled = recovered_app.exec_tool_registry.call(
             SHELL_JOB_CANCEL_NAME,
             {"job_id": cancel_job_id},
-            _context(recovered_session, "sig_cancel_job"),
+            _context(recovered_session, "sig_cancel_job", recovered_orchestrator),
         )
         assert cancelled.success
         assert cancelled.output == {
@@ -552,7 +597,7 @@ def main() -> int:
         cancelled_wait = recovered_app.exec_tool_registry.call(
             SHELL_JOB_WAIT_NAME,
             {"job_id": cancel_job_id, "wait_seconds": 10},
-            _context(recovered_session, "sig_wait_cancelled_job"),
+            _context(recovered_session, "sig_wait_cancelled_job", recovered_orchestrator),
         )
         assert cancelled_wait.success
         assert cancelled_wait.output["status"] == "cancelled"
@@ -560,7 +605,7 @@ def main() -> int:
         cancelled_again = recovered_app.exec_tool_registry.call(
             SHELL_JOB_CANCEL_NAME,
             {"job_id": cancel_job_id},
-            _context(recovered_session, "sig_cancel_finished_job"),
+            _context(recovered_session, "sig_cancel_finished_job", recovered_orchestrator),
         )
         assert cancelled_again.success
         assert cancelled_again.output == {
@@ -581,7 +626,7 @@ def main() -> int:
         limited_wait = recovered_app.exec_tool_registry.call(
             SHELL_JOB_WAIT_NAME,
             {"job_id": limited.output["job_id"], "wait_seconds": 10},
-            _context(recovered_session, "sig_wait_limited_job"),
+            _context(recovered_session, "sig_wait_limited_job", recovered_orchestrator),
         )
         assert limited_wait.success
         assert limited_wait.output["status"] == "cancelled", limited_wait.output

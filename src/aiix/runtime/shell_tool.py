@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable
+from uuid import uuid4
+
+from aiix.runtime.runtime_request import TERMINAL_REQUEST_STATUSES
 
 from aiix.runtime.apply_patch_tool import (
     APPLY_PATCH_TOOL_DEFINITION,
@@ -132,6 +135,131 @@ def build_default_tool_registry(
     return registry
 
 
+_JOB_QUERY_ACTIONS = {
+    SHELL_JOB_STATUS_NAME: "status",
+    SHELL_JOB_WAIT_NAME: "wait",
+    SHELL_JOB_READ_NAME: "read",
+    SHELL_JOB_CANCEL_NAME: "cancel",
+}
+
+
+def _ask_job(
+    shell_execution: "ShellExecutionUnit",
+    job_id: str,
+    *,
+    tool_name: str,
+    session_id: str,
+    payload: dict[str, object],
+    context: ToolExecutionContext,
+) -> dict[str, object]:
+    """Ask one job runtime about itself, through its port.
+
+    A job is a runtime, so asking it something is a request like any other: file the
+    signature, send the question to its port, wait for the update that answers it. The
+    alternative -- calling into `ShellExecutionUnit` directly -- is the one thing ports
+    exist to prevent, and it read a durable manifest on the querying runtime's thread
+    to answer for state a different runtime owns.
+
+    **A live job is asked; a departed one is read.** A job runtime is one-shot, so an
+    unreachable port means the job finished and its runtime was retired. There is no
+    one to ask, and the durable record is the only thing that still holds the outcome
+    -- which the requester has already been told once, as the close report in its
+    transcript. Routing does not remove that read; it confines it to the case where
+    addressing is impossible.
+
+    Also falls back where there is no conduit at all -- a composition with no
+    orchestrator, which is a diagnostic build rather than a path production takes.
+    """
+
+    conduit = getattr(context, "conduit", None)
+    requests = getattr(context, "requests", None)
+    action = _JOB_QUERY_ACTIONS[tool_name]
+    if conduit is None or requests is None:
+        return _read_job_directly(shell_execution, job_id, action, session_id, payload)
+
+    from aiix.orchestration.ports import PORT_ACCEPTED, build_package
+
+    port = conduit.get_port(job_id)
+    signature = f"sig_job_query_{uuid4().hex[:12]}"
+    requests.plan(signature, {"job_id": job_id, "action": action})
+    try:
+        requests.mark_dispatched(signature, job_id)
+        outcome = port.send(
+            build_package(
+                "shell_job_query",
+                signature_id=signature,
+                source_runtime_id=context.runtime_id or "",
+                session_id=session_id,
+                action=action,
+                wait_seconds=float(payload.get("wait_seconds", 30.0)),
+                channel=str(payload.get("channel", "")),
+                offset=int(payload.get("offset", 0)),
+                limit=int(payload.get("limit", 32768)),
+            )
+        )
+        if outcome != PORT_ACCEPTED:
+            # Nobody to ask. A job runtime is one-shot, so an unreachable one has
+            # finished and been retired -- its outcome is in the durable record, and
+            # in the requester's transcript as the close report it already sent. That
+            # is not a failure to answer; it is the answer arriving from the only
+            # place that still holds it.
+            requests.cancel(signature)
+            return _read_job_directly(
+                shell_execution, job_id, action, session_id, payload
+            )
+        # Bounded, always. `send` returning `accepted` says the package reached the
+        # inbox, never that an answer is coming: a job that dies between accepting the
+        # query and answering it would otherwise block this tool call forever, and a
+        # hung turn is worse than a failed one. A `wait` may legitimately take its full
+        # `wait_seconds`, so the bound is that plus room to reply.
+        answer = requests.await_response(
+            signature,
+            timeout=max(60.0, float(payload.get("wait_seconds", 30.0)) + 30.0),
+        )
+    finally:
+        request_state = requests.get(signature)
+        if request_state.status not in TERMINAL_REQUEST_STATUSES:
+            requests.cancel(signature)
+        requests.forget((signature,))
+    if not isinstance(answer, dict) or not answer.get("ok", False):
+        message = (
+            str(answer.get("error"))
+            if isinstance(answer, dict) and answer.get("error")
+            else "The job did not answer."
+        )
+        raise RuntimeError(message)
+    output = answer.get("output")
+    return dict(output) if isinstance(output, dict) else {}
+
+
+def _read_job_directly(
+    shell_execution: "ShellExecutionUnit",
+    job_id: str,
+    action: str,
+    session_id: str,
+    payload: dict[str, object],
+) -> dict[str, object]:
+    """Read a job's state without routing, for a composition that cannot route."""
+
+    if action == "status":
+        return shell_execution.agent_status(job_id, session_id=session_id)
+    if action == "wait":
+        return shell_execution.wait_agent_status(
+            job_id,
+            session_id=session_id,
+            wait_seconds=float(payload.get("wait_seconds", 30.0)),
+        )
+    if action == "read":
+        return shell_execution.read(
+            job_id,
+            session_id=session_id,
+            channel=str(payload.get("channel", "")),
+            offset=int(payload.get("offset", 0)),
+            limit=int(payload.get("limit", 32768)),
+        )
+    return shell_execution.cancel(job_id, session_id=session_id)
+
+
 def _build_job_handler(
     shell_execution: "ShellExecutionUnit",
     tool_name: str,
@@ -150,24 +278,14 @@ def _build_job_handler(
                 error="Shell job control requires a session_id.",
             )
         try:
-            if tool_name == SHELL_JOB_STATUS_NAME:
-                output = shell_execution.agent_status(job_id, session_id=session_id)
-            elif tool_name == SHELL_JOB_WAIT_NAME:
-                output = shell_execution.wait_agent_status(
-                    job_id,
-                    session_id=session_id,
-                    wait_seconds=float(payload.get("wait_seconds", 30.0)),
-                )
-            elif tool_name == SHELL_JOB_READ_NAME:
-                output = shell_execution.read(
-                    job_id,
-                    session_id=session_id,
-                    channel=str(payload.get("channel", "")),
-                    offset=int(payload.get("offset", 0)),
-                    limit=int(payload.get("limit", 32768)),
-                )
-            else:
-                output = shell_execution.cancel(job_id, session_id=session_id)
+            output = _ask_job(
+                shell_execution,
+                job_id,
+                tool_name=tool_name,
+                session_id=session_id,
+                payload=payload,
+                context=context,
+            )
             agent_payload = (
                 {
                     "tool_name": tool_name,
@@ -183,7 +301,7 @@ def _build_job_handler(
                 output=output,
                 agent_payload=agent_payload,
             )
-        except (TypeError, ValueError, RuntimeError) as exc:
+        except (TypeError, ValueError, RuntimeError, TimeoutError) as exc:
             output = (
                 {"job_id": job_id, "content": str(exc)}
                 if tool_name == SHELL_JOB_CANCEL_NAME

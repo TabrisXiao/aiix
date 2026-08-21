@@ -883,8 +883,9 @@ class Orchestrator(AiixUnit):
         """Resolve one port target. Only the Orchestrator may turn an ID into a target.
 
         Interfaces resolve here alongside runtimes, so `io.get_port` reaches either.
-        A *runtime's* conduit is narrower and rejects interfaces — see
-        `_port_to_related`.
+        A *runtime's* conduit reaches runtimes only: an interface has no record, and a
+        runtime does not address the frontend directly — the Orchestrator observes
+        runtime traffic and broadcasts it there.
         """
 
         if not target_id:
@@ -1986,6 +1987,12 @@ class Orchestrator(AiixUnit):
         for instruction in runtime.drain_instructions():
             name, data = read_package(instruction.payload)
             request = data.get("request")
+            if name == "update":
+                # An answer to something this runtime asked. Applying it to its own
+                # controller is what unblocks the tool waiting on `await_response`;
+                # nothing about it is work, so it never starts an operation.
+                self._apply_tool_update(runtime, data)
+                continue
             if name and name != "tool_exec":
                 raise NotImplementedError(
                     f"Standby tool runtime has no handler for package '{name}'."
@@ -1998,6 +2005,30 @@ class Orchestrator(AiixUnit):
                 except Exception:  # noqa: BLE001
                     pass
                 return
+
+    def _apply_tool_update(self, runtime: "RuntimeObject", data: dict) -> None:
+        """Resolve one open request of the tool runtime from a reported update.
+
+        The reporter names the request it answers, so this is a straight hand-off to
+        the requester's own book. A report for a request nobody is holding is dropped:
+        the asker has already given up, and inventing a response for it would be worse
+        than saying nothing.
+        """
+
+        try:
+            response = RequestResponse.from_dict(data)
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            runtime.requests.respond(
+                response.signature_id,
+                response.content,
+                final=response.closes_request,
+                success=bool(response.content.get("ok", True)),
+                reporter_signature_id=response.reporter_signature_id,
+            )
+        except Exception:  # noqa: BLE001
+            return
 
     def _tool_operation_concurrency_class(
         self,
@@ -2554,6 +2585,9 @@ class Orchestrator(AiixUnit):
             # routes through this, so it can reach a capability without ever naming
             # a session or holding a registry.
             conduit=runtime_context.conduit,
+            # Its own request controller, so a tool that queries another runtime files
+            # a request and awaits the answer instead of calling into that runtime.
+            requests=runtime_context.requests,
         )
         try:
             return self._exec_tools.call(payload.tool_name, payload.arguments, context)
