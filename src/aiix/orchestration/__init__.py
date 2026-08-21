@@ -12,7 +12,7 @@ directions.
 
 from __future__ import annotations
 
-from aiix.orchestration.event_bus import EventBus, RenderNotice
+from aiix.orchestration.event_bus import EventBus
 from aiix.orchestration.event_contract import Event, EventType, Payload, Source
 from aiix.orchestration.event_sink import GatewayEventSink
 from aiix.orchestration.orchestrator import (
@@ -23,7 +23,6 @@ from aiix.orchestration.session_service import SessionService
 
 __all__ = [
     "EventBus",
-    "RenderNotice",
     "Event",
     "EventType",
     "Payload",

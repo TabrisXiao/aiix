@@ -258,7 +258,13 @@ class SubagentService:
         reports_to = str(
             spec.get("parent_runtime_id") or spec.get("source_runtime_id") or ""
         )
-        self._runtime_registry.reparent(runtime.runtime_id, reports_to)
+        # A subagent *is* an agent, so a session scopes it (`D7`) -- but the tool
+        # runtime that created it has no session to inherit, so it comes from the spec.
+        self._runtime_registry.reparent(
+            runtime.runtime_id,
+            reports_to,
+            session_id=parent_session_id,
+        )
 
         try:
             profile = self._profile_registry.get_profile(subagent_type)

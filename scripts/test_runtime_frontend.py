@@ -53,14 +53,18 @@ def main() -> int:
             catalog = list_replies[-1].payload
             assert isinstance(catalog, RuntimeCatalog)
             runtime_ids = {state.runtime_id for state in catalog.runtimes}
-            assert {session.main_runtime_id, session.tool_runtime_id} <= runtime_ids
+            # A session catalogs the runtimes it scopes: agents. The tool runtime
+            # belongs to the orchestrator and to no session (`D7`).
+            assert session.main_runtime_id in runtime_ids
             serialized = list_replies[-1].to_dict()["data"]["runtimes"]
             assert isinstance(serialized[0], dict)
             cli_output = StringIO()
             cli_renderer = CliRenderer(output_stream=cli_output, simple=True)
             cli_renderer.set_interactive(True)
             cli_renderer.render_item(list_replies[-1])
-            assert "runtime> 2 runtime(s):" in cli_output.getvalue()
+            # One: the session's agent. The tool runtime belongs to the
+            # orchestrator and is scoped by no session (`D7`).
+            assert "runtime> 1 runtime(s):" in cli_output.getvalue()
             assert "[agent] idle" in cli_output.getvalue()
 
             status = app.protocol.handle_input(

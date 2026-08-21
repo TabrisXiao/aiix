@@ -81,7 +81,12 @@ def main() -> int:
         orchestrator, _ = build_orchestrator(bus=bus)
         secret_store = InMemorySecretStore()
         secret_store.set_secret("aiix", "openai_api_key", "old-cli-secret")
-        client = GatewayClient(config, bus, secret_store=secret_store)
+        client = GatewayClient(
+            config,
+            bus,
+            secret_store=secret_store,
+            core_tool_service=orchestrator,
+        )
         protocol = InterfaceProtocol(client)
         renderer = _RecordingRenderer()
 

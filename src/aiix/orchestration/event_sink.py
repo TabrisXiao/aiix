@@ -1,8 +1,8 @@
-"""Translate agent-runtime activity into typed events on the `EventBus`.
+"""Translate agent-runtime activity into typed events for the frontend.
 
-`GatewayEventSink` is the runtime's view of the output plane. One sink is created
+`GatewayEventSink` is the runtime's view of the outbound route. One sink is created
 per run (and one per tool execution, bound to the same originating request), and it
-pushes `Event` objects onto the shared bus.
+sends `Event` objects out through the Orchestrator's publish route.
 
 The sink is bound to the request that originated the work, so every emitted event
 carries the same `request_id` for correlation. Session and run ids come from the
@@ -10,15 +10,14 @@ runtime's own call arguments, so a sink bound to a parent request still emits
 correctly-scoped events for a nested subagent run.
 
 A run's shell tools stream stdout/stderr from helper threads; each emit is just a
-thread-safe `queue` put, and the single-consumer output plane preserves the order in
-which the chunks arrive.
+thread-safe `queue` put into the receiving frontend's inbox, whose single consumer
+preserves the order in which the chunks arrive.
 """
 
 from __future__ import annotations
 
 from typing import Callable
 
-from aiix.orchestration.event_bus import EventBus
 from aiix.orchestration.event_contract import (
     AgentInference,
     AgentMessage,
@@ -52,7 +51,6 @@ class GatewayEventSink(RuntimeEventSink):
 
     def __init__(
         self,
-        bus: EventBus | None,
         request_id: str | None,
         source: Source = Source.ORCHESTRATOR,
         confirmation_broker: ToolConfirmationBroker | None = None,
@@ -62,16 +60,14 @@ class GatewayEventSink(RuntimeEventSink):
         """Store the originating request correlation and where events go.
 
         `publish` is the Orchestrator's outbound route, which addresses each attached
-        frontend by its interface port. Given one, this sink uses it, so run events
-        take the same route as everything else outbound — and `bus` may then be None,
-        because nothing here needs it. Without a publisher it writes to the bus
-        directly, which is the pre-handshake path.
+        frontend by its interface port. It is the only way out: there is no plane to
+        write to, so a sink without a publisher could not deliver anything and saying
+        so here beats discovering it as silence.
         """
 
-        if bus is None and publish is None:
-            raise ValueError("A gateway event sink needs a bus or a publisher.")
+        if publish is None:
+            raise ValueError("A gateway event sink needs a publisher.")
 
-        self._bus = bus
         self._request_id = request_id
         self._source = source
         self._confirmation_broker = confirmation_broker
@@ -103,10 +99,8 @@ class GatewayEventSink(RuntimeEventSink):
             turn_signature=turn_signature,
             final=event_type.closes_request,
         )
-        if self._publish is not None:
-            self._publish(event)
-            return
-        self._bus.emit(event)
+        self._publish(event)
+
     def on_run_status(
         self, session_id: str, runtime_id: str, turn_signature: str, status: str
     ) -> None:

@@ -20,14 +20,102 @@ from aiix_interface import EventBus, GatewayClient, InterfaceConfig  # noqa: E40
 from aiix_interface.secrets import InMemorySecretStore  # noqa: E402
 
 
-def _next(bus: EventBus, predicate, timeout: float = 10.0) -> Event:
+def _next(inbox, predicate, timeout: float = 10.0) -> Event:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        item = bus.poll_output(timeout=0.1)
+        item = inbox.poll(timeout=0.1)
         if isinstance(item, Event) and predicate(item):
             return item
     raise AssertionError("timed out waiting for confirmation event")
 
+
+def _test_last_frontend_leaving_releases_a_paused_agent() -> None:
+    """A paused agent must not wait forever on a frontend that has gone.
+
+    Confirmation is the one request where a *runtime* blocks on a human. Detaching the
+    last port removes everyone who could answer, so the wait can never end — the same
+    unbounded wait an undeliverable response used to cause, and just as invisible: the
+    turn simply never finishes.
+
+    A rejection is a bad answer. No answer is worse.
+    """
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        workspace = Path(temp_dir)
+        (workspace / "config.json").write_text(
+            json.dumps(
+                {
+                    "core": {
+                        "shell": {"confirm_side_effecting": True},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        config = InterfaceConfig.load(workspace=workspace)
+        bus = EventBus()
+        orchestrator, _bus = build_orchestrator(
+            model_gateway=MockModelGateway(),
+            bus=bus,
+        )
+        worker = threading.Thread(target=orchestrator.run_forever, daemon=True)
+        worker.start()
+        client = GatewayClient(
+            config,
+            bus,
+            secret_store=InMemorySecretStore(),
+            core_tool_service=orchestrator,
+        )
+        interface_id = client.attach()
+        client.init_workspace()
+        client.check_status()
+        client.create_session(workspace=str(workspace))
+
+        request_id = client.send_message("run mock stream tool")
+        # Wait until the agent is genuinely parked on the decision, not merely asked.
+        _next(
+            client.inbox,
+            lambda event: (
+                event.type is EventType.RUN_STATUS
+                and getattr(event.payload, "status", "") == "waiting_instruction"
+            ),
+        )
+
+        # The only frontend leaves without answering.
+        assert orchestrator.detach_interface(interface_id) is True
+
+        # Checked on the backend, not through the client: having detached, this
+        # frontend is addressed by nobody and would observe nothing either way. What
+        # matters is that the *agent* stops waiting.
+        session = orchestrator.context.session_service.get_session(client.session_id)
+        agent_runtime = orchestrator.context.runtime_registry.get(
+            session.main_runtime_id
+        )
+        assert agent_runtime is not None
+        try:
+            deadline = time.monotonic() + 10.0
+            while (
+                time.monotonic() < deadline
+                and agent_runtime.check_status().active_operations
+            ):
+                time.sleep(0.05)
+            assert not agent_runtime.check_status().active_operations, (
+                "the agent is still parked on a confirmation nobody can answer"
+            )
+            _ = request_id
+        finally:
+            # Torn down even on failure. Without this a regression *hangs* rather than
+            # failing: the agent stays parked, its thread keeps the process alive, and
+            # what should be one red test becomes a wedged suite and a thread dump.
+            if orchestrator._confirmation_broker is not None:  # noqa: SLF001
+                orchestrator._confirmation_broker.cancel_all(  # noqa: SLF001
+                    "test teardown"
+                )
+            bus.close_input()
+            worker.join(timeout=5.0)
+            orchestrator.stop()
+
+    print("losing the last frontend releases a paused agent: ok")
 
 def main() -> int:
     old_command = os.environ.get("AIIX_MOCK_STREAM_COMMAND")
@@ -49,20 +137,27 @@ def main() -> int:
             )
             config = InterfaceConfig.load(workspace=workspace)
             bus = EventBus()
-            orchestrator, _ = build_orchestrator(
+            orchestrator, _bus = build_orchestrator(
                 model_gateway=MockModelGateway(),
                 bus=bus,
             )
             worker = threading.Thread(target=orchestrator.run_forever, daemon=True)
             worker.start()
-            client = GatewayClient(config, bus, secret_store=InMemorySecretStore())
+            client = GatewayClient(
+                config,
+                bus,
+                secret_store=InMemorySecretStore(),
+                core_tool_service=orchestrator,
+            )
+            # A port of its own first: replies have nowhere else to go.
+            client.attach()
             client.init_workspace()
             client.check_status()
             session_id = client.create_session(workspace=str(workspace))
 
             request_id = client.send_message("run mock stream tool")
             requested = _next(
-                bus,
+                client.inbox,
                 lambda event: (
                     event.type is EventType.TOOL_CALL_REQUESTED
                     and event.request_id == request_id
@@ -71,7 +166,7 @@ def main() -> int:
             assert requested.payload.requires_confirmation is True
             signature = requested.payload.signature
             waiting = _next(
-                bus,
+                client.inbox,
                 lambda event: (
                     event.type is EventType.RUN_STATUS
                     and getattr(event.payload, "status", None) == "waiting_instruction"
@@ -85,14 +180,14 @@ def main() -> int:
 
             confirm_request_id = client.confirm_tool(signature, "approve")
             _next(
-                bus,
+                client.inbox,
                 lambda event: (
                     event.type is EventType.ACCEPTED
                     and event.request_id == confirm_request_id
                 ),
             )
             completed = _next(
-                bus,
+                client.inbox,
                 lambda event: (
                     event.type is EventType.RUN_RESPONSE
                     and event.request_id == request_id
@@ -105,7 +200,7 @@ def main() -> int:
 
             stale_id = client.confirm_tool(signature, "approve")
             stale = _next(
-                bus,
+                client.inbox,
                 lambda event: event.type is EventType.ERROR and event.request_id == stale_id,
             )
             assert stale.payload.code == "STALE_TOOL_CONFIRMATION"
@@ -113,7 +208,7 @@ def main() -> int:
             reject_session_id = client.create_session(workspace=str(workspace))
             reject_turn = client.send_message("run mock stream tool")
             reject_requested = _next(
-                bus,
+                client.inbox,
                 lambda event: (
                     event.type is EventType.TOOL_CALL_REQUESTED
                     and event.request_id == reject_turn
@@ -121,11 +216,11 @@ def main() -> int:
             )
             reject_id = client.confirm_tool(reject_requested.payload.signature, "reject")
             _next(
-                bus,
+                client.inbox,
                 lambda event: event.type is EventType.ACCEPTED and event.request_id == reject_id,
             )
             _next(
-                bus,
+                client.inbox,
                 lambda event: (
                     event.type is EventType.RUN_RESPONSE
                     and event.request_id == reject_turn
@@ -140,7 +235,7 @@ def main() -> int:
             interrupt_session_id = client.create_session(workspace=str(workspace))
             interrupted_turn = client.send_message("run mock stream tool")
             _next(
-                bus,
+                client.inbox,
                 lambda event: (
                     event.type is EventType.TOOL_CALL_REQUESTED
                     and event.request_id == interrupted_turn
@@ -148,7 +243,7 @@ def main() -> int:
             )
             client.interrupt_run()
             interrupted = _next(
-                bus,
+                client.inbox,
                 lambda event: (
                     event.type is EventType.RUN_RESPONSE
                     and event.request_id == interrupted_turn
@@ -167,6 +262,8 @@ def main() -> int:
             os.environ.pop("AIIX_MOCK_STREAM_COMMAND", None)
         else:
             os.environ["AIIX_MOCK_STREAM_COMMAND"] = old_command
+
+    _test_last_frontend_leaving_releases_a_paused_agent()
 
     print("tool confirmation pause/resume checks passed")
     return 0

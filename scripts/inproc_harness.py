@@ -2,12 +2,12 @@
 
 Since the orchestration layer now runs in-process with the frontend (no subprocess,
 no stdio), these tests spin up an `Orchestrator` on a thread, share an `EventBus`
-with a `GatewayClient` and `InterfaceProtocol`, and drain the output plane on a
-background thread that also feeds `client.note_output` — exactly what the CLI's
-printer does. That keeps
-`has_active_work()`/`drain()` behaving as they do in the real CLI.
+with a `GatewayClient` and `InterfaceProtocol`, and drain the client's own inbox on
+a background thread that also feeds `client.note_output` — exactly what the CLI's
+printer does. That keeps `has_active_work()`/`drain()` behaving as they do in the
+real CLI.
 
-Blocking startup (status + create session) drains the output plane directly, so the
+Blocking startup (attach, status, create session) drains that inbox directly, so the
 background drainer is started only *after* the handshake, never concurrently.
 """
 
@@ -72,10 +72,10 @@ class InProcApp:
         return session_id
 
     def _drain(self) -> None:
-        """Drain the output plane, feeding run tracking like the CLI printer does."""
+        """Drain this frontend's inbox, feeding run tracking like the CLI printer."""
 
         while not self._stop.is_set():
-            item = self.bus.poll_output(timeout=0.1)
+            item = self.client.inbox.poll(timeout=0.1)
             if item is None:
                 continue
             if not isinstance(item, Event):

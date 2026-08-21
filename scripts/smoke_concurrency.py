@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_orchestrator  # noqa: E402
+from aiix_interface import InterfaceInbox  # noqa: E402
 from aiix.domain.protocol import new_message_id  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
     Empty,
@@ -80,10 +81,11 @@ def _send(bus, event_type: EventType, payload: Payload, session_id: str | None =
 
 
 class Collector:
-    """Drain the output plane on a thread and record every contract event."""
+    """Attach as a frontend and record every contract event addressed to it."""
 
-    def __init__(self, bus) -> None:
-        self._bus = bus
+    def __init__(self, orchestrator) -> None:
+        self._inbox = InterfaceInbox()
+        orchestrator.attach_interface(self._inbox.deliver)
         self._lock = threading.Lock()
         self.control: list[Event] = []
         self._stop = threading.Event()
@@ -92,7 +94,7 @@ class Collector:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            item = self._bus.poll_output(timeout=0.1)
+            item = self._inbox.poll(timeout=0.1)
             if isinstance(item, Event):
                 with self._lock:
                     self.control.append(item)
@@ -173,7 +175,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         gateway = BlockingGateway()
         orchestrator, bus = build_orchestrator(model_gateway=gateway)
-        collector = Collector(bus)
+        collector = Collector(orchestrator)
         loop = threading.Thread(target=orchestrator.run_forever, name="orch", daemon=True)
         loop.start()
 

@@ -111,16 +111,14 @@ def _seed_session(
             }
         )
     payload = {
-        "schema_version": 8,
+        "schema_version": 9,
         "session_id": session_id,
         "title": title,
         "status": "idle",
         "updated_at": updated_at,
         "main_runtime_id": "runtime_agent_main",
-        "tool_runtime_id": "runtime_tool_main",
         "runtime_ids": [
             "runtime_agent_main",
-            "runtime_tool_main",
             *(extra_agents or {}).keys(),
         ],
         "agents": {
@@ -188,9 +186,12 @@ async def _run() -> None:
                 assert _transcript(app) == ""
 
                 await _submit(app, pilot, "/runtime.list")
-                await _wait_for(app, pilot, "runtime> 2 runtime(s):")
+                # One: the session's agent (`D7`).
+                await _wait_for(app, pilot, "runtime> 1 runtime(s):")
                 assert "[agent] idle" in _transcript(app)
-                assert "[standby_tool] idle" in _transcript(app)
+                # The tool runtime is the orchestrator's, not this session's
+                # (`D7`), so a session's runtime list does not carry it.
+                assert "[standby_tool]" not in _transcript(app)
                 app._clear_transcript()  # noqa: SLF001
 
                 app._assistant(  # noqa: SLF001

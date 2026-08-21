@@ -20,7 +20,6 @@ class RuntimeMessageType(Enum):
 
     STATUS_GET = "runtime.status.get"
     CANCEL = "runtime.cancel"
-    INSTRUCTION_SEND = "runtime.instruction.send"
     RESULT = "runtime.result"
 
     STATUS = "runtime.status"
@@ -40,13 +39,6 @@ class RuntimeCancel:
 
     reason: str = "runtime cancelled"
     terminate: bool = True
-
-
-@dataclass(slots=True, frozen=True)
-class RuntimeInstructionSend:
-    """Carry an instruction to a target runtime's safe-checkpoint mailbox."""
-
-    value: Any
 
 
 @dataclass(slots=True, frozen=True)
@@ -87,7 +79,6 @@ class RuntimeRouteError:
 RuntimePayload = (
     RuntimeEmpty
     | RuntimeCancel
-    | RuntimeInstructionSend
     | RuntimeResult
     | RuntimeStatus
     | RuntimeAccepted
@@ -123,13 +114,15 @@ class RuntimeRouter:
 
         self._registry = registry
 
-    def route(
-        self,
-        message: RuntimeMessage,
-        *,
-        before_delivery: Callable[[], None] | None = None,
-    ) -> RuntimeMessage:
-        """Apply one command and return a typed, signature-preserving reply."""
+    def route(self, message: RuntimeMessage) -> RuntimeMessage:
+        """Apply one command and return a typed, signature-preserving reply.
+
+        Queries and control only. Delivering a package to a runtime's inbox is a
+        port's job — the router bypassed the port tap, so a package sent this way was
+        invisible to developer mode, and "ports are the only conduit" was not true
+        while this path existed. `Port.send(..., on_queued=...)` carries the ordering
+        guarantee that lived here.
+        """
 
         invalid = self._validate_envelope(message)
         if invalid is not None:
@@ -148,7 +141,12 @@ class RuntimeRouter:
                     f"Runtime was not found: {message.target_runtime_id}"
                 ),
             )
-        if target_state.session_id != message.session_id:
+        # The *owning* session: a job carries none of its own (`D7`) and belongs to
+        # the agent it reports to. Comparing the bare field would refuse every message
+        # to a job as cross-session, which is the opposite of what this guard is for.
+        if self._registry.owning_session_id(message.target_runtime_id) != (
+            message.session_id
+        ):
             return self._reply(
                 message,
                 RuntimeMessageType.ERROR,
@@ -194,19 +192,6 @@ class RuntimeRouter:
                     RuntimeAccepted("cancel"),
                 )
 
-            if message.message_type is RuntimeMessageType.INSTRUCTION_SEND:
-                if not isinstance(message.payload, RuntimeInstructionSend):
-                    return self._invalid_payload(message, "RuntimeInstructionSend")
-                target.queue_instruction(
-                    RuntimeInstruction(message.signature, message.payload.value),
-                    on_queued=before_delivery,
-                )
-                return self._reply(
-                    message,
-                    RuntimeMessageType.ACCEPTED,
-                    RuntimeAccepted("instruction"),
-                )
-
             if message.message_type is RuntimeMessageType.RESULT:
                 if not isinstance(message.payload, RuntimeResult):
                     return self._invalid_payload(message, "RuntimeResult")
@@ -248,7 +233,14 @@ class RuntimeRouter:
         return None
 
     def _validate_source(self, message: RuntimeMessage) -> RuntimeRouteError | None:
-        """Require an internal source to exist in the same session when supplied."""
+        """Require an internal source to exist, and to share the session when it has one.
+
+        A source with **no session of its own is not cross-session** — it is
+        session-agnostic. The orchestrator's shared tool runtime belongs to no session
+        (`D7`) and serves every one of them, so comparing its absent session against the
+        message's rejects exactly the traffic it exists to carry. The check still does
+        its job between two session-scoped runtimes, which is what it was for.
+        """
 
         if message.source_runtime_id is None:
             return None
@@ -257,7 +249,7 @@ class RuntimeRouter:
             return RuntimeRouteError(
                 f"Source runtime was not found: {message.source_runtime_id}"
             )
-        if source.session_id != message.session_id:
+        if source.session_id is not None and source.session_id != message.session_id:
             return RuntimeRouteError("Cross-session runtime routing is not allowed.")
         return None
 

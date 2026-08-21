@@ -1,8 +1,9 @@
 # Runtime and communication refactor — what changed
 
 Branch `dev/0.1.0`. This is the record of what the refactor has actually changed and
-why. It is not a plan and not a handoff: `refactor.md` holds the decisions (`G*`/`D*`),
-`NEXT_SESSION.md` holds what to do next, and this holds what is now true.
+why. It is not a plan: **`refactor.md` is the authoritative document** — it holds the
+decisions (`G*`/`D*`), what is settled, and what is next. This holds what is now true in
+the code, and the reasoning behind each change.
 
 Entries are grouped by the thing they changed, newest work last within each group.
 
@@ -51,12 +52,16 @@ An earlier draft made `get_any_port` mint for per-request kinds. That was wrong 
 turned port acquisition into a side effect, so every speculative ask orphaned a
 runtime.
 
-### Naming a target is session-scoped
+### Naming a target is scoped by lineage
 
-`RuntimeConduit.get_port(target_id)` resolves only within the asking runtime's session.
+`RuntimeConduit.get_port(target_id)` resolves only a runtime the asker is related to.
 Naming a target by id is the one place a runtime supplies an address, so it is the one
-place an address can be guessed. A cross-session target reports `invalid`, the same
-answer a vanished one gives. The Orchestrator's own `io.get_port` stays unrestricted.
+place an address can be guessed. An unrelated target reports `invalid`, the same answer
+a vanished one gives. The Orchestrator's own `io.get_port` stays unrestricted.
+
+It was *session* scope until `D7`, which makes a session scope agent runtimes only —
+leaving it unable to say where a job or the shared tool runtime sits. See "A session
+scopes agent runtimes only" below for what replaced it and what that broke.
 
 ### Unknown packages raise
 
@@ -77,8 +82,12 @@ inference-worthy, so a typo'd type string silently bought a model call.
 Cardinality and revivability are properties of the kind, declared in
 `domain/models.py`, not conventions each caller re-remembers.
 
-- `SESSION_HOST_RUNTIME_KINDS` = `{agent, standby_tool}` — one per session, shared.
+- `SESSION_HOST_RUNTIME_KINDS` = `{agent}` — one per session.
+- `ORCHESTRATOR_RUNTIME_KINDS` = `{standby_tool}` — one per *orchestrator*, shared by
+  every session (`D7`).
 - `PER_REQUEST_RUNTIME_KINDS` = `{subagent, job}` — a fresh one per piece of work.
+- `SESSION_SCOPED_RUNTIME_KINDS` = `{agent, subagent}` — what a session scopes. A
+  subagent is an agent; per-request and session-scoped are different axes.
 - `REVIVABLE_RUNTIME_KINDS` = `{job}` — kinds a restart may reattach to.
 
 **Why only jobs are revivable.** A job's work lives in an external OS process: the
@@ -91,6 +100,61 @@ finish is lost, and lost is the honest answer.
 The Orchestrator holds a factory per per-request kind (`register_runtime_factory`).
 This is where G6's "the Orchestrator creates a runtime because none can receive the
 request" stops being a description and becomes the mechanism.
+
+---
+
+## A session scopes agent runtimes only
+
+`D7`. A session scopes `agent` and `subagent` and nothing else. `standby_tool` is one
+per **orchestrator**, shared by every session; `job` is scoped by neither and belongs to
+the agent it reports to. `RuntimeRecord.session_id` is now `str | None`, and
+`SessionRecord.tool_runtime_id` is gone (`SESSION_SCHEMA_VERSION` 8 → 9, no migration).
+
+**The addressing boundary is lineage, not session.** `_port_within_session` became
+`_port_to_related`: a runtime may address what it reports to, what reports to it, and
+what it created or was created by. A session *peer* is no longer a relation — an agent
+cannot name the tool runtime by id, and never needs to, because it reaches it through
+`get_any_port("standby_tool")` where the Orchestrator picks the instance. The boundary
+belongs on `get_port(id)`, the one door where a caller supplies an address; the other
+two never let it name anything.
+
+**"Created" is not "parent".** Implementing that boundary on `parent_runtime_id` alone
+broke subagents outright. `parent_runtime_id` means *the runtime this work reports to*
+and is re-pointed once the reporter is known: a subagent is created through the tool
+runtime's conduit, re-parented to the agent, and only then told to `proceed` — so the
+check revoked the creator's port mid-handshake and the subagent silently never ran.
+Records now carry `created_by_runtime_id`, set at creation and never moved.
+
+**Whose work is this?** `RuntimeRegistry.owning_session_id` walks to the nearest
+ancestor that has a session. Two places needed it and both had been reading the bare
+field: the router's permission check, and lifecycle projection.
+
+**Teardown reaches rather than filters.** `stop_session` walks `list_session_tree`:
+what the session scopes, plus everything those runtimes own, transitively. Filtering by
+session id would leave a session's detached jobs running with nobody to report to.
+
+**Attribution moved from the runtime to the operation.** The scheduler enforces
+`max_active_operations_per_session` off `record.session_id`. A shared runtime has none,
+so `start_operation` now takes the session the *work* belongs to. Without it every
+session's operations would share one bucket and the per-session cap would silently
+become a global one.
+
+### The failure mode this whole change has
+
+Every breakage was silent. A session comparison against `None` does not raise — it just
+stops matching, and the system carries on doing slightly less than it should. The one
+that hurt was the router refusing the tool runtime's own replies as "cross-session": the
+result was dropped, the requester stayed blocked in `await_response`, and the suite
+**hung**. Finding it took a `faulthandler` dump, because the symptom was no output at
+all. A source with no session is not cross-session — it is session-agnostic.
+
+A related miss: a job announced `running` while still parented to the sessionless tool
+runtime, because re-parenting happened *inside* its own operation. The reporter is now
+bound when the spec arrives, before the work starts.
+
+`_deliver_runtime_response` returned a `bool` nobody read. It now **cancels the request
+it could not answer**, so the waiter raises instead of waiting forever. An unbounded
+wait is worse than a bad outcome.
 
 ---
 
@@ -169,46 +233,67 @@ that can never close.
 `Port` needs no idea interfaces exist. It has no inbox and nothing to wake — a frontend
 is always listening, so delivery *is* acceptance.
 
-**The handshake.** `request.interface.attach` → `info.interface.attached` carrying the
-assigned `interface_id`. It is answered *before* the workspace exists, because a
-frontend needs somewhere to receive replies before it can ask for anything else, and
-the reply is emitted *after* attachment so it travels through the port it announces.
-`InterfaceAttach` carries nothing: an identity a frontend chose would be one it could
-forge, so the Orchestrator assigns it exactly as it does for a runtime.
+**The handshake is a direct call, not a request.** `attach_interface(deliver)` takes
+the frontend's receive channel and returns the `interface_id` it will be addressed by.
+It cannot be a request, because creating a conduit cannot travel over the conduit it
+creates: a frontend has to be able to *receive* before it can be told anything, and
+`request.interface.attach` could only have been answered onto a shared plane. This is
+the mirror of `ORCHESTRATOR_TARGET` being a fixed string — both ends of the first
+exchange need a name the other already holds. `request.interface.attach` and its
+`InterfaceAttach` payload are gone from `EventType`.
+
+`info.interface.attached` **stays**, and is sent through the new port immediately
+after registration. It is an announcement rather than a reply, and delivering it is
+what proves the port works before startup depends on it — `GatewayClient.attach()`
+reads it and checks the announced id against the assigned one. The frontend still
+names nothing: an identity it chose would be one it could forge.
 
 **Outbound traffic takes the port route.** `Orchestrator._publish` sends every outbound
 event to each attached interface as an `event` package; `_reply`, the activity echo in
 `handle`, `_on_runtime_updated`, and `GatewayEventSink` (via a `publish` callable) all
-go through it. `_deliver_to_frontend` unwraps and writes to the output plane, because
-that is still the shape a frontend reads — **addressing has moved to ports, only the
-carrier is still the old one**, and that method is the single place that changes when
-the plane goes.
+go through it. `_publish_to` is the addressed form, for the handshake announcement that
+exists to reach one port rather than whoever is attached.
 
 **A runtime cannot address the frontend.** `_port_within_session` requires both ends to
 be runtimes with records. Only the Orchestrator holds interface ports: it observes
 runtime traffic and broadcasts it. Leaving this open would let any runtime write to the
 user's screen without passing through the one place that can watch what is said.
 
-**Frontends attach at startup.** `GatewayClient.attach()` sends the request and keeps
-the returned id (`client.interface_id`); the CLI, the TUI and the test harness all call
-it before `init_workspace`, so replies to the workspace request already arrive on the
-frontend's own port.
+**Frontends attach at startup.** `GatewayClient.attach()` hands over `inbox.deliver`
+and keeps the returned id (`client.interface_id`); the CLI, the TUI and the test
+harness all call it before `init_workspace`, so replies to the workspace request
+already arrive on the frontend's own port. It needs a `core_tool_service` to attach to
+and raises without one — which is how a composition that would have silently fallen
+back to the plane now says so.
 
-**Inbound is addressed too.** `ORCHESTRATOR_TARGET` (`"orchestrator"`) is a stable
-address — stable rather than assigned, because a frontend has to name the orchestrator
-before it has been told anything, which is the opposite of an interface id. On attaching,
-`GatewayClient` takes a port back to it and sends every request through
-`_send`, so inbound traffic is addressed and carries a stated sender.
+**Inbound is addressed too — but only partly.** `ORCHESTRATOR_TARGET` (`"orchestrator"`)
+is a stable address — stable rather than assigned, because a frontend has to name the
+orchestrator before it has been told anything, which is the opposite of an interface id.
+On attaching, `GatewayClient` takes a port back to it and sends through `_send`, so that
+traffic is addressed and carries a stated sender.
 
-`_deliver_to_self` unwraps an `event` package and submits it, mirroring
-`_deliver_to_frontend` in the other direction. Both are the same transitional shape:
-**addressing has moved to ports, the plane still carries the bytes**, and each is the
-one place that changes when the plane goes — inbound becomes the Orchestrator's own
-inbox.
+**It sends every request that way** — as of `D3a`. It briefly did not: seven methods
+wrote straight to the bus (`send_message`, `confirm_tool`, `stop_session`, `set_secret`,
+`select_model`, `resume_session`, `interrupt_run`), carrying no sender and bypassing the
+tap develop mode records through. The split fell in the worst possible place, since the
+*interactive* path was the one bypassing the port while startup used it.
 
-Attaching stays optional throughout. Not attached, or no orchestrator to hold a port to,
-means `_send` submits directly and `_publish` writes to the plane — which is what keeps
-a frontend that has not moved over working.
+`interrupt_run` was the one that looked risky and was not. It used `put_emergency`
+directly, and the worry is obvious: route a stop through a port and it might queue behind
+the input it is supposed to preempt. It does not. `EventBus.submit` routes on
+`event.type.is_emergency`, so the plane an event lands on is a property of the **event**,
+not of which method enqueued it — and `_deliver_to_self` calls `submit`. The interrupt
+tests pin it.
+
+`_deliver_to_self` unwraps an `event` package and submits it. It is still the
+transitional shape in the *inbound* direction — addressing has moved to ports, the
+input plane still carries the bytes — and it is the one place that changes when the
+Orchestrator gets an inbox of its own. Outbound no longer has a counterpart: there is
+nothing to unwrap into, because the frontend's inbox is the destination.
+
+**Attaching is now required.** With no port there is nobody to address and `_publish`
+drops the event. That is not a lost message: every outbound event answers a request
+only an attached frontend could have sent.
 
 **`NotImplementedError` propagates through `Port.send`.** It subclasses `RuntimeError`,
 so it was being caught and reported as `invalid_target` — a lie: the target exists and
@@ -297,6 +382,26 @@ but cannot run a turn.
 
 ## Startup recovery
 
+### The middle outcome now has a test
+
+Recovery has three outcomes, not two: revived / **deliver-then-drop** / lost. The middle
+one is the easy one to miss — a job whose supervisor exited while aiix was down is not
+alive, so it cannot be revived, but it is not lost either. It ran, it produced a result,
+and the agent waiting on it is owed that result. Calling it `lost` errs in the direction
+that costs most: the requester is told nothing can be known about work that succeeded.
+
+`prepare_startup_recovery` has handled this all along. Nothing tested it.
+`_test_job_finished_while_down_is_delivered_not_lost` simulates the crash by writing
+`result.json` the way a supervisor does, rather than racing a real process to finish
+inside the window where aiix happens to be down — same branch, no flakiness — and
+asserts the record reads `terminated` rather than `lost`, and that a pending completion
+notice names the requesting agent.
+
+Checked against three reversions before being trusted: the finished job falling through
+to `lost`, the notice not being written, and the record not being synced. All caught.
+
+
+
 **Only the Orchestrator recovers, and it does so in one place.** `build_application` no
 longer recovers at all, and the `recover_runtimes` flag is gone. Recovery happens once
 at workspace init, immediately before host rehydration:
@@ -369,6 +474,158 @@ bridge makes those strings a serialised contract rather than internal labels.
 ---
 
 
+## One route in, one tap on it
+
+Inbound had two routes and the recorder had one tap, in the wrong place. Both are fixed
+(`D3a`, under `D3` in `refactor.md`).
+
+**Every frontend request leaves through `_send`.** There is no second inbound route.
+A request that goes straight to the bus carries no sender and is invisible to the port
+tap, which is what developer mode records through. The one remaining direct path is
+`_send`'s own fallback for a client with no orchestrator to attach to.
+
+**`EventBus.submit` is observed.** It was not, and `put_input` was — so a record's
+direction depended on which client method a caller happened to use rather than on what
+the traffic was. Every inbound event now produces an `in` record whichever route it took,
+and a port-routed one produces a `port` record as well. That mirrors outbound, where
+`out` says what was said and `port` says who it was handed to. The doubling is
+deliberate and symmetric, not an accident.
+
+**Refused sends are recorded.** `Port.send` observed *after* the malformed check and
+after resolving the target, so `unknown_data` and `invalid_target` returned before
+anything watched them: a message to a runtime that is gone — the line a trace most wants
+— was the only line that never appeared. `Port._record` is now reached on every path.
+
+**Records carry an outcome, written before delivery.** `sent` goes down first, then a
+second record if the send failed. Recording once, afterwards, would have been tidier and
+wrong: delivery can be synchronous, and a woken worker can emit its own traffic
+immediately, so an after-the-fact record can land *behind* the reply it caused. A debug
+log that shows effects before causes is worse than one with an extra line.
+
+**The router no longer delivers.** `RuntimeRouter` handled `INSTRUCTION_SEND` by
+calling `target.queue_instruction` directly, bypassing the port tap — so "ports are the
+only conduit" was not true while it existed, and a package sent that way was invisible.
+Both callers were Orchestrator-side and already built a `session_input` package; they
+now send it through a port, and the enum member, the `RuntimeInstructionSend` payload
+and the `before_delivery` hook are gone. **The router queries and controls.**
+
+Its one guarantee moved rather than being dropped: `Port.send(..., on_queued=...)` runs
+the callback once the package is in the inbox and *before* the target is woken. The
+return value cannot serve — waking happens before `send` returns, so by then the
+receiver may already have acted — and that ordering is what lets a request's handshake
+be emitted ahead of any reply to it.
+
+Three remaining direct `queue_instruction` calls are benign: each re-queues a package
+into the inbox it came from, already recorded on arrival, and recording them again would
+double-count something that never moved.
+
+**A bug the migration surfaced.** `Port.send` catches `RuntimeError` and reports
+`invalid_target`. `on_queued` is the *caller's* code, so a `RuntimeError` from it was
+being reported as an unreachable target — the same lie `NotImplementedError` used to
+tell, and about a target that had just accepted the package. `send` now remembers the
+failure came from the callback and re-raises instead.
+
+## A response goes to the port that asked
+
+`_publish` addressed every attached interface. With one frontend that is
+indistinguishable from targeting, which is why it survived the whole inbox migration
+unnoticed.
+
+**The sender is stamped, not stated.** `RuntimeInstruction` carries a `source` that
+`Port` fills in from the identity it was bound to at hand-out time. It is never read out
+of the package: a sender that could write its own name there could write someone else's.
+`InterfaceEndpoint` passes it to the delivery callback, so `_deliver_to_self` learns who
+sent each inbound event and records `request_id → interface_id`. `_publish` addresses
+that origin when it knows one, and broadcasts when it does not — a lifecycle projection
+or a runtime's own request has no narrower set it could belong to. There is no third
+case: `D7` settles that a port is never attached to a session.
+
+**The map is bounded from both ends, and needs to be.** An entry is dropped when the
+request closes — the same signal the requester uses to stop waiting — and again when its
+interface detaches, because **a request whose frontend leaves never closes**. Either
+alone leaks: closing alone pins a departed frontend's open requests forever; detaching
+alone leaves every completed request behind. Forgetting happens *after* the closing event
+is delivered, or the close itself would broadcast.
+
+Detaching does **not** yet tell a runtime still working on that request that nobody is
+waiting. `D1` calls for a synthesized final response; for now the work finishes and
+closes into a reply that is dropped.
+
+### Verified by reverting
+
+Every behaviour above is pinned by a test that was run against a deliberately reverted
+implementation before being trusted — three in `test_activity_recorder.py`, three in
+`test_ports.py`. That was not ceremony. **Two of the six passed against broken code on
+their first writing**, and both for the same reason: they asserted something that was
+already true for an unrelated reason.
+
+- "A port record names the frontend as sender" held because *startup* already went by
+  port, whether or not the interactive path had moved. It now pins the
+  `request.run.message` by its own `request_id`.
+- "After detaching, no origin points at that interface" held because the probe request
+  had already closed, so the map was empty either way. It now registers an origin that
+  is still **open** — which a completed request cannot provide — and detaches with it
+  outstanding.
+
+The pattern in both: an assertion true by coincidence rather than by the change. A test
+that cannot fail is worse than no test, because it is counted.
+
+
+## The output plane is gone
+
+`EventBus` carries inbound traffic only: the input and emergency planes. There is no
+outbound queue, no `emit`, no `poll_output`, and no `RenderNotice` on the bus. Every
+reply is addressed to an interface port and lands in that frontend's own
+`InterfaceInbox` (`src/aiix_interface/inbox.py`).
+
+**Why a queue per frontend rather than one shared one.** Ordering was previously a
+property of there being a single consumer — true by accident, and only while exactly
+one frontend existed. `D3` requires ordering to hold *per port*. One queue per attached
+frontend makes that structural: two frontends cannot interleave into each other's
+stream, and a package addressed to one does not appear in the other. `test_ports`
+checks the second half by absence, because that is the half a shared plane could not
+have had.
+
+**The inbox is where the envelope stops.** `deliver` unwraps an `event` package into
+the `Event` every consumer already reads, so the renderer, `filter_output_item`, the
+TUI and the harness were untouched by this. A package that is *not* an `event` becomes
+`RenderNotice(kind="port")` rather than being dropped — a frontend that cannot parse
+something should still be able to show that it arrived.
+
+**`RenderNotice` left the bus entirely** (`D3`), and now lives beside the inbox in
+`aiix_interface`. It never crossed the orchestration boundary; it is the frontend
+talking to its own renderer. It still shares the inbox queue, so chrome stays ordered
+against real events — which was the only reason it was ever on the bus.
+
+**The recorder's outbound tap moved to `Orchestrator._record_outbound`.** It was on
+`EventBus.emit`, which no longer exists. `_publish` is now the only place outbound
+traffic passes, so the tap belongs there — and it records *before* delivery, so a
+backend nobody is attached to still records what it would have said. The bus keeps the
+inbound tap alone. An outbound event therefore records twice: `out` for what was said,
+`port` for the hop that carried it to a particular frontend.
+
+**`GatewayEventSink` lost its `bus` argument.** Every construction site already passed
+`publish`, and with no plane to fall back to a sink without a publisher could not
+deliver anything. It raises instead, which beats discovering it as silence.
+
+**What this surfaced.** `test_cli_prompt` built a `GatewayClient` with no
+`core_tool_service` and had been running on the plane fallback the whole time. Nothing
+failed, because the fallback existed. Removing it is what made the omission visible —
+the same shape as the read-only-build recovery bug: a fallback that works is a fallback
+that hides.
+
+### Still on the plane's old ground
+
+Two items named in `G10` step 6 were **not** part of this and remain open:
+
+- `ToolConfirmationBroker` still exists. Dissolving it into a deferred-response request
+  (`D2`) never depended on the carrier — the outbound ask now travels by port like
+  everything else — so it is its own change, not a leftover of this one.
+- `_deliver_to_self` still submits onto the input plane. That is the *inbound*
+  direction and belongs with giving the Orchestrator an inbox of its own, which is the
+  prerequisite for the single startup-recovery walk.
+
+
 ## Developer mode
 
 `core.develop_mode` in the workspace `config.json` is the **orchestrator's own** switch:
@@ -389,6 +646,23 @@ failing: an observer must never damage the traffic it watches.
 ---
 
 ## Bugs found and fixed along the way
+
+### `read_json` did not retry a denied read on Windows
+
+`test_interface_input` was on the "known flaky under load" list. It is not flaky: it
+failed roughly **one run in five standalone, on an idle machine**, which is a race.
+
+`write_json` writes to a sibling temporary and `os.replace`s it into place, and it
+already retries `PermissionError` twenty times — evidence someone had hit this from the
+writer's side. `read_json` had no such guard. On Windows a file cannot be opened while
+`os.replace` is swapping it, so a reader arriving mid-swap is denied — not because
+anything is wrong, but because a write is momentarily in progress. It now retries on the
+same bound, and treats a `FileNotFoundError` after `exists()` as absence rather than an
+error, since a concurrent replace makes that window observable too.
+
+Found while checking whether a suite failure belonged to the change in hand. It did not,
+and chasing it anyway is what the "be suspicious of the flaky list" note is for: twelve
+consecutive clean runs afterwards, where five would previously have produced a failure.
 
 ### `os.kill(pid, 0)` is not a probe on Windows
 

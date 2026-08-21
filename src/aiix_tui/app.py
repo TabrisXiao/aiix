@@ -774,7 +774,7 @@ class AiixApp(App[None], inherit_bindings=False):
 
     @work(thread=True, group="connection", exclusive=True)
     def _connect(self) -> None:
-        """Start the orchestrator, complete startup, then drain its output plane."""
+        """Start the orchestrator, complete startup, then drain this app's inbox."""
 
         try:
             self._config.ensure_workspace()
@@ -784,8 +784,8 @@ class AiixApp(App[None], inherit_bindings=False):
                 daemon=True,
             )
             self._orchestrator_thread.start()
-            # A port of its own first, so replies arrive there rather than on the
-            # shared plane.
+            # A port of its own first: attaching hands the orchestrator this app's
+            # inbox, which is the only place replies can arrive.
             self._client.attach()
             self._client.init_workspace()
             self._client.check_status()
@@ -820,7 +820,7 @@ class AiixApp(App[None], inherit_bindings=False):
 
         self.call_from_thread(self._on_connected, session_id, secret_status, restored)
         while not self._stop_output.is_set():
-            item = self._bus.poll_output(timeout=0.15)
+            item = self._client.inbox.poll(timeout=0.15)
             if item is not None:
                 self._consume_output_item(item)
 

@@ -33,6 +33,13 @@ PORT_UNKNOWN_DATA = "unknown_data"
 PORT_VALID = "valid"
 PORT_INVALID = "invalid"
 
+# Recorded outcomes, for the developer-mode tap only. `PORT_SENT` marks the attempt,
+# written before delivery so the log keeps causal order; a failure adds a second record
+# carrying its refusal. `PORT_NO_HANDLER` is not an admission outcome -- the send raises
+# -- but it is worth seeing in a trace.
+PORT_SENT = "sent"
+PORT_NO_HANDLER = "no_handler"
+
 # The Orchestrator's own address. A frontend sends its requests here rather than
 # writing to a plane, so inbound traffic is addressed the same way everything else is.
 # Stable rather than assigned: a frontend has to be able to name it before it has been
@@ -76,9 +83,14 @@ class InterfaceEndpoint:
     def __init__(
         self,
         interface_id: str,
-        deliver: Callable[[str, dict[str, Any]], None],
+        deliver: Callable[[str, dict[str, Any], str], None],
     ) -> None:
-        """Bind this endpoint to its identity and its delivery channel."""
+        """Bind this endpoint to its identity and its delivery channel.
+
+        `deliver` is called with this endpoint's own id, the package, and the id of
+        whoever sent it — verified, because `Port` stamps it from the identity it was
+        bound to rather than reading it out of the package.
+        """
 
         self._interface_id = interface_id
         self._deliver = deliver
@@ -107,6 +119,7 @@ class InterfaceEndpoint:
         self._deliver(
             self._interface_id,
             dict(payload) if isinstance(payload, dict) else {"payload": payload},
+            instruction.source,
         )
         if on_queued is not None:
             on_queued()
@@ -121,7 +134,7 @@ class Port:
         self,
         target_id: str,
         resolve: Callable[[], RuntimeObject | None],
-        observe: Callable[[str, str, dict[str, Any]], None] | None = None,
+        observe: Callable[[str, str, dict[str, Any], str], None] | None = None,
         source_id: str = "",
     ) -> None:
         """Store both ends of the pipe and the Orchestrator-owned resolver.
@@ -147,44 +160,99 @@ class Port:
 
         return PORT_VALID if self._resolve() is not None else PORT_INVALID
 
-    def send(self, package: dict[str, Any]) -> str:
+    def send(
+        self,
+        package: dict[str, Any],
+        *,
+        on_queued: Callable[[], None] | None = None,
+    ) -> str:
         """Deliver one package, returning an admission outcome.
 
         Admission never depends on the target being busy: a busy runtime takes the
         package into its inbox and applies it at its next safe checkpoint, and an idle
         one is woken. Refusal means the package was malformed, the target is gone, or
         its inbox is full.
+
+        `on_queued` runs once the package is in the target's inbox and **before** the
+        target is woken, so a caller that must say something first — emitting a
+        request's handshake, say — can be sure the receiver has not already acted. The
+        return value cannot serve for that: waking happens before `send` returns, so by
+        then the target may have run. If `on_queued` raises, the package is removed
+        again and nothing is delivered.
         """
 
         name, data = read_package(package)
         if not name:
+            self._record(package, PORT_UNKNOWN_DATA)
             return PORT_UNKNOWN_DATA
         runtime = self._resolve()
         if runtime is None:
+            self._record(package, PORT_INVALID_TARGET)
             return PORT_INVALID_TARGET
         # A report about a request names it `signature_id`; other packages carry a
         # plain `signature`. Either identifies the inbox entry.
         signature = data.get("signature") or data.get("signature_id")
         if not isinstance(signature, str) or not signature:
             signature = new_message_id("sig_port")
-        if self._observe is not None:
+        # Recorded *before* delivery, deliberately. Delivery can be synchronous, and a
+        # woken worker can emit its own traffic immediately, so recording afterwards
+        # would let a reply appear in the log ahead of the message that caused it. A
+        # send that then fails gets a second record saying so.
+        # `on_queued` is the *caller's* code. If it raises, the target rolls the package
+        # back and re-raises — and a `RuntimeError` from it would otherwise be caught
+        # below and reported as `invalid_target`, which is the same lie
+        # `NotImplementedError` used to tell: the target was reachable and took the
+        # package. Remembering that the failure came from here keeps it the caller's.
+        callers_failure = False
+
+        def announce() -> None:
+            nonlocal callers_failure
+            if on_queued is None:
+                return
             try:
-                self._observe(self._source_id, self._target_id, package)
-            except Exception:  # noqa: BLE001
-                pass
+                on_queued()
+            except BaseException:
+                callers_failure = True
+                raise
+
+        self._record(package, PORT_SENT)
         try:
-            runtime.queue_instruction(RuntimeInstruction(signature, dict(package)))
+            runtime.queue_instruction(
+                RuntimeInstruction(signature, dict(package), self._source_id),
+                on_queued=announce if on_queued is not None else None,
+            )
         except RuntimeMailboxFullError:
+            self._record(package, PORT_REJECTED)
             return PORT_REJECTED
         except NotImplementedError:
             # `NotImplementedError` subclasses `RuntimeError`, so it would otherwise be
             # reported as `invalid_target` — which is a lie. The target exists and was
             # reached; it has no handler for this package. That is a gap in the code,
             # not an admission outcome, so it propagates to whoever wrote the send.
+            self._record(package, PORT_NO_HANDLER)
             raise
         except (RuntimeError, KeyError):
+            if callers_failure:
+                self._record(package, PORT_NO_HANDLER)
+                raise
+            self._record(package, PORT_INVALID_TARGET)
             return PORT_INVALID_TARGET
         return PORT_ACCEPTED
+
+    def _record(self, package: dict[str, Any], outcome: str) -> None:
+        """Offer one send to the observer, never letting it affect the send.
+
+        Refusals are recorded too. They used to return before the tap was reached, so
+        the one line a debug log most wants — a message to a target that is gone — was
+        the one line missing.
+        """
+
+        if self._observe is None:
+            return
+        try:
+            self._observe(self._source_id, self._target_id, package, outcome)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class OrchestratorIO:
@@ -194,7 +262,7 @@ class OrchestratorIO:
         self,
         resolve: Callable[[str], RuntimeObject | None],
         find_by_kind: Callable[[str, str], RuntimeObject | None],
-        observe: Callable[[str, str, dict[str, Any]], None] | None = None,
+        observe: Callable[[str, str, dict[str, Any], str], None] | None = None,
         create_of_kind: Callable[[str, str], RuntimeObject | None] | None = None,
     ) -> None:
         """Store the Orchestrator-owned lookups this conduit routes through."""
@@ -251,14 +319,26 @@ class OrchestratorIO:
         runtime = self._create_of_kind(runtime_kind, source_runtime_id)
         return runtime.runtime_id if runtime is not None else None
 
-    def _port_within_session(self, source_runtime_id: str, target_id: str) -> Port:
-        """Return a port that only resolves targets in the asking runtime's session.
+    def _port_to_related(self, source_runtime_id: str, target_id: str) -> Port:
+        """Return a port that resolves only a target the asking runtime is related to.
 
-        Naming a target by id is the one place a runtime supplies an address, so it
-        is the one place an address can be guessed. A cross-session target resolves to
-        nothing, which the port reports as `invalid` — the same answer a caller gets
-        for a target that no longer exists, and the same conclusion follows: it cannot
-        be reached.
+        Naming a target by id is the one place a runtime supplies an address, so it is
+        the one place an address can be guessed. A target it has no relation to
+        resolves to nothing, which the port reports as `invalid` — the same answer a
+        caller gets for a target that no longer exists, and the same conclusion
+        follows: it cannot be reached.
+
+        **Relation is lineage** (`D7`): a runtime may address the runtime it reports
+        to, the runtimes that report to it, and the runtimes it created — or that
+        created it. Session used to serve as this boundary, but a session scopes agent
+        runtimes only, so it cannot describe where a job or a tool runtime sits.
+
+        This does not put the shared tool runtime out of reach. The boundary applies to
+        *naming*, and a capability is not named: `get_any_port(kind)` has the
+        Orchestrator pick the instance, so there is no address to guess and no check to
+        make. `create_runtime(kind)` makes the caller the parent, so addressing the
+        result afterwards passes by construction. The three doors already separate "the
+        Orchestrator chose" from "the caller named"; the boundary belongs on the second.
         """
 
         def resolve() -> RuntimeObject | None:
@@ -266,18 +346,31 @@ class OrchestratorIO:
             source = self._resolve(source_runtime_id)
             if target is None or source is None:
                 return None
-            # Both ends must be runtimes in one session. A target with no record is
-            # not a runtime -- an interface endpoint, say -- and a runtime does not
-            # address the frontend directly: the Orchestrator observes runtime traffic
-            # and broadcasts it there. Leaving this open would let any runtime write
-            # to the user's screen without passing through anything that can watch it.
+            # A target with no record is not a runtime -- an interface endpoint, say.
+            # A runtime does not address the frontend directly: the Orchestrator
+            # observes runtime traffic and broadcasts it there. Leaving this open would
+            # let any runtime write to the user's screen without passing through
+            # anything that can watch what is being said.
             source_record = getattr(source, "record", None)
             target_record = getattr(target, "record", None)
             if source_record is None or target_record is None:
                 return None
-            if source_record.session_id != target_record.session_id:
-                return None
-            return target
+            # Two relations, not one, because this codebase deliberately separates
+            # them. `parent_runtime_id` is *who the work reports to* and gets
+            # re-pointed once the reporter is known; `created_by_runtime_id` is who
+            # called `create_runtime` and never moves. A subagent is created by a tool
+            # runtime, re-parented to the agent, and only then told to proceed — so a
+            # check on parentage alone revokes the creator's port halfway through its
+            # own handshake.
+            source_id = source_record.runtime_id
+            target_id_ = target_record.runtime_id
+            related = (
+                source_record.parent_runtime_id == target_id_
+                or target_record.parent_runtime_id == source_id
+                or target_record.created_by_runtime_id == source_id
+                or source_record.created_by_runtime_id == target_id_
+            )
+            return target if related else None
 
         return Port(target_id, resolve, self._observe, source_runtime_id)
 
@@ -305,13 +398,14 @@ class RuntimeConduit:
         return self._runtime_id
 
     def get_port(self, target_id: str) -> Port:
-        """Return a port to one runtime in this conduit's own session.
+        """Return a port to one runtime this conduit's runtime is related to.
 
-        Unlike the Orchestrator's own `get_port`, this is scoped: a target belonging
-        to another session resolves to nothing and the port reports `invalid`.
+        Unlike the Orchestrator's own `get_port`, this is scoped: a target that is
+        neither this runtime's parent nor one of its children resolves to nothing and
+        the port reports `invalid`.
         """
 
-        return self._io._port_within_session(self._runtime_id, target_id)
+        return self._io._port_to_related(self._runtime_id, target_id)
 
     def get_any_port(self, runtime_kind: str) -> Port | None:
         """Return a port to a runtime of one kind: idle first, else any, else created.

@@ -75,7 +75,6 @@ class SessionService:
         timestamp = utc_now_iso()
         resolved_session_id = session_id or f"sess_{uuid4().hex[:12]}"
         main_runtime_id = f"runtime_agent_{uuid4().hex[:12]}"
-        tool_runtime_id = f"runtime_tool_{uuid4().hex[:12]}"
         resolved_config = self._config_manager.resolve_config(session_config)
         main_agent = self._build_agent_record(
             runtime_id=main_runtime_id,
@@ -93,8 +92,7 @@ class SessionService:
             status="active",
             updated_at=timestamp,
             main_runtime_id=main_agent.runtime_id,
-            tool_runtime_id=tool_runtime_id,
-            runtime_ids=[main_runtime_id, tool_runtime_id],
+            runtime_ids=[main_runtime_id],
             agents={main_agent.runtime_id: main_agent},
             session_metadata={},
             recovery_payload={},

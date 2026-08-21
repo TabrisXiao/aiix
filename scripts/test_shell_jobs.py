@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,6 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_orchestrator  # noqa: E402
+from aiix_interface import InterfaceInbox  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
     Event,
     EventType,
@@ -30,24 +33,29 @@ from aiix.runtime.shell_tool import (  # noqa: E402
 from aiix.runtime.tool_registry import ToolExecutionContext  # noqa: E402
 
 
-def _context(session, signature: str, app=None) -> ToolExecutionContext:
+def _context(session, signature: str, orchestrator=None) -> ToolExecutionContext:
     """Build the context a tool sees, including the conduit the real caller passes.
 
     The conduit matters: a detached job is started by creating a job runtime through
     it and sending the work by id. Omitting it here would silently exercise a
     different path than production takes.
+
+    The tool runtime comes from the orchestrator, not the session: there is one for the
+    whole orchestrator (`D7`), shared by every session.
     """
 
     conduit = None
-    if app is not None:
-        tool_runtime = app.runtime_registry.get(session.tool_runtime_id)
+    tool_runtime_id = None
+    if orchestrator is not None:
+        tool_runtime_id = orchestrator.tool_runtime_id
+        tool_runtime = orchestrator.context.runtime_registry.get(tool_runtime_id)
         conduit = tool_runtime.conduit if tool_runtime is not None else None
     return ToolExecutionContext(
         signature=signature,
         session_id=session.session_id,
         turn_signature=f"turn_{signature}",
         workspace=session.agents[session.main_runtime_id].workspace,
-        runtime_id=session.tool_runtime_id,
+        runtime_id=tool_runtime_id or "",
         source_runtime_id=session.main_runtime_id,
         conduit=conduit,
     )
@@ -71,6 +79,10 @@ def _build_over(root: Path):
     """
 
     orchestrator, bus = build_orchestrator(model_gateway=MockModelGateway())
+    # Workspace readiness is published to attached frontends, so this stands in as
+    # one for as long as it takes to see it.
+    inbox = InterfaceInbox()
+    orchestrator.attach_interface(inbox.deliver)
     loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
     loop.start()
     bus.submit(
@@ -82,7 +94,7 @@ def _build_over(root: Path):
     )
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
-        item = bus.poll_output(timeout=0.1)
+        item = inbox.poll(timeout=0.1)
         if isinstance(item, Event) and item.type is EventType.WORKSPACE_STATUS:
             break
     else:
@@ -105,6 +117,126 @@ def _session_with_runtimes(orchestrator, context, name: str, root: Path):
     orchestrator._ensure_session_runtimes(session.session_id)  # noqa: SLF001
     return context.session_service.get_session(session.session_id)
 
+
+def _kill_supervisor(job_dir: Path) -> None:
+    """Terminate a job's supervisor tree so its temp directory can be removed."""
+
+    try:
+        manifest = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+        pid = int(manifest.get("supervisor_pid") or 0)
+    except (OSError, ValueError, TypeError):
+        return
+    if pid <= 0:
+        return
+    subprocess.run(
+        ["taskkill", "/PID", str(pid), "/T", "/F"],
+        capture_output=True,
+        check=False,
+    )
+    # The supervisor releases its handles asynchronously; give Windows a moment
+    # before the caller tries to unlink the files it had open.
+    time.sleep(0.5)
+
+
+def _test_job_finished_while_down_is_delivered_not_lost() -> int:
+    """A job that finished while aiix was down still owes its close report.
+
+    Startup recovery has **three** outcomes, not two, and this is the middle one:
+    revived / *deliver-then-drop* / lost. A job whose supervisor exited while nothing
+    was listening is not alive, so it cannot be revived — but it is not lost either.
+    It ran, it produced a result, and the agent waiting on it is owed that result.
+
+    Marking it `lost` would be a lie in the direction that costs most: the requester is
+    told nothing can be known about work that in fact succeeded.
+
+    The crash is simulated by writing `result.json` the way a supervisor does and then
+    rebuilding, rather than by racing a real process to finish inside the window where
+    aiix happens to be down. The branch under test is the same one either way, and the
+    race would only make the test flaky.
+    """
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        orchestrator, bus, loop, app = _build_over(root)
+        session = _session_with_runtimes(orchestrator, app, "finished while down", root)
+
+        started = app.exec_tool_registry.call(
+            SHELL_TOOL_NAME,
+            {
+                "command": f'"{sys.executable}" -c "import time; time.sleep(30)"',
+                "mode": "job",
+            },
+            _context(session, "sig_finished_while_down", orchestrator),
+        )
+        assert started.success, started.error
+        job_id = str(started.output["job_id"])
+
+        bus.close_input()
+        loop.join(timeout=5.0)
+        app.stop()
+
+        # What the supervisor writes when the command ends. aiix is down, so nobody
+        # reads it until the next startup.
+        job_dir = root / "temp" / "jobs" / job_id
+        finished_at = "2026-01-01T00:00:00+00:00"
+        (job_dir / "result.json").write_text(
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "runtime_id": job_id,
+                    "status": "succeeded",
+                    "return_code": 0,
+                    "error": None,
+                    "finished_at": finished_at,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        recovered_orchestrator, recovered_bus, recovered_loop, recovered_app = (
+            _build_over(root)
+        )
+        try:
+            _ = recovered_orchestrator
+            # Not lost, and not revived either: nothing is running to reattach to.
+            report = recovered_app.runtime_registry.startup_reconciliation
+            lost_ids = {entry.runtime_id for entry in report.entries}
+            assert job_id not in lost_ids, (
+                "a job that finished while aiix was down was reported lost"
+            )
+            assert recovered_app.runtime_registry.get(job_id) is None, (
+                "a finished job must not be revived as a live runtime"
+            )
+
+            # The record says how it ended, which is the whole point of the middle
+            # outcome: `terminated`, never `lost`.
+            record = recovered_app.storage.runtimes.load(job_id)
+            assert record is not None, "the finished job lost its runtime record"
+            assert record.status == "terminated", record.status
+
+            # And the obligation to report is written down, so the agent is told.
+            manifest = json.loads(
+                (job_dir / "job.json").read_text(encoding="utf-8")
+            )
+            assert manifest["status"] == "succeeded", manifest["status"]
+            notification = manifest.get("notification")
+            assert isinstance(notification, dict), manifest
+            assert notification["state"] == "pending", notification
+            assert notification["target_runtime_id"] == session.main_runtime_id, (
+                notification
+            )
+        finally:
+            recovered_bus.close_input()
+            recovered_loop.join(timeout=5.0)
+            recovered_app.stop()
+            # The supervisor is genuinely still running -- the point of the test is
+            # that aiix believes it finished. Nothing will reap it, and on Windows it
+            # holds its log files open, so the temp directory cannot be removed while
+            # it lives.
+            _kill_supervisor(job_dir)
+
+    print("a job that finished while down is delivered, not lost: ok")
+    return 0
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -133,7 +265,7 @@ def main() -> int:
         foreground = app.exec_tool_registry.call(
             SHELL_TOOL_NAME,
             {"command": foreground_command, "mode": "foreground"},
-            _context(session, "sig_foreground_job", app),
+            _context(session, "sig_foreground_job", orchestrator),
         )
         foreground_elapsed = time.monotonic() - foreground_started_at
         assert foreground.success, foreground.error
@@ -195,7 +327,7 @@ def main() -> int:
         start = app.exec_tool_registry.call(
             SHELL_TOOL_NAME,
             {"command": command, "mode": "job"},
-            _context(session, "sig_detached_job", app),
+            _context(session, "sig_detached_job", orchestrator),
         )
         assert start.success, start.error
         job_id = str(start.output["job_id"])
@@ -395,7 +527,7 @@ def main() -> int:
         second = recovered_app.exec_tool_registry.call(
             SHELL_TOOL_NAME,
             {"command": cancel_command, "mode": "job"},
-            _context(recovered_session, "sig_cancel_target", recovered_app),
+            _context(recovered_session, "sig_cancel_target", recovered_orchestrator),
         )
         assert second.success
         cancel_job_id = str(second.output["job_id"])
@@ -443,7 +575,7 @@ def main() -> int:
                 "mode": "job",
                 "max_runtime_seconds": 0.25,
             },
-            _context(recovered_session, "sig_limited_job", recovered_app),
+            _context(recovered_session, "sig_limited_job", recovered_orchestrator),
         )
         assert limited.success
         limited_wait = recovered_app.exec_tool_registry.call(
@@ -481,6 +613,8 @@ def main() -> int:
         recovered_bus.close_input()
         recovered_loop.join(timeout=5.0)
         recovered_app.stop()
+
+    _test_job_finished_while_down_is_delivered_not_lost()
 
     print("durable detached shell job checks passed")
     return 0

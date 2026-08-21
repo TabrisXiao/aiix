@@ -1,7 +1,7 @@
 """The native CLI frontend for aiix (presentation only).
 
 A thin frontend over the in-process orchestration layer: it gives user input to
-`aiix_interface.InterfaceProtocol` and renders the `EventBus` output plane. It
+`aiix_interface.InterfaceProtocol` and renders the frontend's own inbox. It
 holds no parser, command system, agent, session, or transport logic — those live
 in the backend (`aiix`) and shared frontend toolkit (`aiix_interface`).
 
