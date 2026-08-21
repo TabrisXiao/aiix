@@ -52,16 +52,24 @@ An earlier draft made `get_any_port` mint for per-request kinds. That was wrong 
 turned port acquisition into a side effect, so every speculative ask orphaned a
 runtime.
 
-### Naming a target is scoped by lineage
+### Naming a target is not filtered
 
-`RuntimeConduit.get_port(target_id)` resolves only a runtime the asker is related to.
-Naming a target by id is the one place a runtime supplies an address, so it is the one
-place an address can be guessed. An unrelated target reports `invalid`, the same answer
-a vanished one gives. The Orchestrator's own `io.get_port` stays unrestricted.
+`RuntimeConduit.get_port(target_id)` resolves any runtime. It refuses only an
+**interface** — a different rule, and one that stands: only the Orchestrator holds
+interface ports, so a runtime cannot write to the user's screen without passing through
+the one place that can watch what is said.
 
-It was *session* scope until `D7`, which makes a session scope agent runtimes only —
-leaving it unable to say where a job or the shared tool runtime sits. See "A session
-scopes agent runtimes only" below for what replaced it and what that broke.
+There was a session filter, replaced by a lineage filter under `D7`, and both are gone.
+Ids cannot be guessed, a session's transcript names only its own runtimes, and anything
+able to read another session's ids off disk can read that session's transcript from the
+same directory — so the filter withheld an address from something already holding the
+data. Meanwhile it broke real reachability: identity is a process-lifetime fact, so a
+restarted tool runtime could no longer address a job it had created, reported as
+`invalid` and indistinguishable from "gone".
+
+Ownership is enforced where it is durable instead: `require_session_job`, against the
+manifest. Sender identity is still fixed at hand-out time, so traffic stays attributable
+whatever id is named. See `D7`, "The boundary that was not one".
 
 ### Unknown packages raise
 
@@ -110,20 +118,23 @@ per **orchestrator**, shared by every session; `job` is scoped by neither and be
 the agent it reports to. `RuntimeRecord.session_id` is now `str | None`, and
 `SessionRecord.tool_runtime_id` is gone (`SESSION_SCHEMA_VERSION` 8 → 9, no migration).
 
-**The addressing boundary is lineage, not session.** `_port_within_session` became
-`_port_to_related`: a runtime may address what it reports to, what reports to it, and
-what it created or was created by. A session *peer* is no longer a relation — an agent
-cannot name the tool runtime by id, and never needs to, because it reaches it through
-`get_any_port("standby_tool")` where the Orchestrator picks the instance. The boundary
-belongs on `get_port(id)`, the one door where a caller supplies an address; the other
-two never let it name anything.
+**The addressing boundary is gone, not replaced.** `_port_within_session` briefly became
+a lineage check and was then removed entirely — see "Naming a target is not filtered"
+above and `D7`'s "The boundary that was not one". Ownership is enforced where it is
+durable, against the manifest.
 
-**"Created" is not "parent".** Implementing that boundary on `parent_runtime_id` alone
-broke subagents outright. `parent_runtime_id` means *the runtime this work reports to*
+**"Created" is not "parent" — kept anyway.** While the lineage check existed it broke
+subagents outright, because `parent_runtime_id` means *the runtime this work reports to*
 and is re-pointed once the reporter is known: a subagent is created through the tool
-runtime's conduit, re-parented to the agent, and only then told to `proceed` — so the
+runtime's conduit, re-parented to the agent, and only then told to `proceed`, so the
 check revoked the creator's port mid-handshake and the subagent silently never ran.
-Records now carry `created_by_runtime_id`, set at creation and never moved.
+`created_by_runtime_id` no longer gates anything, but it stays on the record: it is
+genuine provenance, and it is what made that handshake explicable.
+
+**Session binding is write-once.** `reparent` could previously overwrite a non-empty
+`session_id`, not merely fill an empty one. Nothing did — but a runtime able to change
+session would make every "whose work is this" answer a moving target, so rebinding now
+raises.
 
 **Whose work is this?** `RuntimeRegistry.owning_session_id` walks to the nearest
 ancestor that has a session. Two places needed it and both had been reading the bare
@@ -182,6 +193,43 @@ A detached job reports its own start through its own conduit as `RequestStage.UP
 carrying `AgentUpdateType.STATUS_UPDATE`. The request stays open — the work has not
 finished, it has begun — and the agent records where it stands without spending a
 model call.
+
+---
+
+## A job query is a request, not a reach
+
+`shell_job_status` and its siblings used to call `ShellExecutionUnit` directly — the tool
+closed over the object and read a durable manifest on its own thread, answering for state
+a different runtime owns.
+
+Now the tool plans a signature, sends `shell_job_query` to the job's port, and waits. The
+job answers **inline**: a query is a read of state it already owns, not work, so it never
+consumes the one operation slot a job runtime has — otherwise asking a running job how it
+is going could not be answered until it had finished. The answer travels back as an
+`update` carrying the requester's signature, which the requester applies to its own book.
+The same path a job's start report takes.
+
+**A live job is asked; a departed one is read.** A job runtime is one-shot, so an
+unreachable port means it finished and was retired. Nobody is left to ask, and the durable
+record is the only thing still holding the outcome — which the requester was already told
+once, as its close report. Routing does not remove that read; it confines it to the case
+where addressing is impossible.
+
+### Three things this exposed
+
+All three were invisible while nothing ever addressed a job after creation:
+
+- **Two of three job-creation paths never installed an inbox handler.** A reattached or
+  foreground-started job accepted packages and never looked at them, so a sender was told
+  `accepted` and waited on an answer that could not come.
+- **`await_response` was unbounded.** `accepted` says a package reached an inbox, never
+  that an answer is coming; a job dying between the two would have hung the tool call
+  forever. Now bounded by `wait_seconds` plus room to reply.
+- **The routed path was untested.** Every query in the suite took the fallback, because
+  the test helper supplied a conduit but no controller — so the first green run after the
+  change proved nothing at all. Now pinned by removal: with the unrouted read made to
+  raise, a query against a *running* job must still succeed.
+
 
 ---
 
