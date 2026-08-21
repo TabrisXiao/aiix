@@ -37,6 +37,7 @@ from aiix.orchestration.event_contract import (  # noqa: E402
 )
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.model_gateway import canonical_gateway_inputs  # noqa: E402
+from aiix_interface import InterfaceInbox  # noqa: E402
 
 # The churn marker the subagent's shell scans emit, and a marker from the
 # summary that is allowed to cross back into the major context.
@@ -50,6 +51,9 @@ def _start_orchestrated_application(workspace: Path, gateway):
     """Initialize the production runtime route for this context test."""
 
     orchestrator, bus = build_orchestrator(model_gateway=gateway)
+    # Replies are addressed to an attached frontend, so this test is one.
+    inbox = InterfaceInbox()
+    orchestrator.attach_interface(inbox.deliver)
     loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
     loop.start()
     request_id = new_message_id("req")
@@ -63,15 +67,15 @@ def _start_orchestrated_application(workspace: Path, gateway):
     )
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        event = bus.poll_output(timeout=0.1)
+        event = inbox.poll(timeout=0.1)
         if isinstance(event, Event) and event.type is EventType.WORKSPACE_STATUS:
             if orchestrator.context is None:
                 raise RuntimeError("Workspace initialization returned no context.")
-            return orchestrator.context, bus, loop
+            return orchestrator.context, bus, inbox, loop
     raise RuntimeError("Timed out initializing the orchestrated application.")
 
 
-def _create_orchestrated_session(app, bus):
+def _create_orchestrated_session(app, bus, inbox):
     """Create a session through the contract so its runtimes are registered."""
 
     request_id = new_message_id("req")
@@ -87,7 +91,7 @@ def _create_orchestrated_session(app, bus):
     )
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        event = bus.poll_output(timeout=0.1)
+        event = inbox.poll(timeout=0.1)
         if (
             isinstance(event, Event)
             and event.request_id == request_id
@@ -168,7 +172,7 @@ class RecordingModelGateway:
         )
 
 
-def _run_orchestrated_turn(bus, session_id: str, content: str) -> str:
+def _run_orchestrated_turn(bus, inbox, session_id: str, content: str) -> str:
     """Submit one turn through its session RuntimeObject and return final text."""
 
     request_id = new_message_id("req")
@@ -184,7 +188,7 @@ def _run_orchestrated_turn(bus, session_id: str, content: str) -> str:
     deadline = time.monotonic() + 15.0
     yielded = False
     while time.monotonic() < deadline:
-        event = bus.poll_output(timeout=0.1)
+        event = inbox.poll(timeout=0.1)
         if (
             isinstance(event, Event)
             and event.session_id == session_id
@@ -237,15 +241,16 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         os.environ["AIIX_MODEL_BACKEND"] = "mock"
         recorder = RecordingModelGateway(inner=MockModelGateway())
-        app, bus, loop = _start_orchestrated_application(Path(temp_dir), recorder)
+        app, bus, inbox, loop = _start_orchestrated_application(Path(temp_dir), recorder)
 
-        session = _create_orchestrated_session(app, bus)
+        session = _create_orchestrated_session(app, bus, inbox)
         print(f"session: {session.session_id}")
         main_agent = session.agents[session.main_runtime_id]
         print(f"major instruction chain: {main_agent.config['instruction_names']}\n")
 
         response_text = _run_orchestrated_turn(
             bus,
+            inbox,
             session.session_id,
             "run subagent demo",
         )
@@ -306,6 +311,7 @@ def main() -> int:
         prior_call_count = len(recorder.calls)
         _run_orchestrated_turn(
             bus,
+            inbox,
             session.session_id,
             "follow-up after delegation",
         )

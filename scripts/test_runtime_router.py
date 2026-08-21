@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.runtime.runtime_object import (  # noqa: E402
+    RuntimeInstruction,
     RuntimeOperationContext,
     RuntimeOperationKey,
 )
@@ -19,7 +20,6 @@ from aiix.runtime.runtime_registry import RuntimeRegistry  # noqa: E402
 from aiix.runtime.runtime_router import (  # noqa: E402
     RuntimeCancel,
     RuntimeEmpty,
-    RuntimeInstructionSend,
     RuntimeMessage,
     RuntimeMessageType,
     RuntimeResult,
@@ -217,18 +217,17 @@ def main() -> int:
             on_error=lambda exc: (_ for _ in ()).throw(exc),
         )
         assert instruction_module.entered.wait(timeout=2.0)
+        # Delivery is no longer the router's job — it is a port's, and the ordering
+        # guarantee moved with it (`Port.send(..., on_queued=...)`, covered in
+        # `test_ports.py`). What is still this test's business is the *runtime*
+        # behaviour underneath: an instruction accepted while an operation is running
+        # is applied at the next safe checkpoint and shows up in that operation's
+        # result.
         delivery_order: list[str] = []
-        instruction_reply = router.route(
-            _message(
-                RuntimeMessageType.INSTRUCTION_SEND,
-                source=tool.runtime_id,
-                target=agent.runtime_id,
-                signature="sig_instruction",
-                payload=RuntimeInstructionSend("more context"),
-            ),
-            before_delivery=lambda: delivery_order.append("accepted"),
+        agent.queue_instruction(
+            RuntimeInstruction("sig_instruction", "more context"),
+            on_queued=lambda: delivery_order.append("accepted"),
         )
-        assert instruction_reply.message_type is RuntimeMessageType.ACCEPTED
         assert delivery_order == ["accepted"]
         instruction_module.release.set()
         assert _wait_until(lambda: agent.check_status().status == "idle")

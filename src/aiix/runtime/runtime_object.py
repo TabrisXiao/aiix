@@ -44,10 +44,16 @@ class RuntimeOperationKey:
 
 @dataclass(slots=True, frozen=True)
 class RuntimeInstruction:
-    """Carry one instruction accepted while a runtime is active."""
+    """Carry one instruction accepted while a runtime is active.
+
+    `source` is who sent it, stamped by `Port` from the identity it was bound to at
+    hand-out time. It is not taken from the package: a sender that could write its own
+    name into the payload could write someone else's.
+    """
 
     signature: str
     payload: Any
+    source: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -247,8 +253,18 @@ class RuntimeObject:
         before_start: Callable[[], None] | None = None,
         resource_claims: tuple[RuntimeResourceClaim, ...] = (),
         admission_timeout: float | None = 0.0,
+        session_id: str | None = None,
     ) -> RuntimeAdmission:
-        """Start one module operation after local and scheduler admission."""
+        """Start one module operation after local and scheduler admission.
+
+        `session_id` is the session this *operation* belongs to, for the scheduler's
+        per-session accounting. It defaults to the runtime's own, which is right for a
+        runtime a session owns — but `D7` makes a session scope agent runtimes only, so
+        a runtime shared across sessions has none of its own and must be told whose
+        work it is about to run. Without that, every session's operations would share
+        one bucket and `max_active_operations_per_session` would silently become a
+        global cap, letting one busy session starve the rest.
+        """
 
         with self._lock:
             if self._closed or self.record.status in self._TERMINAL_STATUSES:
@@ -271,7 +287,7 @@ class RuntimeObject:
         lease: RuntimeLease | None = None
         if self._scheduler is not None:
             admission, lease = self._scheduler.acquire_operation(
-                self.record.session_id,
+                session_id if session_id is not None else self.record.session_id,
                 resource_claims,
                 timeout=admission_timeout,
             )

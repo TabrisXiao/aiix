@@ -505,12 +505,13 @@ def build_orchestrator(
 
         Deferred through the holder for the same reason `for_runtime` is: the context
         is built by the orchestrator's own factory, so the orchestrator does not exist
-        yet when this closure is made.
+        yet when this closure is made. Before it does there is no route at all — no
+        frontend can have attached, so the event has no addressee — and dropping it is
+        the honest answer rather than parking it somewhere nobody reads.
         """
 
         orchestrator = orchestrator_holder.get("orchestrator")
         if orchestrator is None:
-            shared_bus.emit(event)
             return
         orchestrator._publish(event)  # noqa: SLF001
 

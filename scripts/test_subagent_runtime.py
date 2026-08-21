@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_orchestrator  # noqa: E402
+from aiix_interface import InterfaceInbox  # noqa: E402
 from aiix.domain.protocol import new_message_id  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
     Event,
@@ -64,11 +65,11 @@ def _send(bus, event_type, payload, session_id=None) -> str:
     return request_id
 
 
-def _collect_until(bus, predicate, timeout: float = 10.0) -> list[Event]:
+def _collect_until(inbox, predicate, timeout: float = 10.0) -> list[Event]:
     events: list[Event] = []
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        item = bus.poll_output(timeout=0.1)
+        item = inbox.poll(timeout=0.1)
         if isinstance(item, Event):
             events.append(item)
             if predicate(item):
@@ -79,19 +80,22 @@ def _collect_until(bus, predicate, timeout: float = 10.0) -> list[Event]:
 def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         orchestrator, bus = build_orchestrator(model_gateway=MockModelGateway())
+        # Outbound traffic is addressed to an attached frontend, so the test has to be
+        # one: without a port there is nobody to publish to and nothing to observe.
+        inbox = InterfaceInbox()
+        orchestrator.attach_interface(inbox.deliver)
         loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
         loop.start()
         try:
             _send(bus, EventType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
-            _collect_until(bus, lambda event: event.type is EventType.WORKSPACE_STATUS)
+            _collect_until(inbox, lambda event: event.type is EventType.WORKSPACE_STATUS)
 
             _send(
                 bus,
                 EventType.SESSION_CREATE,
                 SessionCreate(session_config={"agent_category": "general_assistant"}),
             )
-            created = _collect_until(
-                bus,
+            created = _collect_until(inbox,
                 lambda event: event.type is EventType.SESSION_STATUS,
             )
             session_id = next(
@@ -106,8 +110,7 @@ def main() -> int:
                 RunMessage(content="run subagent demo"),
                 session_id,
             )
-            events = _collect_until(
-                bus,
+            events = _collect_until(inbox,
                 lambda event: (
                     event.type is EventType.RUN_RESPONSE
                     and getattr(event.payload, "mode", None) == "final"
@@ -143,18 +146,21 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         gateway = BlockingSubagentGateway()
         orchestrator, bus = build_orchestrator(model_gateway=gateway)
+        # Outbound traffic is addressed to an attached frontend, so the test has to be
+        # one: without a port there is nobody to publish to and nothing to observe.
+        inbox = InterfaceInbox()
+        orchestrator.attach_interface(inbox.deliver)
         loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
         loop.start()
         try:
             _send(bus, EventType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
-            _collect_until(bus, lambda event: event.type is EventType.WORKSPACE_STATUS)
+            _collect_until(inbox, lambda event: event.type is EventType.WORKSPACE_STATUS)
             _send(
                 bus,
                 EventType.SESSION_CREATE,
                 SessionCreate(session_config={"agent_category": "general_assistant"}),
             )
-            created = _collect_until(
-                bus,
+            created = _collect_until(inbox,
                 lambda event: event.type is EventType.SESSION_STATUS,
             )
             session_id = next(
@@ -168,8 +174,7 @@ def main() -> int:
                 RunMessage(content="run subagent demo"),
                 session_id,
             )
-            started_events = _collect_until(
-                bus,
+            started_events = _collect_until(inbox,
                 lambda event: event.type is EventType.SUBAGENT_STARTED,
             )
             started = next(
@@ -199,16 +204,14 @@ def main() -> int:
                 ),
                 session_id,
             )
-            _collect_until(
-                bus,
+            _collect_until(inbox,
                 lambda event: (
                     event.request_id == stop_request_id
                     and event.type is EventType.ACCEPTED
                 ),
             )
             gateway.release.set()
-            terminal = _collect_until(
-                bus,
+            terminal = _collect_until(inbox,
                 lambda event: (
                     event.type is EventType.RUN_RESPONSE
                     and getattr(event.payload, "mode", None) == "final"

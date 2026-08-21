@@ -438,7 +438,11 @@ class ShellExecutionUnit:
         try:
             runtime = self.runtime_registry.create(
                 runtime_kind="job",
-                session_id=session_id,
+                # Never a session: a job is not session-scoped (`D7`). The `session_id`
+                # this factory receives is the *creator's*, which is the shared tool
+                # runtime and has none anyway -- but relying on that would make the
+                # record's shape depend on who happened to create it.
+                session_id=None,
                 runtime_id=job_id,
                 parent_runtime_id=source_runtime_id,
                 module=module,
@@ -471,9 +475,17 @@ class ShellExecutionUnit:
                 )
             if not name:
                 continue
+            reports_to = str(spec.get("source_runtime_id") or "")
+            job_session_id = str(spec.get("session_id") or "") or None
+            # Bind the reporter *before* the work starts, not inside it. A runtime goes
+            # to `running` the moment its operation begins, and a job carries no session
+            # of its own (`D7`), so a lifecycle projection resolves its session through
+            # its parent. Re-parenting later means the first update -- the one saying it
+            # is running -- resolves to nobody and is silently not projected.
+            self.runtime_registry.reparent(runtime_id, reports_to)
             started = runtime.start_operation(
                 RuntimeOperationKey(
-                    str(spec.get("source_runtime_id") or ""),
+                    reports_to,
                     str(spec.get("signature") or instruction.signature),
                 ),
                 dict(spec),
@@ -485,6 +497,7 @@ class ShellExecutionUnit:
                 ),
                 thread_name=f"aiix-job-monitor-{runtime_id}",
                 admission_timeout=None,
+                session_id=job_session_id,
             )
             if not started:
                 try:
@@ -580,7 +593,11 @@ class ShellExecutionUnit:
             )
             runtime = self.runtime_registry.create(
                 runtime_kind="job",
-                session_id=session_id,
+                # A job carries no session (`D7`); the work it runs carries one, and
+                # the operation is attributed with it below. Creating it *with* a
+                # session collides on restart, because the record it is reattaching to
+                # was written without one.
+                session_id=None,
                 runtime_id=job_id,
                 parent_runtime_id=source_runtime_id,
                 signature=signature,
@@ -591,6 +608,7 @@ class ShellExecutionUnit:
             admission = runtime.start_operation(
                 RuntimeOperationKey(source_runtime_id, signature),
                 None,
+                session_id=session_id,
                 on_result=lambda _result, recovered_job_id=job_id: (
                     self._dispatch_job_completion(recovered_job_id)
                 ),
@@ -801,7 +819,11 @@ class ShellExecutionUnit:
         try:
             runtime = self.runtime_registry.create(
                 runtime_kind="job",
-                session_id=session_id,
+                # A job carries no session (`D7`); the work it runs carries one, and
+                # the operation is attributed with it below. Creating it *with* a
+                # session collides on restart, because the record it is reattaching to
+                # was written without one.
+                session_id=None,
                 runtime_id=job_id,
                 parent_runtime_id=source_runtime_id,
                 signature=context.signature,
@@ -884,6 +906,7 @@ class ShellExecutionUnit:
             on_error=monitor_failed,
             thread_name=f"aiix-job-monitor-{job_id}",
             admission_timeout=None,
+            session_id=session_id,
         )
         launched = started and module.launched.wait(timeout=10.0)
         if not launched or module.launch_error:

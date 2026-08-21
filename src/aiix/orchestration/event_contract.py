@@ -56,10 +56,6 @@ class EventType(Enum):
     RUNTIME_CANCEL = "request.runtime.cancel"
     RUNTIME_INSTRUCTION = "request.runtime.instruction"
     RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
-    # The frontend asking to participate: it requests a port of its own and is given
-    # an identity to be addressed by. Answered before the workspace exists, because a
-    # frontend needs somewhere to receive replies before it can ask for anything else.
-    INTERFACE_ATTACH = "request.interface.attach"
     # -- inbound (source: AGENT_RUNTIME) --
     TOOL_EXEC = "request.tool.exec"
 
@@ -155,18 +151,16 @@ class WorkspaceStatus(Payload):
 
 
 @dataclass(slots=True, frozen=True)
-class InterfaceAttach(Payload):
-    """Ask the orchestrator for a port of this frontend's own.
+class InterfaceAttached(Payload):
+    """The identity this frontend is addressed by from now on.
 
-    Carries nothing: a frontend cannot name its own identity, because an identity it
-    chose would be one it could also forge. The orchestrator assigns it, exactly as it
+    There is no matching inbound request. Attaching is a direct call on the
+    Orchestrator carrying the frontend's receive channel, because creating a conduit
+    cannot travel over the conduit it creates. This is the announcement that follows,
+    sent through the new port so delivering it proves the port works. A frontend
+    still cannot name its own identity: the Orchestrator assigns it, exactly as it
     does for a runtime.
     """
-
-
-@dataclass(slots=True, frozen=True)
-class InterfaceAttached(Payload):
-    """The identity this frontend is addressed by from now on."""
 
     interface_id: str
 

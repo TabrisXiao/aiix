@@ -19,6 +19,7 @@ from aiix_interface import (
     EventBus,
     GatewayClient,
     InterfaceConfig,
+    InterfaceInbox,
     InterfaceProtocol,
     InterfaceResponse,
 )
@@ -31,7 +32,7 @@ def _render_output_item(
     renderer: CliRenderer,
     item,
 ) -> None:
-    """Track, filter, and render one output-plane item.
+    """Track, filter, and render one item from the frontend's inbox.
 
     The client is told about each contract event *before* rendering so
     `has_active_work()` clears exactly when the user sees a turn's terminal event.
@@ -46,11 +47,11 @@ def _render_output_item(
 
 def _printer_loop(
     protocol: InterfaceProtocol,
-    bus: EventBus,
+    inbox: InterfaceInbox,
     renderer: CliRenderer,
     stop_event: threading.Event,
 ) -> None:
-    """Drain the event bus output plane and render each item on one dedicated thread.
+    """Drain this frontend's inbox and render each item on one dedicated thread.
 
     A single consumer is what removes the multi-thread print races: the
     orchestrator's threads and the input path both only *enqueue*; this loop is the
@@ -58,10 +59,10 @@ def _printer_loop(
     """
 
     while not stop_event.is_set():
-        item = bus.poll_output(timeout=0.15)
+        item = inbox.poll(timeout=0.15)
         if item is not None:
             _render_output_item(protocol, renderer, item)
-    for item in bus.drain_output():
+    for item in inbox.drain():
         _render_output_item(protocol, renderer, item)
 
 
@@ -204,9 +205,9 @@ def _serve(
     """Run the session loop: start the orchestrator, handshake, then read + process.
 
     The orchestrator dispatch loop runs on its own thread reading the shared bus.
-    The startup handshake (status + create session) drains the output plane
-    directly, so it happens **before** the printer thread starts; the printer then
-    becomes the single consumer for the interactive phase. `read_line` raises
+    The startup handshake (attach, status, create session) drains the frontend's
+    inbox directly, so it happens **before** the printer thread starts; the printer
+    then becomes the single consumer for the interactive phase. `read_line` raises
     EOFError at end / Ctrl+D and KeyboardInterrupt on Ctrl+C.
     """
 
@@ -220,8 +221,8 @@ def _serve(
     stop_event = threading.Event()
     printer: threading.Thread | None = None
     try:
-        # Ask for a port before anything else: replies should arrive on this
-        # frontend's own port, including the reply to the workspace request below.
+        # Hand over an inbox before anything else: replies arrive on this frontend's
+        # own port, including the reply to the workspace request below.
         client.attach()
         # Then establish the workspace: the orchestrator has no services until it
         # succeeds, and stops outright if it fails.
@@ -229,17 +230,17 @@ def _serve(
         client.check_status()
         client.create_session()
         if not renderer._raw:
-            _report_api_key_warning(client, bus)
+            _report_api_key_warning(client)
         renderer.set_interactive(True)
         history_provider = getattr(renderer, "conversation_history", None)
         if callable(history_provider):
             protocol.set_history_provider(history_provider)
 
         # Start the single output consumer only after the blocking handshake, so
-        # the two never both drain the output plane.
+        # the two never both drain the inbox.
         printer = threading.Thread(
             target=_printer_loop,
-            args=(protocol, bus, renderer, stop_event),
+            args=(protocol, client.inbox, renderer, stop_event),
             name="aiixc-printer",
             daemon=True,
         )
@@ -261,8 +262,8 @@ def _serve(
             if not line.strip():
                 continue
 
-            # Classify + act; the result is pushed to the output plane (rendered by
-            # the printer). Only the directive is handled here.
+            # Classify + act; the result is queued on the inbox (rendered by the
+            # printer). Only the directive is handled here.
             record_user_input = getattr(renderer, "record_user_input", None)
             if callable(record_user_input):
                 record_user_input(line)
@@ -291,7 +292,7 @@ def _serve(
         # Stop the orchestrator loop, then flush whatever it emitted on the way out.
         bus.close_input()
         loop_thread.join(timeout=5)
-        for item in bus.drain_output():
+        for item in client.inbox.drain():
             _render_output_item(protocol, renderer, item)
 
 
@@ -324,7 +325,7 @@ def _resolve_cli_confirmation(
     return protocol.resolve_confirmation(confirmation_id, accepted), False
 
 
-def _report_api_key_warning(client: GatewayClient, bus: EventBus) -> None:
+def _report_api_key_warning(client: GatewayClient) -> None:
     """Report only an actionable missing-key warning; success stays quiet."""
 
     status = client.refresh_secret_status()
@@ -333,12 +334,12 @@ def _report_api_key_warning(client: GatewayClient, bus: EventBus) -> None:
 
     store = client.secret_store_label
     if client.secret_store_is_persistent:
-        bus.emit_system(
+        client.inbox.note_system(
             "sys> no api key set. Use "
             f"/secret.set {client.config.credential_name} <value> to save one to {store}."
         )
     else:
-        bus.emit_system(
+        client.inbox.note_system(
             "sys> no api key set. Use "
             f"/secret.set {client.config.credential_name} <value> "
             "for this session (not persisted here)."

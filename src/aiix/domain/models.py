@@ -7,11 +7,19 @@ from typing import Any
 
 from aiix.domain.inference import InformationMetadata
 
-SESSION_SCHEMA_VERSION = 8
+SESSION_SCHEMA_VERSION = 9
 
-# Session-lifetime hosts: exactly one of each per session. Asking for one by kind
-# returns the session's own, creating it if the session has none yet.
-SESSION_HOST_RUNTIME_KINDS = frozenset({"agent", "standby_tool"})
+# Session-lifetime hosts: exactly one per session. Asking for one by kind returns the
+# session's own, creating it if the session has none yet.
+#
+# Only `agent` qualifies. A session scopes agent runtimes and nothing else (`D7`), so a
+# tool runtime is not a session host -- there is one per *orchestrator*, shared by every
+# session, and it is reached as a capability rather than as a session's own.
+SESSION_HOST_RUNTIME_KINDS = frozenset({"agent"})
+
+# Kinds a session scopes. `subagent` is an agent, so a session scopes it too; it is
+# per-request rather than session-lifetime, which is a different axis.
+SESSION_SCOPED_RUNTIME_KINDS = frozenset({"agent", "subagent"})
 
 # Per-request runtimes: a fresh one for every piece of work, and one-shot. Asking for
 # one by kind must *mint* it — returning an existing instance would hand new work to a
@@ -19,7 +27,16 @@ SESSION_HOST_RUNTIME_KINDS = frozenset({"agent", "standby_tool"})
 # a convention each caller has to remember (refactor.md G5/G6).
 PER_REQUEST_RUNTIME_KINDS = frozenset({"subagent", "job"})
 
-RUNTIME_KINDS = set(SESSION_HOST_RUNTIME_KINDS | PER_REQUEST_RUNTIME_KINDS)
+# Orchestrator-owned: one per orchestrator, shared by every session, owned by nothing
+# smaller (`D7`). Reached as a capability through `get_any_port(kind)`, never named, so
+# no caller has to know there is only one.
+ORCHESTRATOR_RUNTIME_KINDS = frozenset({"standby_tool"})
+
+RUNTIME_KINDS = set(
+    SESSION_HOST_RUNTIME_KINDS
+    | PER_REQUEST_RUNTIME_KINDS
+    | ORCHESTRATOR_RUNTIME_KINDS
+)
 
 # Per-request kinds that a restart may reattach to, rather than declare lost.
 #
@@ -60,12 +77,21 @@ class RuntimeRecord:
 
     runtime_id: str
     runtime_kind: str
-    session_id: str
+    # `None` for a runtime no session owns. A session scopes agent runtimes only
+    # (`D7`), so the orchestrator's shared tool runtime has no session, and the work it
+    # runs carries its own session per operation.
+    session_id: str | None
     parent_runtime_id: str | None
     signature: str | None
     status: str
     created_at: str
     updated_at: str
+    # Who called `create_runtime`. Distinct from `parent_runtime_id`, which means "the
+    # runtime this work reports to" and is deliberately re-pointed once the reporter is
+    # known -- a subagent is created by a tool runtime and then re-parented to the
+    # agent waiting on it. One field cannot carry both: addressing needs the creator
+    # (a capability it was handed), reporting needs the reporter.
+    created_by_runtime_id: str | None = None
 
     def __post_init__(self) -> None:
         """Reject unsupported kinds and lifecycle states at the domain boundary."""
@@ -87,10 +113,21 @@ class RuntimeRecord:
         return cls(
             runtime_id=str(payload["runtime_id"]),
             runtime_kind=str(payload["runtime_kind"]),
-            session_id=str(payload["session_id"]),
+            session_id=(
+                str(payload["session_id"])
+                if payload.get("session_id") is not None
+                else None
+            ),
             parent_runtime_id=(
                 str(payload["parent_runtime_id"])
                 if payload.get("parent_runtime_id") is not None
+                else None
+            ),
+            # Absent in records written before this field existed. Those runtimes are
+            # being reconciled, not addressed, so an unknown creator is harmless.
+            created_by_runtime_id=(
+                str(payload["created_by_runtime_id"])
+                if payload.get("created_by_runtime_id") is not None
                 else None
             ),
             signature=(
@@ -228,7 +265,6 @@ class SessionRecord:
     status: str
     updated_at: str
     main_runtime_id: str
-    tool_runtime_id: str
     runtime_ids: list[str] = field(default_factory=list)
     agents: dict[str, AgentRecord] = field(default_factory=dict)
     command_tool_calls: list[CommandToolCallRecord] = field(default_factory=list)
@@ -252,7 +288,6 @@ class SessionRecord:
                 f"expected {SESSION_SCHEMA_VERSION}."
             )
         main_runtime_id = str(payload["main_runtime_id"])
-        tool_runtime_id = str(payload["tool_runtime_id"])
         raw_agents = payload.get("agents")
         if not isinstance(raw_agents, dict) or not raw_agents:
             raise ValueError("Session agents must be a non-empty object.")
@@ -329,9 +364,8 @@ class SessionRecord:
         runtime_ids = [str(runtime_id) for runtime_id in raw_runtime_ids]
         if len(runtime_ids) != len(set(runtime_ids)):
             raise ValueError("Session runtime IDs must be unique.")
-        for runtime_id in (main_runtime_id, tool_runtime_id):
-            if runtime_id not in runtime_ids:
-                runtime_ids.append(runtime_id)
+        if main_runtime_id not in runtime_ids:
+            runtime_ids.append(main_runtime_id)
         missing_runtime_refs = set(agents) - set(runtime_ids)
         if missing_runtime_refs:
             raise ValueError(
@@ -345,7 +379,6 @@ class SessionRecord:
             status=str(payload["status"]),
             updated_at=str(payload["updated_at"]),
             main_runtime_id=main_runtime_id,
-            tool_runtime_id=tool_runtime_id,
             runtime_ids=runtime_ids,
             agents=agents,
             command_tool_calls=command_tool_calls,
