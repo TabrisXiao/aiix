@@ -25,10 +25,9 @@ Findings are numbered `G*`, decisions `D*`. A `DECIDED` entry is closed to
 re-litigation; reopen one only with a reason recorded here.
 
 **Where the refactor stands.** Every `G*`/`D*` entry is built, resolved, withdrawn, or
-explicitly deferred. `G11` is now audited: start is uniform, terminate is implicit for
-one-shot kinds, and the audit surfaced one open decision — whether a one-shot runtime
-that never receives work should be reaped by a sweep, or whether per-site disposal
-remains the only guarantee.
+explicitly deferred. `G11` is audited: start is uniform, terminate is implicit for
+one-shot kinds, and the one question it raised — whether to reap a one-shot that never
+receives work — is decided: no backstop, per-site disposal is enough.
 
 Some entries turned out not to be work at all, and are recorded in place rather than
 deleted, because their one-line summaries read as actionable and would be picked up
@@ -1828,10 +1827,16 @@ inbox handler, so a reattached or foreground-started job accepted its work packa
 never started it. The runtime would have sat non-terminal forever. The bug was found
 because a *query* went unanswered, not because anything noticed the leak.
 
-**Open decision:** whether to add a backstop — a sweep that terminates one-shot runtimes
-left non-terminal with no operation past some age — or to keep relying on per-site
-disposal. A sweep is the only thing that would have caught the handler bug on its own; it
-is also a timer-based rule of the kind this design has otherwise avoided.
+**DECIDED: no backstop.** Per-site disposal is the only guarantee, and that is accepted.
+Whether a request was ever started is not something the system needs to track: the leak
+costs one admission slot out of `max_active_runtimes` (256, and 32 per session), and
+startup reconciliation marks every non-terminal record `lost`, so nothing survives a
+restart. It also requires a defect to occur at all. A timer-based sweep would buy a
+bounded, self-clearing cost at the price of a rule this design has otherwise avoided.
+
+Worth knowing rather than acting on: a leak that recurred *per turn* rather than per bug
+would reach the 32-per-session limit quickly. That is a symptom you would notice through
+admission failures, not something the sweep would have hidden better.
 
 ### The trap: `admission_timeout=None` does not mean "no timeout"
 
