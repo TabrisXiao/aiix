@@ -598,7 +598,7 @@ to a field on the request.
 **Superseded an earlier decision in this file that made the frontend a runtime.** That
 is withdrawn (see the withdrawal note under `G10`).
 
-Built, except for the tool-confirmation simplification below, which is still open.
+Built, tool-confirmation simplification included.
 
 The interface gets an **ID so it can be addressed**, and nothing more. Think of it as a
 port: an endpoint messages are routed to, not an object the Orchestrator owns, starts,
@@ -616,7 +616,7 @@ communication and leave its shape open. The one caution: it should not carry the
 `runtime_` prefix, since that would imply exactly the runtime-ness this decision
 rejects.
 
-### The tool-confirmation simplification still holds — **NOT YET BUILT**
+### The tool-confirmation simplification still holds — **BUILT**
 
 This does **not** depend on the interface being a runtime — only on it being
 addressable.
@@ -632,11 +632,40 @@ and later a final response carrying the decision. The pending entry lives with t
 *requester* per D1, so the port itself tracks nothing. The broker's reason for existing
 dissolves and `request.tool.confirm` stops being a special inbound event.
 
-This was bundled with the output-plane deletion and should not have been: it never
-depended on the carrier. The outbound ask already travels by port like everything else,
-so this is its own change. Until it lands there is **exactly one** `ToolConfirmationBroker`,
-held by the context — two of them silently break confirmation, because the turn's sink
-waits on one while the frontend's reply resolves the other and the tool call hangs.
+**Built.** `ToolConfirmationBroker` is deleted. The pending entry lives with the
+requester: the agent plans `confirm_<signature>` on its own `RuntimeRequestController`
+and parks in `await_response`, and `_handle_tool_confirm` answers it like any other
+request. The durable interaction record is the index of what is awaiting a decision —
+there is no side table — and `TOOL_CALL_REQUESTED`, already addressed to the frontend
+that asked (`D3`), *is* the ask.
+
+The trap it removes goes with it: there is no longer a wake-by-signature channel that
+could be instantiated twice, so no configuration in which the turn waits on one broker
+while the reply resolves another.
+
+**What the broker did that the controller does not.** Three things had to be re-homed
+rather than deleted, and one narrowed:
+
+- *Durable registration* moved to the agent, which already holds `session_service` —
+  and is where `D1` says it belongs, since the agent is the one waiting. Still written
+  before the ask goes out, so a decision can never arrive for something no record shows
+  as pending.
+- *Option validation* moved to `_handle_tool_confirm`, which reads the options from the
+  durable record.
+- *Cancellation* is hooked explicitly on the token. **Cancelling a runtime does not
+  cascade into its open requests**, which is the one thing that was assumed and is not
+  true: without the hook, interrupting a run leaves the worker parked forever. Found as
+  a hang, diagnosed with a thread dump.
+- *Stale detection* **narrowed**. The broker kept a 2048-entry ring of resolved
+  signatures; the durable record retains exactly one, `last_tool_interaction`. Answering
+  the prompt you just answered still reports `stale`; replaying an older one now reports
+  `unknown`. Both are refusals and neither reaches a runtime, so the cost is a less
+  precise error message in a case that does not arise in practice.
+
+`request.tool.confirm` **remains** an inbound event, contrary to the sketch above. It is
+how a frontend says what it decided, and there is no generic "respond to a request"
+inbound verb to replace it with. What is gone is the bespoke *channel* behind it, which
+was the substance.
 
 ### Port lifecycle is still needed — but it is not runtime lifecycle
 

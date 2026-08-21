@@ -76,7 +76,6 @@ from aiix.orchestration.turn_helpers import (
     _session_updated_payload,
     _should_run_initial_triage,
 )
-from aiix.orchestration.tool_confirmation import ToolConfirmationBroker
 from aiix.orchestration.activity_recorder import ActivityRecorder
 from aiix.orchestration.ports import (
     PORT_ACCEPTED,
@@ -102,7 +101,7 @@ from aiix.runtime.runtime_modules import (
     StandbyToolModule,
     StandbyToolPayload,
 )
-from aiix.runtime.agent import AgentRuntime
+from aiix.runtime.agent import AgentRuntime, ToolApprovalDecision
 from aiix.runtime.agent_update import AgentUpdateType
 from aiix.runtime.runtime_object import (
     RuntimeInstruction,
@@ -297,7 +296,6 @@ class Orchestrator(AiixUnit):
             str, Callable[[str, str], "RuntimeObject | None"]
         ] = {}
         self._runtime_router: RuntimeRouter | None = None
-        self._confirmation_broker: ToolConfirmationBroker | None = None
         self._runtime_subscription_remove: Callable[[], None] | None = None
         self._runtime_watch_all: set[str] = set()
         self._runtime_watches: dict[str, set[str]] = {}
@@ -526,8 +524,7 @@ class Orchestrator(AiixUnit):
     def shutdown(self) -> None:
         """Cancel in-flight runtime operations and join their workers."""
 
-        if self._confirmation_broker is not None:
-            self._confirmation_broker.cancel_all("Orchestrator is shutting down.")
+        self._cancel_pending_confirmations("Orchestrator is shutting down.")
         if self._runtime_subscription_remove is not None:
             self._runtime_subscription_remove()
             self._runtime_subscription_remove = None
@@ -840,11 +837,47 @@ class Orchestrator(AiixUnit):
                     if origin != interface_id
                 }
             abandoned = existed and not self._interfaces
-        if abandoned and self._confirmation_broker is not None:
-            self._confirmation_broker.cancel_all(
+        if abandoned:
+            self._cancel_pending_confirmations(
                 "The frontend that could answer this confirmation disconnected."
             )
         return existed
+
+    def _cancel_pending_confirmations(self, reason: str) -> None:
+        """Reject every decision nobody can make any more.
+
+        The durable interaction records are the index — there is no side table of
+        waiters — so this walks them, finds the runtime each names, and cancels the
+        open request that runtime is parked on. Cancelling is what `await_response`
+        turns into a rejection.
+
+        Best-effort throughout: a session that cannot be read, or a runtime already
+        gone, is one with nobody left waiting.
+        """
+
+        if self._ctx is None or self._runtime_registry is None:
+            return
+        try:
+            sessions = self._ctx.session_service.list_sessions()
+        except Exception:  # noqa: BLE001
+            return
+        for session in sessions:
+            pending = self._ctx.session_service.list_pending_tool_interactions(
+                session.session_id
+            )
+            for signature, interaction in pending.items():
+                runtime = self._runtime_registry.get(
+                    str(interaction.get("runtime_id") or "")
+                )
+                if runtime is None:
+                    continue
+                try:
+                    runtime.requests.cancel(
+                        AgentRuntime.confirmation_signature(signature)
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+        _ = reason
 
     def _resolve_port_target(self, target_id: str) -> "RuntimeObject | None":
         """Resolve one port target. Only the Orchestrator may turn an ID into a target.
@@ -1118,7 +1151,6 @@ class Orchestrator(AiixUnit):
         # handshakes working.
         # The context's broker, not a second one: a confirmation waited on here
         # and resolved there would never meet.
-        self._confirmation_broker = context.confirmation_broker
         self._runtime_subscription_remove = context.runtime_registry.subscribe(
             self._on_runtime_updated
         )
@@ -1147,7 +1179,6 @@ class Orchestrator(AiixUnit):
             self._exec_tools = None
             self._runtime_registry = None
             self._runtime_router = None
-            self._confirmation_broker = None
             if self._runtime_subscription_remove is not None:
                 self._runtime_subscription_remove()
                 self._runtime_subscription_remove = None
@@ -1767,30 +1798,100 @@ class Orchestrator(AiixUnit):
         )
 
     def _handle_tool_confirm(self, request: Event) -> None:
-        """Resume or reject one backend-owned paused tool call."""
+        """Answer the open confirmation request a paused agent is waiting on.
+
+        There is no confirmation broker any more. The agent that asked holds the
+        pending entry in its own `RuntimeRequestController` (`D1`/`D2`), and the
+        durable interaction record is the index of what is awaiting a decision — so a
+        decision is delivered the same way every other answer is, by responding to an
+        open request. What is gone is a second wake-by-signature channel that could be
+        instantiated twice and silently strand a turn.
+        """
 
         if not request.session_id or not isinstance(request.payload, ToolConfirm):
             self._reject(request, "A session_id and tool confirmation are required.")
             return
-        if self._confirmation_broker is None:
+        if self._ctx is None or self._runtime_registry is None:
             self._reject(request, "Tool confirmation service is unavailable.")
             return
-        result = self._confirmation_broker.resolve(
-            request.session_id,
-            request.payload.signature,
-            request.payload.decision,
-            request.payload.message,
-        )
-        if result == "accepted":
-            self._accept(request, "Tool confirmation accepted.")
+
+        signature = request.payload.signature
+        decision = request.payload.decision.strip().lower()
+        if decision not in {"approve", "reject"}:
+            self._reject(
+                request,
+                "Decision must be 'approve' or 'reject'.",
+                code="INVALID_DECISION",
+            )
             return
-        messages = {
-            "unknown": ("Unknown tool confirmation signature.", "UNKNOWN_TOOL_CONFIRMATION"),
-            "stale": ("Tool confirmation was already resolved.", "STALE_TOOL_CONFIRMATION"),
-            "invalid": ("Decision must be 'approve' or 'reject'.", "INVALID_DECISION"),
+
+        interaction = self._ctx.session_service.get_pending_tool_interaction(
+            request.session_id,
+            signature,
+        )
+        if interaction is None:
+            # Nothing pending. If the *last* resolved interaction is this one, the
+            # decision is late rather than invented — a frontend answering the prompt
+            # it already answered. Only the latest is retained, by design: the durable
+            # record is the index, and it is deliberately bounded. An older replay
+            # reports `unknown`, which was `stale` while a 2048-entry ring existed.
+            last = self._ctx.session_service.last_tool_interaction(request.session_id)
+            already_resolved = (
+                isinstance(last, dict) and str(last.get("signature") or "") == signature
+            )
+            self._reject(
+                request,
+                (
+                    "Tool confirmation was already resolved."
+                    if already_resolved
+                    else "Unknown tool confirmation signature."
+                ),
+                code=(
+                    "STALE_TOOL_CONFIRMATION"
+                    if already_resolved
+                    else "UNKNOWN_TOOL_CONFIRMATION"
+                ),
+            )
+            return
+
+        options = {
+            str(option).strip().lower()
+            for option in interaction.get("confirmation_options", []) or []
         }
-        message, code = messages[result]
-        self._reject(request, message, code=code)
+        if options and decision not in options:
+            self._reject(
+                request,
+                "Decision must be 'approve' or 'reject'.",
+                code="INVALID_DECISION",
+            )
+            return
+
+        runtime = self._runtime_registry.get(str(interaction.get("runtime_id") or ""))
+        confirm_signature = AgentRuntime.confirmation_signature(signature)
+        pending = (
+            runtime.requests.get(confirm_signature) if runtime is not None else None
+        )
+        # A durable record with no open request behind it means the waiter has already
+        # moved on -- answered, cancelled, or gone with its runtime. That is `stale`,
+        # not `unknown`: the signature was real.
+        if runtime is None or pending is None or pending.status in TERMINAL_REQUEST_STATUSES:
+            self._reject(
+                request,
+                "Tool confirmation was already resolved.",
+                code="STALE_TOOL_CONFIRMATION",
+            )
+            return
+
+        runtime.requests.respond(
+            confirm_signature,
+            ToolApprovalDecision(
+                approved=decision == "approve",
+                message=request.payload.message,
+            ),
+            final=True,
+            success=True,
+        )
+        self._accept(request, "Tool confirmation accepted.")
 
     # -- Runtime ownership -----------------------------------------------------
 

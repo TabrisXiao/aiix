@@ -438,6 +438,63 @@ class SessionService:
         self._storage.sessions.save(session)
         return session
 
+    def get_pending_tool_interaction(
+        self,
+        session_id: str,
+        signature: str,
+    ) -> dict[str, object] | None:
+        """Return one paused tool interaction, or None if nothing is pending for it.
+
+        The durable record *is* the index of what is awaiting a decision — there is no
+        side table. Whoever validates an incoming decision reads the options and the
+        waiting runtime from here.
+        """
+
+        try:
+            session = self.get_session(session_id)
+        except Exception:  # noqa: BLE001
+            return None
+        pending = session.recovery_payload.get("pending_tool_interactions", {})
+        if not isinstance(pending, dict):
+            return None
+        interaction = pending.get(signature)
+        return dict(interaction) if isinstance(interaction, dict) else None
+
+    def last_tool_interaction(self, session_id: str) -> dict[str, object] | None:
+        """Return the most recently resolved tool interaction, if any.
+
+        `clear_pending_tool_interaction` retains exactly one, deliberately bounded.
+        That is enough to tell a *stale* decision — an answer to something already
+        decided — from an *unknown* one, for the case that actually happens: a frontend
+        answering the prompt it just answered.
+        """
+
+        try:
+            session = self.get_session(session_id)
+        except Exception:  # noqa: BLE001
+            return None
+        last = session.recovery_payload.get("last_tool_interaction")
+        return dict(last) if isinstance(last, dict) else None
+
+    def list_pending_tool_interactions(
+        self,
+        session_id: str,
+    ) -> dict[str, dict[str, object]]:
+        """Return every paused tool interaction in one session, by signature."""
+
+        try:
+            session = self.get_session(session_id)
+        except Exception:  # noqa: BLE001
+            return {}
+        pending = session.recovery_payload.get("pending_tool_interactions", {})
+        if not isinstance(pending, dict):
+            return {}
+        return {
+            str(signature): dict(interaction)
+            for signature, interaction in pending.items()
+            if isinstance(interaction, dict)
+        }
+
     def set_pending_tool_interaction(
         self,
         session_id: str,
