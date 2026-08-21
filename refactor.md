@@ -24,15 +24,24 @@ those that have landed say so.
 Findings are numbered `G*`, decisions `D*`. A `DECIDED` entry is closed to
 re-litigation; reopen one only with a reason recorded here.
 
-**Where the refactor stands.** Every `G*`/`D*` entry is now built, withdrawn, or
-explicitly deferred. Two of the last items turned out not to be work at all — `G8`'s
-single-walk unification (its constraints were already met; only a test was missing) and
-`G8`'s query cleanup (its premise does not survive tracing). Both are recorded in place
-rather than deleted, because the one-line summaries read as actionable and would be
-picked up again.
+**Where the refactor stands.** Every `G*`/`D*` entry is built, resolved, withdrawn, or
+explicitly deferred — **except `G11`**, which is the one thing still genuinely open and
+is low severity: no audit has been done of whether start/terminate is uniform across
+runtime kinds.
+
+Some entries turned out not to be work at all, and are recorded in place rather than
+deleted, because their one-line summaries read as actionable and would be picked up
+again: `G8`'s single-walk unification (its constraints were already met; only a test was
+missing) and `G8`'s query cleanup (its premise did not survive tracing — what *was*
+missing is that queries did not route, which is now fixed). `D7`'s addressing boundary
+was built and then removed for the same kind of reason.
 
 Deliberately deferred, unchanged: the `signal.*` / `info.*` rename. Do not pick it up
 because it is the last unticked box.
+
+Recorded but outside this refactor: the shell tool has **no working-directory
+confinement** — `working_directory` is model-supplied and nothing checks it against the
+workspace. It is the real isolation question and needs its own decision.
 
 ---
 
@@ -148,7 +157,18 @@ missing is the pending *bookkeeping*, not the context shape.
 
 ---
 
-## G0. The pending-resolution mechanism exists; background work bypasses it — **confirmed**
+## G0. The pending-resolution mechanism exists; background work bypasses it — **RESOLVED**
+
+**Resolved.** Background work no longer enters as an unlinked session message. A shell
+job's completion is sent as an `update` package carrying
+`signature_id=<the requester's>`, `stage=RequestStage.CLOSE` and
+`reporter_signature_id=<the job runtime>` (`Orchestrator._submit_background_result`),
+and the agent applies it to its own controller with `request_controller.respond(...)`.
+Subagents report the same way. `RuntimeInput` — the type the bypass ran through — no
+longer exists anywhere in `src/`.
+
+The finding below is kept as written, because the two-paths analysis is what produced
+`D1` and `D5`.
 
 **Severity: high.** This is the root cause. G1, G2 and G3 are all consequences of it,
 and collapse into a single piece of work once this is fixed.
@@ -198,7 +218,12 @@ result payload gains explicit fields.
 
 ---
 
-## G1. Requests are closed at acceptance, never held pending — **confirmed**
+## G1. Requests are closed at acceptance, never held pending — **RESOLVED**
+
+**Resolved.** A tool result that only *starts* background work no longer closes its
+request: the agent tracks `deferred_signatures` and responds `final=not deferred`, so
+the request stays open until the real close report arrives. Acceptance and completion
+are two responses to one request, which is what `D1` describes.
 
 **Severity: high.** This is the core mechanism of the intended lifecycle.
 **Consequence of G0** — fix together.
@@ -269,7 +294,10 @@ generalizing the wake:
 
 ---
 
-## G2 (original finding). Two different runtime → orchestrator channels — **confirmed**
+## G2 (original finding, kept as history) — **RESOLVED above**
+
+Retained only so the reasoning that produced the fix is readable. Read `G2` above for
+what is true now; nothing here is outstanding.
 
 **Severity: medium.** Works today; violates the "one contract" intent of point 3.
 **Consequence of G0** — routing completions as `RuntimeResult` removes the second
@@ -294,7 +322,11 @@ filed as a contract event like any other request, and the sink callable disappea
 
 ---
 
-## G3. `RuntimeInput` is misnamed — **superseded by G0**
+## G3. `RuntimeInput` is misnamed — **RESOLVED (the type is gone)**
+
+Superseded by `G0`, and then removed outright: `RuntimeInput` does not exist in `src/`.
+Background work reports as an `update` package naming the request it concerns, so there
+is no longer a type that pretends a completion is fresh input.
 
 **Severity: low on its own; do not fix independently.**
 
@@ -556,7 +588,13 @@ benefit.
 ---
 
 
-## G6. Who creates a runtime when no receiver exists — **unverified**
+## G6. Who creates a runtime when no receiver exists — **RESOLVED**
+
+**Resolved by `G5`/`D4`.** The tool no longer constructs anything. It calls
+`conduit.create_runtime("job")` / `("subagent")`, which reaches
+`Orchestrator.create_runtime_of_kind` and the factory registered for that kind. The
+constructor call now sits with the Orchestrator, which is what the target architecture
+described; the finding below records why it was not obvious that this mattered.
 
 The described flow has the *Orchestrator* discover that no runtime can receive a
 request and create one. Currently the tool implementation creates it: the shell and
@@ -570,7 +608,12 @@ difference in where the constructor call sits.
 
 ---
 
-## G7. Append-without-inference is now required, and has no safe home — **confirmed**
+## G7. Append-without-inference is now required, and has no safe home — **RESOLVED**
+
+**Resolved.** It has a home: `AgentUpdateType.STATUS_UPDATE`, whose
+`warrants_inference` is `False` on the enum member itself. A reporting runtime chooses
+from that closed set, so "record this but do not spend a model call" is stated by the
+sender rather than inferred by the receiver.
 
 **Severity: medium.** Upgraded from doc-only: D1 gives this a concrete consumer.
 
