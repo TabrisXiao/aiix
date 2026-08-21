@@ -24,6 +24,16 @@ those that have landed say so.
 Findings are numbered `G*`, decisions `D*`. A `DECIDED` entry is closed to
 re-litigation; reopen one only with a reason recorded here.
 
+**Where the refactor stands.** Every `G*`/`D*` entry is now built, withdrawn, or
+explicitly deferred. Two of the last items turned out not to be work at all — `G8`'s
+single-walk unification (its constraints were already met; only a test was missing) and
+`G8`'s query cleanup (its premise does not survive tracing). Both are recorded in place
+rather than deleted, because the one-line summaries read as actionable and would be
+picked up again.
+
+Deliberately deferred, unchanged: the `signal.*` / `info.*` rename. Do not pick it up
+because it is the last unticked box.
+
 ---
 
 ## Target architecture
@@ -1460,6 +1470,34 @@ directory, so a lost job's report already carries its captured output.
 the same reconciliation pass, so the final response has something to resolve. The
 pass already reads `session_id`, `source_runtime_id` and `signature` from the
 manifest.
+
+### "Queries need no side table" — **WITHDRAWN; the premise does not hold**
+
+The last open item on this finding read: *`shell_job_status` on a finished job is
+redundant — the close report is already in the transcript, and that is the record — so
+this removes the durable-manifest read from the query path.*
+
+Traced, and it does not survive contact:
+
+- **A running job's state lives only in the manifest.** Nothing else knows the return
+  code, byte counts or tails, so the read cannot leave the query path for the case the
+  query exists to serve.
+- **The query is the only thing that notices a dead supervisor.**
+  `reconcile_live_health` runs from the job module's monitor loop, from `status`, and
+  from `wait`. There is **no periodic sweep**. For a job nobody is monitoring — the
+  normal state of a detached job between turns — asking is what detects that its
+  supervisor stopped, terminates the orphaned process tree, and marks it cancelled.
+- **`status`'s write pairs with that.** `_sync_terminal_runtime` at the end of `status`
+  is not repair-on-read duplicating recovery; it brings the runtime record in line with
+  a manifest the same call may have *just* moved to terminal. Removing it leaves a stale
+  record after a query-triggered cancellation.
+
+What the item observed is real but is not an architectural claim: an agent that already
+has the close report in its transcript has no reason to ask again. That is a matter of
+tool description and prompting, not of the query path.
+
+Nothing to build. Recorded so it is not picked up again on the strength of the original
+one-line summary.
 
 ### DECIDED: job directory gone → respond `lost`, nothing further
 
