@@ -302,6 +302,45 @@ outcome, so it now reaches whoever wrote the send.
 
 ---
 
+## The confirmation broker is gone
+
+`ToolConfirmationBroker` owned pending interactions and woke paused agent workers by
+signature — a bespoke channel alongside the request machinery that already does exactly
+that. It is deleted (`D2`).
+
+The agent plans `confirm_<signature>` on **its own** `RuntimeRequestController` and parks
+in `await_response`; `_handle_tool_confirm` answers it like any other request. The
+pending entry therefore lives with the requester (`D1`), and the durable interaction
+record is the index of what awaits a decision — no side table. `TOOL_CALL_REQUESTED`,
+already addressed to the frontend that asked, *is* the ask.
+
+A distinct signature is required: the tool call's own signature is already an open
+request for the *execution*, and the two close at different moments — the decision
+first, the result after.
+
+**Cancelling a runtime does not cascade into its open requests.** That was assumed and is
+not true. Without an explicit hook on the cancellation token, interrupting a run leaves
+the worker parked on a decision that will never come. It surfaced as a hang and took a
+thread dump to place — the same shape as the router bug in `D7`, and the reason the
+confirmation test now carries a `faulthandler` watchdog.
+
+**Stale detection narrowed, deliberately.** The broker kept 2048 resolved signatures; the
+durable record retains one. Answering the prompt you just answered still reports `stale`;
+an older replay now reports `unknown`. Both are refusals that reach no runtime.
+
+### Tests that hang are barely tests
+
+Four ways to break this were each tried against the implementation. Two were *detected*
+only as a 120-second hang, because a broken confirmation parks a worker thread and a
+failed assertion never reaches teardown — and one of those cannot be rescued by teardown
+at all, since teardown walks the very index the mutation removes.
+
+`faulthandler.dump_traceback_later(60, exit=True)` at the top of the test turns any stall
+into a fast failure that prints the blocked frame. All four now fail cleanly instead of
+wedging. The watchdog *is* the thread dump, taken automatically.
+
+---
+
 ## Subagents
 
 Two things tied a subagent to its parent's in-process objects. Both are gone, which is

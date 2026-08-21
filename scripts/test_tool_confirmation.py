@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 import sys
@@ -107,10 +108,7 @@ def _test_last_frontend_leaving_releases_a_paused_agent() -> None:
             # Torn down even on failure. Without this a regression *hangs* rather than
             # failing: the agent stays parked, its thread keeps the process alive, and
             # what should be one red test becomes a wedged suite and a thread dump.
-            if orchestrator._confirmation_broker is not None:  # noqa: SLF001
-                orchestrator._confirmation_broker.cancel_all(  # noqa: SLF001
-                    "test teardown"
-                )
+            orchestrator._cancel_pending_confirmations("test teardown")  # noqa: SLF001
             bus.close_input()
             worker.join(timeout=5.0)
             orchestrator.stop()
@@ -118,6 +116,13 @@ def _test_last_frontend_leaving_releases_a_paused_agent() -> None:
     print("losing the last frontend releases a paused agent: ok")
 
 def main() -> int:
+    # A confirmation-required call parks a worker thread. If anything here stops
+    # answering, that thread never returns and the run hangs instead of failing --
+    # the failure mode this whole area is prone to, and the one that costs a thread
+    # dump to diagnose. The watchdog *is* the thread dump, taken automatically: a
+    # normal run finishes in seconds, so this only ever fires on a real stall, and it
+    # names the blocked frame on the way out.
+    faulthandler.dump_traceback_later(60, exit=True)
     old_command = os.environ.get("AIIX_MOCK_STREAM_COMMAND")
     os.environ["AIIX_MOCK_STREAM_COMMAND"] = (
         f'"{sys.executable}" -c "print(\'CONFIRMED_TOOL_RAN\')"'
@@ -258,6 +263,15 @@ def main() -> int:
             worker.join(timeout=5.0)
             assert not worker.is_alive()
     finally:
+        # Released even when an assertion fails. A confirmation-required call parks a
+        # worker thread; if the test dies before answering it, that thread keeps the
+        # process alive and a red test becomes a hung run diagnosed with a thread dump.
+        try:
+            orchestrator._cancel_pending_confirmations("test teardown")  # noqa: SLF001
+            bus.close_input()
+            orchestrator.stop()
+        except Exception:  # noqa: BLE001
+            pass
         if old_command is None:
             os.environ.pop("AIIX_MOCK_STREAM_COMMAND", None)
         else:
@@ -265,6 +279,7 @@ def main() -> int:
 
     _test_last_frontend_leaving_releases_a_paused_agent()
 
+    faulthandler.cancel_dump_traceback_later()
     print("tool confirmation pause/resume checks passed")
     return 0
 

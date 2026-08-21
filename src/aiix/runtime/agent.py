@@ -111,9 +111,6 @@ class RuntimeEventSink(Protocol):
     def on_tool_call_requested(self, request: ToolCallRequest) -> None:
         """Receive a tool call before execution starts."""
 
-    def await_tool_confirmation(self, request: ToolCallRequest) -> ToolApprovalDecision:
-        """Wait for a confirmation decision when a tool requires approval."""
-
     def on_tool_started(self, request: ToolCallRequest) -> None:
         """Receive a tool-start lifecycle event."""
 
@@ -208,12 +205,6 @@ class NullRuntimeEventSink:
         """Ignore a tool call request."""
 
         _ = request
-
-    def await_tool_confirmation(self, request: ToolCallRequest) -> ToolApprovalDecision:
-        """Reject confirmation-required tools when no interactive sink exists."""
-
-        _ = request
-        return ToolApprovalDecision(approved=False, message="No confirmation handler is available.")
 
     def on_tool_started(self, request: ToolCallRequest) -> None:
         """Ignore a tool start event."""
@@ -741,6 +732,7 @@ class AgentRuntime(AiixUnit):
                                 request_id=request_id,
                                 source_runtime_id=runtime_id,
                                 conduit=conduit,
+                                request_graph=request_graph,
                             )
                             for tool_call in ready_calls.values()
                         }
@@ -975,6 +967,106 @@ class AgentRuntime(AiixUnit):
             "arguments": dict(tool_call.arguments),
         }
 
+    @staticmethod
+    def confirmation_signature(signature: str) -> str:
+        """Return the request signature a tool call's confirmation is tracked under.
+
+        Distinct from the tool call's own signature, which is already an open request
+        for the *execution*. One signature cannot carry two requests, and these close at
+        different moments: the decision first, the result after.
+        """
+
+        return f"confirm_{signature}"
+
+    def _open_confirmation(
+        self,
+        request: ToolCallRequest,
+        request_graph: RuntimeRequestController,
+    ) -> None:
+        """Register a pending decision durably and as an open request of this runtime.
+
+        The pending entry lives with the **requester** (`D1`): the agent is the one
+        blocked, so the wait belongs in its own controller rather than in a side table
+        keyed by signature. What used to be a bespoke broker with its own wake-by-
+        signature channel is now an ordinary open request, answered like any other.
+        """
+
+        self._session_service.set_pending_tool_interaction(
+            request.session_id,
+            request.signature,
+            {
+                "signature": request.signature,
+                "runtime_id": request.runtime_id,
+                "turn_signature": request.turn_signature,
+                "tool_name": request.tool_name,
+                "arguments": dict(request.arguments),
+                "confirmation_options": list(request.confirmation_options),
+                "status": "waiting_instruction",
+                "requested_at": utc_now_iso(),
+            },
+        )
+        confirm_signature = self.confirmation_signature(request.signature)
+        request_graph.plan(confirm_signature, request)
+        request_graph.mark_dispatched(confirm_signature)
+
+    def _await_confirmation(
+        self,
+        request: ToolCallRequest,
+        request_graph: RuntimeRequestController,
+        event_sink: RuntimeEventSink,
+        cancellation: CancellationToken | None = None,
+    ) -> ToolApprovalDecision:
+        """Park this worker until someone decides, or until nobody can.
+
+        **Interrupting the run must end the wait.** Cancelling a runtime does not
+        cascade into its open requests, so the token is hooked explicitly — as the
+        broker did before this. Without it an interrupt leaves the worker parked on a
+        decision that will never come, which is a hang rather than a failure.
+
+        A cancelled wait is a rejection, never an exception escaping into the tool
+        loop: the call simply did not get approval.
+        """
+
+        confirm_signature = self.confirmation_signature(request.signature)
+        remove_cancel = (
+            cancellation.add_callback(
+                lambda: request_graph.cancel(confirm_signature)
+            )
+            if cancellation is not None
+            else (lambda: None)
+        )
+        event_sink.on_run_status(
+            request.session_id,
+            request.runtime_id,
+            request.turn_signature,
+            "waiting_instruction",
+        )
+        try:
+            decision = request_graph.await_response(confirm_signature)
+        except RuntimeError as exc:
+            decision = ToolApprovalDecision(approved=False, message=str(exc))
+        finally:
+            remove_cancel()
+            request_graph.forget((confirm_signature,))
+            event_sink.on_run_status(
+                request.session_id,
+                request.runtime_id,
+                request.turn_signature,
+                "running",
+            )
+        if not isinstance(decision, ToolApprovalDecision):
+            decision = ToolApprovalDecision(
+                approved=False,
+                message="Tool confirmation ended without a decision.",
+            )
+        self._session_service.clear_pending_tool_interaction(
+            request.session_id,
+            request.signature,
+            outcome="approved" if decision.approved else "rejected",
+            message=decision.message,
+        )
+        return decision
+
     def _execute_tool_call(
         self,
         session_id: str,
@@ -988,6 +1080,7 @@ class AgentRuntime(AiixUnit):
         request_id: str | None = None,
         source_runtime_id: str | None = None,
         conduit: Any = None,
+        request_graph: RuntimeRequestController | None = None,
     ) -> ToolResult:
         """Request execution of one tool through the gateway and normalize failures.
 
@@ -1019,10 +1112,35 @@ class AgentRuntime(AiixUnit):
             confirmation_options=confirmation_options,
             stream_id=f"stream_{tool_call.id}",
         )
+        # A confirmation is an open request of *this* runtime, so it needs this
+        # runtime's controller. Without one there is nowhere to park the wait and
+        # nothing that could answer it, which is a refusal rather than a hang.
+        awaiting_confirmation = (
+            policy_decision.requires_confirmation and request_graph is not None
+        )
+        if policy_decision.requires_confirmation and request_graph is None:
+            event_sink.on_tool_call_requested(request)
+            rejected_result = ToolResult(
+                tool_name=tool_name,
+                success=False,
+                error="No confirmation handler is available.",
+            )
+            event_sink.on_tool_failed(request, rejected_result)
+            return rejected_result
+        if awaiting_confirmation:
+            # Durably registered *before* the ask goes out, so a decision can never
+            # arrive for something no record shows as pending.
+            self._open_confirmation(request, request_graph)
+
         event_sink.on_tool_call_requested(request)
 
-        if policy_decision.requires_confirmation:
-            decision = event_sink.await_tool_confirmation(request)
+        if awaiting_confirmation:
+            decision = self._await_confirmation(
+                request,
+                request_graph,
+                event_sink,
+                cancellation,
+            )
             if not decision.approved:
                 rejected_result = ToolResult(
                     tool_name=tool_name,

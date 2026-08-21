@@ -15,7 +15,6 @@ from aiix.config.prompt_collection import PromptCollection
 from aiix.config.session_config import SessionConfigManager
 from aiix.config.subagent_profiles import SubagentProfileRegistry
 from aiix.orchestration.session_service import SessionService
-from aiix.orchestration.tool_confirmation import ToolConfirmationBroker
 from aiix.orchestration.turn_helpers import (
     _main_agent,
     _session_updated_payload,
@@ -84,7 +83,6 @@ class ApplicationContext:
     # what a read-only diagnostic build is: it can read state but cannot run a turn.
     agent_turn_executor: Any | None = None
     # The single broker a confirmation-required tool call waits on.
-    confirmation_broker: Any | None = None
 
     def unit_statuses(self) -> dict[str, dict[str, str]]:
         """Return health for the workspace-bound backend units."""
@@ -419,7 +417,6 @@ def build_application(
     # rehydrating session hosts, which runs at this layer.
     # One broker, held by the context. Two would silently break confirmation: the
     # turn's sink would wait on one while the frontend's reply resolved the other.
-    confirmation_broker = ToolConfirmationBroker(session_service)
     agent_turn_executor = None
     if event_publisher is not None:
         from aiix.orchestration.agent_turn import AgentTurnExecutor
@@ -435,7 +432,6 @@ def build_application(
             triage_service=triage_service,
             runtime_registry=runtime_registry,
             publish=event_publisher,
-            confirmation_broker=confirmation_broker,
             agent_runtime_id_for=_agent_runtime_id_for,
             should_run_initial_triage=_should_run_initial_triage,
             session_updated_payload=_session_updated_payload,
@@ -444,7 +440,6 @@ def build_application(
 
     return ApplicationContext(
         agent_turn_executor=agent_turn_executor,
-        confirmation_broker=confirmation_broker,
         storage=storage,
         secret_store=secret_store,
         config_manager=config_manager,
