@@ -5,8 +5,7 @@ package provides the presentation-neutral toolkit every frontend needs:
 
 - `InterfaceProtocol` — parses plain language, shared `/commands`, and local
   `!terminal` commands.
-- `GatewayClient` — turns protocol actions into typed backend contract requests
-  on the shared `EventBus`.
+- `GatewayClient` — turns protocol actions into typed addressed packages.
 - `InterfaceConfig` — resolved settings and the `.aiix` workspace.
 - the command registry and `InterfaceResponse` render contract (`commands`).
 - the persistent OS credential vault (`secrets`).
@@ -14,14 +13,14 @@ package provides the presentation-neutral toolkit every frontend needs:
 - `InterfaceInbox` — this frontend's own receive queue, the far end of the port
   the orchestrator addresses it by, plus the `RenderNotice` chrome it carries.
 
-`EventBus` and the typed `Event` contract are owned by the orchestration layer and
-re-exported here for frontend convenience.
+`EventBus`, `PortPackage`, and endpoint contracts are owned by the orchestration
+layer and re-exported here for frontend convenience.
 """
 
 from __future__ import annotations
 
 from aiix.orchestration.event_bus import EventBus
-from aiix.orchestration.event_contract import Event, EventType
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 
 from aiix_interface.commands import (
     CommandContext,
@@ -52,8 +51,8 @@ __all__ = [
     "EventBus",
     "InterfaceInbox",
     "RenderNotice",
-    "Event",
-    "EventType",
+    "PortPackage",
+    "InterfaceEndpoint",
     "GatewayClient",
     "InterfaceProtocol",
     "InterfaceInputParser",

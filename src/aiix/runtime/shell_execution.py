@@ -12,6 +12,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -22,6 +23,7 @@ from aiix.runtime.runtime_object import (
     RuntimeOperationContext,
     RuntimeOperationKey,
 )
+from aiix.runtime.runtime_modules import AgentRuntimeModule, StandbyToolModule
 from aiix.runtime.runtime_registry import RuntimeRegistry
 from aiix.runtime.runtime_completion import BackgroundResult, BackgroundResultSink
 from aiix.runtime.agent_update import AgentUpdateType
@@ -81,6 +83,12 @@ class ShellJobStart:
 
 class ShellJobModule:
     """Monitor one supervisor-backed command inside a child RuntimeObject."""
+
+    class PortDataType(str, Enum):
+        """Packages accepted by a shell-job runtime module."""
+
+        START = "shell_job.start"
+        QUERY = "shell_job.query"
 
     def __init__(
         self,
@@ -347,7 +355,7 @@ class ShellExecutionUnit:
         )
         conduit.get_port(target).send(
             build_package(
-                "update",
+                AgentRuntimeModule.PortDataType.UPDATE,
                 **response.to_dict(),
                 type=AgentUpdateType.STATUS_UPDATE.value,
                 role="user",
@@ -429,8 +437,8 @@ class ShellExecutionUnit:
         This is what `get_any_port("job")` resolves to. The runtime is created *before*
         the work is known — a job runtime carries exactly one job, so there is nothing
         to hand back and nothing to reuse. The command, working directory and limits
-        arrive afterwards in a `shell_job` package, which is what lets the Orchestrator
-        own creation without knowing what a shell job is.
+        arrive afterwards in a `ShellJobModule.PortDataType.START` package, which is
+        what lets the Orchestrator own creation without knowing what a shell job is.
         """
 
         job_id = new_message_id("runtime_job")
@@ -461,8 +469,9 @@ class ShellExecutionUnit:
         returned without re-announcing the inbox, because re-announcing what cannot
         start would spin.
 
-        A `shell_job_query` is not work. It is a read of state this runtime already
-        owns, so it is answered inline and never consumes the one operation slot —
+        A `ShellJobModule.PortDataType.QUERY` package is not work. It is a read of
+        state this runtime already owns, so it is answered inline and never consumes
+        the one operation slot —
         otherwise asking a running job how it is going could not be answered until it
         had finished, which is the opposite of the question.
         """
@@ -473,15 +482,19 @@ class ShellExecutionUnit:
         if runtime is None:
             return
         for instruction in runtime.drain_instructions():
-            name, spec = read_package(instruction.payload)
-            if name == "shell_job_query":
+            data_type, spec = read_package(instruction.payload)
+            if data_type is ShellJobModule.PortDataType.QUERY:
                 self._answer_job_query(runtime, runtime_id, spec)
                 continue
-            if name and name != "shell_job":
+            if (
+                data_type is not None
+                and data_type is not ShellJobModule.PortDataType.START
+            ):
                 raise NotImplementedError(
-                    f"Job runtime has no handler for package '{name}'."
+                    "Job runtime has no handler for port data type "
+                    f"'{data_type.value}'."
                 )
-            if not name:
+            if data_type is None:
                 continue
             reports_to = str(spec.get("source_runtime_id") or "")
             job_session_id = str(spec.get("session_id") or "") or None
@@ -547,7 +560,7 @@ class ShellExecutionUnit:
             content = {"ok": False, "error": str(exc)}
         conduit.get_port(asker).send(
             build_package(
-                "update",
+                StandbyToolModule.PortDataType.UPDATE,
                 **RequestResponse(
                     signature_id=signature_id,
                     stage=RequestStage.CLOSE,
@@ -751,7 +764,7 @@ class ShellExecutionUnit:
             )
         outcome = conduit.get_port(job_id).send(
             build_package(
-                "shell_job",
+                ShellJobModule.PortDataType.START,
                 signature=context.signature,
                 session_id=session_id,
                 source_runtime_id=source_runtime_id,

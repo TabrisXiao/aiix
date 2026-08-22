@@ -7,9 +7,7 @@ rather than something inherited from a single shared consumer (D3).
 
 Two kinds of item come out of it:
 
-- contract `Event` objects, unwrapped here from the `event` packages the
-  Orchestrator sends, so nothing downstream of the inbox has to know about the
-  package envelope;
+- addressed `PortPackage` workflow messages from the Orchestrator;
 - `RenderNotice` chrome the frontend put there itself.
 
 `RenderNotice` lives here rather than on the bus because it never crossed the
@@ -24,8 +22,7 @@ import queue
 from dataclasses import dataclass
 from typing import Any
 
-from aiix.orchestration.event_contract import Event
-from aiix.orchestration.ports import read_package
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage, read_package
 
 
 @dataclass(slots=True)
@@ -35,7 +32,7 @@ class RenderNotice:
     Not part of the event contract. `kind` tells the renderer how to present
     `payload`:
 
-    - `request`  — an outgoing `Event` the frontend chose to trace
+    - `request`  — an outgoing `PortPackage` the frontend chose to trace
     - `input`    — replayed input rendered like its live origin
     - `response` — an `InterfaceResponse.to_dict()` from `handle_input`
     - `system`   — chrome text
@@ -79,16 +76,17 @@ class InterfaceInbox:
         everything it receives comes from the orchestrator — so it is carried and not
         read, rather than dropped at the boundary.
 
-        An `event` package is unwrapped, because an `Event` is what every consumer
-        downstream already reads. Anything else is surfaced as `port` chrome rather
-        than dropped: a frontend that cannot parse a package should still be able to
-        show that one arrived.
+        A declared `InterfaceEndpoint.PortDataType` package is queued unchanged.
+        Anything else is surfaced as `port` chrome rather than dropped, which keeps a
+        malformed direct delivery diagnosable even though normal port admission
+        rejects it earlier.
         """
 
-        name, data = read_package(package)
-        event = data.get("event")
-        if name == "event" and isinstance(event, Event):
-            self._items.put(event)
+        data_type, _data = read_package(package)
+        if isinstance(data_type, InterfaceEndpoint.PortDataType):
+            self._items.put(
+                package if isinstance(package, PortPackage) else PortPackage(package)
+            )
             return
         self._items.put(
             RenderNotice(
@@ -108,7 +106,7 @@ class InterfaceInbox:
 
         self._items.put(RenderNotice(kind=kind, payload=payload))
 
-    def note_request(self, request: Event) -> None:
+    def note_request(self, request: PortPackage) -> None:
         """Queue an outgoing request for a frontend trace/inspector view."""
 
         self.notice("request", request)
@@ -131,7 +129,7 @@ class InterfaceInbox:
     # -- Draining ---------------------------------------------------------------
 
     def poll(self, block: bool = True, timeout: float | None = None) -> Any | None:
-        """Return the next item (`Event` or `RenderNotice`), or None if none came."""
+        """Return the next item (`PortPackage` or `RenderNotice`), or None."""
 
         try:
             return self._items.get(block=block, timeout=timeout)

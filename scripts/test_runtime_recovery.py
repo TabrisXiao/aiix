@@ -15,10 +15,14 @@ from aiix_interface import InterfaceInbox  # noqa: E402
 from aiix.domain.models import RuntimeRecord  # noqa: E402
 from aiix.domain.protocol import utc_now_iso  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
-    Event,
-    EventType,
     Source,
     WorkspaceInit,
+    build_workflow_package,
+)
+from aiix.orchestration.ports import (  # noqa: E402
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
+    PortPackage,
 )
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.tool_gateway import DisabledToolGateway  # noqa: E402
@@ -122,11 +126,11 @@ def main() -> int:
         inbox = InterfaceInbox()
         orchestrator.attach_interface(inbox.deliver)
         orchestrator.handle(
-            Event(
-                type=EventType.WORKSPACE_INIT,
+            build_workflow_package(
+                OrchestratorEndpoint.PortDataType.WORKSPACE_INIT,
+                WorkspaceInit(path=str(root)),
                 source=Source.FRONTEND,
-                payload=WorkspaceInit(path=str(root)),
-                request_id="req_runtime_recovery",
+                signature="sig_runtime_recovery",
             )
         )
         context = orchestrator.context
@@ -222,12 +226,12 @@ def main() -> int:
 
         # Workspace readiness is emitted only after reconciliation and host
         # rehydration both finish.
-        output_types: list[EventType] = []
-        while (event := inbox.poll(timeout=0.01)) is not None:
-            if isinstance(event, Event):
-                output_types.append(event.type)
-        assert EventType.ACCEPTED in output_types
-        assert EventType.WORKSPACE_STATUS in output_types
+        output_types: list[InterfaceEndpoint.PortDataType] = []
+        while (package := inbox.poll(timeout=0.01)) is not None:
+            if isinstance(package, PortPackage):
+                output_types.append(package.data_type)
+        assert InterfaceEndpoint.PortDataType.ACCEPTED in output_types
+        assert InterfaceEndpoint.PortDataType.WORKSPACE_STATUS in output_types
 
         orchestrator.stop()
 

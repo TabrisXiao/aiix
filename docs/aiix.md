@@ -1,0 +1,617 @@
+# AIIX Architecture
+
+This document describes the architecture implemented by the current source tree. It
+is derived from the code in `src/` and the executable regression scripts in
+`scripts/`; older design documents are not treated as authoritative here.
+
+## 1. System shape
+
+AIIX is a local, backend-first agent assistant for Python 3.11+. The CLI and Textual
+TUI are thin frontends over the same in-process backend. The backend owns sessions,
+agent execution, model routing, tools, runtime lifecycle, persistence, recovery, and
+resource admission.
+
+The implementation has four top-level packages:
+
+| Package | Responsibility |
+| --- | --- |
+| `aiix` | Domain records, orchestration, runtime execution, providers, tools, storage, configuration, and application composition |
+| `aiix_interface` | Shared frontend input language, commands, gateway client, request correlation, frontend configuration, and OS secret-vault access |
+| `aiix_cli` | Plain terminal input/output loop and renderer |
+| `aiix_tui` | Textual application, interaction state, and renderer |
+
+The frontends do not run models or tools. Both construct the same
+`InterfaceProtocol` and `GatewayClient`, start the same `Orchestrator`, and consume
+their own `InterfaceInbox`.
+
+```text
+CLI or TUI
+  -> InterfaceProtocol
+  -> GatewayClient
+  -> addressed port to Orchestrator
+  -> Orchestrator inbound package-priority queue
+  -> Orchestrator dispatch
+  -> RuntimeObject operation worker
+  -> AgentRuntime / tool / subagent / shell module
+  -> Orchestrator publish
+  -> addressed frontend port
+  -> that frontend's InterfaceInbox
+  -> one renderer consumer
+```
+
+This is currently an in-process topology. Every frontend/backend package and ordinary
+runtime work delivery uses `PortPackage`; typed payload dataclasses remain Python
+objects inside package data. A future process boundary would need a wire adapter that
+serializes these contracts; no such transport exists in the present implementation.
+
+## 2. Composition and startup
+
+`aiix.bootstrap.build_orchestrator()` is the normal composition root. It creates the
+orchestrator's inbound package-priority queue and an uninitialized `Orchestrator`.
+Workspace-bound services are deliberately deferred until a
+`request.workspace.init` package establishes the data root and loads its `core`
+configuration.
+
+The frontend startup sequence is:
+
+1. `InterfaceConfig` resolves the workspace, normally `$AIIX_HOME` or `~/.aiix`, and
+   writes the integrated `config.json` if needed.
+2. The CLI or TUI starts `Orchestrator.run_forever()` on a dispatch thread.
+3. `GatewayClient.attach()` gives the orchestrator the frontend inbox's delivery
+   callback. The orchestrator assigns an `interface_*` identity and proves the route
+   by sending `info.interface.attached` through the new port.
+4. The client sends `request.workspace.init` through its port to the orchestrator.
+5. The orchestrator creates an `ApplicationContext` for that workspace. The context
+   composes storage, session/config services, memory and triage, model adapters,
+   tools, runtime registry/scheduler/retention, shell execution, and subagent support.
+6. Startup recovery classifies old runtime and job records before any new runtime is
+   admitted.
+7. Non-stopped sessions receive fresh session-lifetime agent runtime wrappers.
+8. One orchestrator-owned standby tool runtime is created for the whole process.
+9. The frontend performs status/session startup requests, then starts its single
+   inbox consumer.
+
+`ApplicationContext` owns the dependency graph and lifecycle ordering. Its
+`start()`, `stop()`, and `unit_statuses()` methods provide a common lifecycle and
+health boundary for the workspace-bound units.
+
+## 3. Communication architecture
+
+AIIX uses one addressed message envelope with receiver-owned type contracts and typed
+data.
+
+### 3.1 One package envelope
+
+`aiix.orchestration.ports.PortPackage` is the only addressed delivery envelope:
+
+```python
+{
+    "data_type": ReceiverClass.PortDataType.MEMBER,
+    "data": {},
+}
+```
+
+`data_type` is the actual member of the receiver class's public nested
+`PortDataType` enum, not a topic string and not a sender-owned type. It selects the
+receiver's handler. `data` contains the selected handler's typed inputs.
+
+Frontend workflow packages use the same envelope. Their `data` convention is:
+
+```python
+{
+    "payload": PayloadDataclass(...),
+    "source": Source.FRONTEND,
+    "signature": "sig_...",     # frontend lifecycle correlation
+    "session_id": "sess_...",   # omitted before a session exists
+    "final": False,              # on request lifecycle output
+}
+```
+
+`aiix.orchestration.event_contract` defines the closed `Source`, frozen payload
+dataclasses, and `build_workflow_package()`. It defines neither a message envelope nor
+a global workflow data-type enum. `PortPackage` exposes convenience properties for
+workflow fields without creating another wrapper.
+
+Endpoint enum values preserve the workflow vocabulary used by logs and a future wire
+adapter:
+
+- `request.*`: commands entering the orchestrator;
+- `signal.*`: handshakes, status, lifecycle, and progress;
+- `info.*`: discrete consumable results or messages;
+- `stream.chunk`: incremental tool stdout/stderr content.
+
+`info.*` and `stream.chunk` are now direct members of
+`InterfaceEndpoint.PortDataType`. An `info.*` package is a typed, discrete content
+unit such as a final run response, agent message, catalog, or status snapshot.
+`stream.chunk` is a non-final fragment identified by `stream_id`, `signature`, and
+`channel`; any number may arrive while work is active. They share addressing,
+correlation, and the package envelope, but keep different rendering and lifecycle
+semantics.
+
+Every frontend request has a unique `signature`. Its acceptance, progress, stream,
+result, and error packages echo that signature, and exactly one package with
+`final=True` closes it. `session_id` is included only for session-scoped traffic;
+workspace, backend-status, and interface-attachment packages do not require one.
+`signal.accepted` is an opening handshake and is not final.
+
+The frontend envelope does not carry a separate turn identifier. Runtime operations
+still use their own signatures internally. When a frontend control package must name
+another operation, that relationship belongs in its typed payload as an explicit
+`target_signature`, `parent_signature`, or child `signature`. Tool lifecycle payloads
+therefore carry the tool signature, while the package-level signature continues to
+correlate the originating frontend lifecycle. A `stream.chunk` similarly uses the
+package signature for frontend correlation and its payload's `signature` plus
+`stream_id` for the producing tool stream.
+
+### 3.2 Inbound package-priority queue
+
+The inbound queue (implemented by the currently named `EventBus` class) accepts only
+`PortPackage` objects. It has:
+
+- an ordinary FIFO input queue for normal requests;
+- an emergency queue for `request.run.stop` and `request.runtime.cancel`.
+
+`read_next()` checks the emergency queue before ordinary input and rechecks it while
+waiting, so cancellation is dispatched promptly. There is no shared outbound
+queue after the refactor.
+
+Although an attached frontend sends to an addressed orchestrator port, the
+orchestrator endpoint accepts a direct `OrchestratorEndpoint.PortDataType` request,
+remembers the verified sending interface, and submits that same package to this bus.
+The enum member's `is_emergency` property selects the queue. There is no nested
+frontend envelope to unwrap; the bus remains the serialized entry to dispatch.
+
+### 3.3 Addressed ports and runtime packages
+
+`aiix.orchestration.ports` is the single addressed conduit between participants.
+Every addressable receiver publishes a nested public `PortDataType` enum, and senders
+import the receiver class to select what it supports. The current receiver contracts
+are:
+
+| Receiver | Public port data types |
+| --- | --- |
+| `OrchestratorEndpoint` | Inbound `request.*` workflow types |
+| `InterfaceEndpoint` | Outbound `signal.*`, `info.*`, and `stream.chunk`; inbound request copies for developer tracing |
+| `AgentRuntimeModule` | `SESSION_INPUT`, `UPDATE` |
+| `StandbyToolModule` | `TOOL_EXEC`, `UPDATE` |
+| `SubagentRuntimeModule` | `TASK`, `PROCEED` |
+| `ShellJobModule` | `START`, `QUERY` |
+
+The string values, such as `agent.session.input` and `shell_job.query`, are stable
+descriptions for logging and a future wire adapter. The present topology passes the
+enum objects directly in process.
+
+`build_package()` rejects plain strings. `build_workflow_package()` adds typed
+payload and correlation data without changing the envelope. `Port.send()` resolves
+the target and checks enum-class identity against the target endpoint or the
+`RuntimeObject.module`; a well-formed enum belonging to another receiver is rejected
+as `unknown_data` before mailbox admission. This prevents a send from returning
+`accepted` for a handler the receiver never advertised.
+
+`Port.send()` otherwise reports admission only: `accepted`, `rejected`,
+`invalid_target`, or `unknown_data`. Completion is always a later package.
+The port stamps the sender identity from its bound conduit; a sender cannot claim
+another identity in package data.
+
+This envelope unifies addressed delivery without flattening typed payloads. For
+example, tool output arrives directly as
+`InterfaceEndpoint.PortDataType.STREAM_CHUNK` with a typed `StreamChunk` in
+`data["payload"]`; a final answer arrives directly as
+`InterfaceEndpoint.PortDataType.RUN_RESPONSE` with `RunResponse`. Runtime work uses
+the same shape with its receiver's enum and operation-specific data.
+
+The orchestrator owns target resolution through `OrchestratorIO`. Each runtime is
+given a `RuntimeConduit` permanently bound to its runtime ID. Through it a module can:
+
+- address a known runtime with `get_port(runtime_id)`;
+- ask for a shared capability with `get_any_port(runtime_kind)`;
+- request a fresh per-work runtime with `create_runtime(runtime_kind)`.
+
+Only the orchestrator holds ports to frontend endpoints. A runtime cannot render
+directly to a UI. Runtime activity reaches frontends only through the orchestrator's
+package publisher.
+
+Each attached frontend has an independent `InterfaceInbox`. Replies to a known
+request go only to the interface port that sent it. Uncorrelated lifecycle packages are
+broadcast to attached interfaces. This avoids multiple frontends racing on one
+outbound queue and makes ordering a per-port property.
+
+### 3.4 Runtime control and signed responses
+
+`RuntimeRouter` handles typed internal control and result delivery: status queries,
+cancellation, and signed results. It validates runtime existence, owning-session
+scope, payload type, and signatures.
+
+Ordinary work delivery does not use `RuntimeRouter`; it uses ports. A result routed
+by `RuntimeRouter` is written into the requesting runtime's own
+`RuntimeRequestController`. There is no orchestrator-global waiter table.
+
+`RuntimeRequestController` holds a transient request graph for one runtime. It tracks
+planned, dispatched, accepted, succeeded, failed, and cancelled requests; supports
+dependency edges; distinguishes partial `update` reports from final `close` reports;
+and wakes callers waiting for signed responses. Request results are not persisted in
+runtime lifecycle records.
+
+## 4. Runtime model
+
+`RuntimeObject` is the reusable execution and lifecycle shell. Domain modules such as
+an agent turn, standby tool executor, subagent, or shell-job monitor run inside it.
+The wrapper owns:
+
+- worker threads and operation keys;
+- cancellation tokens and module cancellation hooks;
+- a bounded FIFO instruction inbox;
+- the runtime's transient request controller;
+- per-operation artifact directories;
+- scheduler leases;
+- lifecycle persistence and immutable status snapshots.
+
+A `RuntimeOperationKey` is `(source_runtime_id, signature)`. A persistent runtime can
+execute a sequence of transient operations without mixing their identity with the
+runtime's own identity. A one-shot runtime becomes `terminated` after its sole work
+ends regardless of whether that work succeeded; work outcome belongs to the final
+request report, not the runtime status.
+
+The runtime lifecycle vocabulary is `starting`, `idle`, `running`, `terminating`,
+`terminated`, `lost`, and reserved `error`. `lost` is assigned to durable records
+during recovery; a live wrapper does not transition itself to `lost`.
+
+### 4.1 Runtime kinds and ownership
+
+| Kind | Cardinality and owner | Lifetime | Durable/recovery behavior |
+| --- | --- | --- | --- |
+| `agent` | One main runtime per active session | Session lifetime, max one operation | Stable ID from the session; a fresh idle wrapper is rehydrated after restart |
+| `standby_tool` | One per orchestrator, shared by all sessions | Process lifetime, up to eight wrapper operations | Has no session ID; recreated at startup |
+| `subagent` | Fresh child for each delegation | One-shot | Session-scoped agent transcript is durable; interrupted execution is marked lost and never replayed |
+| `job` | Fresh child for each shell command | One-shot monitor around a supervisor process | Runtime has no session ID; healthy detached jobs can be reattached after restart |
+
+The `RuntimeRegistry` is the orchestrator-owned live index. It creates wrappers only
+after scheduler admission, gives each wrapper its bound conduit, persists the minimal
+`RuntimeRecord`, resolves live/durable snapshots, maintains runtime trees, and emits
+lifecycle updates on a separate notifier thread.
+
+`RuntimeScheduler` limits global, per-session, per-parent, provider, tool, and standby
+tool concurrency. It returns explicit admission decisions and leases. No runtime
+record, worker, or operation artifact is published before the required lease is held.
+Instruction and request mailboxes are bounded as well, so overload is visible rather
+than becoming unbounded memory growth.
+
+## 5. Conversation turn
+
+The normal chat path is:
+
+1. `InterfaceProtocol` parses plain text as conversation input.
+2. `GatewayClient.send_message()` builds `request.run.message`, marks the request in
+   flight, and sends it to the orchestrator port.
+3. The orchestrator validates the existing session and ensures its main `agent`
+   runtime is live.
+4. If the agent runtime is idle, the orchestrator admits one `AgentTurnPayload`
+   operation and emits `signal.accepted` before the worker starts.
+5. `AgentTurnExecutor` records crash-recovery metadata, optionally triages the first
+   human message, builds a request-correlated `GatewayEventSink`, and calls the
+   runtime's `AgentRuntime` engine.
+6. `AgentRuntime` persists the input, captures eligible session memory, rebuilds the
+   agent's canonical conversation, and enters the model/tool loop.
+7. `AgenticContextEngineer` assembles ordered prompt blocks, enabled memory blocks,
+   canonical messages, tool definitions, origin, target model, and options into a
+   provider-neutral `CanonicalInferenceContext`.
+8. `RoutingModelGateway` chooses the configured provider adapter. The adapter alone
+   translates to OpenAI Chat Completions, OpenAI Responses, or Anthropic messages and
+   translates the response back to `ModelResponse`.
+9. A final assistant response is persisted, usage/cost metadata is updated, and the
+   sink emits session/run completion packages plus final `info.run.response`.
+10. The frontend's one inbox consumer calls `GatewayClient.note_output()`, clears the
+    closed request, filters the package through `InterfaceProtocol`, and renders it.
+
+### Mid-turn user input
+
+An agent runtime admits only one turn operation, but its instruction inbox remains
+open. A second message during inference is accepted as an
+`AgentRuntimeModule.PortDataType.SESSION_INPUT` package and reported as
+`signal.agent.instruction` (`queued`, then `applied` or `rejected`). The agent drains
+instructions only at safe checkpoints. If new input arrived while a model call was
+in flight, the stale model response is discarded and inference is repeated against
+the updated conversation.
+
+An idle runtime with queued updates starts a drain-only turn. Status-only updates are
+persisted without causing another model inference; updates marked as inference-worthy
+resume reasoning.
+
+## 6. Tool execution and confirmation
+
+An `AgentRuntime` advertises definitions from its `ToolRegistry`, but it never invokes
+tool handlers directly. Execution is inverted back through the orchestrator:
+
+```text
+AgentRuntime
+  -> plan signed request in its RuntimeRequestController
+  -> RuntimeToolGateway
+  -> capability port to shared standby_tool runtime
+  -> standby runtime inbox
+  -> RuntimeObject operation
+  -> executable ToolRegistry handler
+  -> RuntimeRouter signed result
+  -> requesting runtime's controller
+  -> waiting agent tool-call thread
+```
+
+Tool calls from one model response are planned as an independent group and submitted
+concurrently. `StandbyToolModule` uses each definition's `concurrency_class`:
+`parallel` operations may overlap, while other classes are serialized within that
+class. Scheduler resource claims still enforce process/session/tool limits.
+
+`GatewayEventSink` emits requested, started, streamed, completed, and failed tool
+packages with the parent request/turn correlation. Its historical class name remains,
+but its output type is `PortPackage`.
+
+`ShellCommandPolicy` can require confirmation for side-effecting shell commands.
+Confirmation is represented as another open request in the requesting agent's own
+request controller, with durable pending-interaction metadata in the session. A
+frontend `request.tool.confirm` resolves that request. Cancellation or the loss of all
+frontends rejects a wait so a worker cannot remain parked forever.
+
+The interface also exposes direct core tool commands. These call orchestrator service
+methods synchronously, but the tool itself still goes through the main agent's
+conduit, standby runtime, request controller, and executable registry. The result is
+stored in session-level `command_tool_calls`, not in the agent transcript.
+
+## 7. Delegation
+
+The main agent sees shell/job tools plus `start_subagent`; it does not see
+`apply_patch`. The configured `coding_engineer` subagent sees shell/job tools and the
+workspace-scoped structured `apply_patch`, but no delegation tool, which prevents
+recursive delegation.
+
+`start_subagent` is asynchronous:
+
+1. The standby tool runtime asks its conduit to create a fresh `subagent` runtime.
+2. `SubagentService` creates a separate `AgentRecord` and transcript in the same
+   session, using a subagent profile and inherited model credentials.
+3. A `SubagentRuntimeModule.PortDataType.TASK` package starts the one-shot runtime,
+   but it waits on a gate.
+4. The delegate tool returns an acknowledgement with `yield_after_append=True`.
+5. After that acknowledgement has been committed to the parent transcript, an
+   `after_append` callback sends the subagent a
+   `SubagentRuntimeModule.PortDataType.PROCEED` package.
+6. The subagent reuses the normal `AgentRuntime` loop with memory disabled and its own
+   workflow package sink.
+7. Completion is parsed into critical steps, result, references, and confidence, then
+   sent as a signed `BackgroundResult` to the parent agent runtime.
+
+Only the compact completion crosses into the parent transcript. The detailed
+subagent transcript remains isolated in the nested `AgentRecord`.
+
+## 8. Shell execution and durable jobs
+
+Every shell command has a child `job` runtime and a durable spool under
+`<workspace>/temp/jobs/<runtime_job_id>/`. The spool contains a manifest, stdout and
+stderr logs, a terminal result, heartbeat data, and a cancellation marker as needed.
+
+The command process is owned by `aiix.runtime.shell_job_runner`, a separate supervisor
+process. It launches the command with noninteractive stdin, writes logs, updates the
+manifest heartbeat, enforces an optional maximum runtime, and terminates the process
+tree on cancellation.
+
+Foreground mode creates a one-shot job runtime and blocks the standby tool operation
+until the job reaches a terminal state, streaming new log content through the tool
+workflow package sink. Detached `mode="job"` asks the orchestrator to mint a fresh job runtime,
+then sends its command with `ShellJobModule.PortDataType.START`, returns its ID
+immediately, and leaves its monitor/supervisor running. Live status, wait, log, and
+cancel requests use `ShellJobModule.PortDataType.QUERY`. Detached jobs
+survive normal AIIX shutdown; explicit job/session cancellation terminates them.
+
+Job status, wait, read, and cancel tools ask a live job through its port. If its
+one-shot runtime has already retired, they fall back to the durable manifest/logs.
+Detached completion is stored as a notification and delivered once to the owning
+session agent as a signed background update. A detached job started by a one-shot
+subagent reports to the session's main agent so the receiver still exists later.
+
+## 9. Sessions and persistence
+
+The storage layer is defined by repository protocols. The current adapter,
+`FilesystemStorageProvider`, uses atomic JSON replacement and the layout:
+
+```text
+<workspace>/
+  config.json
+  sessions/<session_id>.json
+  runtimes/<runtime_id>.json
+  profiles/<user_id>.json
+  memories/<memory_id>.json
+  temp/operations/<source>/<signature>/
+  temp/jobs/<job_id>/
+  dev_act_records/<process-run>.jsonl
+```
+
+A session file is self-contained. `SessionRecord` owns session metadata, recovery
+metadata, runtime references, direct command-tool history, and a mapping of
+`AgentRecord`s. Each agent owns its independent configuration, model properties,
+metadata, and ordered `MessageRecord` transcript. Messages and tool calls use unique
+information IDs and parent IDs so provider turns can be reconstructed precisely.
+
+The session schema is a hard cutover: unsupported schema versions are ignored rather
+than migrated by compatibility readers. `SessionService` serializes every
+read-modify-write across agents in the same session because the whole session is
+saved as one file. Assistant tool requests and all of their tool results are persisted
+in one batch to prevent recovery from seeing half a provider turn.
+
+`RuntimeRecord` is intentionally smaller. It stores operational identity, ownership,
+signature, timestamps, and lifecycle status only. It does not store operation
+responses, thread state, request graphs, or agent transcripts.
+
+## 10. Configuration, prompts, models, and secrets
+
+The frontend owns creation of the integrated workspace `config.json`. It combines the
+backend's bundled `core` defaults with interface sections. On workspace init the
+backend recursively layers only `config.json.core` over its bundled core defaults.
+
+Session configuration persists safe behavioral keys and derives adapter/credential
+properties from the model catalog. Prompt names resolve through `PromptCollection`.
+First-message triage selects a title and agent profile; failure falls back to
+heuristics. ACE resolves profile prompts and the optional user prompt into ordered
+instruction blocks.
+
+Configured model adapters are strict:
+
+- `openai_chat_completion`;
+- `openai_response`;
+- `anthropic`.
+
+`AIIX_MODEL_BACKEND=mock` replaces provider routing with the deterministic mock
+gateway for local tests.
+
+Secret persistence is split at the trust boundary. `aiix_interface` may use Windows
+Credential Manager, macOS Keychain, or a frontend-only memory store. The backend
+receives selected credentials into `aiix.security.InMemorySecretStore` and can also
+adopt known provider environment variables. Raw values are excluded from session
+configuration, status payloads, and activity records.
+
+## 11. Recovery and retention
+
+Recovery runs exactly once during workspace initialization and before any runtime is
+created:
+
+1. Shell execution inspects job manifests and identifies healthy supervisor-backed
+   jobs that can genuinely be reattached.
+2. The registry marks every other nonterminal runtime record from the previous
+   process `lost`.
+3. Reconciliation metadata is written to the relevant sessions.
+4. Live detached jobs receive new monitor wrappers.
+5. Lost child work is recorded as a deterministic parent transcript update.
+6. Stable agent hosts are recreated as fresh idle wrappers; old inference is never
+   replayed.
+7. Durable job completions that occurred while AIIX was down are dispatched once.
+
+Session recovery also marks interrupted direct tool calls, active turns, and pending
+tool confirmations explicitly. It does not silently resume a model call or repeat a
+side effect.
+
+`RuntimeRetentionManager` performs best-effort cleanup on a background thread. It may
+delete only terminal runtime records and inactive artifacts below the reserved
+`temp/operations` and `temp/jobs` roots. Live runtime IDs, active operation paths,
+nonterminal/corrupt jobs, and pending completion notifications are protected.
+Age/count/byte limits come from `core.runtime.retention`; protected quota excess is
+reported in health instead of being force-deleted.
+
+## 12. Cancellation and shutdown
+
+Cancellation is cooperative around model calls and tool-loop checkpoints. A runtime
+operation owns its token, and its module can add immediate cancellation behavior.
+Shell monitors translate cancellation into a durable cancel request that causes the
+supervisor to terminate the command process tree.
+
+Run and runtime cancellation enter through the emergency queue. Cancelling one
+runtime also cancels operations it sourced and recursively handles child runtimes.
+Ordinary process shutdown detaches explicitly durable jobs but terminates other
+runtimes. Session stop cancels and joins the complete runtime ownership tree.
+
+## 13. Frontend responsibilities
+
+`InterfaceProtocol` owns the shared input language:
+
+- plain input becomes a chat request;
+- `/...` selects an internal interface command;
+- `!…` executes a frontend terminal command;
+- `/core.tool_call.*` invokes a backend tool without an agent turn.
+
+It also owns frontend confirmation continuations, session replay projection, runtime
+watch filtering, model/secret commands, and debug dumps. The CLI and TUI only supply
+interaction and rendering behavior.
+
+Both frontends use one consumer for their inbox. Backend workers, stream readers, and
+local interface actions enqueue; only the consumer renders. Startup blocking calls
+temporarily drain the inbox before that consumer is started, preventing competing
+readers.
+
+## 14. Observability and health
+
+When developer activity recording is enabled, `ActivityRecorder` passively records
+inbound packages, outbound packages, and observed port sends as JSON Lines. Recording is
+bounded, off the hot path, rotated by process-run file count, and redacts common
+credential fields. An observer failure never affects delivery.
+
+Runtime lifecycle projection is opt-in through runtime watch commands. Registry
+subscribers run on a notifier thread to avoid lock inversion with runtime workers.
+Health combines the common `AiixUnit` lifecycle with scheduler counters, runtime
+reconciliation, retention reports, provider status, storage, memory, and tool
+registries.
+
+## 15. Important invariants
+
+The implementation relies on these rules:
+
+- The orchestrator is the sole owner of routing, runtime creation, and frontend
+  publication.
+- The orchestrator's inbound priority queue carries only `PortPackage` objects;
+  outbound delivery uses interface ports.
+- Runtime work packages travel through ports; `RuntimeRouter` is for control and
+  signed result delivery.
+- Every addressed receiver owns a public nested `PortDataType` enum, and port
+  admission rejects data types outside that receiver's enum.
+- A send acknowledges mailbox admission, never work completion.
+- Every open request belongs to the runtime waiting for it.
+- Agent runtimes advertise tools but execute them only through the shared standby
+  tool runtime.
+- A session owns agent state; the orchestrator owns the shared tool runtime; a job is
+  owned through runtime lineage rather than a session field.
+- Durable runtime status describes executor lifecycle, not work success or failure.
+- Subagent inference is never replayed after a crash.
+- Detached jobs are reattached only when their supervisor and heartbeat prove they
+  survived.
+- Provider translation stays behind model adapters; runtime code consumes canonical
+  inference structures.
+- Raw secrets never enter normal storage or observability output.
+- Persistence goes through repository interfaces, and session read-modify-write is
+  serialized across agents.
+- Retention never deletes a live/protected runtime or artifact.
+
+## 16. Code map
+
+| Concern | Primary implementation |
+| --- | --- |
+| Composition | `src/aiix/bootstrap.py` |
+| Frontend workflow package contract | `src/aiix/orchestration/ports.py`, `src/aiix/orchestration/event_contract.py` |
+| Inbound scheduling | `src/aiix/orchestration/event_bus.py` |
+| Addressed conduit | `src/aiix/orchestration/ports.py` |
+| Dispatch and ownership | `src/aiix/orchestration/orchestrator.py` |
+| Turn adapter and frontend package sink | `src/aiix/orchestration/agent_turn.py`, `event_sink.py` |
+| Session rules | `src/aiix/orchestration/session_service.py` |
+| Runtime wrapper and registry | `src/aiix/runtime/runtime_object.py`, `runtime_registry.py` |
+| Admission and request graph | `src/aiix/runtime/runtime_scheduler.py`, `runtime_request.py` |
+| Runtime control/results | `src/aiix/runtime/runtime_router.py` |
+| Agent loop | `src/aiix/runtime/agent.py` |
+| Canonical context | `src/aiix/runtime/agentic_context_engineering.py`, `src/aiix/domain/inference.py` |
+| Model routing | `src/aiix/runtime/model_gateway.py`, `anthropic_gateway.py` |
+| Tools | `src/aiix/runtime/tool_registry.py`, `tool_gateway.py`, `tool_policy.py` |
+| Delegation | `src/aiix/runtime/delegate_tool.py`, `subagent.py` |
+| Shell/jobs | `src/aiix/runtime/shell_execution.py`, `shell_job_store.py`, `shell_job_runner.py` |
+| Persistence | `src/aiix/domain/models.py`, `src/aiix/storage/base.py`, `filesystem.py` |
+| Recovery/retention | `src/aiix/bootstrap.py`, `runtime_registry.py`, `runtime_retention.py` |
+| Shared frontend protocol | `src/aiix_interface/protocol.py`, `gateway_client.py`, `commands.py` |
+| Frontends | `src/aiix_cli/`, `src/aiix_tui/` |
+
+## 17. Verification map
+
+The repository uses executable assertion scripts rather than a single pytest suite.
+The most architecture-relevant checks are:
+
+- ports and interface addressing: `scripts/test_ports.py`;
+- workflow package and interface lifecycle: `scripts/test_interface_input.py`;
+- runtime wrapper/request graph: `scripts/test_runtime_object.py`;
+- runtime routing and frontend control: `scripts/test_runtime_router.py`,
+  `scripts/test_runtime_frontend.py`;
+- scheduler and retention: `scripts/test_runtime_scheduler.py`,
+  `scripts/test_runtime_retention.py`;
+- recovery: `scripts/test_runtime_recovery.py`,
+  `scripts/test_runtime_recovery_metadata.py`;
+- tool inversion and confirmations: `scripts/test_core_tool_arguments.py`,
+  `scripts/test_tool_confirmation.py`;
+- subagent isolation/lifecycle: `scripts/test_subagent_context.py`,
+  `scripts/test_subagent_runtime.py`, `scripts/test_multi_agent_session.py`;
+- shell durability and asynchronous input: `scripts/test_shell_jobs.py`,
+  `scripts/test_async_runtime_inputs.py`;
+- model adapters: `scripts/test_openai_gateways.py`,
+  `scripts/test_anthropic_gateway.py`, `scripts/test_model_selection.py`;
+- frontend behavior: `scripts/test_cli_mock_stream.py`,
+  `scripts/test_cli_interrupt.py`, `scripts/test_tui_interface.py`;
+- concurrency smoke pass: `scripts/smoke_concurrency.py`.

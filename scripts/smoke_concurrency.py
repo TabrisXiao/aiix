@@ -24,13 +24,17 @@ from aiix_interface import InterfaceInbox  # noqa: E402
 from aiix.domain.protocol import new_message_id  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
     Empty,
-    Event,
-    EventType,
     Payload,
     RunMessage,
     SessionCreate,
     Source,
     WorkspaceInit,
+    build_workflow_package,
+)
+from aiix.orchestration.ports import (  # noqa: E402
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
+    PortPackage,
 )
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.runtime_modules import AgentRuntimeModule  # noqa: E402
@@ -66,18 +70,23 @@ class BlockingGateway(MockModelGateway):
         return super().complete_context(context)
 
 
-def _send(bus, event_type: EventType, payload: Payload, session_id: str | None = None) -> Event:
-    """Build one frontend event and route it to the plane its type calls for."""
+def _send(
+    bus,
+    data_type: InterfaceEndpoint.PortDataType,
+    payload: Payload,
+    session_id: str | None = None,
+) -> PortPackage:
+    """Build one frontend package and route it to its priority plane."""
 
-    event = Event(
-        type=event_type,
+    package = build_workflow_package(
+        OrchestratorEndpoint.PortDataType(data_type.value),
+        payload,
         source=Source.FRONTEND,
-        payload=payload,
-        request_id=new_message_id("req"),
+        signature=new_message_id("sig"),
         session_id=session_id,
     )
-    bus.submit(event)
-    return event
+    bus.submit(package)
+    return package
 
 
 class Collector:
@@ -87,7 +96,7 @@ class Collector:
         self._inbox = InterfaceInbox()
         orchestrator.attach_interface(self._inbox.deliver)
         self._lock = threading.Lock()
-        self.control: list[Event] = []
+        self.control: list[PortPackage] = []
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -95,18 +104,22 @@ class Collector:
     def _loop(self) -> None:
         while not self._stop.is_set():
             item = self._inbox.poll(timeout=0.1)
-            if isinstance(item, Event):
+            if isinstance(item, PortPackage):
                 with self._lock:
                     self.control.append(item)
 
-    def types(self) -> list[EventType]:
+    def types(self) -> list[InterfaceEndpoint.PortDataType]:
         with self._lock:
-            return [event.type for event in self.control]
+            return [package.data_type for package in self.control]
 
-    def wait_for_type(self, event_type: EventType, timeout: float = 5.0) -> bool:
+    def wait_for_type(
+        self,
+        data_type: InterfaceEndpoint.PortDataType,
+        timeout: float = 5.0,
+    ) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if event_type in self.types():
+            if data_type in self.types():
                 return True
             time.sleep(0.01)
         return False
@@ -124,7 +137,7 @@ class Collector:
     def saw_interrupted(self) -> bool:
         with self._lock:
             return any(
-                event.type is EventType.RUN_RESPONSE
+                event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
                 and getattr(event.payload, "mode", None) == "interrupted"
                 for event in self.control
             )
@@ -140,7 +153,7 @@ class Collector:
         while time.time() < deadline:
             with self._lock:
                 if any(
-                    event.type is EventType.AGENT_INSTRUCTION
+                    event.data_type is InterfaceEndpoint.PortDataType.AGENT_INSTRUCTION
                     and getattr(event.payload, "status", None) == status
                     for event in self.control
                 ):
@@ -151,18 +164,24 @@ class Collector:
     def find_session_id(self) -> str:
         with self._lock:
             for event in self.control:
-                if event.type is EventType.ACCEPTED and event.session_id:
+                if (
+                    event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED
+                    and event.session_id
+                ):
                     return event.session_id
         raise AssertionError("no accepted session id observed")
 
-    def request_types(self, request_id: str | None) -> list[EventType]:
+    def request_types(
+        self,
+        signature: str | None,
+    ) -> list[InterfaceEndpoint.PortDataType]:
         """Return output types for one request in observed order."""
 
         with self._lock:
             return [
-                event.type
+                event.data_type
                 for event in self.control
-                if event.request_id == request_id
+                if event.signature == signature
             ]
 
     def stop(self) -> None:
@@ -180,17 +199,23 @@ def main() -> int:
         loop.start()
 
         try:
-            _send(bus, EventType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
+            _send(
+                bus,
+                InterfaceEndpoint.PortDataType.WORKSPACE_INIT,
+                WorkspaceInit(path=temp_dir),
+            )
             assert collector.wait_for_type(
-                EventType.WORKSPACE_STATUS
+                InterfaceEndpoint.PortDataType.WORKSPACE_STATUS
             ), "workspace was not initialized"
 
             _send(
                 bus,
-                EventType.SESSION_CREATE,
+                InterfaceEndpoint.PortDataType.SESSION_CREATE,
                 SessionCreate(session_config={"agent_category": "general_assistant"}),
             )
-            assert collector.wait_for_type(EventType.SESSION_STATUS), "session was not created"
+            assert collector.wait_for_type(
+                InterfaceEndpoint.PortDataType.SESSION_STATUS
+            ), "session was not created"
             session_id = collector.find_session_id()
             context = orchestrator.context
             assert context is not None and not hasattr(context, "runtime")
@@ -200,37 +225,46 @@ def main() -> int:
             assert isinstance(main_runtime.module, AgentRuntimeModule)
             assert main_runtime.module.engine is not None
 
-            _send(bus, EventType.RUN_MESSAGE, RunMessage(content="hello"), session_id)
+            _send(
+                bus,
+                InterfaceEndpoint.PortDataType.RUN_MESSAGE,
+                RunMessage(content="hello"),
+                session_id,
+            )
             assert gateway.wait_until_in_model_call(), "run worker never reached the model call"
-            assert collector.wait_for_type(EventType.AGENT_INFERENCE), "run never started inference"
+            assert collector.wait_for_type(
+                InterfaceEndpoint.PortDataType.AGENT_INFERENCE
+            ), "run never started inference"
 
             # 1. Instruction: a second message is queued on the active runtime.
             instruction_request = _send(
                 bus,
-                EventType.RUN_MESSAGE,
+                InterfaceEndpoint.PortDataType.RUN_MESSAGE,
                 RunMessage(content="again"),
                 session_id,
             )
             assert collector.wait_for_instruction_status("queued"), (
                 "expected the second message to be queued as an instruction"
             )
-            instruction_types = collector.request_types(instruction_request.request_id)
-            assert instruction_types.index(EventType.ACCEPTED) < instruction_types.index(
-                EventType.AGENT_INSTRUCTION
+            instruction_types = collector.request_types(instruction_request.signature)
+            assert instruction_types.index(
+                InterfaceEndpoint.PortDataType.ACCEPTED
+            ) < instruction_types.index(
+                InterfaceEndpoint.PortDataType.AGENT_INSTRUCTION
             ), "instruction lifecycle was emitted before its accepted handshake"
             print("instruction queue: ok")
 
             # 2. Parallel: a status check is answered while the run is active.
-            _send(bus, EventType.STATUS_CHECK, Empty())
+            _send(bus, InterfaceEndpoint.PortDataType.STATUS_CHECK, Empty())
             assert collector.wait_for_type(
-                EventType.BACKEND_STATUS
+                InterfaceEndpoint.PortDataType.BACKEND_STATUS
             ), "status check blocked by active run"
             print("parallel status check: ok")
 
             # 3. Interrupt: RUN_STOP on the emergency plane cancels the active run.
             # Wait for the stop to be acknowledged (token cancelled) before releasing
             # the model call, so the run reliably unwinds at its next checkpoint.
-            _send(bus, EventType.RUN_STOP, Empty(), session_id)
+            _send(bus, InterfaceEndpoint.PortDataType.RUN_STOP, Empty(), session_id)
             assert collector.wait_for_summary("Run interrupt requested."), "run.stop was not accepted"
             gateway.release()
             deadline = time.time() + 5.0

@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import time
+from enum import Enum
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -19,16 +20,22 @@ from aiix.orchestration.ports import (  # noqa: E402
     PORT_INVALID_TARGET,
     PORT_UNKNOWN_DATA,
     PORT_VALID,
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
+    PortPackage,
     build_package,
     read_package,
 )
 from aiix.orchestration.event_contract import (  # noqa: E402
     Empty,
-    Event,
-    EventType,
     Source,
+    build_workflow_package,
 )
 from aiix.runtime.agent_update import AgentUpdateType  # noqa: E402
+from aiix.runtime.runtime_modules import (  # noqa: E402
+    AgentRuntimeModule,
+    SubagentRuntimeModule,
+)
 from aiix.runtime.runtime_object import RuntimeInstruction  # noqa: E402
 from aiix.runtime.tool_registry import ToolExecutionContext  # noqa: E402
 from aiix.runtime.runtime_request import (  # noqa: E402
@@ -36,21 +43,48 @@ from aiix.runtime.runtime_request import (  # noqa: E402
     RequestResponse,
     RequestStage,
 )
-from aiix_interface import InterfaceConfig, InterfaceInbox, RenderNotice  # noqa: E402
+from aiix_interface import InterfaceConfig, InterfaceInbox  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
 
-def _test_package_shape() -> None:
-    """A package is only a package if it carries both a name and a data object."""
+class _UnsupportedPortDataType(str, Enum):
+    UNKNOWN = "test.unsupported"
 
-    assert read_package(build_package("session_input", content="hi")) == (
-        "session_input",
+
+def _test_package_shape() -> None:
+    """A package requires a receiver-owned enum member and a data object."""
+
+    data_type = AgentRuntimeModule.PortDataType.SESSION_INPUT
+    assert read_package(build_package(data_type, content="hi")) == (
+        data_type,
         {"content": "hi"},
     )
-    assert read_package({"name": "x"}) == ("", {})
-    assert read_package({"data": {}}) == ("", {})
-    assert read_package({"name": 1, "data": {}}) == ("", {})
-    assert read_package("not a package") == ("", {})
+    workflow = build_workflow_package(
+        OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+        Empty(),
+        source=Source.FRONTEND,
+        signature="sig_contract",
+        session_id="sess_contract",
+    )
+    assert workflow.signature == "sig_contract"
+    assert workflow.session_id == "sess_contract"
+    assert "request_id" not in workflow.data
+    assert "turn_signature" not in workflow.data
+    assert not hasattr(workflow, "request_id")
+    assert not hasattr(workflow, "turn_signature")
+    assert read_package({"data_type": data_type}) == (None, {})
+    assert read_package({"data": {}}) == (None, {})
+    assert read_package({"data_type": "agent.session.input", "data": {}}) == (
+        None,
+        {},
+    )
+    assert read_package("not a package") == (None, {})
+    try:
+        build_package("agent.session.input", content="hi")  # type: ignore[arg-type]
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("plain strings must not be accepted as port data types")
     print("package shape: ok")
 
 
@@ -74,13 +108,16 @@ def main() -> int:
 
             # Refusal distinguishes "I cannot parse this" from "you cannot reach that".
             assert port.send({"nonsense": True}) == PORT_UNKNOWN_DATA
-            assert port.send(build_package("")) == PORT_UNKNOWN_DATA
+            assert (
+                port.send(build_package(_UnsupportedPortDataType.UNKNOWN))
+                == PORT_UNKNOWN_DATA
+            )
 
             missing = io.get_port("runtime_does_not_exist")
             assert missing.status() == PORT_INVALID
-            assert missing.send(build_package("session_input", content="x")) == (
-                PORT_INVALID_TARGET
-            )
+            assert missing.send(
+                build_package(AgentRuntimeModule.PortDataType.SESSION_INPUT, content="x")
+            ) == PORT_INVALID_TARGET
 
             # Naming a capability rather than an instance resolves to a live runtime.
             # The conduit is bound to the asking runtime, so the session it resolves
@@ -234,13 +271,13 @@ def main() -> int:
             assert doomed_id, "no subagent runtime was created"
             assert job_tool_runtime.conduit.get_port(doomed_id).send(
                 build_package(
-                    "subagent_task",
+                    SubagentRuntimeModule.PortDataType.TASK,
                     subagent_type="no_such_profile",
                     task_name="doomed",
                     task="this cannot run",
                     parent_session_id=job_session.session_id,
                     source_runtime_id=job_session.main_runtime_id,
-                    parent_turn_signature="turn_doomed",
+                    parent_signature="turn_doomed",
                     parent_tool_signature="sig_doomed",
                     parent_runtime_id=job_session.main_runtime_id,
                     signature="sig_doomed",
@@ -262,24 +299,30 @@ def main() -> int:
             spare_job_id = job_tool_runtime.conduit.create_runtime("job")
             spare_job = app.context.runtime_registry.get(spare_job_id)
             spare_job.queue_instruction(
-                RuntimeInstruction("sig_bad_job", build_package("not_a_shell_job", x=1)),
+                RuntimeInstruction(
+                    "sig_bad_job",
+                    build_package(_UnsupportedPortDataType.UNKNOWN, x=1),
+                ),
                 notify=False,
             )
             try:
                 shell._drain_job_inbox(spare_job_id)  # noqa: SLF001
             except NotImplementedError as exc:
-                assert "not_a_shell_job" in str(exc), exc
+                assert _UnsupportedPortDataType.UNKNOWN.value in str(exc), exc
             else:
                 raise AssertionError("job runtime silently dropped an unknown package")
 
             job_tool_runtime.queue_instruction(
-                RuntimeInstruction("sig_bad_tool", build_package("not_a_tool_exec", x=1)),
+                RuntimeInstruction(
+                    "sig_bad_tool",
+                    build_package(_UnsupportedPortDataType.UNKNOWN, x=1),
+                ),
                 notify=False,
             )
             try:
                 app.orchestrator._drain_tool_inbox(tool_runtime_id)  # noqa: SLF001
             except NotImplementedError as exc:
-                assert "not_a_tool_exec" in str(exc), exc
+                assert _UnsupportedPortDataType.UNKNOWN.value in str(exc), exc
             else:
                 raise AssertionError("tool runtime silently dropped an unknown package")
             print("unknown package raises rather than dropping: ok")
@@ -302,13 +345,11 @@ def main() -> int:
             # The orchestrator is nameable before anything has been assigned -- a
             # frontend must be able to address it to ask for an identity at all.
             assert io.get_port(ORCHESTRATOR_TARGET).status() == PORT_VALID
-            # And it refuses a package it has no handler for, rather than dropping it.
-            try:
-                io.get_port(ORCHESTRATOR_TARGET).send(build_package("not_an_event"))
-            except NotImplementedError as exc:
-                assert "not_an_event" in str(exc), exc
-            else:
-                raise AssertionError("orchestrator silently dropped an unknown package")
+            # The endpoint advertises its contract, so the port rejects an unrelated
+            # enum before the package can enter its inbox.
+            assert io.get_port(ORCHESTRATOR_TARGET).send(
+                build_package(_UnsupportedPortDataType.UNKNOWN)
+            ) == PORT_UNKNOWN_DATA
 
             # The handshake as a frontend actually performs it: it hands over an inbox
             # and is given back the id it will be addressed by. It cannot itself be a
@@ -321,8 +362,11 @@ def main() -> int:
             # The first thing to arrive on the new port is the id of that port, which
             # is what proves the port delivers before startup relies on it.
             announced = first_inbox.poll(timeout=5.0)
-            assert isinstance(announced, Event), announced
-            assert announced.type is EventType.INTERFACE_ATTACHED
+            assert isinstance(announced, PortPackage), announced
+            assert (
+                announced.data_type
+                is InterfaceEndpoint.PortDataType.INTERFACE_ATTACHED
+            )
             assert announced.payload.interface_id == attached_id
 
             # A frontend cannot name its own identity: it supplies only where to reach
@@ -333,30 +377,31 @@ def main() -> int:
             assert interface_id != attached_id
             interface_port = io.get_port(interface_id)
             assert interface_port.status() == PORT_VALID
-            assert interface_port.send(
-                build_package("update", content="INTERFACE_MARKER", info_id="info_if")
-            ) == PORT_ACCEPTED
+            attached = second_inbox.poll(timeout=5.0)
+            assert isinstance(attached, PortPackage), attached
+            marker = build_workflow_package(
+                InterfaceEndpoint.PortDataType.STATUS_CHECK,
+                Empty(),
+                source=Source.ORCHESTRATOR,
+                signature="sig_interface_marker",
+            )
+            assert interface_port.send(marker) == PORT_ACCEPTED
 
-            # It arrives on that frontend's own inbox. A package the frontend has no
-            # handler for is surfaced rather than dropped, so one that never parsed is
-            # still visible as having arrived.
-            delivered = None
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and delivered is None:
-                item = second_inbox.poll(timeout=0.1)
-                if isinstance(item, RenderNotice) and item.kind == "port":
-                    assert item.payload["interface_id"] == interface_id
-                    delivered = item.payload["package"]
-            assert delivered is not None, "interface port delivered nothing"
-            name, data = read_package(delivered)
-            assert name == "update"
-            assert data["content"] == "INTERFACE_MARKER"
+            # It arrives on that frontend's own inbox. An unrelated receiver's type
+            # is rejected at admission rather than becoming accepted-but-unhandled.
+            delivered_marker = second_inbox.poll(timeout=5.0)
+            assert isinstance(delivered_marker, PortPackage)
+            assert delivered_marker == marker
+            assert interface_port.send(
+                build_package(AgentRuntimeModule.PortDataType.UPDATE, content="wrong")
+            ) == PORT_UNKNOWN_DATA
+            assert second_inbox.poll(block=False) is None
 
             # And it arrives *only* there. Delivery is per port, so a package addressed
             # to one frontend does not reach another -- the property a shared output
             # plane could not have had, and the reason this is checked by absence.
             assert not any(
-                isinstance(item, RenderNotice) and item.kind == "port"
+                isinstance(item, PortPackage) and item.signature == marker.signature
                 for item in first_inbox.drain()
             ), "a package addressed to one interface reached another"
             # Dispose of the one this check needed; `interface_id` is retired below.
@@ -367,9 +412,10 @@ def main() -> int:
             # a runtime could write straight to the screen, it would bypass the one
             # place that can watch what is being said.
             assert main_runtime.conduit.get_port(interface_id).status() == PORT_INVALID
-            assert main_runtime.conduit.get_port(interface_id).send(
-                build_package("update", content="x")
-            ) == PORT_INVALID_TARGET
+            assert (
+                main_runtime.conduit.get_port(interface_id).send(marker)
+                == PORT_INVALID_TARGET
+            )
 
             # Detaching retires the identity: a port to it reports invalid, which is
             # the same answer a departed runtime gives.
@@ -387,30 +433,34 @@ def main() -> int:
             # drainer existed and never reach `app.events`.
             catalog_request = app.client.list_runtimes()
             assert app.wait_for(
-                lambda event: event.request_id == catalog_request
-                and event.type is EventType.RUNTIME_CATALOG
+                lambda package: package.signature == catalog_request
+                and package.data_type is InterfaceEndpoint.PortDataType.RUNTIME_CATALOG
             ), "the runtime catalog request was never answered"
             with app._lock:  # noqa: SLF001
                 observed = list(app.events)
-            marked = [event for event in observed if event.final is not None]
-            assert marked, "no outbound event carried a final mark"
-            closers = {event.type for event in marked if event.final}
-            openers = {event.type for event in marked if not event.final}
+            marked = [package for package in observed if package.final is not None]
+            assert marked, "no outbound package carried a final mark"
+            closers = {package.data_type for package in marked if package.final}
+            openers = {package.data_type for package in marked if not package.final}
             # A result closes; the handshake that opens a request does not.
-            assert EventType.ACCEPTED in openers, sorted(t.value for t in openers)
-            assert EventType.ACCEPTED not in closers
-            for event_type in closers:
-                assert event_type.closes_request or event_type in {
-                    EventType.RUNTIME_CONTROL,
-                    EventType.AGENT_INSTRUCTION,
-                }, event_type
-            print("outbound events carry a final mark: ok")
+            assert InterfaceEndpoint.PortDataType.ACCEPTED in openers, sorted(
+                t.value for t in openers
+            )
+            assert InterfaceEndpoint.PortDataType.ACCEPTED not in closers
+            for data_type in closers:
+                assert data_type.closes_request or data_type in {
+                    InterfaceEndpoint.PortDataType.RUNTIME_CONTROL,
+                    InterfaceEndpoint.PortDataType.AGENT_INSTRUCTION,
+                }, data_type
+            print("outbound packages carry a final mark: ok")
 
             # Refusal is a handshake status, not a type of its own. There is no
             # `signal.busy`: a consumer that had to know two shapes for "your request
             # was received" now knows one.
-            assert not hasattr(EventType, "BUSY")
-            assert "signal.busy" not in {member.value for member in EventType}
+            assert not hasattr(InterfaceEndpoint.PortDataType, "BUSY")
+            assert "signal.busy" not in {
+                member.value for member in InterfaceEndpoint.PortDataType
+            }
 
 
 
@@ -451,7 +501,7 @@ def main() -> int:
             assert (
                 port.send(
                     build_package(
-                        "session_input",
+                        AgentRuntimeModule.PortDataType.SESSION_INPUT,
                         signature="sig_port_test",
                         content="PORT_DELIVERED_MARKER",
                         role="user",
@@ -484,7 +534,7 @@ def main() -> int:
             order: list[str] = []
             assert main_port.send(
                 build_package(
-                    "session_input",
+                    AgentRuntimeModule.PortDataType.SESSION_INPUT,
                     content="ON_QUEUED_MARKER",
                     signature="sig_on_queued",
                 ),
@@ -503,7 +553,7 @@ def main() -> int:
             try:
                 main_port.send(
                     build_package(
-                        "session_input",
+                        AgentRuntimeModule.PortDataType.SESSION_INPUT,
                         content="NEVER_DELIVERED_MARKER",
                         signature="sig_rolled_back",
                     ),
@@ -536,30 +586,27 @@ def main() -> int:
             asker.drain()
             bystander.drain()
 
-            probe_id = "req_targeted_probe"
+            probe_id = "sig_targeted_probe"
             assert app.orchestrator.io.get_port(
                 ORCHESTRATOR_TARGET, asker_id
             ).send(
-                build_package(
-                    "event",
-                    event=Event(
-                        type=EventType.STATUS_CHECK,
-                        source=Source.FRONTEND,
-                        payload=Empty(),
-                        request_id=probe_id,
-                    ),
+                build_workflow_package(
+                    OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                    Empty(),
+                    source=Source.FRONTEND,
+                    signature=probe_id,
                 )
             ) == PORT_ACCEPTED
 
             deadline = time.monotonic() + 5.0
-            answered: list[Event] = []
+            answered: list[PortPackage] = []
             while time.monotonic() < deadline and not answered:
                 item = asker.poll(timeout=0.1)
-                if isinstance(item, Event) and item.request_id == probe_id:
+                if isinstance(item, PortPackage) and item.signature == probe_id:
                     answered.append(item)
             assert answered, "the asking port never received its answer"
             assert not any(
-                isinstance(item, Event) and item.request_id == probe_id
+                isinstance(item, PortPackage) and item.signature == probe_id
                 for item in bystander.drain()
             ), "a response reached a port that did not ask"
 
@@ -567,7 +614,7 @@ def main() -> int:
             # grows one entry per request for the life of the process -- invisible
             # until it is not.
             with app.orchestrator._lock:  # noqa: SLF001
-                origins = dict(app.orchestrator._request_origins)  # noqa: SLF001
+                origins = dict(app.orchestrator._signature_origins)  # noqa: SLF001
             assert probe_id not in origins, origins
             assert app.orchestrator.detach_interface(asker_id) is True
             assert app.orchestrator.detach_interface(bystander_id) is True
@@ -579,21 +626,21 @@ def main() -> int:
             departing = InterfaceInbox()
             departing_id = app.orchestrator.attach_interface(departing.deliver)
             app.orchestrator._remember_origin(  # noqa: SLF001
-                Event(
-                    type=EventType.STATUS_CHECK,
+                build_workflow_package(
+                    OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                    Empty(),
                     source=Source.FRONTEND,
-                    payload=Empty(),
-                    request_id="req_never_closes",
+                    signature="sig_never_closes",
                 ),
                 departing_id,
             )
             with app.orchestrator._lock:  # noqa: SLF001
-                open_origins = dict(app.orchestrator._request_origins)  # noqa: SLF001
-            assert open_origins.get("req_never_closes") == departing_id, open_origins
+                open_origins = dict(app.orchestrator._signature_origins)  # noqa: SLF001
+            assert open_origins.get("sig_never_closes") == departing_id, open_origins
             assert app.orchestrator.detach_interface(departing_id) is True
             with app.orchestrator._lock:  # noqa: SLF001
-                remaining = dict(app.orchestrator._request_origins)  # noqa: SLF001
-            assert "req_never_closes" not in remaining, remaining
+                remaining = dict(app.orchestrator._signature_origins)  # noqa: SLF001
+            assert "sig_never_closes" not in remaining, remaining
             print("a response goes only to the port that asked: ok")
 
             # A status update is recorded but must not cost a model call: the agent
@@ -631,7 +678,7 @@ def main() -> int:
             assert (
                 port.send(
                     build_package(
-                        "update",
+                        AgentRuntimeModule.PortDataType.UPDATE,
                         type=AgentUpdateType.STATUS_UPDATE.value,
                         signature="sig_status_test",
                         content="STATUS_MARKER job started",
@@ -678,7 +725,7 @@ def main() -> int:
                 assert (
                     port.send(
                         build_package(
-                            "update",
+                            AgentRuntimeModule.PortDataType.UPDATE,
                             **RequestResponse(
                                 signature_id="sig_staged",
                                 stage=stage,

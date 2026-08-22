@@ -15,17 +15,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_orchestrator  # noqa: E402
-from aiix.orchestration.event_contract import Event, EventType  # noqa: E402
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage  # noqa: E402
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix_interface import EventBus, GatewayClient, InterfaceConfig  # noqa: E402
 from aiix_interface.secrets import InMemorySecretStore  # noqa: E402
 
 
-def _next(inbox, predicate, timeout: float = 10.0) -> Event:
+def _next(inbox, predicate, timeout: float = 10.0) -> PortPackage:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         item = inbox.poll(timeout=0.1)
-        if isinstance(item, Event) and predicate(item):
+        if isinstance(item, PortPackage) and predicate(item):
             return item
     raise AssertionError("timed out waiting for confirmation event")
 
@@ -72,12 +72,12 @@ def _test_last_frontend_leaving_releases_a_paused_agent() -> None:
         client.check_status()
         client.create_session(workspace=str(workspace))
 
-        request_id = client.send_message("run mock stream tool")
+        signature = client.send_message("run mock stream tool")
         # Wait until the agent is genuinely parked on the decision, not merely asked.
         _next(
             client.inbox,
             lambda event: (
-                event.type is EventType.RUN_STATUS
+                event.data_type is InterfaceEndpoint.PortDataType.RUN_STATUS
                 and getattr(event.payload, "status", "") == "waiting_instruction"
             ),
         )
@@ -103,7 +103,7 @@ def _test_last_frontend_leaving_releases_a_paused_agent() -> None:
             assert not agent_runtime.check_status().active_operations, (
                 "the agent is still parked on a confirmation nobody can answer"
             )
-            _ = request_id
+            _ = signature
         finally:
             # Torn down even on failure. Without this a regression *hangs* rather than
             # failing: the agent stays parked, its thread keeps the process alive, and
@@ -160,12 +160,12 @@ def main() -> int:
             client.check_status()
             session_id = client.create_session(workspace=str(workspace))
 
-            request_id = client.send_message("run mock stream tool")
+            lifecycle_signature = client.send_message("run mock stream tool")
             requested = _next(
                 client.inbox,
                 lambda event: (
-                    event.type is EventType.TOOL_CALL_REQUESTED
-                    and event.request_id == request_id
+                    event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED
+                    and event.signature == lifecycle_signature
                 ),
             )
             assert requested.payload.requires_confirmation is True
@@ -173,7 +173,7 @@ def main() -> int:
             waiting = _next(
                 client.inbox,
                 lambda event: (
-                    event.type is EventType.RUN_STATUS
+                    event.data_type is InterfaceEndpoint.PortDataType.RUN_STATUS
                     and getattr(event.payload, "status", None) == "waiting_instruction"
                 ),
             )
@@ -183,19 +183,19 @@ def main() -> int:
             ).recovery_payload["pending_tool_interactions"]
             assert signature in pending
 
-            confirm_request_id = client.confirm_tool(signature, "approve")
+            confirm_signature = client.confirm_tool(signature, "approve")
             _next(
                 client.inbox,
                 lambda event: (
-                    event.type is EventType.ACCEPTED
-                    and event.request_id == confirm_request_id
+                    event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED
+                    and event.signature == confirm_signature
                 ),
             )
             completed = _next(
                 client.inbox,
                 lambda event: (
-                    event.type is EventType.RUN_RESPONSE
-                    and event.request_id == request_id
+                    event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
+                    and event.signature == lifecycle_signature
                 ),
             )
             assert completed.payload.content == "Mock stream tool finished."
@@ -206,7 +206,7 @@ def main() -> int:
             stale_id = client.confirm_tool(signature, "approve")
             stale = _next(
                 client.inbox,
-                lambda event: event.type is EventType.ERROR and event.request_id == stale_id,
+                lambda event: event.data_type is InterfaceEndpoint.PortDataType.ERROR and event.signature == stale_id,
             )
             assert stale.payload.code == "STALE_TOOL_CONFIRMATION"
 
@@ -215,20 +215,20 @@ def main() -> int:
             reject_requested = _next(
                 client.inbox,
                 lambda event: (
-                    event.type is EventType.TOOL_CALL_REQUESTED
-                    and event.request_id == reject_turn
+                    event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED
+                    and event.signature == reject_turn
                 ),
             )
             reject_id = client.confirm_tool(reject_requested.payload.signature, "reject")
             _next(
                 client.inbox,
-                lambda event: event.type is EventType.ACCEPTED and event.request_id == reject_id,
+                lambda event: event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED and event.signature == reject_id,
             )
             _next(
                 client.inbox,
                 lambda event: (
-                    event.type is EventType.RUN_RESPONSE
-                    and event.request_id == reject_turn
+                    event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
+                    and event.signature == reject_turn
                 ),
             )
             assert (
@@ -242,16 +242,16 @@ def main() -> int:
             _next(
                 client.inbox,
                 lambda event: (
-                    event.type is EventType.TOOL_CALL_REQUESTED
-                    and event.request_id == interrupted_turn
+                    event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED
+                    and event.signature == interrupted_turn
                 ),
             )
             client.interrupt_run()
             interrupted = _next(
                 client.inbox,
                 lambda event: (
-                    event.type is EventType.RUN_RESPONSE
-                    and event.request_id == interrupted_turn
+                    event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
+                    and event.signature == interrupted_turn
                 ),
             )
             assert interrupted.payload.mode == "interrupted"

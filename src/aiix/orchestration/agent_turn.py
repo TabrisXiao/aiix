@@ -19,14 +19,13 @@ from aiix.config.session_config import SessionConfigurationError
 from aiix.orchestration.event_contract import (
     AgentInstruction,
     Error,
-    Event,
-    EventType,
     RunResponse,
     RuntimeControl,
     Source,
+    build_workflow_package,
 )
 from aiix.orchestration.event_sink import GatewayEventSink
-from aiix.orchestration.ports import read_package
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage, read_package
 from aiix.runtime.runtime_object import RuntimeInstruction
 
 
@@ -39,7 +38,7 @@ class AgentTurnExecutor:
         session_service: Any,
         triage_service: Any,
         runtime_registry: Any,
-        publish: Callable[[Event], None],
+        publish: Callable[[PortPackage], None],
         agent_runtime_id_for: Callable[[str], str | None] | None = None,
         should_run_initial_triage: Callable[[Any], bool] | None = None,
         session_updated_payload: Callable[..., Any] | None = None,
@@ -60,34 +59,33 @@ class AgentTurnExecutor:
 
     def _reply(
         self,
-        request: Event,
-        event_type: EventType,
+        request: PortPackage,
+        data_type: InterfaceEndpoint.PortDataType,
         payload: Any,
         session_id: str | None = None,
         final: bool | None = None,
     ) -> None:
-        """Publish one outbound event correlated to the originating request."""
+        """Publish one outbound package correlated to its originating request."""
 
         self._publish(
-            Event(
-                type=event_type,
+            build_workflow_package(
+                data_type,
+                payload,
                 source=Source.ORCHESTRATOR,
-                payload=payload,
-                request_id=request.request_id,
+                signature=request.signature,
                 session_id=session_id or request.session_id,
-                turn_signature=request.turn_signature,
-                final=event_type.closes_request if final is None else final,
+                final=data_type.closes_request if final is None else final,
             )
         )
 
-    def _reject(self, request: Event, message: str, code: str) -> None:
+    def _reject(self, request: PortPackage, message: str, code: str) -> None:
         """Publish one recoverable error against the originating request."""
 
         self._reply(
             request,
-            EventType.ERROR,
+            InterfaceEndpoint.PortDataType.ERROR,
             Error(
-                request_type=request.type.value,
+                request_type=request.data_type.value,
                 code=code,
                 message=message,
                 recoverable=True,
@@ -111,14 +109,14 @@ class AgentTurnExecutor:
     ) -> None:
         """Emit one terminal frontend instruction lifecycle state."""
 
-        _name, payload = read_package(instruction.payload)
+        _data_type, payload = read_package(instruction.payload)
         request = payload.get("request")
-        if not isinstance(request, Event) or not request.session_id:
+        if not isinstance(request, PortPackage) or not request.session_id:
             return
         if bool(payload.get("runtime_control")):
             self._reply(
                 request,
-                EventType.RUNTIME_CONTROL,
+                InterfaceEndpoint.PortDataType.RUNTIME_CONTROL,
                 RuntimeControl(
                     action="instruction",
                     runtime_id=str(payload.get("runtime_id") or ""),
@@ -139,7 +137,7 @@ class AgentTurnExecutor:
             return
         self._reply(
             request,
-            EventType.AGENT_INSTRUCTION,
+            InterfaceEndpoint.PortDataType.AGENT_INSTRUCTION,
             AgentInstruction(status=status, runtime_id=runtime_id),
             session_id=request.session_id,
             final=True,
@@ -173,7 +171,7 @@ class AgentTurnExecutor:
             },
         )
         sink.emit(
-            EventType.SESSION_UPDATED,
+            InterfaceEndpoint.PortDataType.SESSION_UPDATED,
             self._session_updated_payload(
                 session,
                 session.session_metadata,
@@ -200,7 +198,7 @@ class AgentTurnExecutor:
         session_id = payload.session_id
         content = payload.content
         sink = GatewayEventSink(
-            request.request_id,
+            request.signature,
             cancellation=runtime_context.cancellation,
             publish=self._publish,
         )
@@ -213,7 +211,7 @@ class AgentTurnExecutor:
                 session_id,
                 runtime_context.runtime_id,
                 runtime_context.key.signature,
-                request.request_id,
+                request.signature,
             )
             recovery_started = True
             if payload.origin == "user" and self._should_run_initial_triage(session):
@@ -224,7 +222,7 @@ class AgentTurnExecutor:
                 user_message=content,
                 event_sink=sink,
                 cancellation=runtime_context.cancellation,
-                request_id=request.request_id,
+                frontend_signature=request.signature,
                 runtime_id=runtime_context.runtime_id,
                 turn_signature=runtime_context.key.signature,
                 instruction_source=runtime_context.drain_instructions,
@@ -284,12 +282,12 @@ class AgentTurnExecutor:
 
         if self._session_updated_payload is not None:
             sink.emit(
-                EventType.SESSION_UPDATED,
+                InterfaceEndpoint.PortDataType.SESSION_UPDATED,
                 self._session_updated_payload(session, result.session_metadata),
                 result.session_id,
             )
         sink.emit(
-            EventType.RUN_RESPONSE,
+            InterfaceEndpoint.PortDataType.RUN_RESPONSE,
             RunResponse(
                 content="" if mode == "yielded" else result.response_text,
                 **({"mode": mode} if mode else {}),
@@ -310,8 +308,8 @@ class AgentTurnExecutor:
 
         requeue: list[RuntimeInstruction] = []
         for instruction in runtime_context.drain_instructions():
-            _name, data = read_package(instruction.payload)
-            if isinstance(data.get("request"), Event):
+            _data_type, data = read_package(instruction.payload)
+            if isinstance(data.get("request"), PortPackage):
                 self.emit_instruction_rejected(instruction)
             else:
                 requeue.append(instruction)

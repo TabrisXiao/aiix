@@ -71,8 +71,8 @@ class SubagentStart:
     status: str = "failed"
     error: str | None = None
     # No `release` callable: the parent releases the subagent by sending it a
-    # `proceed` package, addressed by `runtime_id`. A callable handed across runtimes
-    # is exactly what a port replaces.
+    # `SubagentRuntimeModule.PortDataType.PROCEED` package, addressed by `runtime_id`.
+    # A callable handed across runtimes is exactly what a port replaces.
 
 
 class SubagentService:
@@ -98,7 +98,7 @@ class SubagentService:
         self._runtime_registry = runtime_registry
         self._result_sink: BackgroundResultSink | None = None
         self._event_sink_factory: Callable[[str | None], RuntimeEventSink] | None = None
-        # One gate per waiting subagent, released when its `proceed` package arrives.
+        # One gate per waiting subagent, released when its `PROCEED` package arrives.
         self._start_gates: dict[str, threading.Event] = {}
         self._gates_lock = threading.Lock()
 
@@ -161,11 +161,11 @@ class SubagentService:
     def _drain_subagent_inbox(self, runtime_id: str) -> None:
         """Apply what arrives for one subagent: its task, then its release.
 
-        Two names, and the order between them matters rather than the order they
-        arrive in. `subagent_task` starts the operation; `proceed` opens the gate the
-        operation is waiting behind. A `proceed` that arrives first simply sets a gate
-        nobody is waiting on yet, which is why the gate is created at task time and the
-        release is idempotent.
+        Two data types, and the order between them matters rather than the order they
+        arrive in. `TASK` starts the operation; `PROCEED` opens the gate the operation
+        is waiting behind. A release that arrives first simply sets a gate nobody is
+        waiting on yet, which is why the gate is created at task time and the release
+        is idempotent.
         """
 
         from aiix.orchestration.ports import read_package
@@ -174,13 +174,14 @@ class SubagentService:
         if runtime is None:
             return
         for instruction in runtime.drain_instructions():
-            name, data = read_package(instruction.payload)
-            if name == "proceed":
+            data_type, data = read_package(instruction.payload)
+            if data_type is SubagentRuntimeModule.PortDataType.PROCEED:
                 self._release_gate(runtime_id)
                 continue
-            if name != "subagent_task":
+            if data_type is not SubagentRuntimeModule.PortDataType.TASK:
                 raise NotImplementedError(
-                    f"Subagent runtime has no handler for package '{name}'."
+                    "Subagent runtime has no handler for port data type "
+                    f"'{getattr(data_type, 'value', '(untyped)')}'."
                 )
             self._begin_task(runtime, dict(data))
 
@@ -206,11 +207,15 @@ class SubagentService:
         parent_tool_signature = str(spec.get("parent_tool_signature") or "")
         task_name = str(spec.get("task_name") or "")
         subagent_type = str(spec.get("subagent_type") or "")
-        request_id = spec.get("request_id")
-        request_id = str(request_id) if isinstance(request_id, str) else None
+        frontend_signature = spec.get("frontend_signature")
+        frontend_signature = (
+            str(frontend_signature)
+            if isinstance(frontend_signature, str)
+            else None
+        )
 
         sink: RuntimeEventSink = (
-            self._event_sink_factory(request_id)
+            self._event_sink_factory(frontend_signature)
             if self._event_sink_factory is not None
             else NullRuntimeEventSink()
         )
@@ -218,7 +223,7 @@ class SubagentService:
         def event_info(**overrides: object) -> SubagentEventInfo:
             base = {
                 "parent_session_id": parent_session_id,
-                "parent_turn_signature": str(spec.get("parent_turn_signature") or ""),
+                "parent_signature": str(spec.get("parent_signature") or ""),
                 "parent_tool_signature": parent_tool_signature,
                 "subagent_runtime_id": runtime_id,
                 "subagent_type": subagent_type,
@@ -410,12 +415,12 @@ class SubagentService:
         runtime_id = str(spec["runtime_id"])
         sink = spec["sink"]
         parent_session_id = str(spec.get("parent_session_id") or "")
-        request_id = spec.get("request_id")
+        frontend_signature = spec.get("frontend_signature")
 
         with self._gates_lock:
             gate = self._start_gates.setdefault(runtime_id, threading.Event())
         # Wait for the parent to say it has committed. The signal crosses runtimes as
-        # a `proceed` package; this Event is only how the arrival reaches this thread,
+        # a `PROCEED` package; this Event is only how the arrival reaches this thread,
         # which is a detail inside one runtime rather than an interface.
         gate.wait()
         with self._gates_lock:
@@ -433,7 +438,11 @@ class SubagentService:
             ),
             event_sink=sink,
             cancellation=runtime_context.cancellation,
-            request_id=str(request_id) if isinstance(request_id, str) else None,
+            frontend_signature=(
+                str(frontend_signature)
+                if isinstance(frontend_signature, str)
+                else None
+            ),
             runtime_id=runtime_context.runtime_id,
             turn_signature=runtime_context.key.signature,
             request_controller=runtime_context.requests,
@@ -465,9 +474,9 @@ class SubagentService:
         session_config: dict[str, object] | None,
         parent_session_id: str,
         source_runtime_id: str,
-        parent_turn_signature: str,
+        parent_signature: str,
         parent_tool_signature: str,
-        request_id: str | None = None,
+        frontend_signature: str | None = None,
         origin_command_call_id: str | None = None,
         parent_runtime_id: str | None = None,
     ) -> SubagentStart:
@@ -506,7 +515,7 @@ class SubagentService:
             )
         outcome = conduit.get_port(runtime_id).send(
             build_package(
-                "subagent_task",
+                SubagentRuntimeModule.PortDataType.TASK,
                 subagent_type=profile.subagent_type,
                 task_name=task_name,
                 task=task,
@@ -514,9 +523,9 @@ class SubagentService:
                 session_config=session_config,
                 parent_session_id=parent_session_id,
                 source_runtime_id=source_runtime_id,
-                parent_turn_signature=parent_turn_signature,
+                parent_signature=parent_signature,
                 parent_tool_signature=parent_tool_signature,
-                request_id=request_id,
+                frontend_signature=frontend_signature,
                 origin_command_call_id=origin_command_call_id,
                 parent_runtime_id=parent_runtime_id,
                 signature=parent_tool_signature,

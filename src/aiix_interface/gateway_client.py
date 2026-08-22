@@ -39,8 +39,6 @@ from typing import Any, Callable
 from aiix.domain.protocol import new_message_id
 from aiix.orchestration.event_contract import (
     Empty,
-    Event,
-    EventType,
     Payload,
     RunMessage,
     RuntimeCancelRequest,
@@ -55,10 +53,16 @@ from aiix.orchestration.event_contract import (
     SessionResume,
     Source,
     WorkspaceInit,
+    build_workflow_package,
 )
 
 from aiix.orchestration.event_bus import EventBus
-from aiix.orchestration.ports import ORCHESTRATOR_TARGET
+from aiix.orchestration.ports import (
+    ORCHESTRATOR_TARGET,
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
+    PortPackage,
+)
 
 from aiix_interface.config import InterfaceConfig
 from aiix_interface.inbox import InterfaceInbox
@@ -73,6 +77,10 @@ from aiix_interface.secrets import (
 
 class InterfaceError(RuntimeError):
     """Raised when the client cannot complete a gateway operation."""
+
+
+InboundDataType = OrchestratorEndpoint.PortDataType
+FrontendDataType = InterfaceEndpoint.PortDataType
 
 
 class GatewayClient:
@@ -184,16 +192,16 @@ class GatewayClient:
         )
         self._config.api_key = available_key
         self._send(
-            self._build_event(
-                EventType.SESSION_CONFIG_UPDATE,
+            self._build_package(
+                InboundDataType.SESSION_CONFIG_UPDATE,
                 SessionConfigUpdate(session_config={"model": model}),
                 session_id=self._session_id,
             )
         )
         if available_key:
             self._send(
-                self._build_event(
-                    EventType.SECRET_SET,
+                self._build_package(
+                    InboundDataType.SECRET_SET,
                     SecretSet(value=available_key, secret_name=backend["credential_name"]),
                 )
             )
@@ -301,9 +309,9 @@ class GatewayClient:
         deadline = time.monotonic() + self._config.request_timeout
         while time.monotonic() < deadline:
             item = self._inbox.poll(timeout=deadline - time.monotonic())
-            if not isinstance(item, Event):
+            if not isinstance(item, PortPackage):
                 continue
-            if item.type is not EventType.INTERFACE_ATTACHED:
+            if item.data_type is not FrontendDataType.INTERFACE_ATTACHED:
                 continue
             announced = str(getattr(item.payload, "interface_id", "") or "")
             if announced != interface_id:
@@ -326,10 +334,14 @@ class GatewayClient:
 
         workspace_path = path or str(self._config.workspace)
         events = self._request_blocking(
-            self._build_event(EventType.WORKSPACE_INIT, WorkspaceInit(path=workspace_path)),
-            stop_when=lambda event: event.type in {EventType.WORKSPACE_STATUS, EventType.ERROR},
+            self._build_package(
+                InboundDataType.WORKSPACE_INIT,
+                WorkspaceInit(path=workspace_path),
+            ),
+            stop_when=lambda package: package.data_type
+            in {FrontendDataType.WORKSPACE_STATUS, FrontendDataType.ERROR},
         )
-        status = self._find(events, EventType.WORKSPACE_STATUS)
+        status = self._find(events, FrontendDataType.WORKSPACE_STATUS)
         # `config.json` was prepared up front by `ensure_workspace` before the backend
         # started, so there is nothing to write here — the backend has just loaded it.
         return {
@@ -342,8 +354,9 @@ class GatewayClient:
         """Verify the orchestration layer is ready (blocking; startup only)."""
 
         self._request_blocking(
-            self._build_event(EventType.STATUS_CHECK, Empty()),
-            stop_when=lambda event: event.type is EventType.BACKEND_STATUS,
+            self._build_package(InboundDataType.STATUS_CHECK, Empty()),
+            stop_when=lambda package: package.data_type
+            is FrontendDataType.BACKEND_STATUS,
         )
 
     def create_session(self, workspace: str | None = None) -> str:
@@ -359,17 +372,18 @@ class GatewayClient:
                 self._config.api_key = stored_key
 
         events = self._request_blocking(
-            self._build_event(
-                EventType.SESSION_CREATE,
+            self._build_package(
+                InboundDataType.SESSION_CREATE,
                 SessionCreate(
                     title=self._config.session_title,
                     session_config=self._config.build_session_config(),
                     workspace=workspace or str(Path.cwd().resolve()),
                 ),
             ),
-            stop_when=lambda event: event.type in {EventType.SESSION_STATUS, EventType.ERROR},
+            stop_when=lambda package: package.data_type
+            in {FrontendDataType.SESSION_STATUS, FrontendDataType.ERROR},
         )
-        accepted = self._find(events, EventType.ACCEPTED)
+        accepted = self._find(events, FrontendDataType.ACCEPTED)
         session_id = accepted.session_id
         if not isinstance(session_id, str) or not session_id:
             raise InterfaceError("Orchestrator did not return a session_id for session creation.")
@@ -380,10 +394,11 @@ class GatewayClient:
         """Return durable session summaries ordered from newest to oldest."""
 
         events = self._request_blocking(
-            self._build_event(EventType.SESSION_LIST, Empty()),
-            stop_when=lambda event: event.type in {EventType.SESSION_CATALOG, EventType.ERROR},
+            self._build_package(InboundDataType.SESSION_LIST, Empty()),
+            stop_when=lambda package: package.data_type
+            in {FrontendDataType.SESSION_CATALOG, FrontendDataType.ERROR},
         )
-        catalog = self._find(events, EventType.SESSION_CATALOG)
+        catalog = self._find(events, FrontendDataType.SESSION_CATALOG)
         sessions = getattr(catalog.payload, "sessions", ())
         return [dict(session) for session in sessions if isinstance(session, dict)]
 
@@ -394,14 +409,15 @@ class GatewayClient:
         if not normalized:
             raise InterfaceError("A session_id is required to resume a session.")
         events = self._request_blocking(
-            self._build_event(
-                EventType.SESSION_RESUME,
+            self._build_package(
+                InboundDataType.SESSION_RESUME,
                 SessionResume(session_id=normalized),
                 session_id=normalized,
             ),
-            stop_when=lambda event: event.type in {EventType.SESSION_RESUMED, EventType.ERROR},
+            stop_when=lambda package: package.data_type
+            in {FrontendDataType.SESSION_RESUMED, FrontendDataType.ERROR},
         )
-        resumed = self._find(events, EventType.SESSION_RESUMED)
+        resumed = self._find(events, FrontendDataType.SESSION_RESUMED)
         if not resumed.session_id:
             raise InterfaceError("Orchestrator did not identify the resumed session.")
 
@@ -419,8 +435,8 @@ class GatewayClient:
             self._config.api_key = available_key
             if available_key:
                 self._send(
-                    self._build_event(
-                        EventType.SECRET_SET,
+                    self._build_package(
+                        InboundDataType.SECRET_SET,
                         SecretSet(
                             value=available_key,
                             secret_name=backend["credential_name"],
@@ -458,37 +474,41 @@ class GatewayClient:
         }
 
     def send_message(self, content: str) -> str:
-        """Send one chat message without blocking; return its request id."""
+        """Send one chat message without blocking; return its lifecycle signature."""
 
         if not self._session_id:
             raise InterfaceError("No active session exists.")
 
-        event = self._build_event(
-            EventType.RUN_MESSAGE,
+        package = self._build_package(
+            InboundDataType.RUN_MESSAGE,
             RunMessage(content=content),
             session_id=self._session_id,
         )
-        request_id = str(event.request_id)
+        signature = str(package.signature)
         # Mark the turn in flight *before* it is enqueued, so a turn is "active"
         # from the instant it is sent — closing the race where a shutdown could
         # fire before the orchestrator has even registered the run.
         with self._inflight_lock:
-            self._inflight.add(request_id)
-        self._send(event)
-        return request_id
+            self._inflight.add(signature)
+        self._send(package)
+        return signature
 
     def interrupt_run(self) -> None:
         """Ask the orchestrator to interrupt the active run.
 
         Sent through the port like every other request. It still preempts queued input:
-        `EventBus.submit` routes by `event.type.is_emergency`, so the plane an event
-        lands on is a property of the event, not of which method enqueued it.
+        `EventBus.submit` routes by `package.data_type.is_emergency`, so priority is a
+        property of the receiver-owned data type, not of which method enqueued it.
         """
 
         if not self._session_id:
             return
         self._send(
-            self._build_event(EventType.RUN_STOP, Empty(), session_id=self._session_id)
+            self._build_package(
+                InboundDataType.RUN_STOP,
+                Empty(),
+                session_id=self._session_id,
+            )
         )
 
     def confirm_tool(
@@ -501,24 +521,24 @@ class GatewayClient:
 
         if not self._session_id:
             raise InterfaceError("No active session exists.")
-        event = self._build_event(
-            EventType.TOOL_CONFIRM,
+        package = self._build_package(
+            InboundDataType.TOOL_CONFIRM,
             ToolConfirm(signature=signature, decision=decision, message=message),
             session_id=self._session_id,
         )
-        self._send(event)
-        return str(event.request_id)
+        self._send(package)
+        return str(package.signature)
 
     def list_runtimes(self) -> str:
         """Request the active session's durable/live runtime catalog."""
 
-        return self._submit_runtime_request(EventType.RUNTIME_LIST, Empty())
+        return self._submit_runtime_request(InboundDataType.RUNTIME_LIST, Empty())
 
     def runtime_status(self, runtime_id: str) -> str:
         """Request one runtime's immediate or durable lifecycle state."""
 
         return self._submit_runtime_request(
-            EventType.RUNTIME_STATUS_REQUEST,
+            InboundDataType.RUNTIME_STATUS_REQUEST,
             RuntimeStatusRequest(runtime_id=runtime_id),
         )
 
@@ -532,7 +552,7 @@ class GatewayClient:
         """Cancel runtime work through the emergency input plane."""
 
         return self._submit_runtime_request(
-            EventType.RUNTIME_CANCEL,
+            InboundDataType.RUNTIME_CANCEL,
             RuntimeCancelRequest(
                 runtime_id=runtime_id,
                 reason=reason,
@@ -544,7 +564,7 @@ class GatewayClient:
         """Send a safe-checkpoint instruction to an active runtime."""
 
         return self._submit_runtime_request(
-            EventType.RUNTIME_INSTRUCTION,
+            InboundDataType.RUNTIME_INSTRUCTION,
             RuntimeInstructionRequest(runtime_id=runtime_id, content=content),
         )
 
@@ -557,7 +577,7 @@ class GatewayClient:
         """Enable or disable lifecycle projections for one runtime or all."""
 
         return self._submit_runtime_request(
-            EventType.RUNTIME_SUBSCRIBE,
+            InboundDataType.RUNTIME_SUBSCRIBE,
             RuntimeSubscribeRequest(runtime_id=runtime_id, enabled=enabled),
         )
 
@@ -567,7 +587,11 @@ class GatewayClient:
         if not self._session_id:
             return
         self._send(
-            self._build_event(EventType.SESSION_STOP, Empty(), session_id=self._session_id)
+            self._build_package(
+                InboundDataType.SESSION_STOP,
+                Empty(),
+                session_id=self._session_id,
+            )
         )
 
     def set_secret(
@@ -594,8 +618,9 @@ class GatewayClient:
             self._config.api_key = normalized or None
 
         self._send(
-            self._build_event(
-                EventType.SECRET_SET, SecretSet(value=value, secret_name=name)
+            self._build_package(
+                InboundDataType.SECRET_SET,
+                SecretSet(value=value, secret_name=name),
             )
         )
 
@@ -611,10 +636,12 @@ class GatewayClient:
 
         name = secret_name or self._config.credential_name
         events = self._request_blocking(
-            self._build_event(
-                EventType.SECRET_STATUS_REQUEST, SecretStatusRequest(secret_name=name)
+            self._build_package(
+                InboundDataType.SECRET_STATUS_REQUEST,
+                SecretStatusRequest(secret_name=name),
             ),
-            stop_when=lambda event: event.type in {EventType.SECRET_STATUS, EventType.ERROR},
+            stop_when=lambda package: package.data_type
+            in {FrontendDataType.SECRET_STATUS, FrontendDataType.ERROR},
         )
         return self._secret_status(events)
 
@@ -689,26 +716,26 @@ class GatewayClient:
         with self._inflight_lock:
             return bool(self._inflight)
 
-    def note_output(self, event: Event) -> None:
-        """Clear a chat turn's in-flight state when its terminal event is rendered.
+    def note_output(self, package: PortPackage) -> None:
+        """Clear in-flight state when a terminal workflow package is rendered.
 
         The frontend's single output consumer (the printer) calls this for each
         contract event, so run-completion tracking stays consistent with what the
         user actually sees, without the client also draining the inbox.
         """
 
-        if not isinstance(event.request_id, str):
+        if not isinstance(package.signature, str):
             return
         # The event says whether it closed its request. Asking it beats keeping a list
         # of which types happen to be terminal — such a list is wrong the moment a
         # type is added, and silently so: the request just never clears.
         instruction_terminal = (
-            event.type is EventType.AGENT_INSTRUCTION
-            and getattr(event.payload, "status", None) in {"applied", "rejected"}
+            package.data_type is FrontendDataType.AGENT_INSTRUCTION
+            and getattr(package.payload, "status", None) in {"applied", "rejected"}
         )
-        if event.final or instruction_terminal:
+        if package.final or instruction_terminal:
             with self._inflight_lock:
-                self._inflight.discard(event.request_id)
+                self._inflight.discard(package.signature)
 
     def drain(self, timeout: float | None = None) -> bool:
         """Wait until the active chat turn finishes so batch runs complete."""
@@ -723,16 +750,20 @@ class GatewayClient:
 
     # -- Request internals ------------------------------------------------------
 
-    def _submit_runtime_request(self, event_type: EventType, payload: Payload) -> str:
+    def _submit_runtime_request(
+        self,
+        data_type: OrchestratorEndpoint.PortDataType,
+        payload: Payload,
+    ) -> str:
         """Submit one correlated, non-blocking runtime frontend request."""
 
         if not self._session_id:
             raise InterfaceError("No active session exists.")
-        event = self._build_event(event_type, payload, session_id=self._session_id)
-        self._send(event)
-        return str(event.request_id)
+        package = self._build_package(data_type, payload, session_id=self._session_id)
+        self._send(package)
+        return str(package.signature)
 
-    def _send(self, event: Event) -> None:
+    def _send(self, package: PortPackage) -> None:
         """Send one request to the orchestrator.
 
         Through this frontend's port once it has attached, so inbound traffic is
@@ -745,38 +776,38 @@ class GatewayClient:
 
         port = self._orchestrator_port
         if port is None:
-            self._bus.submit(event)
+            self._bus.submit(package)
             return
-        outcome = port.send({"name": "event", "data": {"event": event}})
+        outcome = port.send(package)
         if outcome != "accepted":
             raise InterfaceError(f"The orchestrator did not accept the request: {outcome}")
 
-    def _build_event(
+    def _build_package(
         self,
-        event_type: EventType,
+        data_type: OrchestratorEndpoint.PortDataType,
         payload: Payload,
         session_id: str | None = None,
-    ) -> Event:
-        """Build one inbound contract event with a fresh request id.
+    ) -> PortPackage:
+        """Build one addressed workflow package with a fresh lifecycle signature.
 
         The `source` signature marks the frontend as the producer, as the gateway
         contract requires on inbound events.
         """
 
-        return Event(
-            type=event_type,
+        return build_workflow_package(
+            data_type,
+            payload,
             source=Source.FRONTEND,
-            payload=payload,
-            request_id=new_message_id("req"),
+            signature=new_message_id("sig"),
             session_id=session_id,
         )
 
     def _request_blocking(
         self,
-        request: Event,
-        stop_when: Callable[[Event], bool],
+        request: PortPackage,
+        stop_when: Callable[[PortPackage], bool],
         timeout: float | None = None,
-    ) -> list[Event]:
+    ) -> list[PortPackage]:
         """Send one request and drain this client's inbox until its reply arrives.
 
         Startup-only: this consumes the inbox directly, so it must not run while the
@@ -788,32 +819,34 @@ class GatewayClient:
 
         wait_timeout = self._config.request_timeout if timeout is None else timeout
         deadline = time.monotonic() + wait_timeout
-        replies: list[Event] = []
+        replies: list[PortPackage] = []
         while time.monotonic() < deadline:
             item = self._inbox.poll(timeout=deadline - time.monotonic())
             if item is None:
                 continue
-            if not isinstance(item, Event):
+            if not isinstance(item, PortPackage):
                 # Startup is quiet; ignore frontend-local chrome (e.g. the trace of
                 # the request we just noted).
                 continue
-            if item.request_id != request.request_id:
+            if item.signature != request.signature:
                 continue
             replies.append(item)
-            if item.type is EventType.ERROR:
+            if item.data_type is FrontendDataType.ERROR:
                 raise InterfaceError(
                     str(getattr(item.payload, "message", "Unknown orchestrator error."))
                 )
             if stop_when(item):
                 return replies
-        raise InterfaceError(f"Timed out waiting for a reply to {request.type.value}.")
+        raise InterfaceError(
+            f"Timed out waiting for a reply to {request.data_type.value}."
+        )
 
     @staticmethod
-    def _secret_status(events: list[Event]) -> dict[str, Any]:
+    def _secret_status(packages: list[PortPackage]) -> dict[str, Any]:
         """Extract secret status fields from a signal.secret.status event."""
 
-        event = GatewayClient._find(events, EventType.SECRET_STATUS)
-        payload = event.payload
+        package = GatewayClient._find(packages, FrontendDataType.SECRET_STATUS)
+        payload = package.payload
         return {
             "secret_name": getattr(payload, "secret_name", None),
             "is_set": bool(getattr(payload, "is_set", False)),
@@ -821,10 +854,13 @@ class GatewayClient:
         }
 
     @staticmethod
-    def _find(events: list[Event], event_type: EventType) -> Event:
-        """Return the first event of the requested type or raise a clear error."""
+    def _find(
+        packages: list[PortPackage],
+        data_type: InterfaceEndpoint.PortDataType,
+    ) -> PortPackage:
+        """Return the first package of the requested type or raise clearly."""
 
-        for event in events:
-            if event.type is event_type:
-                return event
-        raise InterfaceError(f"Did not receive expected event: {event_type.value}")
+        for package in packages:
+            if package.data_type is data_type:
+                return package
+        raise InterfaceError(f"Did not receive expected package: {data_type.value}")

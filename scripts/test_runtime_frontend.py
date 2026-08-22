@@ -13,20 +13,26 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from aiix.orchestration.event_contract import EventType, RuntimeCatalog  # noqa: E402
+from aiix.orchestration.event_contract import RuntimeCatalog  # noqa: E402
+from aiix.orchestration.ports import InterfaceEndpoint  # noqa: E402
 from aiix_interface import InterfaceConfig  # noqa: E402
 from aiix_cli.renderer import CliRenderer  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
 
-def _events_for(app: InProcApp, request_id: str):
+def _events_for(app: InProcApp, signature: str):
     with app._lock:  # noqa: SLF001 - test harness snapshot
-        return [event for event in app.events if event.request_id == request_id]
+        return [event for event in app.events if event.signature == signature]
 
 
-def _wait_request(app: InProcApp, request_id: str, event_type: EventType) -> bool:
+def _wait_request(
+    app: InProcApp,
+    signature: str,
+    data_type: InterfaceEndpoint.PortDataType,
+) -> bool:
     return app.wait_for(
-        lambda event: event.request_id == request_id and event.type is event_type
+        lambda package: package.signature == signature
+        and package.data_type is data_type
     )
 
 
@@ -43,12 +49,12 @@ def main() -> int:
 
             listed = app.protocol.handle_input("/runtime.list")
             assert listed.status["code"] == "RUNTIME_REQUESTED"
-            list_request = str(listed.data["request_id"])
-            assert _wait_request(app, list_request, EventType.RUNTIME_CATALOG)
+            list_request = str(listed.data["signature"])
+            assert _wait_request(app, list_request, InterfaceEndpoint.PortDataType.RUNTIME_CATALOG)
             list_replies = _events_for(app, list_request)
-            assert [event.type for event in list_replies] == [
-                EventType.ACCEPTED,
-                EventType.RUNTIME_CATALOG,
+            assert [event.data_type for event in list_replies] == [
+                InterfaceEndpoint.PortDataType.ACCEPTED,
+                InterfaceEndpoint.PortDataType.RUNTIME_CATALOG,
             ]
             catalog = list_replies[-1].payload
             assert isinstance(catalog, RuntimeCatalog)
@@ -56,7 +62,7 @@ def main() -> int:
             # A session catalogs the runtimes it scopes: agents. The tool runtime
             # belongs to the orchestrator and to no session (`D7`).
             assert session.main_runtime_id in runtime_ids
-            serialized = list_replies[-1].to_dict()["data"]["runtimes"]
+            serialized = list_replies[-1].to_dict()["data"]["payload"]["runtimes"]
             assert isinstance(serialized[0], dict)
             cli_output = StringIO()
             cli_renderer = CliRenderer(output_stream=cli_output, simple=True)
@@ -70,12 +76,12 @@ def main() -> int:
             status = app.protocol.handle_input(
                 f"/runtime.status {session.main_runtime_id}"
             )
-            status_request = str(status.data["request_id"])
-            assert _wait_request(app, status_request, EventType.RUNTIME_STATUS)
+            status_request = str(status.data["signature"])
+            assert _wait_request(app, status_request, InterfaceEndpoint.PortDataType.RUNTIME_STATUS)
             status_replies = _events_for(app, status_request)
-            assert [event.type for event in status_replies] == [
-                EventType.ACCEPTED,
-                EventType.RUNTIME_STATUS,
+            assert [event.data_type for event in status_replies] == [
+                InterfaceEndpoint.PortDataType.ACCEPTED,
+                InterfaceEndpoint.PortDataType.RUNTIME_STATUS,
             ]
             state = status_replies[-1].payload.runtime
             assert state.runtime_id == session.main_runtime_id
@@ -87,10 +93,10 @@ def main() -> int:
             denied = app.protocol.handle_input(
                 f"/runtime.status {foreign.main_runtime_id}"
             )
-            denied_request = str(denied.data["request_id"])
-            assert _wait_request(app, denied_request, EventType.ERROR)
+            denied_request = str(denied.data["signature"])
+            assert _wait_request(app, denied_request, InterfaceEndpoint.PortDataType.ERROR)
             denied_replies = _events_for(app, denied_request)
-            assert [event.type for event in denied_replies] == [EventType.ERROR]
+            assert [event.data_type for event in denied_replies] == [InterfaceEndpoint.PortDataType.ERROR]
             assert "Cross-session" in str(denied_replies[0].payload.message)
 
             # Admission never depends on busyness: an idle runtime accepts into its
@@ -99,20 +105,20 @@ def main() -> int:
             instruction = app.protocol.handle_input(
                 f"/runtime.instruction {session.main_runtime_id} keep going"
             )
-            instruction_request = str(instruction.data["request_id"])
-            assert _wait_request(app, instruction_request, EventType.RUNTIME_CONTROL)
+            instruction_request = str(instruction.data["signature"])
+            assert _wait_request(app, instruction_request, InterfaceEndpoint.PortDataType.RUNTIME_CONTROL)
             instruction_replies = _events_for(app, instruction_request)
             # Only the opening pair is deterministic. The wake this test goes on to
             # require (below) emits a second RUNTIME_CONTROL carrying `applied`, and
             # whether it lands before this snapshot is a race with the drain. Assert
             # the prefix and the queued handshake; the drain is asserted on its own.
-            assert [event.type for event in instruction_replies[:2]] == [
-                EventType.ACCEPTED,
-                EventType.RUNTIME_CONTROL,
+            assert [event.data_type for event in instruction_replies[:2]] == [
+                InterfaceEndpoint.PortDataType.ACCEPTED,
+                InterfaceEndpoint.PortDataType.RUNTIME_CONTROL,
             ]
             assert instruction_replies[1].payload.status == "queued"
             assert all(
-                event.type is EventType.RUNTIME_CONTROL
+                event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_CONTROL
                 for event in instruction_replies[2:]
             )
 
@@ -130,8 +136,8 @@ def main() -> int:
             assert _instruction_drained(), "idle runtime never drained its inbox"
 
             watch = app.protocol.handle_input("/runtime.watch all")
-            watch_request = str(watch.data["request_id"])
-            assert _wait_request(app, watch_request, EventType.RUNTIME_SUBSCRIPTION)
+            watch_request = str(watch.data["signature"])
+            assert _wait_request(app, watch_request, InterfaceEndpoint.PortDataType.RUNTIME_SUBSCRIPTION)
 
             command = (
                 f'"{sys.executable}" -c "import time; '
@@ -143,32 +149,32 @@ def main() -> int:
             )
             job_id = str(started["result"]["output"]["job_id"])
             assert app.wait_for(
-                lambda event: event.type is EventType.RUNTIME_UPDATED
+                lambda event: event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_UPDATED
                 and event.payload.runtime.runtime_id == job_id
                 and event.payload.runtime.status == "running"
             )
 
             cancelled = app.protocol.handle_input(f"/runtime.cancel {job_id}")
-            cancel_request = str(cancelled.data["request_id"])
-            assert _wait_request(app, cancel_request, EventType.RUNTIME_CONTROL)
+            cancel_request = str(cancelled.data["signature"])
+            assert _wait_request(app, cancel_request, InterfaceEndpoint.PortDataType.RUNTIME_CONTROL)
             cancel_replies = _events_for(app, cancel_request)
-            assert [event.type for event in cancel_replies] == [
-                EventType.ACCEPTED,
-                EventType.RUNTIME_CONTROL,
+            assert [event.data_type for event in cancel_replies] == [
+                InterfaceEndpoint.PortDataType.ACCEPTED,
+                InterfaceEndpoint.PortDataType.RUNTIME_CONTROL,
             ]
             assert cancel_replies[-1].payload.action == "cancel"
             assert app.wait_for(
-                lambda event: event.type is EventType.RUNTIME_UPDATED
+                lambda event: event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_UPDATED
                 and event.payload.runtime.runtime_id == job_id
                 and event.payload.runtime.status == "terminated"
             )
 
             unwatch = app.protocol.handle_input("/runtime.unwatch all")
-            unwatch_request = str(unwatch.data["request_id"])
+            unwatch_request = str(unwatch.data["signature"])
             assert _wait_request(
                 app,
                 unwatch_request,
-                EventType.RUNTIME_SUBSCRIPTION,
+                InterfaceEndpoint.PortDataType.RUNTIME_SUBSCRIPTION,
             )
             print("frontend runtime controls + subscriptions passed")
         finally:

@@ -28,12 +28,16 @@ from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix.domain.models import MessageRecord  # noqa: E402
 from aiix.domain.protocol import new_message_id  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
-    Event,
-    EventType,
     RunMessage,
     SessionCreate,
     Source,
     WorkspaceInit,
+    build_workflow_package,
+)
+from aiix.orchestration.ports import (  # noqa: E402
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
+    PortPackage,
 )
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.model_gateway import canonical_gateway_inputs  # noqa: E402
@@ -56,19 +60,22 @@ def _start_orchestrated_application(workspace: Path, gateway):
     orchestrator.attach_interface(inbox.deliver)
     loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
     loop.start()
-    request_id = new_message_id("req")
+    signature = new_message_id("sig")
     bus.submit(
-        Event(
-            type=EventType.WORKSPACE_INIT,
+        build_workflow_package(
+            OrchestratorEndpoint.PortDataType.WORKSPACE_INIT,
+            WorkspaceInit(path=str(workspace)),
             source=Source.FRONTEND,
-            payload=WorkspaceInit(path=str(workspace)),
-            request_id=request_id,
+            signature=signature,
         )
     )
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        event = inbox.poll(timeout=0.1)
-        if isinstance(event, Event) and event.type is EventType.WORKSPACE_STATUS:
+        package = inbox.poll(timeout=0.1)
+        if (
+            isinstance(package, PortPackage)
+            and package.data_type is InterfaceEndpoint.PortDataType.WORKSPACE_STATUS
+        ):
             if orchestrator.context is None:
                 raise RuntimeError("Workspace initialization returned no context.")
             return orchestrator.context, bus, inbox, loop
@@ -78,27 +85,27 @@ def _start_orchestrated_application(workspace: Path, gateway):
 def _create_orchestrated_session(app, bus, inbox):
     """Create a session through the contract so its runtimes are registered."""
 
-    request_id = new_message_id("req")
+    signature = new_message_id("sig")
     bus.submit(
-        Event(
-            type=EventType.SESSION_CREATE,
-            source=Source.FRONTEND,
-            payload=SessionCreate(
+        build_workflow_package(
+            OrchestratorEndpoint.PortDataType.SESSION_CREATE,
+            SessionCreate(
                 session_config={"agent_category": "general_assistant"}
             ),
-            request_id=request_id,
+            source=Source.FRONTEND,
+            signature=signature,
         )
     )
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        event = inbox.poll(timeout=0.1)
+        package = inbox.poll(timeout=0.1)
         if (
-            isinstance(event, Event)
-            and event.request_id == request_id
-            and event.type is EventType.ACCEPTED
-            and event.session_id
+            isinstance(package, PortPackage)
+            and package.signature == signature
+            and package.data_type is InterfaceEndpoint.PortDataType.ACCEPTED
+            and package.session_id
         ):
-            return app.session_service.get_session(event.session_id)
+            return app.session_service.get_session(package.session_id)
     raise RuntimeError("Timed out creating the orchestrated session.")
 
 
@@ -175,31 +182,31 @@ class RecordingModelGateway:
 def _run_orchestrated_turn(bus, inbox, session_id: str, content: str) -> str:
     """Submit one turn through its session RuntimeObject and return final text."""
 
-    request_id = new_message_id("req")
+    signature = new_message_id("sig")
     bus.submit(
-        Event(
-            type=EventType.RUN_MESSAGE,
+        build_workflow_package(
+            OrchestratorEndpoint.PortDataType.RUN_MESSAGE,
+            RunMessage(content=content),
             source=Source.FRONTEND,
-            payload=RunMessage(content=content),
-            request_id=request_id,
+            signature=signature,
             session_id=session_id,
         )
     )
     deadline = time.monotonic() + 15.0
     yielded = False
     while time.monotonic() < deadline:
-        event = inbox.poll(timeout=0.1)
+        package = inbox.poll(timeout=0.1)
         if (
-            isinstance(event, Event)
-            and event.session_id == session_id
-            and event.type is EventType.RUN_RESPONSE
+            isinstance(package, PortPackage)
+            and package.session_id == session_id
+            and package.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
         ):
-            if event.request_id == request_id and event.payload.mode == "yielded":
+            if package.signature == signature and package.payload.mode == "yielded":
                 yielded = True
                 continue
-            if event.request_id != request_id and not yielded:
+            if package.signature != signature and not yielded:
                 continue
-            return str(event.payload.content)
+            return str(package.payload.content)
     raise RuntimeError("Timed out waiting for the orchestrated agent response.")
 
 

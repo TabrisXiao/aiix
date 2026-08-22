@@ -1,233 +1,225 @@
-# aiix Repository Guide
+# AIIX Repository Guide
 
-This file is the fast orientation and routing map for Codex sessions in this
-repository. Keep it concise and durable. Put detailed design in `docs/` and link
-to it from here instead of copying large specifications into this file.
+This guide is a concise routing map for work in this repository. The current
+code-derived architecture is documented in `docs/aiix.md`; read the relevant source
+and tests before relying on older planning notes.
 
-## What This Project Is
+## Project overview
 
-`aiix` is a Python 3.11+ prototype for a local, backend-first AI agent assistant.
-It has one backend/orchestration core and multiple thin frontends. The current CLI
-and TUI run in-process with the backend and communicate through a typed
-three-plane `EventBus`; a future out-of-process UI can bridge the same event
-contract over a wire.
+AIIX is a Python 3.11+ local AI agent assistant. The CLI and Textual TUI are thin
+frontends over one in-process backend. The backend owns workspace composition,
+sessions, model inference, tools, runtime lifecycle, recovery, storage, and resource
+admission.
 
-The four top-level Python packages have deliberately separate responsibilities:
+Top-level packages:
 
-- `src/aiix/`: backend domain, orchestration, runtime, storage, configuration,
-  security, and application wiring. It must not contain frontend behavior.
-- `src/aiix_interface/`: optional frontend-side input language, commands,
-  configuration, secret-vault integration, event construction, and correlation.
-- `src/aiix_cli/`: CLI input/render loop over `aiix_interface`.
-- `src/aiix_tui/`: Textual TUI over the same interface and event bus.
+- `src/aiix/`: backend domain, orchestration, runtime, providers, tools, storage,
+  security, configuration, and composition;
+- `src/aiix_interface/`: shared frontend input protocol, commands, gateway client,
+  correlation, workspace config, secret-vault integration, and session replay;
+- `src/aiix_cli/`: plain terminal frontend;
+- `src/aiix_tui/`: Textual frontend.
 
-Read `docs/spec.md` for the full architecture frame. Treat it as design intent;
-for exact current behavior, verify the relevant implementation and regression
-script because some planning notes may lag the code.
+## Start every task here
 
-## First Steps For Any Task
-
-1. Run `git status --short` and preserve unrelated user changes and generated
-   files. Root scratch Markdown/JSON files may be intentionally untracked.
-2. Read only the task-relevant document(s) from the routing sections below.
-3. Trace the current implementation from `src/aiix/bootstrap.py` before changing
-   cross-cutting wiring.
-4. Prefer the typed contracts and domain models already present; do not introduce
-   parallel dictionaries, parsers, transports, or lifecycle systems.
-5. Run the narrowest relevant regression scripts, then the full regression pass
+1. Run `git status --short`. Preserve unrelated user changes and untracked scratch
+   files.
+2. Read `docs/aiix.md` for the implemented architecture, then inspect only the source
+   and tests relevant to the task.
+3. Trace cross-cutting composition from `src/aiix/bootstrap.py` and dispatch from
+   `src/aiix/orchestration/orchestrator.py`.
+4. Reuse existing typed contracts, runtime wrappers, ports, repositories, and
+   canonical inference records. Do not introduce a parallel route or data model.
+5. Run focused executable test scripts while iterating. Run the full regression pass
    for cross-layer changes.
 
-## Core Execution Path
-
-The normal chat path is:
+## Current execution path
 
 ```text
-CLI/TUI input
+CLI/TUI
   -> aiix_interface.InterfaceProtocol
   -> aiix_interface.GatewayClient
-  -> typed Event on EventBus input/emergency plane
-  -> Orchestrator dispatch loop
-  -> session-lifetime RuntimeObject wrapping AgentRuntime -> ModelGateway
-  -> RuntimeToolGateway -> signed request.tool.exec back through EventBus
-  -> session-lifetime Standby Tool Runtime operation worker
-  -> typed signals/info/stream chunks on EventBus output plane
-  -> one frontend renderer consumer
+  -> addressed port to Orchestrator
+  -> inbound EventBus (emergency before ordinary input)
+  -> Orchestrator
+  -> RuntimeObject operation
+  -> AgentRuntime / standby tool / subagent / shell-job module
+  -> Orchestrator package publisher
+  -> addressed frontend port
+  -> that frontend's InterfaceInbox
+  -> one renderer consumer
 ```
 
-Start at these files when tracing the path:
+Important communication distinctions:
 
-- Composition and dependency graph: `src/aiix/bootstrap.py`
-- Event envelope, payloads, event types, and source rules:
-  `src/aiix/orchestration/event_contract.py`
-- Queue planes and output serialization: `src/aiix/orchestration/event_bus.py`
-- Dispatch, concurrency, run workers, interrupts, and tool execution:
-  `src/aiix/orchestration/orchestrator.py`
-- Runtime lifecycle, worker supervision, operations, and active-object indexing:
-  `src/aiix/runtime/runtime_object.py`, `runtime_registry.py`, and
-  `runtime_scheduler.py`
-- Terminal lifecycle-record retention and reserved-temp quotas:
-  `src/aiix/runtime/runtime_retention.py`, `storage/base.py`, and
-  `storage/filesystem.py`
-- Model/tool iteration loop and message persistence: `src/aiix/runtime/agent.py`
-- Frontend correlation and request lifecycle:
-  `src/aiix_interface/gateway_client.py`
-- Shared input/command/confirmation language:
-  `src/aiix_interface/protocol.py` and `src/aiix_interface/commands.py`
+- `PortPackage` is the sole addressed envelope for frontend/backend traffic and
+  ordinary runtime work. Its shape is `{data_type, data}`.
+- `data_type` is a member of the target receiver class's public nested `PortDataType`
+  enum; it selects the receiver's handler.
+- Frontend workflow packages keep their frozen typed payload and correlation fields
+  inside `data`; there is no `Event`/`EventType` wrapper.
+- Frontend lifecycle correlation uses one package-level `signature`; there is no
+  package-level `request_id` or `turn_signature`. `session_id` is optional for
+  pre-session traffic. Target, parent, and child operation signatures belong in
+  typed payloads.
+- `EventBus` is inbound-only; despite its historical name, it queues
+  `PortPackage` objects on ordinary and emergency planes.
+- `Port`/`RuntimeConduit` carries addressed packages between participants.
+- `RuntimeRouter` handles runtime status, cancellation, and signed result delivery;
+  it is not the ordinary work-delivery path.
+- Each frontend owns its own `InterfaceInbox`; there is no shared outbound queue.
 
-## Architectural Invariants
+## Runtime ownership
 
-Preserve these unless the task explicitly changes the architecture and updates its
-design documentation:
-
-- One core, multiple frontends: all frontends use the same orchestration layer.
-- One gateway conduit: frontend/backend and runtime/orchestrator communication
-  crosses `EventBus` using typed `Event` objects from the closed `EventType` and
-  `Payload` set.
-- Three planes: ordinary requests and internal tool requests use input; run stop
-  and runtime cancellation use emergency and are drained first; all replies and
-  stream chunks use output.
-- The orchestrator stays responsive: slow agent runs and tool executions happen on
-  workers, not on the dispatch loop.
-- Runtime and operation creation must acquire a `RuntimeScheduler` lease before
-  publishing a record, worker, or artifact. Saturation is an explicit typed
-  rejection; dependency meaning remains runtime-owned.
-- Retention may delete only still-terminal records and verified inactive children
-  of `temp/operations` or `temp/jobs`. Never prune live runtime IDs, active
-  operation directories, nonterminal/corrupt jobs, or paths outside those roots.
-- The main agent and Standby Tool Runtime live for the session lifetime. A second
-  user message during active inference is accepted as an ordered instruction;
-  it emits `signal.agent.instruction` (`queued`, then `applied` or `rejected`).
-- RuntimeObject owns worker supervision, status, cancellation, instruction queues,
-  and transient operations. The orchestrator owns/indexes runtime objects and
-  routes typed control/results through `RuntimeRouter`; it does not manage their
-  threads or infer dependencies.
-- Frontend runtime controls use `request.runtime.*` events and the same internal
-  `RuntimeRouter`. List/status/control replies preserve request correlation;
-  lifecycle projection is opt-in through `/runtime.watch` and never broadcasts by
-  default.
-- Workspace startup reconciles orphaned nonterminal runtime records before
-  admission. Stable main-agent/tool hosts are reset for non-stopped sessions;
-  one-shot subagents remain `lost` and are never blindly replayed. Healthy
-  supervisor-backed shell jobs are reattached from their durable manifests.
-- Tool calls are signed transient operations inside the Standby Tool Runtime, not
-  separate runtime records. They are exclusive by default unless their
-  `ToolDefinition.concurrency_class` opts into another class.
-- Every shell command creates a child Job Runtime under `temp/jobs`. Foreground
-  mode waits and streams; `mode: "job"` returns immediately. Detached jobs
-  survive ordinary shutdown, but explicit job cancel or session stop terminates
-  the command process tree. Full logs stay on disk; model results use bounded
-  tails or paged reads.
-- Request dependencies are transient state in the requesting runtime's
-  `RuntimeRequestController`; the orchestrator routes signatures but does not
-  interpret dependency edges or retain responses. Signed response waiting and
-  delivery are owned by that controller; there is no global waiter registry.
-- Each delegation creates a one-shot Subagent Runtime parented to the requesting
-  Agent Runtime. The nested `AgentRecord` owns transcript/history; the terminal
-  `RuntimeRecord` owns only operational identity and lifecycle.
-- Cancellation is cooperative for the model loop and immediate for a live shell
-  subprocess. Keep cancellation checks around model calls, iterations, and tools.
-- `AgentRuntime` advertises tool definitions but never executes tools directly.
-  Its required gateway inverts every execution back to the orchestrator-owned
-  Standby Tool Runtime; there is no standalone execution fallback.
-- The main agent has shell plus delegation. The coding subagent has shell plus
-  structured `apply_patch` and cannot recursively delegate. Detailed subagent
-  context must not leak into the main agent conversation.
-- Sessions are topic boundaries. A session record owns its agents, messages,
-  command-tool history, configuration, metadata, and recovery payload. Active
-  turn lifecycle belongs exclusively to RuntimeObject.
-- Persistence goes through repository/storage interfaces. Filesystem storage is
-  the current adapter; do not make services depend on filesystem-specific types.
-- Frontend and backend secrets are separate: the interface may persist credentials
-  in the OS vault, while the backend holds provider secrets only in
-  `InMemorySecretStore`. Never persist or emit raw secret values.
-- The frontend prepares the integrated workspace `config.json`; the orchestrator
-  reads only the `core` section after `request.workspace.init`. The default user
-  workspace is `$AIIX_HOME` or `~/.aiix`, not the repository's ignored `data/`
-  directory unless a test or caller explicitly selects it.
-- Provider-specific request/response translation stays inside model gateways.
-  Runtime and orchestration code operate on canonical inference/message/tool
-  structures.
-- Refactors use hard cutovers. Do not retain old schema readers, adapter names,
-  import aliases, launchers, protocol spellings, or parallel runtime-routing
-  paths. Update every in-repository caller and test in the same change, then
-  delete the superseded implementation.
-
-## Code Routing By Problem
-
-| Problem or change | Read first | Usually change or verify |
+| Kind | Ownership | Lifetime |
 | --- | --- | --- |
-| Application composition, lifecycle, tool availability | `src/aiix/bootstrap.py`, `src/aiix/unit.py` | `build_application`, `build_orchestrator`, unit start/stop ordering |
-| Event type, payload, correlation, request lifecycle | `docs/event-communication-contract.md` | `src/aiix/orchestration/event_contract.py`, `event_bus.py`, `event_sink.py`, orchestrator handler, `GatewayClient` |
-| Runtime lifecycle, recovery, frontend controls, instruction behavior, interrupt, tool inversion | `refactor.md`, `docs/spec.md` sections 6.2.1, 8.1, 9 | `runtime_object.py`, `runtime_registry.py`, `runtime_router.py`, `orchestrator.py`, `gateway_client.py`, `commands.py`, `scripts/test_runtime_recovery.py`, `scripts/test_runtime_router.py`, `scripts/test_runtime_frontend.py`, `scripts/smoke_concurrency.py` |
-| Sessions, agents, messages, turn summaries, resume/recovery | `docs/spec.md` sections 9-12 | `domain/models.py`, `session_service.py`, `runtime/runtime_object.py`, `storage/base.py`, `storage/filesystem.py` |
-| Model routing or provider translation | `src/aiix/config/default_config.json` | `runtime/model_gateway.py` (OpenAI Chat Completions + Responses), `runtime/anthropic_gateway.py`, `config/models.py`, provider test scripts |
-| Agent loop, tool calls, approvals | `docs/spec.md` sections 6.3 and 8.2 | `runtime/agent.py`, `tool_policy.py`, `tool_registry.py`, `orchestration/event_sink.py`, `orchestration/tool_confirmation.py` |
-| Prompts, triage, agent profile | `src/aiix/config/agent_profiles.json` | `config/prompt_collection.py`, `config/prompts/`, `runtime/triage.py`, `session_service.apply_triage_result` |
-| Context assembly or memory | `docs/ACE.md` | `runtime/agentic_context_engineering.py`, `runtime/memory.py`, `inference_context.py`, `domain/inference.py` |
-| Delegation or subagent isolation | `docs/subagent.md` | `runtime/subagent.py`, `delegate_tool.py`, `config/subagent_profiles.*`, `scripts/test_subagent_context.py` |
-| Shell execution, durable jobs, safety, or structured edits | `thoughts.md`, `docs/subagent.md` sections 8 and 15 | `runtime/shell_execution.py`, `shell_job_runner.py`, `shell_tool.py`, `tool_policy.py`, `apply_patch_tool.py`, `scripts/test_shell_jobs.py` |
-| Surprising platform/provider/runtime exception | `docs/exception.md` | Verify the implementation and regression references in the matching `EXC-NNN` entry |
-| Shared command/input behavior | `docs/interface-protocol.md` | `aiix_interface/protocol.py`, `commands.py`, `gateway_client.py` |
-| Workspace config, model selection, frontend secrets | `docs/interface-protocol.md` sections 6-7 | `aiix_interface/config.py`, `default_config.json`, `secrets.py`, backend `orchestration/workspace.py` |
-| CLI behavior or rendering | `README.md` | `aiix_cli/app.py`, `renderer.py`, `clipboard.py` |
-| TUI layout or interaction | `docs/tui.md` | `aiix_tui/app.py`, `scripts/test_tui_interface.py` |
-| Planned work and known incomplete flows | `docs/dev.md` current state/task board | Verify against code and tests before assuming a listed status is current |
+| `agent` | One per active session | Persistent session host; one operation at a time |
+| `standby_tool` | One per orchestrator, shared by all sessions | Persistent process host; multiple admitted operations |
+| `subagent` | Fresh child per delegation | One-shot; never replayed after a crash |
+| `job` | Fresh child per shell command | One-shot; detached supervisor-backed jobs may survive restart |
 
-## Contract Change Checklist
+`RuntimeObject` owns worker threads, cancellation, bounded instructions, transient
+requests, operation artifacts, and lifecycle transitions. `RuntimeRegistry` owns the
+live index and runtime creation. `RuntimeScheduler` must grant a lease before a
+runtime record, worker, or operation artifact is published.
 
-An event-contract change is cross-layer. Update all applicable pieces together:
+## Architectural invariants
 
-1. `EventType` and its typed payload in
-   `src/aiix/orchestration/event_contract.py`.
-2. Event construction/correlation in `aiix_interface/gateway_client.py`.
-3. Dispatch and handler logic in `aiix/orchestration/orchestrator.py`.
-4. Output translation in `aiix/orchestration/event_sink.py`.
-5. Frontend filtering/rendering and replay behavior in `aiix_interface`, CLI, and
-   TUI as applicable.
-6. `docs/event-communication-contract.md` and targeted regression scripts.
+- The orchestrator is the only routing and runtime-creation authority.
+- Frontends and runtimes communicate only through addressed `PortPackage` objects;
+  do not add a parallel envelope or direct cross-runtime object calls.
+- A port send reports mailbox admission, not work completion.
+- Each runtime owns the transient request graph for work it is waiting on. Do not add
+  a global waiter registry.
+- A runtime status describes executor lifecycle. Work success/failure travels in a
+  final signed response.
+- Agent runtimes advertise tool definitions but execute tools only through the
+  orchestrator-owned shared standby tool runtime.
+- The main agent has shell/job tools and `start_subagent`, but no `apply_patch`.
+  Coding subagents have shell/job tools and structured `apply_patch`, but no recursive
+  delegation.
+- A second message during an active agent turn is queued as a safe-checkpoint
+  instruction. A stale model response that omitted it is discarded.
+- Runtime `UPDATE` data types explicitly state `stage=update|close`; only `close`
+  ends a request.
+- Sessions own durable agent records and transcripts. Runtime records contain only
+  lifecycle identity and status.
+- Each session is one self-contained JSON file. Hold the `SessionService` lock across
+  every session read-modify-write.
+- Persistence goes through repository protocols. Keep filesystem-specific behavior
+  in the filesystem adapter or shell spool.
+- Provider-neutral runtime code uses `CanonicalInferenceContext`; provider-specific
+  translation stays in model gateway adapters.
+- The frontend may persist secrets in an OS vault. The backend stores raw provider
+  credentials only in `InMemorySecretStore`; do not write or emit them.
+- Startup recovery runs before runtime admission. Stable agent hosts are recreated,
+  healthy detached jobs are reattached, and unfinished subagents are marked lost
+  without replay.
+- Retention may delete only terminal records and verified inactive artifacts under
+  `temp/operations` or `temp/jobs`. Live work and pending completion notifications
+  are protected.
+- Refactors use hard cutovers. Update in-repository callers and tests together, then
+  remove the superseded route/schema/name.
 
-Maintain the handshake rule: every frontend request gets exactly one first reply,
-normally `signal.accepted`, `signal.busy`, or `signal.error`, with the same
-`request_id`. Keep `session_id`, `turn_signature`, tool-operation `signature`, and stream
-metadata stable through their lifecycle.
+## Source routing
 
-## Data And Configuration Notes
+| Change | Read first | Usually verify/change |
+| --- | --- | --- |
+| Composition or lifecycle | `src/aiix/bootstrap.py` | `unit.py`, workspace init in `orchestrator.py` |
+| Frontend workflow package contract | `orchestration/ports.py`, `orchestration/event_contract.py` | `gateway_client.py`, orchestrator handler, `event_sink.py`, renderer/filtering |
+| Ports or addressing | `orchestration/ports.py` | `orchestrator.py`, `runtime_object.py`, `test_ports.py` |
+| Runtime lifecycle/control | `runtime/runtime_object.py` | registry, router, scheduler, frontend runtime commands |
+| Runtime request/update semantics | `runtime/runtime_request.py` | agent instruction handling, shell/subagent result reporting, router |
+| Sessions/messages/recovery metadata | `orchestration/session_service.py` | `domain/models.py`, storage adapter, replay paths |
+| Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, standby tool execution |
+| Canonical context/memory | `runtime/agentic_context_engineering.py` | `domain/inference.py`, `memory.py`, prompts/profiles |
+| Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
+| Delegation | `runtime/delegate_tool.py` | `subagent.py`, subagent profiles, isolation/lifecycle tests |
+| Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
+| Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
+| Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
+| Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
+| CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
+| TUI | `aiix_tui/app.py` | `test_tui_interface.py` |
 
-- Canonical persisted structures live in `src/aiix/domain/models.py`; canonical
-  model-facing structures live in `src/aiix/domain/inference.py`.
-- Filesystem storage writes one self-contained JSON file per session plus separate
-  profile and memory records. Writes are atomic in `storage/filesystem.py`.
-- Bundled backend defaults: `src/aiix/config/default_config.json`.
-- Bundled interface defaults: `src/aiix_interface/default_config.json`.
-- Agent and subagent definitions: `src/aiix/config/agent_profiles.json` and
-  `subagent_profiles.json`.
-- Prompt names are resolved by `PromptCollection`; when adding a prompt, update the
-  relevant profile/config reference and package-data assumptions in
-  `pyproject.toml` if the location or file type changes.
-- `data/`, `__pycache__/`, build output, and root scratch artifacts are not source
-  files. Do not use them as design authority or delete them without an explicit
-  request.
+## Cross-layer change checklists
 
-## Setup And Verification
+For a frontend workflow-package change, update all applicable layers:
+
+1. the receiving endpoint's public `PortDataType` enum in `ports.py` and its typed
+   payload in `event_contract.py`;
+2. construction and correlation in `GatewayClient`;
+3. dispatch/handler logic in `Orchestrator`;
+4. runtime package translation in `GatewayEventSink` when applicable;
+5. `InterfaceProtocol`, CLI, and TUI filtering/rendering/replay;
+6. `docs/aiix.md` and focused regression scripts.
+
+Preserve the request lifecycle: accepted requests receive a non-final handshake,
+progress remains non-final, and exactly one result/error closes the request with the
+same package-level `signature`.
+
+For a new runtime work package:
+
+1. add a deliberate member to the target receiver's public `PortDataType` enum and
+   define its payload shape;
+2. send it through a bound `RuntimeConduit`;
+3. implement the target runtime's inbox handler;
+4. distinguish admission from later `update`/`close` reports;
+5. put waiting state in the requesting runtime's `RuntimeRequestController`;
+6. add cancellation, overload, unknown-package, and recovery coverage.
+
+## Data and configuration
+
+- Session/runtime/message records: `src/aiix/domain/models.py`
+- Canonical model-facing records: `src/aiix/domain/inference.py`
+- Filesystem repositories and layout: `src/aiix/storage/filesystem.py`
+- Backend defaults: `src/aiix/config/default_config.json`
+- Interface defaults: `src/aiix_interface/default_config.json`
+- Main profiles/prompts: `src/aiix/config/agent_profiles.json`,
+  `src/aiix/config/prompts/`
+- Subagent profiles: `src/aiix/config/subagent_profiles.json`
+- Workspace architecture reference: `docs/aiix.md`
+
+The default user workspace is `$AIIX_HOME` or `~/.aiix`. Repository `data/`, caches,
+build output, and root scratch files are not design authority and must not be removed
+without an explicit request.
+
+## Setup and verification
 
 Install from the repository root:
 
 ```powershell
 python -m pip install -e .
-# Include the TUI dependency when needed:
 python -m pip install -e ".[tui]"
 ```
 
-Run locally without a provider call:
+Run without a provider call:
 
 ```powershell
 $env:AIIX_MODEL_BACKEND = "mock"
-aiix       # Textual TUI (requires the `tui` extra)
-aiixc      # Plain CLI
+aiixc
+aiix
 ```
 
-Most tests are executable assertion scripts, not pytest tests. Run a focused
-script while iterating. The full documented regression pass is:
+Focused architecture checks:
+
+- ports/addressing: `python scripts/test_ports.py`
+- workflow package/interface: `python scripts/test_interface_input.py`
+- runtime wrapper/router/scheduler: `test_runtime_object.py`,
+  `test_runtime_router.py`, `test_runtime_scheduler.py`
+- recovery/retention: `test_runtime_recovery.py`,
+  `test_runtime_recovery_metadata.py`, `test_runtime_retention.py`
+- tools/confirmation: `test_core_tool_arguments.py`,
+  `test_tool_confirmation.py`, `test_apply_patch_tool.py`
+- delegation: `test_subagent_context.py`, `test_subagent_runtime.py`,
+  `test_multi_agent_session.py`
+- shell/background work: `test_shell_jobs.py`, `test_async_runtime_inputs.py`
+- providers: `test_model_selection.py`, `test_openai_gateways.py`,
+  `test_anthropic_gateway.py`
+- frontends: `test_cli_mock_stream.py`, `test_cli_interrupt.py`,
+  `test_tui_interface.py`
+
+The full regression pass is:
 
 ```powershell
 $tests = Get-ChildItem scripts -Filter "test_*.py"
@@ -238,40 +230,13 @@ foreach ($test in $tests) {
 python scripts/smoke_concurrency.py
 ```
 
-Useful focused checks:
+The default regression scripts use mocks/fakes and must not require live provider
+credentials.
 
-- Event/interface/commands: `test_interface_input.py`,
-  `test_core_tool_arguments.py`
-- Secrets: `test_interface_secret.py`, `test_cli_prompt.py`
-- CLI streams and cancellation: `test_cli_mock_stream.py`,
-  `test_cli_interrupt.py`
-- Runtime lifecycle/control: `test_runtime_object.py`, `test_runtime_recovery.py`,
-  `test_runtime_router.py`, `test_runtime_frontend.py`, `test_shell_jobs.py`
-- Models: `test_model_selection.py`, `test_openai_gateways.py`,
-  `test_anthropic_gateway.py`
-- Tools: `test_apply_patch_tool.py`
-- Delegation/context: `test_subagent_context.py`,
-  `test_multi_agent_session.py`
-- TUI: `test_tui_interface.py`
+## Documentation maintenance
 
-These checks use mocks/fakes and should not need provider API keys. Do not add a
-live API call to the default regression path.
-
-## Documentation Maintenance
-
-When behavior or a boundary changes, update the closest detailed document rather
-than expanding this file indefinitely:
-
-- Overall boundaries and runtime flow: `docs/spec.md`
-- Exact event catalog and lifecycle: `docs/event-communication-contract.md`
-- Interface language/config/secrets: `docs/interface-protocol.md`
-- Memory/context design: `docs/ACE.md`
-- Delegation: `docs/subagent.md`
-- TUI: `docs/tui.md`
-- Test commands: `docs/smoke-test.md`
-- Work status and known gaps: `docs/dev.md`
-- Cross-cutting special cases and misleading symptoms: `docs/exception.md`
-
-If documentation and implementation disagree, establish the intended behavior
-from the task and tests, make them consistent, and call out any unresolved design
-decision instead of silently preserving two competing contracts.
+Update `docs/aiix.md` whenever an architectural boundary, ownership rule, lifecycle,
+or primary execution flow changes. Update a narrower document when the change is
+local to that subject, but keep `docs/aiix.md` and this routing guide consistent with
+the implemented code. When documentation and code disagree, establish the intended
+behavior from the task and tests, then make the code, tests, and relevant docs agree.

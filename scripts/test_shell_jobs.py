@@ -17,10 +17,14 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix_interface import InterfaceInbox  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
-    Event,
-    EventType,
     Source,
     WorkspaceInit,
+    build_workflow_package,
+)
+from aiix.orchestration.ports import (  # noqa: E402
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
+    PortPackage,
 )
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.shell_tool import (  # noqa: E402
@@ -91,16 +95,19 @@ def _build_over(root: Path):
     loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
     loop.start()
     bus.submit(
-        Event(
-            type=EventType.WORKSPACE_INIT,
+        build_workflow_package(
+            OrchestratorEndpoint.PortDataType.WORKSPACE_INIT,
+            WorkspaceInit(path=str(root)),
             source=Source.FRONTEND,
-            payload=WorkspaceInit(path=str(root)),
         )
     )
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
         item = inbox.poll(timeout=0.1)
-        if isinstance(item, Event) and item.type is EventType.WORKSPACE_STATUS:
+        if (
+            isinstance(item, PortPackage)
+            and item.data_type is InterfaceEndpoint.PortDataType.WORKSPACE_STATUS
+        ):
             break
     else:
         raise AssertionError("workspace never initialized")

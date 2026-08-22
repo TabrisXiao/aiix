@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from aiix.bootstrap import build_orchestrator
 from aiix.orchestration.event_bus import EventBus
-from aiix.orchestration.event_contract import Event, EventType
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix_interface import GatewayClient, InterfaceConfig, InterfaceProtocol
 
 
@@ -48,8 +48,8 @@ class InProcApp:
         )
         self.protocol = InterfaceProtocol(self.client)
 
-        self.events: list[Event] = []
-        self.streams: list[Event] = []
+        self.events: list[PortPackage] = []
+        self.streams: list[PortPackage] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._loop = threading.Thread(target=self.orchestrator.run_forever, daemon=True)
@@ -78,11 +78,11 @@ class InProcApp:
             item = self.client.inbox.poll(timeout=0.1)
             if item is None:
                 continue
-            if not isinstance(item, Event):
+            if not isinstance(item, PortPackage):
                 continue  # frontend-local chrome
             self.client.note_output(item)
             with self._lock:
-                if item.type is EventType.STREAM_CHUNK:
+                if item.data_type is InterfaceEndpoint.PortDataType.STREAM_CHUNK:
                     self.streams.append(item)
                 else:
                     self.events.append(item)
@@ -91,9 +91,13 @@ class InProcApp:
         """Return the collected event types in arrival order."""
 
         with self._lock:
-            return [event.type.value for event in self.events]
+            return [event.data_type.value for event in self.events]
 
-    def wait_for(self, predicate: Callable[[Event], bool], timeout: float = 10.0) -> bool:
+    def wait_for(
+        self,
+        predicate: Callable[[PortPackage], bool],
+        timeout: float = 10.0,
+    ) -> bool:
         """Wait until any collected event matches `predicate`."""
 
         deadline = time.time() + timeout
@@ -104,10 +108,14 @@ class InProcApp:
             time.sleep(0.02)
         return False
 
-    def wait_for_type(self, event_type: EventType, timeout: float = 10.0) -> bool:
+    def wait_for_type(
+        self,
+        data_type: InterfaceEndpoint.PortDataType,
+        timeout: float = 10.0,
+    ) -> bool:
         """Wait until an event of the given type is collected."""
 
-        return self.wait_for(lambda event: event.type is event_type, timeout)
+        return self.wait_for(lambda package: package.data_type is data_type, timeout)
 
     def stop(self) -> None:
         """Stop the drainer and the orchestrator loop cleanly."""

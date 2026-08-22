@@ -1,13 +1,13 @@
-"""Translate agent-runtime activity into typed events for the frontend.
+"""Translate agent-runtime activity into addressed packages for the frontend.
 
 `GatewayEventSink` is the runtime's view of the outbound route. One sink is created
 per run (and one per tool execution, bound to the same originating request), and it
-sends `Event` objects out through the Orchestrator's publish route.
+sends `PortPackage` objects out through the Orchestrator's publish route.
 
-The sink is bound to the request that originated the work, so every emitted event
-carries the same `request_id` for correlation. Session and run ids come from the
+The sink is bound to the frontend signature that originated the work, so every
+emitted package carries the same `signature` for correlation. Session and run ids come from the
 runtime's own call arguments, so a sink bound to a parent request still emits
-correctly-scoped events for a nested subagent run.
+correctly-scoped packages for a nested subagent run.
 
 A run's shell tools stream stdout/stderr from helper threads; each emit is just a
 thread-safe `queue` put into the receiving frontend's inbox, whose single consumer
@@ -21,8 +21,6 @@ from typing import Callable
 from aiix.orchestration.event_contract import (
     AgentInference,
     AgentMessage,
-    Event,
-    EventType,
     Payload,
     RunStatus,
     Source,
@@ -34,7 +32,9 @@ from aiix.orchestration.event_contract import (
     ToolCompleted,
     ToolFailed,
     ToolStarted,
+    build_workflow_package,
 )
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix.runtime.agent import (
     RuntimeEventSink,
     SubagentEventInfo,
@@ -49,10 +49,10 @@ class GatewayEventSink(RuntimeEventSink):
 
     def __init__(
         self,
-        request_id: str | None,
+        signature: str | None,
         source: Source = Source.ORCHESTRATOR,
         cancellation: CancellationToken | None = None,
-        publish: "Callable[[Event], None] | None" = None,
+        publish: "Callable[[PortPackage], None] | None" = None,
     ) -> None:
         """Store the originating request correlation and where events go.
 
@@ -65,37 +65,35 @@ class GatewayEventSink(RuntimeEventSink):
         if publish is None:
             raise ValueError("A gateway event sink needs a publisher.")
 
-        self._request_id = request_id
+        self._signature = signature
         self._source = source
         self._cancellation = cancellation
         self._publish = publish
 
     @property
-    def request_id(self) -> str | None:
-        """Return the request id this sink correlates its events to."""
+    def signature(self) -> str | None:
+        """Return the frontend lifecycle signature this sink correlates."""
 
-        return self._request_id
+        return self._signature
 
     def emit(
         self,
-        event_type: EventType,
+        data_type: InterfaceEndpoint.PortDataType,
         payload: Payload,
         session_id: str | None = None,
-        turn_signature: str | None = None,
         source: Source | None = None,
     ) -> None:
-        """Send one event with request correlation to the attached frontends."""
+        """Send one package with request correlation to attached frontends."""
 
-        event = Event(
-            type=event_type,
+        package = build_workflow_package(
+            data_type,
+            payload,
             source=source or self._source,
-            payload=payload,
-            request_id=self._request_id,
+            signature=self._signature,
             session_id=session_id,
-            turn_signature=turn_signature,
-            final=event_type.closes_request,
+            final=data_type.closes_request,
         )
-        self._publish(event)
+        self._publish(package)
 
     def on_run_status(
         self, session_id: str, runtime_id: str, turn_signature: str, status: str
@@ -103,10 +101,9 @@ class GatewayEventSink(RuntimeEventSink):
         """Emit a run status indicator while the runtime is active."""
 
         self.emit(
-            EventType.RUN_STATUS,
+            InterfaceEndpoint.PortDataType.RUN_STATUS,
             RunStatus(status=status, runtime_id=runtime_id),
             session_id,
-            turn_signature,
         )
     def on_agent_inference(
         self,
@@ -119,10 +116,9 @@ class GatewayEventSink(RuntimeEventSink):
         """Emit one agent inference lifecycle indicator."""
 
         self.emit(
-            EventType.AGENT_INFERENCE,
+            InterfaceEndpoint.PortDataType.AGENT_INFERENCE,
             AgentInference(phase=phase, outcome=outcome, runtime_id=runtime_id),
             session_id,
-            turn_signature,
         )
 
     def on_agent_message(
@@ -136,14 +132,13 @@ class GatewayEventSink(RuntimeEventSink):
         """Emit assistant content before any tool lifecycle event for its turn."""
 
         self.emit(
-            EventType.AGENT_MESSAGE,
+            InterfaceEndpoint.PortDataType.AGENT_MESSAGE,
             AgentMessage(
                 info_id=info_id,
                 content=content,
                 runtime_id=runtime_id,
             ),
             session_id,
-            turn_signature,
         )
 
     def on_tool_call_requested(self, request: ToolCallRequest) -> None:
@@ -155,7 +150,7 @@ class GatewayEventSink(RuntimeEventSink):
         """
 
         self.emit(
-            EventType.TOOL_CALL_REQUESTED,
+            InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED,
             ToolCallRequested(
                 signature=request.signature,
                 tool_name=request.tool_name,
@@ -165,14 +160,13 @@ class GatewayEventSink(RuntimeEventSink):
                 runtime_id=request.runtime_id,
             ),
             request.session_id,
-            request.turn_signature,
         )
 
     def on_tool_started(self, request: ToolCallRequest) -> None:
         """Emit one indicator describing a tool execution start."""
 
         self.emit(
-            EventType.TOOL_STARTED,
+            InterfaceEndpoint.PortDataType.TOOL_STARTED,
             ToolStarted(
                 signature=request.signature,
                 tool_name=request.tool_name,
@@ -180,14 +174,13 @@ class GatewayEventSink(RuntimeEventSink):
                 runtime_id=request.runtime_id,
             ),
             request.session_id,
-            request.turn_signature,
         )
 
     def on_tool_stream(self, request: ToolCallRequest, channel: str, content: str) -> None:
         """Emit one stdout/stderr stream chunk for a running tool."""
 
         self.emit(
-            EventType.STREAM_CHUNK,
+            InterfaceEndpoint.PortDataType.STREAM_CHUNK,
             StreamChunk(
                 stream_id=request.stream_id or f"stream_{request.signature}",
                 signature=request.signature,
@@ -200,14 +193,13 @@ class GatewayEventSink(RuntimeEventSink):
                 ),
             ),
             request.session_id,
-            request.turn_signature,
         )
 
     def on_tool_completed(self, request: ToolCallRequest, result: ToolResult) -> None:
         """Emit one indicator describing a completed tool execution."""
 
         self.emit(
-            EventType.TOOL_COMPLETED,
+            InterfaceEndpoint.PortDataType.TOOL_COMPLETED,
             ToolCompleted(
                 signature=request.signature,
                 tool_name=request.tool_name,
@@ -221,14 +213,13 @@ class GatewayEventSink(RuntimeEventSink):
                 runtime_id=request.runtime_id,
             ),
             request.session_id,
-            request.turn_signature,
         )
 
     def on_tool_failed(self, request: ToolCallRequest, result: ToolResult) -> None:
         """Emit one indicator describing a failed tool execution."""
 
         self.emit(
-            EventType.TOOL_FAILED,
+            InterfaceEndpoint.PortDataType.TOOL_FAILED,
             ToolFailed(
                 signature=request.signature,
                 tool_name=request.tool_name,
@@ -237,57 +228,53 @@ class GatewayEventSink(RuntimeEventSink):
                 runtime_id=request.runtime_id,
             ),
             request.session_id,
-            request.turn_signature,
         )
 
     def on_subagent_started(self, info: SubagentEventInfo) -> None:
         """Emit one indicator marking the start of a delegated subagent run."""
 
         self.emit(
-            EventType.SUBAGENT_STARTED,
+            InterfaceEndpoint.PortDataType.SUBAGENT_STARTED,
             SubagentStarted(
                 subagent_type=info.subagent_type,
                 subagent_runtime_id=info.subagent_runtime_id,
-                parent_turn_signature=info.parent_turn_signature,
+                parent_signature=info.parent_signature,
                 parent_tool_signature=info.parent_tool_signature,
                 task_name=info.task_name,
                 task=info.task,
             ),
             info.parent_session_id,
-            info.parent_turn_signature,
             source=Source.SUBAGENT,
         )
     def on_subagent_completed(self, info: SubagentEventInfo) -> None:
         """Emit one indicator marking a completed delegated subagent run."""
 
         self.emit(
-            EventType.SUBAGENT_COMPLETED,
+            InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED,
             SubagentCompleted(
                 subagent_type=info.subagent_type,
                 subagent_runtime_id=info.subagent_runtime_id,
-                parent_turn_signature=info.parent_turn_signature,
+                parent_signature=info.parent_signature,
                 parent_tool_signature=info.parent_tool_signature,
                 tool_calls=info.tool_calls,
                 reference_count=info.reference_count,
                 confidence=info.confidence,
             ),
             info.parent_session_id,
-            info.parent_turn_signature,
             source=Source.SUBAGENT,
         )
     def on_subagent_failed(self, info: SubagentEventInfo) -> None:
         """Emit one indicator marking a failed delegated subagent run."""
 
         self.emit(
-            EventType.SUBAGENT_FAILED,
+            InterfaceEndpoint.PortDataType.SUBAGENT_FAILED,
             SubagentFailed(
                 subagent_type=info.subagent_type,
                 subagent_runtime_id=info.subagent_runtime_id,
-                parent_turn_signature=info.parent_turn_signature,
+                parent_signature=info.parent_signature,
                 parent_tool_signature=info.parent_tool_signature,
                 error=info.error or "Unknown subagent failure.",
             ),
             info.parent_session_id,
-            info.parent_turn_signature,
             source=Source.SUBAGENT,
         )

@@ -42,7 +42,7 @@ class InterfaceResponse:
     Sections:
     - `status`: `{ok, code, detail}` — machine-readable outcome
     - `message`: `{role, text}` — the human-facing content to display
-    - `data`: kind-specific structured payload (request ids, command output, …)
+    - `data`: kind-specific structured payload (signatures, command output, …)
     - `directive`: an optional frontend action (`quit`, `clear`, `confirm`)
     """
 
@@ -89,7 +89,7 @@ def _message(role: str, text: str) -> dict[str, Any]:
     return {"role": role, "text": text}
 
 
-def conversation_response(raw_input: str, request_id: str, session_id: str | None) -> InterfaceResponse:
+def conversation_response(raw_input: str, signature: str, session_id: str | None) -> InterfaceResponse:
     """Build the ack for a conversation message dispatched to the core.
 
     The assistant reply arrives asynchronously through the observer, so this is
@@ -100,7 +100,7 @@ def conversation_response(raw_input: str, request_id: str, session_id: str | Non
         kind="conversation",
         status=_status(True, "DISPATCHED"),
         message=_message("user", ""),
-        data={"request_id": request_id, "session_id": session_id},
+        data={"signature": signature, "session_id": session_id},
         input=raw_input,
     )
 
@@ -460,14 +460,14 @@ def _cmd_tool_confirm(ctx: CommandContext) -> InterfaceResponse:
         )
     signature, decision = parts[0], parts[1].lower()
     message = parts[2].strip() if len(parts) == 3 and parts[2].strip() else None
-    request_id = ctx.protocol.confirm_tool(signature, decision, message)
+    lifecycle_signature = ctx.protocol.confirm_tool(signature, decision, message)
     return command_response(
         ctx.raw_input,
         f"Tool confirmation {decision} submitted for {signature}.",
         data={
             "signature": signature,
             "decision": decision,
-            "request_id": request_id,
+            "lifecycle_signature": lifecycle_signature,
         },
     )
 
@@ -585,7 +585,7 @@ def _cmd_runtime_unwatch(ctx: CommandContext) -> InterfaceResponse:
 def _runtime_requested(
     ctx: CommandContext,
     action: str,
-    request_id: str,
+    signature: str,
     runtime_id: str | None = None,
 ) -> InterfaceResponse:
     """Build the immediate acknowledgement for an asynchronous runtime command."""
@@ -595,7 +595,7 @@ def _runtime_requested(
         ctx.raw_input,
         f"Runtime {action} requested{target}.",
         code="RUNTIME_REQUESTED",
-        data={"action": action, "runtime_id": runtime_id, "request_id": request_id},
+        data={"action": action, "runtime_id": runtime_id, "signature": signature},
     )
 
 
