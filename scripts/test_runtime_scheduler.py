@@ -95,7 +95,7 @@ def main() -> int:
             max_operations=2,
         )
         child = registry.create(
-            runtime_kind="job",
+            runtime_kind="subagent",
             session_id="sess_limits",
             runtime_id="runtime_child",
             parent_runtime_id=first.runtime_id,
@@ -105,7 +105,7 @@ def main() -> int:
         )
         try:
             registry.create(
-                runtime_kind="job",
+                runtime_kind="subagent",
                 session_id="sess_limits",
                 runtime_id="runtime_rejected",
                 parent_runtime_id=first.runtime_id,
@@ -194,6 +194,36 @@ def main() -> int:
         assert provider_rejection.code == "provider_operation_limit"
         assert no_provider_lease is None
         provider_lease.release()
+
+        shell_scheduler = RuntimeScheduler(
+            _limits(max_active_shell_jobs=2, max_active_shell_jobs_per_session=1)
+        )
+        first_job, first_job_lease = shell_scheduler.acquire_shell_job(
+            "sig_shell_one", "session_one"
+        )
+        assert first_job and first_job_lease is not None
+        same_session, no_same_session_lease = shell_scheduler.acquire_shell_job(
+            "sig_shell_two", "session_one"
+        )
+        assert same_session.code == "session_shell_job_limit"
+        assert no_same_session_lease is None
+        second_job, second_job_lease = shell_scheduler.acquire_shell_job(
+            "sig_shell_three", "session_two"
+        )
+        assert second_job and second_job_lease is not None
+        global_job, no_global_job_lease = shell_scheduler.acquire_shell_job(
+            "sig_shell_four", "session_three"
+        )
+        assert global_job.code == "global_shell_job_limit"
+        assert no_global_job_lease is None
+        recovered_job, recovered_job_lease = shell_scheduler.acquire_shell_job(
+            "sig_shell_recovered", "session_three", recovered=True
+        )
+        assert recovered_job and recovered_job_lease is not None
+        assert shell_scheduler.snapshot().active_shell_jobs == 3
+        for lease in (first_job_lease, second_job_lease, recovered_job_lease):
+            lease.release()
+        assert shell_scheduler.snapshot().active_shell_jobs == 0
 
         results: list[object] = []
         first_admission = first.start_operation(

@@ -53,6 +53,7 @@ DOUBLE_ESCAPE_SECONDS = 0.5
 MAX_COMPOSER_LINES = 4
 HIDE_TERMINAL_CURSOR = Control.show_cursor(False).segment.text
 TERMINAL_PREFIX = "terminal> "
+SHELL_JOB_STATUS_STYLE = "bold #FEA62B"
 
 # App-wide Textual colors. CSS variables such as `$panel`, `$accent`, and
 # `$surface` resolve from this theme, so the palette can be adjusted here without
@@ -1115,6 +1116,18 @@ class AiixApp(App[None], inherit_bindings=False):
             else:
                 self._set_run_state(f"running {label}...")
             return
+        if message_type == "signal.shell_job.started":
+            signature = str(data.get("signature") or "unknown")
+            self._set_shell_job_started(data, signature)
+            return
+        if message_type == "signal.shell_job.completed":
+            signature = str(data.get("signature") or "unknown")
+            self._write_prefixed_transcript(
+                TERMINAL_PREFIX,
+                Text(f"Job {signature} is done.", style=SHELL_JOB_STATUS_STYLE),
+                prefix_style="bold cyan",
+            )
+            return
         if message_type == "signal.tool.started":
             label, _ = self._describe_tool(data)
             self._set_run_state(f"running {label}...")
@@ -1419,6 +1432,27 @@ class AiixApp(App[None], inherit_bindings=False):
         body = Text(text, style=style)
         content = Text.assemble(prefix, body)
         renderable = self._prefixed_renderable(prefix, body)
+        if entry_id is None:
+            self._write_transcript(content, renderable=renderable)
+            return
+        if not self._replace_transcript(entry_id, content, renderable=renderable):
+            self._write_transcript(content, entry_id=entry_id, renderable=renderable)
+
+    def _set_shell_job_started(
+        self,
+        data: dict[str, Any],
+        signature: str,
+    ) -> None:
+        """Replace transient shell progress with the durable job identity."""
+
+        entry_id = self._tool_status_entry_id(data)
+        body = Text(f"Started the job {signature}", style=SHELL_JOB_STATUS_STYLE)
+        content = Text.assemble(Text(TERMINAL_PREFIX), body)
+        renderable = self._prefixed_renderable(
+            TERMINAL_PREFIX,
+            body,
+            "bold cyan",
+        )
         if entry_id is None:
             self._write_transcript(content, renderable=renderable)
             return

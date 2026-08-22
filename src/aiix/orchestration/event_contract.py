@@ -371,6 +371,21 @@ class ToolFailed(Payload):
 
 
 @dataclass(slots=True, frozen=True)
+class ShellJobStarted(Payload):
+    """A detached shell command was admitted under its tool-call signature."""
+
+    signature: str
+
+
+@dataclass(slots=True, frozen=True)
+class ShellJobCompleted(Payload):
+    """A detached signature-keyed shell job reached a terminal state."""
+
+    signature: str
+    status: str
+
+
+@dataclass(slots=True, frozen=True)
 class SubagentStarted(Payload):
     """A delegated agent began inside the parent session."""
 

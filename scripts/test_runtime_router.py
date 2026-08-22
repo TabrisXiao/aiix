@@ -114,7 +114,7 @@ def main() -> int:
             module=instruction_module,
         )
         tool = registry.create(
-            runtime_kind="standby_tool",
+            runtime_kind="shell_execution",
             session_id="sess_route",
             runtime_id="runtime_tool_route",
             module=IdleModule(),
@@ -178,7 +178,7 @@ def main() -> int:
                 target=agent.runtime_id,
                 signature="sig_result",
                 payload=RuntimeResult(
-                    {"runtime_id": "runtime_job_1"},
+                    {"runtime_id": "sig_job_1"},
                     success=True,
                     final=False,
                 ),
@@ -191,7 +191,7 @@ def main() -> int:
             "cancelled",
         }
         assert agent.requests.get("sig_result").latest_partial == {
-            "runtime_id": "runtime_job_1"
+            "runtime_id": "sig_job_1"
         }
 
         result_reply = router.route(
@@ -240,9 +240,9 @@ def main() -> int:
 
         cancel_module = CancelModule()
         job = registry.create(
-            runtime_kind="job",
+            runtime_kind="subagent",
             session_id="sess_route",
-            runtime_id="runtime_job_route",
+            runtime_id="runtime_subagent_route",
             parent_runtime_id=agent.runtime_id,
             signature="sig_job",
             module=cancel_module,

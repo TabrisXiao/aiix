@@ -15,7 +15,7 @@ Concurrency model
   instruction for the active Agent Runtime and is applied at a safe checkpoint.
 - **Full tool inversion.** An Agent Runtime emits a signed `TOOL_EXEC` request and
   waits for its transient response. The dispatch loop routes the request to the
-  session's persistent Standby Tool Runtime, whose wrapper owns operation workers,
+  session's persistent Shell Execution Runtime, whose wrapper owns operation workers,
   cancellation, supervision, and concurrency admission.
 - **Emergency stop.** `RUN_STOP` arrives on the emergency plane and is serviced ahead
   of queued input. It cancels the run's `CancellationToken`, which both unwinds the
@@ -57,6 +57,7 @@ from aiix.orchestration.event_contract import (
     RuntimeSubscription,
     RuntimeUpdated,
     SecretStatus,
+    ShellJobCompleted,
     SessionCatalog,
     SessionConfigUpdate,
     SessionResume,
@@ -99,8 +100,8 @@ from aiix.orchestration.workspace import (
 from aiix.runtime.runtime_modules import (
     AgentRuntimeModule,
     AgentTurnPayload,
-    StandbyToolModule,
-    StandbyToolPayload,
+    ShellExecutionRuntime,
+    ShellExecutionPayload,
 )
 from aiix.runtime.agent import AgentRuntime, ToolApprovalDecision
 from aiix.runtime.agent_update import AgentUpdateType
@@ -142,7 +143,7 @@ FrontendDataType = InterfaceEndpoint.PortDataType
 def _describe(value: Any) -> Any:
     """Return a JSON-safe view of one package payload.
 
-    Package data is not guaranteed serialisable — the standby tool module's
+    Package data is not guaranteed serialisable — the shell execution runtime module's
     `PortDataType.TOOL_EXEC` carries typed request records — and an observer must never fail
     on the traffic it is watching. Anything that can describe itself does; anything
     else degrades to its repr rather than taking the record down with it.
@@ -164,11 +165,11 @@ def _describe(value: Any) -> Any:
 
 
 class RuntimeToolGateway:
-    """Route signed tool requests to a standby tool runtime through a port.
+    """Route signed tool requests to a shell execution runtime through a port.
 
     The runtime calls `execute`; this gateway sends a
-    `StandbyToolModule.PortDataType.TOOL_EXEC` package to whichever standby tool
-    runtime the orchestrator supplies, then waits on the source RuntimeObject's
+    `ShellExecutionRuntime.PortDataType.TOOL_EXEC` package to the shared runtime the
+    orchestrator supplies, then waits on the source RuntimeObject's
     transient request controller. The orchestrator only routes the response; no
     global pending response registry exists.
     """
@@ -204,7 +205,7 @@ class RuntimeToolGateway:
             raise RuntimeError(f"Requesting runtime is unavailable: {source_runtime_id}")
         signature = exec_request.signature
         request = build_package(
-            StandbyToolModule.PortDataType.TOOL_EXEC,
+            ShellExecutionRuntime.PortDataType.TOOL_EXEC,
             payload=ToolExec(
                 signature=signature,
                 tool_name=exec_request.tool_name,
@@ -222,16 +223,16 @@ class RuntimeToolGateway:
         try:
             # A runtime reaches another through a port, never the bus. `get_any_port`
             # names the capability rather than an instance, so the orchestrator decides
-            # which standby tool runtime serves it — and creates one if none exists.
+            # which shell execution runtime serves it — and creates one if none exists.
             # The conduit came from the caller's own operation context, bound to its
             # identity: `source_runtime_id` labels the request but does not route it.
             if conduit is None:
                 raise RuntimeError(
                     f"Runtime holds no port conduit and cannot route: {source_runtime_id}"
                 )
-            port = conduit.get_any_port("standby_tool")
+            port = conduit.get_any_port("shell_execution")
             if port is None:
-                raise RuntimeError("No standby tool runtime is available.")
+                raise RuntimeError("No shell execution runtime is available.")
             # Remember who this went to: a later change to the same request has to
             # reach the same runtime, and reports never carry a routing identifier.
             source_runtime.requests.mark_dispatched(signature, port.target_id)
@@ -404,7 +405,7 @@ class Orchestrator(AiixUnit):
             signature = new_message_id("sig_tool")
             source_runtime.requests.plan(signature, record)
             tool_request = build_package(
-                StandbyToolModule.PortDataType.TOOL_EXEC,
+                ShellExecutionRuntime.PortDataType.TOOL_EXEC,
                 payload=ToolExec(
                     signature=signature,
                     tool_name=tool_name,
@@ -430,16 +431,16 @@ class Orchestrator(AiixUnit):
                         "Runtime holds no port conduit and cannot route: "
                         f"{source_runtime.runtime_id}"
                     )
-                port = conduit.get_any_port("standby_tool")
+                port = conduit.get_any_port("shell_execution")
                 if port is None:
-                    raise RuntimeError("No standby tool runtime is available.")
+                    raise RuntimeError("No shell execution runtime is available.")
                 source_runtime.requests.mark_dispatched(signature, port.target_id)
                 outcome = port.send(tool_request)
                 if outcome != PORT_ACCEPTED:
                     raise RuntimeError(f"Tool request was not accepted: {outcome}")
                 result = source_runtime.requests.await_response(signature)
                 if not isinstance(result, ToolResult):
-                    raise RuntimeError("Standby Tool Runtime returned an invalid response.")
+                    raise RuntimeError("Shell Execution Runtime returned an invalid response.")
             finally:
                 request_state = source_runtime.requests.get(signature)
                 if request_state.status not in TERMINAL_REQUEST_STATUSES:
@@ -939,10 +940,8 @@ class Orchestrator(AiixUnit):
         applies. Asking does not mint — so acquiring a port has no side effect and
         nothing orphans when the caller changes its mind.
 
-        A kind whose runtime carries exactly one piece of work is a poor fit for this
-        door at all: the fallback would hand a second job to a runtime already running
-        one. Those callers should ask for creation explicitly and address the result by
-        id — see `create_runtime_of_kind`.
+        A one-shot per-request kind is a poor fit for this door: callers should ask
+        for creation explicitly and address the result by id.
         """
 
         if self._runtime_registry is None or not source_runtime_id:
@@ -952,7 +951,7 @@ class Orchestrator(AiixUnit):
             return None
         # The one kind that is not scoped at all: one per orchestrator, shared by every
         # session, so it resolves without the asker needing a session of its own.
-        if runtime_kind == "standby_tool":
+        if runtime_kind == "shell_execution":
             try:
                 return self._ensure_tool_runtime()
             except Exception:  # noqa: BLE001
@@ -987,11 +986,8 @@ class Orchestrator(AiixUnit):
     ) -> "RuntimeObject | None":
         """Create one runtime of a kind on behalf of the runtime that asked.
 
-        The explicit door. A caller whose work needs a runtime of its own — a shell
-        job, where one runtime carries exactly one job — asks for creation, takes the
-        returned identity, and addresses it by id from then on. Creation is a decision
-        the caller makes once; acquiring a port to the result is then free and
-        repeatable.
+        The explicit door. A caller whose work needs a fresh runtime, currently a
+        subagent delegation, takes the returned identity and addresses it by id.
 
         The session comes from the asking runtime's record — which may be `None`, and
         increasingly is: the tool runtime that creates most per-request work belongs to
@@ -1044,7 +1040,7 @@ class Orchestrator(AiixUnit):
         touches the event bus, so without this tap it would be invisible.
 
         The whole package is recorded, not just its data type. A log saying
-        `standby_tool.tool.exec` without the tool, arguments or signature says an
+        `shell_execution.tool.exec` without the tool, arguments or signature says an
         exchange happened but not what it was — which is no use for the thing
         developer mode exists to answer.
 
@@ -1155,12 +1151,10 @@ class Orchestrator(AiixUnit):
                 publish=self._publish,
             )
         )
-        context.shell_execution.set_result_sink(self._submit_background_result)
         # Runtimes are created by the Orchestrator, not by whoever wants one. A
         # caller asks its conduit — `create_runtime(kind)` for work needing a runtime
         # of its own, `get_any_port(kind)` for a shared capability — and these decide
         # what it gets (refactor.md G6).
-        self.register_runtime_factory("job", context.shell_execution.create_job_runtime)
         self.register_runtime_factory(
             "subagent",
             context.subagent_service.create_subagent_runtime,
@@ -1192,6 +1186,7 @@ class Orchestrator(AiixUnit):
             # After recovery, so reconciliation sees the record list it expects, and
             # before any session can ask for a tool: one per orchestrator (`D7`).
             self._ensure_tool_runtime()
+            context.shell_execution.set_result_sink(self._submit_background_result)
         except Exception as exc:  # noqa: BLE001
             context.stop()
             self._workspace = None
@@ -1767,6 +1762,8 @@ class Orchestrator(AiixUnit):
             self._reject(request, "A session_id is required to stop a session.")
             return
 
+        if self._ctx is not None:
+            self._ctx.shell_execution.cancel_session(session_id, "session stopped")
         if self._runtime_registry is not None:
             self._runtime_registry.stop_session(session_id, "session stopped")
         try:
@@ -1958,7 +1955,7 @@ class Orchestrator(AiixUnit):
 
         One per orchestrator, not per session (`D7`): a session scopes agent runtimes,
         and a tool runtime is not one. Every agent in every session reaches this same
-        instance through `get_any_port("standby_tool")` -- as a capability, never by
+        instance through `get_any_port("shell_execution")` -- as a capability, never by
         name -- so nothing has to know there is only one.
 
         It is created eagerly at workspace init, so this is a lookup in practice. The
@@ -1973,27 +1970,30 @@ class Orchestrator(AiixUnit):
             existing = self._runtime_registry.get(runtime_id)
             if existing is not None:
                 return existing
+        module = ShellExecutionRuntime(
+            self._execute_shell_runtime_operation,
+            self._ctx.shell_execution,
+            self._tool_operation_concurrency_class,
+        )
         runtime = self._runtime_registry.create(
-            runtime_kind="standby_tool",
+            runtime_kind="shell_execution",
             # No session: this runtime belongs to the orchestrator. Work carries the
             # session it belongs to, per operation.
             session_id=None,
-            module=StandbyToolModule(
-                self._execute_standby_tool_operation,
-                self._tool_operation_concurrency_class,
-            ),
+            module=module,
             # The wrapper permits nested coordination operations (delegation may
             # call back into shell/apply_patch). Tool policy remains exclusive by
             # default at the handler/resource layer when parallel dispatch lands.
             max_operations=8,
         )
         runtime.set_inbox_pending_handler(self._drain_tool_inbox)
+        module.start(runtime.conduit)
         with self._lock:
             self._tool_runtime_id = runtime.runtime_id
         return runtime
 
     def _drain_tool_inbox(self, runtime_id: str) -> None:
-        """Start operations for tool packages queued on a standby tool runtime.
+        """Start operations for tool packages queued on a shell execution runtime.
 
         Unlike an agent, this runtime serves many operations at once, so a package is
         started as soon as there is capacity rather than only when the runtime is idle.
@@ -2009,7 +2009,7 @@ class Orchestrator(AiixUnit):
             return
         for instruction in runtime.drain_instructions():
             data_type, data = read_package(instruction.payload)
-            if data_type is StandbyToolModule.PortDataType.UPDATE:
+            if data_type is ShellExecutionRuntime.PortDataType.UPDATE:
                 # An answer to something this runtime asked. Applying it to its own
                 # controller is what unblocks the tool waiting on `await_response`;
                 # nothing about it is work, so it never starts an operation.
@@ -2017,10 +2017,10 @@ class Orchestrator(AiixUnit):
                 continue
             if (
                 data_type is not None
-                and data_type is not StandbyToolModule.PortDataType.TOOL_EXEC
+                and data_type is not ShellExecutionRuntime.PortDataType.TOOL_EXEC
             ):
                 raise NotImplementedError(
-                    "Standby tool runtime has no handler for port data type "
+                    "Shell execution runtime has no handler for port data type "
                     f"'{data_type.value}'."
                 )
             request = instruction.payload
@@ -2059,7 +2059,7 @@ class Orchestrator(AiixUnit):
 
     def _tool_operation_concurrency_class(
         self,
-        operation: StandbyToolPayload,
+        operation: ShellExecutionPayload,
     ) -> str:
         """Return explicit opt-in concurrency metadata for one tool operation."""
 
@@ -2214,13 +2214,31 @@ class Orchestrator(AiixUnit):
         except Exception:  # noqa: BLE001
             return
 
+        if result.origin == "tool" and result.info_id.startswith(
+            "info_job_completion_"
+        ):
+            job_signature = result.reporter_signature or result.signature
+            self._publish(
+                build_workflow_package(
+                    FrontendDataType.SHELL_JOB_COMPLETED,
+                    ShellJobCompleted(
+                        signature=job_signature,
+                        status="succeeded" if result.success else "failed",
+                    ),
+                    source=Source.ORCHESTRATOR,
+                    signature=result.signature,
+                    session_id=result.session_id,
+                    final=False,
+                )
+            )
+
         response = RequestResponse(
             signature_id=result.signature,
             # This is the last report for that request: the work is over.
             stage=RequestStage.CLOSE,
             # The reporter's key for the work, so the requester can name this job
             # inside the reporting runtime.
-            reporter_signature_id=result.runtime_id,
+            reporter_signature_id=result.reporter_signature,
             content={"text": result.content, "success": result.success},
         )
         outcome = self.io.get_port(runtime.runtime_id).send(
@@ -2425,7 +2443,7 @@ class Orchestrator(AiixUnit):
             )
 
     def _handle_tool_exec(self, request: PortPackage) -> bool:
-        """Start one signed tool request on the session's Standby Tool Runtime.
+        """Start one signed tool request on the session's Shell Execution Runtime.
 
         Returns whether the operation started. A refusal here is capacity, not
         failure — the caller puts the package back so it starts when room frees.
@@ -2445,7 +2463,7 @@ class Orchestrator(AiixUnit):
         )
         started = tool_runtime.start_operation(
             key,
-            StandbyToolPayload(request=request),
+            ShellExecutionPayload(request=request),
             on_result=lambda result: self._deliver_runtime_response(
                 tool_runtime.runtime_id,
                 source_runtime_id,
@@ -2466,7 +2484,7 @@ class Orchestrator(AiixUnit):
             ),
             thread_name=f"aiix-tool-{payload.tool_name}",
             resource_claims=(
-                RuntimeResourceClaim("standby_tool", request.session_id),
+                RuntimeResourceClaim("shell_execution", request.session_id),
                 RuntimeResourceClaim("tool", payload.tool_name or "unknown"),
             ),
             # The session this *work* belongs to, not the runtime's own. They are the
@@ -2556,12 +2574,12 @@ class Orchestrator(AiixUnit):
         except Exception:  # noqa: BLE001
             pass
 
-    def _execute_standby_tool_operation(
+    def _execute_shell_runtime_operation(
         self,
         runtime_context: RuntimeOperationContext,
-        operation: StandbyToolPayload,
+        operation: ShellExecutionPayload,
     ) -> ToolResult:
-        """Execute one operation inside the persistent Standby Tool Runtime."""
+        """Execute one operation inside the persistent Shell Execution Runtime."""
 
         request = operation.request
         payload = request.payload

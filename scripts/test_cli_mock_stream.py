@@ -136,8 +136,8 @@ def main() -> int:
         raise RuntimeError(f"CLI debug bundle is missing chat history:\n{debug_chat}")
     plain_required = [
         "aiix> I will run the mock shell tool now.",
-        "sys> shell command running.",
-        "sys> shell command finished.",
+        "terminal> echo mock stdout && echo mock stderr 1>&2 && echo mock done",
+        "terminal> Success",
         "aiix> Mock stream tool finished.",
     ]
     plain_missing = [
@@ -152,7 +152,7 @@ def main() -> int:
         )
     if plain_completed.stdout.index(
         "aiix> I will run the mock shell tool now."
-    ) > plain_completed.stdout.index("sys> shell command running."):
+    ) > plain_completed.stdout.index("terminal> echo mock stdout"):
         raise RuntimeError("Assistant pre-tool content was printed after tool execution began.")
     if not isinstance(effective_shell_arguments, dict):
         raise RuntimeError("Persisted shell tool request was not found.")

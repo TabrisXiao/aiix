@@ -32,7 +32,7 @@ CLI or TUI
   -> Orchestrator inbound package-priority queue
   -> Orchestrator dispatch
   -> RuntimeObject operation worker
-  -> AgentRuntime / tool / subagent / shell module
+  -> AgentRuntime / ShellExecutionRuntime / subagent
   -> Orchestrator publish
   -> addressed frontend port
   -> that frontend's InterfaceInbox
@@ -64,10 +64,10 @@ The frontend startup sequence is:
 5. The orchestrator creates an `ApplicationContext` for that workspace. The context
    composes storage, session/config services, memory and triage, model adapters,
    tools, runtime registry/scheduler/retention, shell execution, and subagent support.
-6. Startup recovery classifies old runtime and job records before any new runtime is
-   admitted.
+6. Startup recovery classifies old runtime records and durable job manifests before
+   any new runtime is admitted.
 7. Non-stopped sessions receive fresh session-lifetime agent runtime wrappers.
-8. One orchestrator-owned standby tool runtime is created for the whole process.
+8. One orchestrator-owned shell execution runtime is created for the whole process.
 9. The frontend performs status/session startup requests, then starts its single
    inbox consumer.
 
@@ -128,6 +128,20 @@ unit such as a final run response, agent message, catalog, or status snapshot.
 correlation, and the package envelope, but keep different rendering and lifecycle
 semantics.
 
+Detached shell presentation has its own typed lifecycle. A successful foreground
+`shell_command` ends with `signal.tool.completed`, which the frontend renders as
+`terminal> Success`. A detached command instead emits `signal.shell_job.started`
+with the tool-call signature serving as its job ID; it never emits the foreground
+success line. When its supervisor becomes terminal, the manager emits
+`signal.shell_job.completed`. CLI and TUI keep the normal `terminal>` prefix color
+and render the started/done status text in orange:
+
+```text
+terminal> <command>
+terminal> Started the job <signature>
+terminal> Job <signature> is done.
+```
+
 Every frontend request has a unique `signature`. Its acceptance, progress, stream,
 result, and error packages echo that signature, and exactly one package with
 `final=True` closes it. `session_id` is included only for session-scoped traffic;
@@ -173,13 +187,12 @@ are:
 | `OrchestratorEndpoint` | Inbound `request.*` workflow types |
 | `InterfaceEndpoint` | Outbound `signal.*`, `info.*`, and `stream.chunk`; inbound request copies for developer tracing |
 | `AgentRuntimeModule` | `SESSION_INPUT`, `UPDATE` |
-| `StandbyToolModule` | `TOOL_EXEC`, `UPDATE` |
+| `ShellExecutionRuntime` | `TOOL_EXEC`, `UPDATE` |
 | `SubagentRuntimeModule` | `TASK`, `PROCEED` |
-| `ShellJobModule` | `START`, `QUERY` |
 
-The string values, such as `agent.session.input` and `shell_job.query`, are stable
-descriptions for logging and a future wire adapter. The present topology passes the
-enum objects directly in process.
+The string values, such as `agent.session.input` and `shell_execution.tool.exec`, are
+stable descriptions for logging and a future wire adapter. The present topology
+passes the enum objects directly in process.
 
 `build_package()` rejects plain strings. `build_workflow_package()` adds typed
 payload and correlation data without changing the envelope. `Port.send()` resolves
@@ -235,7 +248,8 @@ runtime lifecycle records.
 ## 4. Runtime model
 
 `RuntimeObject` is the reusable execution and lifecycle shell. Domain modules such as
-an agent turn, standby tool executor, subagent, or shell-job monitor run inside it.
+an agent turn, `ShellExecutionRuntime`, or a subagent run inside it. Shell jobs are
+managed work owned by `ShellExecutionRuntime`, not runtime modules of their own.
 The wrapper owns:
 
 - worker threads and operation keys;
@@ -261,20 +275,19 @@ during recovery; a live wrapper does not transition itself to `lost`.
 | Kind | Cardinality and owner | Lifetime | Durable/recovery behavior |
 | --- | --- | --- | --- |
 | `agent` | One main runtime per active session | Session lifetime, max one operation | Stable ID from the session; a fresh idle wrapper is rehydrated after restart |
-| `standby_tool` | One per orchestrator, shared by all sessions | Process lifetime, up to eight wrapper operations | Has no session ID; recreated at startup |
+| `shell_execution` | One `ShellExecutionRuntime` per orchestrator, shared by all sessions | Process lifetime, up to eight tool operations plus managed shell jobs | Has no session ID; recreated at startup and attaches healthy durable jobs |
 | `subagent` | Fresh child for each delegation | One-shot | Session-scoped agent transcript is durable; interrupted execution is marked lost and never replayed |
-| `job` | Fresh child for each shell command | One-shot monitor around a supervisor process | Runtime has no session ID; healthy detached jobs can be reattached after restart |
 
 The `RuntimeRegistry` is the orchestrator-owned live index. It creates wrappers only
 after scheduler admission, gives each wrapper its bound conduit, persists the minimal
 `RuntimeRecord`, resolves live/durable snapshots, maintains runtime trees, and emits
 lifecycle updates on a separate notifier thread.
 
-`RuntimeScheduler` limits global, per-session, per-parent, provider, tool, and standby
-tool concurrency. It returns explicit admission decisions and leases. No runtime
-record, worker, or operation artifact is published before the required lease is held.
-Instruction and request mailboxes are bounded as well, so overload is visible rather
-than becoming unbounded memory growth.
+`RuntimeScheduler` limits global, per-session, per-parent, provider, tool, shell-job,
+and shared-runtime concurrency. Shell jobs have global and per-session leases that
+are independent of the shared runtime's tool-operation slots. No runtime record,
+worker, job spool, or operation artifact is published before its required lease is
+held.
 
 ## 5. Conversation turn
 
@@ -326,8 +339,8 @@ tool handlers directly. Execution is inverted back through the orchestrator:
 AgentRuntime
   -> plan signed request in its RuntimeRequestController
   -> RuntimeToolGateway
-  -> capability port to shared standby_tool runtime
-  -> standby runtime inbox
+  -> capability port to shared shell_execution runtime
+  -> shell execution runtime inbox
   -> RuntimeObject operation
   -> executable ToolRegistry handler
   -> RuntimeRouter signed result
@@ -336,7 +349,7 @@ AgentRuntime
 ```
 
 Tool calls from one model response are planned as an independent group and submitted
-concurrently. `StandbyToolModule` uses each definition's `concurrency_class`:
+concurrently. `ShellExecutionRuntime` uses each definition's `concurrency_class`:
 `parallel` operations may overlap, while other classes are serialized within that
 class. Scheduler resource claims still enforce process/session/tool limits.
 
@@ -352,7 +365,7 @@ frontends rejects a wait so a worker cannot remain parked forever.
 
 The interface also exposes direct core tool commands. These call orchestrator service
 methods synchronously, but the tool itself still goes through the main agent's
-conduit, standby runtime, request controller, and executable registry. The result is
+conduit, shell execution runtime, request controller, and executable registry. The result is
 stored in session-level `command_tool_calls`, not in the agent transcript.
 
 ## 7. Delegation
@@ -364,7 +377,7 @@ recursive delegation.
 
 `start_subagent` is asynchronous:
 
-1. The standby tool runtime asks its conduit to create a fresh `subagent` runtime.
+1. The shell execution runtime asks its conduit to create a fresh `subagent` runtime.
 2. `SubagentService` creates a separate `AgentRecord` and transcript in the same
    session, using a subagent profile and inherited model credentials.
 3. A `SubagentRuntimeModule.PortDataType.TASK` package starts the one-shot runtime,
@@ -383,28 +396,31 @@ subagent transcript remains isolated in the nested `AgentRecord`.
 
 ## 8. Shell execution and durable jobs
 
-Every shell command has a child `job` runtime and a durable spool under
-`<workspace>/temp/jobs/<runtime_job_id>/`. The spool contains a manifest, stdout and
-stderr logs, a terminal result, heartbeat data, and a cancellation marker as needed.
+Every shell command is managed by the process-wide `ShellExecutionRuntime`. A job is
+not a `RuntimeObject`: its originating tool-call `signature` is both its correlation
+key and durable identity. Its spool is `<workspace>/temp/jobs/<signature>/` and
+contains a schema-v2 manifest, stdout/stderr logs, terminal result, heartbeat data,
+and a cancellation marker. `session_id` is stored only for access control and
+recovery routing; it is not part of job identity.
 
 The command process is owned by `aiix.runtime.shell_job_runner`, a separate supervisor
 process. It launches the command with noninteractive stdin, writes logs, updates the
 manifest heartbeat, enforces an optional maximum runtime, and terminates the process
 tree on cancellation.
 
-Foreground mode creates a one-shot job runtime and blocks the standby tool operation
-until the job reaches a terminal state, streaming new log content through the tool
-workflow package sink. Detached `mode="job"` asks the orchestrator to mint a fresh job runtime,
-then sends its command with `ShellJobModule.PortDataType.START`, returns its ID
-immediately, and leaves its monitor/supervisor running. Live status, wait, log, and
-cancel requests use `ShellJobModule.PortDataType.QUERY`. Detached jobs
-survive normal AIIX shutdown; explicit job/session cancellation terminates them.
+`ShellJobManager`, owned by `ShellExecutionRuntime`, holds one synchronized managed
+set and one monitor loop for all active commands. Foreground mode blocks its admitted
+tool operation until terminal state and emits `stream.chunk` output. Detached
+`mode="job"` launches a supervisor, returns the same tool signature after the job is
+running, and releases the tool-operation slot while a shell-job lease remains active.
 
-Job status, wait, read, and cancel tools ask a live job through its port. If its
-one-shot runtime has already retired, they fall back to the durable manifest/logs.
-Detached completion is stored as a notification and delivered once to the owning
-session agent as a signed background update. A detached job started by a one-shot
-subagent reports to the session's main agent so the receiver still exists later.
+Status, wait, read, and cancel are ordinary `TOOL_EXEC` calls to the same shared
+runtime and invoke its owned manager directly; there is no per-job port or internal
+self-addressing hop. Cancelling one signature cannot cancel the shared runtime or
+another job. Detached completion is persisted and delivered once to the owning
+session agent as `AgentRuntimeModule.PortDataType.UPDATE` and separately projected
+to the frontend as `signal.shell_job.completed`. Detached jobs survive normal AIIX
+shutdown; session stop cancels every job whose manifest owns that `session_id`.
 
 ## 9. Sessions and persistence
 
@@ -419,7 +435,7 @@ The storage layer is defined by repository protocols. The current adapter,
   profiles/<user_id>.json
   memories/<memory_id>.json
   temp/operations/<source>/<signature>/
-  temp/jobs/<job_id>/
+  temp/jobs/<signature>/
   dev_act_records/<process-run>.jsonl
 ```
 
@@ -471,12 +487,12 @@ configuration, status payloads, and activity records.
 Recovery runs exactly once during workspace initialization and before any runtime is
 created:
 
-1. Shell execution inspects job manifests and identifies healthy supervisor-backed
-   jobs that can genuinely be reattached.
+1. `ShellJobManager` inspects manifests, restores leases for healthy supervisors,
+   reconciles terminal result files, and marks vanished work lost.
 2. The registry marks every other nonterminal runtime record from the previous
    process `lost`.
 3. Reconciliation metadata is written to the relevant sessions.
-4. Live detached jobs receive new monitor wrappers.
+4. The shared `ShellExecutionRuntime` starts one manager loop over recovered jobs.
 5. Lost child work is recorded as a deterministic parent transcript update.
 6. Stable agent hosts are recreated as fresh idle wrappers; old inference is never
    replayed.
@@ -497,13 +513,15 @@ reported in health instead of being force-deleted.
 
 Cancellation is cooperative around model calls and tool-loop checkpoints. A runtime
 operation owns its token, and its module can add immediate cancellation behavior.
-Shell monitors translate cancellation into a durable cancel request that causes the
-supervisor to terminate the command process tree.
+The shell manager translates cancellation into a durable cancel request that causes
+the supervisor to terminate the command process tree.
 
 Run and runtime cancellation enter through the emergency queue. Cancelling one
 runtime also cancels operations it sourced and recursively handles child runtimes.
-Ordinary process shutdown detaches explicitly durable jobs but terminates other
-runtimes. Session stop cancels and joins the complete runtime ownership tree.
+Ordinary process shutdown stops the manager loop but leaves detached supervisors
+alive for recovery. Session stop cancels its manifests separately, then stops the
+session's runtime ownership tree. `/runtime.cancel` does not accept job signatures;
+job cancellation uses `shell_job_cancel`.
 
 ## 13. Frontend responsibilities
 
@@ -550,10 +568,10 @@ The implementation relies on these rules:
   admission rejects data types outside that receiver's enum.
 - A send acknowledges mailbox admission, never work completion.
 - Every open request belongs to the runtime waiting for it.
-- Agent runtimes advertise tools but execute them only through the shared standby
-  tool runtime.
-- A session owns agent state; the orchestrator owns the shared tool runtime; a job is
-  owned through runtime lineage rather than a session field.
+- Agent runtimes advertise tools but execute them only through the shared
+  `ShellExecutionRuntime`.
+- The orchestrator owns the shared shell execution runtime. A job is manager-owned
+  durable work identified only by its signature; `session_id` scopes access/routing.
 - Durable runtime status describes executor lifecycle, not work success or failure.
 - Subagent inference is never replayed after a crash.
 - Detached jobs are reattached only when their supervisor and heartbeat prove they

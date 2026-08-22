@@ -153,42 +153,18 @@ def main() -> int:
             # changes its mind leaves nothing behind.
             before = len(app.context.runtime_registry.list_session(session_id))
             assert (
-                tool_runtime.conduit.get_any_port("standby_tool").target_id
-                == tool_runtime.conduit.get_any_port("standby_tool").target_id
+                tool_runtime.conduit.get_any_port("shell_execution").target_id
+                == tool_runtime.conduit.get_any_port("shell_execution").target_id
             )
             assert len(app.context.runtime_registry.list_session(session_id)) == before
 
-            # Creation is the explicit door, and it is the *only* thing that creates.
-            # The caller keeps the id it was given and addresses it from then on.
-            job_id = main_runtime.conduit.create_runtime("job")
-            assert isinstance(job_id, str) and job_id
-            second_job_id = main_runtime.conduit.create_runtime("job")
-            assert second_job_id != job_id, "explicit creation must not reuse"
-            created = app.context.runtime_registry.get(job_id)
-            assert created is not None
-            assert created.record.runtime_kind == "job"
-            # A job is not session-scoped (`D7`): it belongs to the agent it
-            # reports to, and that agent belongs to the session.
-            assert created.record.session_id is None
-            # And a port to it is free and repeatable, because it resolves rather
-            # than creates.
-            assert main_runtime.conduit.get_port(job_id).status() == PORT_VALID
-            assert main_runtime.conduit.get_port(job_id).target_id == job_id
-            # A kind with no registered factory cannot be created out of thin air.
+            # Shell jobs are managed work inside the shared runtime, not runtimes of
+            # their own. Only true per-request runtime kinds can be created.
+            assert main_runtime.conduit.create_runtime("job") is None
             assert main_runtime.conduit.create_runtime("no_such_kind") is None
-            # Dispose of both probes. A job runtime left idle in this session is
-            # parented to the main agent, and when it is eventually reconciled it
-            # reports its own loss there -- which lands as a message, wakes the agent,
-            # and breaks the message-count assertions further down. Creating a runtime
-            # is not free of consequences just because no work was sent to it.
-            for probe_id in (job_id, second_job_id):
-                app.context.runtime_registry.cancel_runtime(probe_id, "port test probe")
 
-            # And the whole detached-job path end to end: a tool holding the tool
-            # runtime's conduit creates a job runtime, sends it the work by id, and
-            # gets back a started job. This is the only coverage of that path --
-            # `test_shell_jobs.py` builds its application without a conduit factory,
-            # so `context.conduit` is None there and this branch never runs.
+            # The detached-job path remains inside the shared runtime after TOOL_EXEC
+            # admission. Its originating signature is its durable identity.
             shell = app.context.shell_execution
             # Its own session: a finished job reports into the agent transcript, and
             # later assertions here count messages in the main session.
@@ -206,13 +182,6 @@ def main() -> int:
                 source_runtime_id=job_session.main_runtime_id,
                 conduit=job_tool_runtime.conduit,
             )
-            before_jobs = {
-                runtime.runtime_id
-                for runtime in app.context.runtime_registry.list_session_tree(
-                    job_session.session_id
-                )
-                if runtime.record.runtime_kind == "job"
-            }
             started = shell.execute_shell(
                 {
                     "command": (
@@ -223,25 +192,10 @@ def main() -> int:
                 job_context,
             )
             assert started.success, started.error
-            after_jobs = {
-                runtime.runtime_id
-                for runtime in app.context.runtime_registry.list_session_tree(
-                    job_session.session_id
-                )
-                if runtime.record.runtime_kind == "job"
-            }
-            new_jobs = after_jobs - before_jobs
-            assert len(new_jobs) == 1, new_jobs
-            job_runtime = app.context.runtime_registry.get(next(iter(new_jobs)))
-            # Parented to the runtime this work *reports to* -- the requesting agent,
-            # not the tool runtime whose conduit created it. Startup reconciliation
-            # writes a lost-work notice into the parent's transcript, so parenting to
-            # the tool runtime would file it where nothing reads it and leave the
-            # agent waiting on a request that can never close.
-            assert job_runtime.record.parent_runtime_id == job_session.main_runtime_id
-            assert job_runtime.conduit is not None
-            assert started.output["job_id"] == job_runtime.runtime_id
-            manifest = shell.load_manifest(job_runtime.runtime_id)
+            assert started.output["signature"] == "sig_port_shell_job"
+            assert app.context.runtime_registry.get("sig_port_shell_job") is None
+            assert "sig_port_shell_job" in shell.active_signatures()
+            manifest = shell.load_manifest("sig_port_shell_job")
             assert manifest["source_runtime_id"] == job_session.main_runtime_id
             assert manifest["signature"] == "sig_port_shell_job"
             assert manifest["detached"] is True
@@ -250,7 +204,7 @@ def main() -> int:
             # its log files open and Windows refuses to remove the spool.
             deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline:
-                if str(shell.load_manifest(job_runtime.runtime_id)["status"]) in {
+                if str(shell.load_manifest("sig_port_shell_job")["status"]) in {
                     "succeeded",
                     "failed",
                     "cancelled",
@@ -258,7 +212,7 @@ def main() -> int:
                 }:
                     break
                 time.sleep(0.05)
-            print("detached job created and sent by id: ok")
+            print("detached job managed by signature in shared runtime: ok")
 
             # Subagents take the same two steps: create, then send the task by id.
             # Failures *after* creation are asynchronous -- `send` returns admission,
@@ -292,26 +246,7 @@ def main() -> int:
             print("subagent start failure is reported, not swallowed: ok")
 
             # A runtime that receives a package it has no handler for raises rather
-            # than dropping it. Dropping loses work whose sender was told "accepted";
-            # treating it as something else applies it under a policy nobody chose.
-            # In the job session, not the main one: draining a runtime perturbs it,
-            # and later assertions here count messages in the main session.
-            spare_job_id = job_tool_runtime.conduit.create_runtime("job")
-            spare_job = app.context.runtime_registry.get(spare_job_id)
-            spare_job.queue_instruction(
-                RuntimeInstruction(
-                    "sig_bad_job",
-                    build_package(_UnsupportedPortDataType.UNKNOWN, x=1),
-                ),
-                notify=False,
-            )
-            try:
-                shell._drain_job_inbox(spare_job_id)  # noqa: SLF001
-            except NotImplementedError as exc:
-                assert _UnsupportedPortDataType.UNKNOWN.value in str(exc), exc
-            else:
-                raise AssertionError("job runtime silently dropped an unknown package")
-
+            # than dropping it.
             job_tool_runtime.queue_instruction(
                 RuntimeInstruction(
                     "sig_bad_tool",
@@ -471,8 +406,8 @@ def main() -> int:
             foreign = app.context.session_service.create_session("foreign ports")
             app.orchestrator._ensure_session_runtimes(foreign.session_id)  # noqa: SLF001
             foreign_runtime = app.context.runtime_registry.get(foreign.main_runtime_id)
-            foreign_tool_port = foreign_runtime.conduit.get_any_port("standby_tool")
-            own_tool_port = main_runtime.conduit.get_any_port("standby_tool")
+            foreign_tool_port = foreign_runtime.conduit.get_any_port("shell_execution")
+            own_tool_port = main_runtime.conduit.get_any_port("shell_execution")
             assert foreign_tool_port is not None and own_tool_port is not None
             assert foreign_tool_port.target_id == own_tool_port.target_id
             assert own_tool_port.target_id == tool_runtime_id
@@ -729,7 +664,7 @@ def main() -> int:
                             **RequestResponse(
                                 signature_id="sig_staged",
                                 stage=stage,
-                                reporter_signature_id="runtime_job_staged",
+                                reporter_signature_id="sig_job_staged",
                                 content={"text": text, "success": True},
                             ).to_dict(),
                             type=AgentUpdateType.STATUS_UPDATE.value,
@@ -764,15 +699,15 @@ def main() -> int:
             # reporter's own key is kept so the requester can name that job later.
             assert (
                 controller.get("sig_staged").reporter_signature_id
-                == "runtime_job_staged"
+                == "sig_job_staged"
             )
             print("stage update keeps open, close ends: ok")
 
-            # Tool execution reaches the standby tool runtime through a port, not the
+            # Tool execution reaches ShellExecutionRuntime through a port, not the
             # bus. `get_any_port` names the capability; the orchestrator picks the
             # instance.
             tool_port = io.for_runtime(session.main_runtime_id).get_any_port(
-                "standby_tool"
+                "shell_execution"
             )
             assert tool_port is not None
             assert tool_port.target_id == tool_runtime_id

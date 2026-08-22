@@ -213,6 +213,8 @@ class InterfaceEndpoint:
         TOOL_STARTED = "signal.tool.started"
         TOOL_COMPLETED = "signal.tool.completed"
         TOOL_FAILED = "signal.tool.failed"
+        SHELL_JOB_STARTED = "signal.shell_job.started"
+        SHELL_JOB_COMPLETED = "signal.shell_job.completed"
         SUBAGENT_STARTED = "signal.subagent.started"
         SUBAGENT_COMPLETED = "signal.subagent.completed"
         SUBAGENT_FAILED = "signal.subagent.failed"

@@ -26,9 +26,9 @@ class BackgroundResult:
     origin: str
     content: str
     info_id: str
-    # The runtime reporting — which job or subagent this is about. Content the
-    # requester can use, not an address: routing stays with the orchestrator.
-    runtime_id: str = ""
+    # The reporter's durable signature (a job signature or subagent work key).
+    # This is correlation content, not a runtime address.
+    reporter_signature: str = ""
     success: bool = True
 
     def __post_init__(self) -> None:

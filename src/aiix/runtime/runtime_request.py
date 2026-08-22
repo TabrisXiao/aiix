@@ -129,9 +129,8 @@ class RuntimeRequest:
     # Who this was sent to. Held here so the requester can reach the same runtime again
     # to change or cancel the work — a report never has to carry a routing identifier.
     target_runtime_id: str = ""
-    # The reporter's own key for the work. Together with `target_runtime_id` it
-    # identifies the job inside that runtime, which is what a later instruction about
-    # this request has to name.
+    # The reporter's own durable key for the work. It may identify a managed job or a
+    # child-runtime operation without becoming a routing address.
     reporter_signature_id: str = ""
 
 
@@ -320,8 +319,7 @@ class RuntimeRequestController:
         will read, not whether they run.
 
         `reporter_signature_id` is the reporter's key for the work. The first report
-        usually carries it, and it is kept so a later instruction about this request can
-        name the job inside the reporting runtime.
+        usually carries it, and it is kept so later updates can name the same work.
         """
 
         with self._lock:

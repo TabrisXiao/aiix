@@ -13,7 +13,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from aiix.orchestration.event_contract import RuntimeCatalog  # noqa: E402
+from aiix.orchestration.event_contract import (  # noqa: E402
+    RuntimeCatalog,
+    ShellJobCompleted,
+    ShellJobStarted,
+    Source,
+    ToolCallRequested,
+    ToolCompleted,
+    build_workflow_package,
+)
 from aiix.orchestration.ports import InterfaceEndpoint  # noqa: E402
 from aiix_interface import InterfaceConfig  # noqa: E402
 from aiix_cli.renderer import CliRenderer  # noqa: E402
@@ -43,7 +51,7 @@ def main() -> int:
         os.environ.pop("ANTHROPIC_API_KEY", None)
         app = InProcApp(InterfaceConfig.load())
         session_id = app.start()
-        job_id: str | None = None
+        job_signature: str | None = None
         try:
             session = app.context.session_service.get_session(session_id)
 
@@ -72,6 +80,61 @@ def main() -> int:
             # orchestrator and is scoped by no session (`D7`).
             assert "runtime> 1 runtime(s):" in cli_output.getvalue()
             assert "[agent] idle" in cli_output.getvalue()
+
+            shell_output = StringIO()
+            shell_renderer = CliRenderer(output_stream=shell_output, simple=True)
+            shell_renderer.set_interactive(True)
+            lifecycle = (
+                build_workflow_package(
+                    InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED,
+                    ToolCallRequested(
+                        signature="sig_foreground",
+                        tool_name="shell_command",
+                        arguments={"command": "echo foreground", "mode": "foreground"},
+                    ),
+                    source=Source.AGENT_RUNTIME,
+                    final=False,
+                ),
+                build_workflow_package(
+                    InterfaceEndpoint.PortDataType.TOOL_COMPLETED,
+                    ToolCompleted(
+                        signature="sig_foreground",
+                        tool_name="shell_command",
+                    ),
+                    source=Source.AGENT_RUNTIME,
+                    final=False,
+                ),
+                build_workflow_package(
+                    InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED,
+                    ToolCallRequested(
+                        signature="sig_job_cli",
+                        tool_name="shell_command",
+                        arguments={"command": "echo detached", "mode": "job"},
+                    ),
+                    source=Source.AGENT_RUNTIME,
+                    final=False,
+                ),
+                build_workflow_package(
+                    InterfaceEndpoint.PortDataType.SHELL_JOB_STARTED,
+                    ShellJobStarted(signature="sig_job_cli"),
+                    source=Source.AGENT_RUNTIME,
+                    final=False,
+                ),
+                build_workflow_package(
+                    InterfaceEndpoint.PortDataType.SHELL_JOB_COMPLETED,
+                    ShellJobCompleted(signature="sig_job_cli", status="succeeded"),
+                    source=Source.ORCHESTRATOR,
+                    final=False,
+                ),
+            )
+            for package in lifecycle:
+                shell_renderer.render_item(package)
+            rendered_shell = shell_output.getvalue()
+            assert "terminal> echo foreground" in rendered_shell
+            assert rendered_shell.count("terminal> Success") == 1
+            assert "terminal> echo detached" in rendered_shell
+            assert "terminal> Started the job sig_job_cli" in rendered_shell
+            assert "terminal> Job sig_job_cli is done." in rendered_shell
 
             status = app.protocol.handle_input(
                 f"/runtime.status {session.main_runtime_id}"
@@ -147,27 +210,16 @@ def main() -> int:
                 "shell_command",
                 {"command": command, "mode": "job"},
             )
-            job_id = str(started["result"]["output"]["job_id"])
-            assert app.wait_for(
-                lambda event: event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_UPDATED
-                and event.payload.runtime.runtime_id == job_id
-                and event.payload.runtime.status == "running"
+            job_signature = str(started["result"]["output"]["signature"])
+            assert app.context.runtime_registry.get(job_signature) is None
+            cancelled = app.context.shell_execution.cancel(
+                job_signature,
+                session_id=app.client.session_id,
             )
-
-            cancelled = app.protocol.handle_input(f"/runtime.cancel {job_id}")
-            cancel_request = str(cancelled.data["signature"])
-            assert _wait_request(app, cancel_request, InterfaceEndpoint.PortDataType.RUNTIME_CONTROL)
-            cancel_replies = _events_for(app, cancel_request)
-            assert [event.data_type for event in cancel_replies] == [
-                InterfaceEndpoint.PortDataType.ACCEPTED,
-                InterfaceEndpoint.PortDataType.RUNTIME_CONTROL,
-            ]
-            assert cancel_replies[-1].payload.action == "cancel"
-            assert app.wait_for(
-                lambda event: event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_UPDATED
-                and event.payload.runtime.runtime_id == job_id
-                and event.payload.runtime.status == "terminated"
-            )
+            assert cancelled == {
+                "signature": job_signature,
+                "content": "terminated",
+            }
 
             unwatch = app.protocol.handle_input("/runtime.unwatch all")
             unwatch_request = str(unwatch.data["signature"])
@@ -176,11 +228,14 @@ def main() -> int:
                 unwatch_request,
                 InterfaceEndpoint.PortDataType.RUNTIME_SUBSCRIPTION,
             )
-            print("frontend runtime controls + subscriptions passed")
+            print("frontend runtime subscriptions exclude managed shell jobs")
         finally:
-            if job_id is not None:
+            if job_signature is not None:
                 try:
-                    app.client.call_tool("shell_job_cancel", {"job_id": job_id})
+                    app.context.shell_execution.cancel(
+                        job_signature,
+                        session_id=app.client.session_id,
+                    )
                 except Exception:  # noqa: BLE001
                     pass
             app.stop()

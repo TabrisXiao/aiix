@@ -1,15 +1,8 @@
-"""Durable state for shell jobs: manifests, job directories, and their transitions.
+"""Durable shell-job manifests, spools, and state transitions.
 
-This is storage, not a service. Nothing holds it to *do* work — a job runtime reads
-and writes its own manifest through it, and startup recovery reads every manifest
-through it to decide which runtimes should exist.
-
-It exists separately from the job runtime because durable job state has to outlive
-any single runtime object. A detached job's supervisor is a real OS process that
-survives the aiix process that started it; on the next start there is no runtime yet,
-and the only record of what was running is here. The runtime list says *what* to
-revive, and this says *how*: the command, the working directory, the supervisor PID,
-and the heartbeat that decides whether that process is still alive.
+Jobs are managed work owned by the shared ``ShellExecutionRuntime``; they are not
+runtime objects. Their signature is both request correlation and durable identity.
+The store outlives the in-process manager so detached supervisors can be recovered.
 """
 
 from __future__ import annotations
@@ -23,49 +16,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from aiix.domain.models import RuntimeRecord
 from aiix.domain.protocol import utc_now_iso
-from aiix.storage.base import RuntimeRepository
 
-SHELL_JOB_SCHEMA_VERSION = 1
+SHELL_JOB_SCHEMA_VERSION = 2
 SHELL_JOB_TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "lost"}
 
-_JOB_ID = re.compile(r"^runtime_job_[A-Za-z0-9_-]+$")
+_SIGNATURE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
 
 
 class ShellJobError(RuntimeError):
     """Report a durable job validation or execution failure."""
 
 
-def runtime_status_for_job(job_status: str) -> str:
-    """Project a job-manifest status onto the runtime status vocabulary.
-
-    Job status says how the *work* turned out; runtime status says what became of the
-    runtime that ran it. Everything that finished — however it finished — leaves a
-    terminated runtime. Only `lost` crosses over unchanged, because that is exactly
-    what it means on both sides: nobody can say what happened.
-    """
-
-    return "lost" if job_status == "lost" else "terminated"
-
-
 class ShellJobStore:
-    """Own the durable spool one shell job leaves on disk."""
+    """Own the durable spool one signature-keyed shell job leaves on disk."""
 
     def __init__(
         self,
         temp_root: Path,
-        runtime_repository: RuntimeRepository,
         *,
         heartbeat_interval_seconds: float = 1.0,
         stale_after_seconds: float = 10.0,
         result_tail_bytes: int = 32768,
     ) -> None:
-        """Create the spool root and bind the durable runtime record store."""
+        """Create the spool root and configure durable liveness checks."""
 
         self.jobs_root = (temp_root / "jobs").resolve()
         self.jobs_root.mkdir(parents=True, exist_ok=True)
-        self.runtime_repository = runtime_repository
         self.heartbeat_interval_seconds = max(0.25, heartbeat_interval_seconds)
         # Never call a job stale before it has had a chance to beat twice. A tighter
         # window would declare healthy supervisors lost on a slow machine.
@@ -78,12 +55,12 @@ class ShellJobStore:
 
     # -- Layout -----------------------------------------------------------------
 
-    def job_dir(self, job_id: str) -> Path:
-        """Return one job's directory, refusing any id that escapes the spool."""
+    def job_dir(self, signature: str) -> Path:
+        """Return one job directory, refusing unsafe signatures."""
 
-        if not _JOB_ID.fullmatch(job_id):
-            raise ShellJobError("Invalid shell job ID.")
-        path = (self.jobs_root / job_id).resolve()
+        if not _SIGNATURE.fullmatch(signature):
+            raise ShellJobError("Invalid shell job signature.")
+        path = (self.jobs_root / signature).resolve()
         if path.parent != self.jobs_root:
             raise ShellJobError("Shell job path escapes the jobs root.")
         return path
@@ -95,10 +72,10 @@ class ShellJobStore:
 
     # -- Manifests --------------------------------------------------------------
 
-    def load_manifest(self, job_id: str) -> dict[str, Any]:
-        """Return one validated manifest by job id."""
+    def load_manifest(self, signature: str) -> dict[str, Any]:
+        """Return one validated manifest by signature."""
 
-        return self.read_manifest_path(self.job_dir(job_id) / "job.json")
+        return self.read_manifest_path(self.job_dir(signature) / "job.json")
 
     def read_manifest_path(self, path: Path) -> dict[str, Any]:
         """Return one validated manifest, refusing anything outside the spool."""
@@ -109,11 +86,9 @@ class ShellJobStore:
         payload = self.read_json_required(resolved)
         if int(payload.get("schema_version", 0)) != SHELL_JOB_SCHEMA_VERSION:
             raise ShellJobError("Unsupported shell job schema version.")
-        job_id = str(payload.get("job_id", ""))
-        if not _JOB_ID.fullmatch(job_id) or resolved.parent.name != job_id:
-            raise ShellJobError("Invalid shell job identity.")
-        if str(payload.get("runtime_id")) != job_id:
-            raise ShellJobError("Shell job runtime identity does not match job_id.")
+        signature = str(payload.get("signature", ""))
+        if not _SIGNATURE.fullmatch(signature) or resolved.parent.name != signature:
+            raise ShellJobError("Invalid shell job signature identity.")
         if str(payload.get("status")) not in {
             "queued",
             "starting",
@@ -128,14 +103,14 @@ class ShellJobStore:
         """Persist one manifest to its own job directory."""
 
         self.write_json(
-            self.job_dir(str(manifest["job_id"])) / "job.json",
+            self.job_dir(str(manifest["signature"])) / "job.json",
             manifest,
         )
 
-    def require_session_job(self, job_id: str, session_id: str) -> dict[str, Any]:
+    def require_session_job(self, signature: str, session_id: str) -> dict[str, Any]:
         """Return a manifest only when it belongs to the asking session."""
 
-        manifest = self.load_manifest(job_id)
+        manifest = self.load_manifest(signature)
         if str(manifest["session_id"]) != session_id:
             raise ShellJobError("Shell job does not belong to the active session.")
         return manifest
@@ -161,7 +136,7 @@ class ShellJobStore:
         """Record a cancelled job and the result its supervisor never wrote."""
 
         timestamp = utc_now_iso()
-        job_id = str(manifest["job_id"])
+        signature = str(manifest["signature"])
         manifest.update(
             {
                 "status": "cancelled",
@@ -171,13 +146,12 @@ class ShellJobStore:
             }
         )
         self.persist_completion_notification(manifest)
-        job_dir = self.job_dir(job_id)
+        job_dir = self.job_dir(signature)
         self.write_json(job_dir / "job.json", manifest)
         self.write_json(
             job_dir / "result.json",
             {
-                "job_id": job_id,
-                "runtime_id": job_id,
+                "signature": signature,
                 "status": "cancelled",
                 "return_code": manifest.get("return_code"),
                 "requested_at": manifest.get("requested_at"),
@@ -189,28 +163,6 @@ class ShellJobStore:
                 "error": error,
             },
         )
-
-    def sync_terminal_runtime(self, manifest: dict[str, Any]) -> None:
-        """Bring the durable runtime record in line with a finished manifest."""
-
-        runtime_id = str(manifest["runtime_id"])
-        status = runtime_status_for_job(str(manifest["status"]))
-        record = self.runtime_repository.load(runtime_id)
-        if record is None:
-            record = RuntimeRecord(
-                runtime_id=runtime_id,
-                runtime_kind="job",
-                session_id=str(manifest["session_id"]),
-                parent_runtime_id=str(manifest["source_runtime_id"]),
-                signature=str(manifest["signature"]),
-                status=status,
-                created_at=str(manifest.get("requested_at") or utc_now_iso()),
-                updated_at=str(manifest.get("updated_at") or utc_now_iso()),
-            )
-        else:
-            record.status = status
-            record.updated_at = str(manifest.get("updated_at") or utc_now_iso())
-        self.runtime_repository.save(record)
 
     # -- Completion notices -----------------------------------------------------
 
@@ -228,9 +180,9 @@ class ShellJobStore:
         existing = manifest.get("notification")
         if isinstance(existing, dict) and existing.get("notification_id"):
             return
-        job_id = str(manifest["job_id"])
+        signature = str(manifest["signature"])
         manifest["notification"] = {
-            "notification_id": f"info_job_completion_{job_id.removeprefix('runtime_job_')}",
+            "notification_id": f"info_job_completion_{signature.removeprefix('sig_')}",
             "state": "pending",
             "target_runtime_id": str(
                 manifest.get("notification_target_runtime_id")
@@ -240,7 +192,7 @@ class ShellJobStore:
             "delivered_at": None,
         }
 
-    def mark_notification_delivered(self, job_id: str, notification_id: str) -> None:
+    def mark_notification_delivered(self, signature: str, notification_id: str) -> None:
         """Durably retire one notification so a restart never replays it.
 
         Submission happens before this write. If the process stops in between, the
@@ -251,7 +203,7 @@ class ShellJobStore:
 
         with self._notification_lock:
             try:
-                path = self.job_dir(job_id) / "job.json"
+                path = self.job_dir(signature) / "job.json"
                 current = self.read_manifest_path(path)
             except ShellJobError:
                 return
@@ -290,10 +242,10 @@ class ShellJobStore:
 
     # -- Output -----------------------------------------------------------------
 
-    def tail(self, job_id: str, channel: str, limit: int) -> tuple[str, bool]:
+    def tail(self, signature: str, channel: str, limit: int) -> tuple[str, bool]:
         """Return the last `limit` bytes of one channel and whether it was clipped."""
 
-        path = self.job_dir(job_id) / f"{channel}.log"
+        path = self.job_dir(signature) / f"{channel}.log"
         size = path.stat().st_size
         with path.open("rb") as handle:
             handle.seek(max(0, size - limit))
@@ -342,14 +294,14 @@ class ShellJobStore:
             if attempt < 19:
                 time.sleep(0.02)
 
-        job_id = path.parent.name
+        signature = path.parent.name
         if not saw_existing_file and isinstance(last_error, FileNotFoundError):
             raise ShellJobError(
-                f"Shell job manifest was not found: {job_id}"
+                f"Shell job manifest was not found: {signature}"
             ) from last_error
         detail = str(last_error) if last_error is not None else "unknown read failure"
         raise ShellJobError(
-            f"Shell job manifest could not be read: {job_id}: {detail}"
+            f"Shell job manifest could not be read: {signature}: {detail}"
         ) from last_error
 
     @staticmethod

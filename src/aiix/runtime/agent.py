@@ -123,6 +123,9 @@ class RuntimeEventSink(Protocol):
     def on_tool_failed(self, request: ToolCallRequest, result: ToolResult) -> None:
         """Receive a failed tool result."""
 
+    def on_shell_job_started(self, session_id: str, signature: str) -> None:
+        """Receive notice that a detached shell job was admitted."""
+
     def on_subagent_started(self, info: "SubagentEventInfo") -> None:
         """Receive notice that a delegated subagent run has started."""
 
@@ -224,6 +227,11 @@ class NullRuntimeEventSink:
 
         _ = request
         _ = result
+
+    def on_shell_job_started(self, session_id: str, signature: str) -> None:
+        """Ignore a detached shell-job start event."""
+
+        _ = (session_id, signature)
 
     def on_subagent_started(self, info: "SubagentEventInfo") -> None:
         """Ignore a subagent start event."""
@@ -690,7 +698,7 @@ class AgentRuntime(AiixUnit):
 
                 # Tool calls in one provider response have no dependency metadata,
                 # so they are independent signed operations. Dispatch them
-                # together and wait for all; the Standby Tool Runtime applies each
+                # together and wait for all; the Shell Execution Runtime applies each
                 # tool's exclusive-by-default concurrency class.
                 tool_call_count += len(normalized_tool_calls)
                 request_graph = request_controller or RuntimeRequestController()
@@ -1166,7 +1174,11 @@ class AgentRuntime(AiixUnit):
                 cancellation=cancellation,
             )
             if tool_result.success:
-                event_sink.on_tool_completed(request, tool_result)
+                if not (
+                    tool_name == "shell_command"
+                    and tool_result.yield_after_append
+                ):
+                    event_sink.on_tool_completed(request, tool_result)
             else:
                 event_sink.on_tool_failed(request, tool_result)
             return tool_result
