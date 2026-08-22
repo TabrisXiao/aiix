@@ -121,13 +121,32 @@ def main() -> int:
                 RunMessage(content="run async job demo"),
                 session_id,
             )
-            _wait(inbox,
+            started_events = _wait(inbox,
                 lambda event: (
                     event.signature == original_signature
                     and event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
                     and event.payload.mode == "yielded"
                 ),
             )
+            job_started_index, job_started = next(
+                (index, event)
+                for index, event in enumerate(started_events)
+                if event.data_type is InterfaceEndpoint.PortDataType.SHELL_JOB_STARTED
+            )
+            job_signature = job_started.payload.signature
+            assert job_signature.startswith("sig_tool_")
+            yielded_index = next(
+                index
+                for index, event in enumerate(started_events)
+                if event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
+                and event.payload.mode == "yielded"
+            )
+            assert job_started_index < yielded_index
+            assert not any(
+                event.data_type is InterfaceEndpoint.PortDataType.TOOL_COMPLETED
+                and getattr(event.payload, "signature", None) == job_signature
+                for event in started_events
+            ), "detached job was presented as a successful foreground command"
             assert gateway.calls == 1, "job start incorrectly triggered immediate inference"
 
             final_events = _wait(inbox,
@@ -143,13 +162,20 @@ def main() -> int:
             )
             assert final.signature != original_signature
             assert final.payload.content == "Observed the asynchronous shell-job completion."
+            job_done = next(
+                event
+                for event in final_events
+                if event.data_type
+                is InterfaceEndpoint.PortDataType.SHELL_JOB_COMPLETED
+            )
+            assert job_done.payload.signature == job_signature
             assert gateway.calls == 2
 
             context = orchestrator.context
             assert context is not None
             session = context.session_service.get_session(session_id)
             messages = session.agents[session.main_runtime_id].messages
-            # Six, not five: the job runtime now reports its own start as a
+            # Six, not five: the shared job manager reports the start as a
             # non-final update before the tool acknowledgement and the completion.
             # It is a STATUS_UPDATE, so it lands in the transcript without costing an
             # inference -- `gateway.calls == 2` above is what pins that down.

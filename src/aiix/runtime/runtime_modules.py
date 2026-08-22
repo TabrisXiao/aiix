@@ -11,6 +11,7 @@ from aiix.runtime.runtime_object import RuntimeOperationContext
 
 if TYPE_CHECKING:
     from aiix.runtime.agent import AgentRuntime
+    from aiix.runtime.shell_execution import ShellJobManager
 
 
 @dataclass(slots=True, frozen=True)
@@ -28,8 +29,8 @@ class AgentTurnPayload:
 
 
 @dataclass(slots=True, frozen=True)
-class StandbyToolPayload:
-    """Describe one signed operation handled by a standby tool runtime."""
+class ShellExecutionPayload:
+    """Describe one signed operation handled by a shell execution runtime."""
 
     request: Any
 
@@ -73,32 +74,38 @@ class AgentRuntimeModule:
         _ = reason
         self.engine.stop()
 
-
-class StandbyToolModule:
-    """Adapt tool dispatch to one persistent session runtime."""
+class ShellExecutionRuntime:
+    """Execute shared tools and own every durable shell job in one runtime."""
 
     class PortDataType(str, Enum):
-        """Packages accepted by the shared standby tool runtime module."""
+        """Packages accepted by the shared shell execution runtime module."""
 
-        TOOL_EXEC = "standby_tool.tool.exec"
-        UPDATE = "standby_tool.update"
+        TOOL_EXEC = "shell_execution.tool.exec"
+        UPDATE = "shell_execution.update"
 
     def __init__(
         self,
-        execute: Callable[[RuntimeOperationContext, StandbyToolPayload], Any],
-        concurrency_class: Callable[[StandbyToolPayload], str] | None = None,
+        execute: Callable[[RuntimeOperationContext, ShellExecutionPayload], Any],
+        shell_jobs: "ShellJobManager",
+        concurrency_class: Callable[[ShellExecutionPayload], str] | None = None,
     ) -> None:
         """Store the tool operation implementation."""
 
         self._execute = execute
+        self.shell_jobs = shell_jobs
         self._concurrency_class = concurrency_class or (lambda _payload: "exclusive")
         self._class_locks: dict[str, threading.Lock] = {}
         self._class_locks_guard = threading.Lock()
 
+    def start(self, conduit: Any) -> None:
+        """Start the one manager loop after the wrapper has scheduler admission."""
+
+        self.shell_jobs.start(conduit)
+
     def run(
         self,
         context: RuntimeOperationContext,
-        payload: StandbyToolPayload,
+        payload: ShellExecutionPayload,
     ) -> Any:
         """Execute one agent-facing tool operation."""
 
@@ -118,6 +125,11 @@ class StandbyToolModule:
 
         _ = reason
         context.cancellation.cancel()
+
+    def close(self, reason: str) -> None:
+        """Detach monitoring while leaving durable detached supervisors alive."""
+
+        self.shell_jobs.stop(reason)
 
 
 class SubagentRuntimeModule:

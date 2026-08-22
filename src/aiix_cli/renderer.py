@@ -329,6 +329,31 @@ class CliRenderer:
                 f"Use /tool.confirm {signature} approve or /tool.confirm {signature} reject."
             )
 
+        if event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED:
+            if str(getattr(payload, "tool_name", "")) == "shell_command":
+                arguments = getattr(payload, "arguments", {})
+                command = (
+                    str(arguments.get("command") or "")
+                    if isinstance(arguments, dict)
+                    else ""
+                )
+                if command:
+                    self._write_colored_output_line(
+                        f"terminal> {command}\n",
+                        color_kind="system",
+                    )
+            return
+
+        if event.data_type is InterfaceEndpoint.PortDataType.SHELL_JOB_STARTED:
+            signature = str(getattr(payload, "signature", "unknown"))
+            self._write_shell_job_status(f"Started the job {signature}")
+            return
+
+        if event.data_type is InterfaceEndpoint.PortDataType.SHELL_JOB_COMPLETED:
+            signature = str(getattr(payload, "signature", "unknown"))
+            self._write_shell_job_status(f"Job {signature} is done.")
+            return
+
     def _print_assistant(self, text: str) -> None:
         """Print one assistant chat response, offset from the live input line."""
 
@@ -377,6 +402,8 @@ class CliRenderer:
         InterfaceEndpoint.PortDataType.TOOL_STARTED: "tool_name",
         InterfaceEndpoint.PortDataType.TOOL_COMPLETED: "tool_name",
         InterfaceEndpoint.PortDataType.TOOL_FAILED: "tool_name",
+        InterfaceEndpoint.PortDataType.SHELL_JOB_STARTED: "signature",
+        InterfaceEndpoint.PortDataType.SHELL_JOB_COMPLETED: "signature",
         InterfaceEndpoint.PortDataType.TOOL_EXEC: "tool_name",
         InterfaceEndpoint.PortDataType.SUBAGENT_STARTED: "subagent_type",
         InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED: "subagent_type",
@@ -565,6 +592,8 @@ class CliRenderer:
 
         if event.data_type is InterfaceEndpoint.PortDataType.TOOL_STARTED:
             raw_tool_name = str(getattr(payload, "tool_name", "tool"))
+            if raw_tool_name == "shell_command":
+                return
             tool_name = self._format_system_tool_name(raw_tool_name)
             activity = (
                 "checking"
@@ -578,6 +607,12 @@ class CliRenderer:
 
         if event.data_type is InterfaceEndpoint.PortDataType.TOOL_COMPLETED:
             raw_tool_name = str(getattr(payload, "tool_name", "tool"))
+            if raw_tool_name == "shell_command":
+                self._write_colored_output_line(
+                    "terminal> Success\n",
+                    color_kind="system",
+                )
+                return
             tool_name = self._format_system_tool_name(raw_tool_name)
             result_status = getattr(payload, "result_status", None)
             if raw_tool_name in {"shell_job_status", "shell_job_wait"}:
@@ -656,6 +691,37 @@ class CliRenderer:
         """Print one subdued system line in the interactive chat view."""
 
         self._write_colored_output_line(text + "\n", color_kind="system")
+
+    def _write_shell_job_status(self, text: str) -> None:
+        """Write a normal terminal prefix followed by orange job-status text."""
+
+        prefix = "terminal> "
+        rendered = f"{prefix}{text}\n"
+        self._record_history(rendered)
+
+        if self._color_mode == "ansi":
+            self._output_stream.write(
+                f"{GRAY}{prefix}{ORANGE}{text}\n{RESET}"
+            )
+            self._output_stream.flush()
+            return
+
+        if self._color_mode == "win32":
+            prefix_written = self._write_win32_colored_text_with_attribute(
+                prefix,
+                FALLBACK_SYSTEM_COLOR,
+            )
+            if prefix_written:
+                if not self._write_win32_colored_text_with_attribute(
+                    text + "\n",
+                    FALLBACK_LOG_COLOR,
+                ):
+                    self._output_stream.write(text + "\n")
+                    self._output_stream.flush()
+                return
+
+        self._output_stream.write(rendered)
+        self._output_stream.flush()
 
     def _write_colored_output_line(self, text: str, color_kind: str) -> None:
         """Write one CLI-visible line using the requested presentation color."""

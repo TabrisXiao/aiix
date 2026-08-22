@@ -65,10 +65,6 @@ def main() -> int:
             parent_runtime_id=session.main_runtime_id,
             task_name="unfinished delegated work",
         )
-        job_runtime_id = "runtime_job_recovery"
-        session = crashed_app.session_service.get_session(session.session_id)
-        session.runtime_ids.append(job_runtime_id)
-        crashed_app.storage.sessions.save(session)
         direct_call = crashed_app.session_service.start_command_tool_call(
             session.session_id,
             runtime_id=session.main_runtime_id,
@@ -94,17 +90,6 @@ def main() -> int:
                 signature="sig_subagent_recovery",
             )
         )
-        crashed_app.storage.runtimes.save(
-            _record(
-                job_runtime_id,
-                "job",
-                session.session_id,
-                "running",
-                parent_runtime_id=session.main_runtime_id,
-                signature="sig_job_recovery",
-            )
-        )
-
         stopped = crashed_app.session_service.create_session("stopped session")
         crashed_app.session_service.touch_session(stopped.session_id, status="stopped")
         crashed_app.storage.runtimes.save(
@@ -143,7 +128,6 @@ def main() -> int:
         assert set(entries) == {
             session.main_runtime_id,
             child.runtime_id,
-            job_runtime_id,
             stopped.main_runtime_id,
         }
         assert entries[session.main_runtime_id].previous_status == "running"
@@ -153,9 +137,7 @@ def main() -> int:
         main_runtime = context.runtime_registry.get(session.main_runtime_id)
         assert main_runtime is not None and main_runtime.check_status().status == "idle"
         assert context.runtime_registry.get(child.runtime_id) is None
-        assert context.runtime_registry.get(job_runtime_id) is None
         assert context.runtime_registry.snapshot(child.runtime_id).status == "lost"
-        assert context.runtime_registry.snapshot(job_runtime_id).status == "lost"
 
         # Background work that did not survive the restart reports a final `lost`
         # outcome into its parent's transcript, so the agent stops waiting on work
@@ -172,7 +154,7 @@ def main() -> int:
         assert {
             json.loads(message.content.split("\n", 1)[1])["runtime_id"]
             for message in lost_reports
-        } == {child.runtime_id, job_runtime_id}
+        } == {child.runtime_id}
         assert all(message.role == "user" for message in lost_reports)
         assert main_runtime.check_status().status == "idle"
         assert not main_runtime.check_status().pending_instructions
@@ -206,7 +188,6 @@ def main() -> int:
         assert recovered_ids == {
             session.main_runtime_id,
             child.runtime_id,
-            job_runtime_id,
         }
         main_recovery = recovered.agents[session.main_runtime_id].metadata[
             "runtime_recovery"

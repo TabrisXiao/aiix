@@ -605,7 +605,7 @@ Expected orchestrator flow:
 - `signal.accepted`
 - `signal.secret.status`
 
-### 6.9 `request.tool.exec` (internal: runtime → orchestrator)
+### 6.9 `shell_execution.tool.exec` (internal addressed package)
 
 Status:
 
@@ -613,11 +613,11 @@ Status:
   frontend-facing surface
 
 The agent runtime does not execute side-effecting tools itself. When the model
-calls a tool, it raises a signed `request.tool.exec` onto the IO **input plane**
-with `source: "agent_runtime"` and waits for the result. The orchestrator routes
-the request to the session's persistent Standby Tool Runtime. That runtime owns
-and supervises the transient operation worker, streams stdout/stderr on the output
-plane, and returns the result under the same signature.
+calls a tool, it sends a signed `ShellExecutionRuntime.PortDataType.TOOL_EXEC`
+`PortPackage` through its addressed capability port and waits for the result. The
+orchestrator routes the package to the process-wide `ShellExecutionRuntime`. That
+runtime owns and supervises the transient operation worker, streams stdout/stderr,
+and returns the result under the same signature.
 
 A frontend never produces this message. It normally does not consume it either,
 although a development trace may echo the request onto the output plane when
@@ -632,18 +632,20 @@ Data:
 - `stream_id` — the stdout/stderr stream this exec will produce
 
 Shell execution remains inside this signed tool flow. `shell_command` defaults to
-`mode: "foreground"`, where its child Job Runtime keeps this request open and
-streams chunks until the supervisor writes one terminal result. With
-`mode: "job"`, the tool result returns immediately with a `runtime_job_*` ID.
-Later signed calls to `shell_job_status`, `shell_job_wait`, `shell_job_read`, or
-`shell_job_cancel` operate on that ID. These are model/core tool calls, not new
-frontend event types. Full output is retained under the workspace `temp/jobs`
-spool until the configured terminal-artifact retention policy prunes it; tool
-results contain concise status projections, bounded nonempty tails, or explicitly
-paged content. Internal manifests are not copied into model context.
+`mode: "foreground"`, where the shared runtime keeps the request open and streams
+chunks until the supervisor writes one terminal result. With `mode: "job"`, the
+tool result returns immediately with the originating request `signature`. Later
+signed calls to `shell_job_status`, `shell_job_wait`, `shell_job_read`, or
+`shell_job_cancel` operate on that signature through the same shared runtime. Jobs
+have no runtime ID, runtime record, or per-job port. Their `session_id` is ownership
+and recovery-routing metadata, not identity. Full output is retained under the
+workspace `temp/jobs/<signature>` spool until the configured terminal-artifact
+retention policy prunes it; tool results contain concise status projections,
+bounded nonempty tails, or explicitly paged content. Internal manifests are not
+copied into model context.
 `shell_job_cancel` waits a bounded grace period for a confirmed outcome and
 uses an operation-specific response: `result` is `success` or `failed`, while
-`output` contains `job_id` and a concise `content` value (`terminated`,
+`output` contains `signature` and a concise `content` value (`terminated`,
 `terminated_already`, `finished_already`, or a failure reason). It does not report
 a stale `running` snapshot as successful cancellation.
 
@@ -1132,7 +1134,24 @@ Data:
 - `error`
 - optional `stream_id`
 
-### 7.12 `signal.subagent.started` / `signal.subagent.completed` / `signal.subagent.failed`
+### 7.12 `signal.shell_job.started` / `signal.shell_job.completed`
+
+Meaning:
+
+- a detached `shell_command` was admitted, or its supervisor later reached a
+  terminal state
+
+Data:
+
+- `signature` — both the originating tool-call signature and durable job ID
+- completed only: `status`
+
+A detached start replaces the normal successful `signal.tool.completed` projection.
+Frontends render `Started the job <signature>` and `Job <signature> is done.` with
+orange status text and the normal `terminal>` prefix color. Only foreground shell
+commands render the ordinary `Success` line.
+
+### 7.13 `signal.subagent.started` / `signal.subagent.completed` / `signal.subagent.failed`
 
 Meaning:
 

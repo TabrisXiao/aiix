@@ -259,8 +259,7 @@ def run(job_dir: Path) -> int:
     except ValueError:
         duration = 0.0
     result = {
-        "job_id": manifest.get("job_id"),
-        "runtime_id": manifest.get("runtime_id"),
+        "signature": manifest.get("signature"),
         "status": status,
         "return_code": return_code,
         "requested_at": requested_at,
@@ -291,11 +290,11 @@ def run(job_dir: Path) -> int:
     if bool(manifest.get("detached")) and not isinstance(
         manifest.get("notification"), dict
     ):
-        job_id = str(manifest.get("job_id"))
+        signature = str(manifest.get("signature"))
         manifest["notification"] = {
             "notification_id": (
                 "info_job_completion_"
-                + job_id.removeprefix("runtime_job_")
+                + signature.removeprefix("sig_")
             ),
             "state": "pending",
             "target_runtime_id": str(

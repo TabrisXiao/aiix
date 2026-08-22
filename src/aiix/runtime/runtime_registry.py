@@ -87,26 +87,17 @@ class RuntimeRegistry:
         with self._lock:
             return self._startup_reconciliation
 
-    def reconcile_startup(
-        self,
-        *,
-        recoverable_runtime_ids: set[str] | None = None,
-    ) -> RuntimeReconciliationReport:
+    def reconcile_startup(self) -> RuntimeReconciliationReport:
         """Persist orphaned in-process runtimes as lost before new admission.
 
         A newly constructed registry has no live executors. Every nonterminal
         lifecycle record therefore belongs to a prior process, so the default answer
         is `lost`.
 
-        Two things escape that default, and they escape it differently. Session hosts
-        are marked lost here and then rehydrated as fresh idle wrappers by the
-        orchestrator -- nothing of the old one is resumed, a new one takes its place.
-        A `REVIVABLE_RUNTIME_KINDS` runtime whose external work is still running is
-        exempted *before* this pass, via `recoverable_runtime_ids`, because there is
-        something real to reattach to.
-
-        Everything else stays lost, subagents emphatically so: their work was
-        in-process inference, and replaying it would repeat provider and tool effects.
+        Session hosts are marked lost here and then rehydrated as fresh idle wrappers
+        by the orchestrator. Every per-request runtime stays lost; replaying subagent
+        inference would repeat provider and tool effects. Durable shell jobs are
+        recovered by their shared manager and never appear in this record list.
         """
 
         with self._lock:
@@ -116,10 +107,7 @@ class RuntimeRegistry:
                 )
             timestamp = utc_now_iso()
             entries: list[RuntimeReconciliationEntry] = []
-            recoverable = recoverable_runtime_ids or set()
             for record in self._repository.list_active():
-                if record.runtime_id in recoverable:
-                    continue
                 previous_status = record.status
                 record.status = "lost"
                 record.updated_at = timestamp
@@ -312,10 +300,9 @@ class RuntimeRegistry:
     def owning_session_id(self, runtime_id: str) -> str | None:
         """Return the session whose work one runtime is doing, or None.
 
-        A runtime that carries a session answers for itself. One that does not — a job,
-        since `D7` — belongs to whoever it reports to, so the answer is its nearest
-        ancestor's. The orchestrator's shared tool runtime has no ancestor and no
-        session: it is nobody's, and None is the honest answer.
+        A runtime that carries a session answers for itself. A runtime created before
+        its package supplied session ownership follows its parent. The orchestrator's
+        shared shell execution runtime has no ancestor and no session.
 
         Used wherever a session-scoped decision is made about a runtime that may not
         have one: routing permission, lifecycle projection. Both used to read
@@ -337,10 +324,8 @@ class RuntimeRegistry:
     def list_session(self, session_id: str) -> tuple[RuntimeObject, ...]:
         """Return active wrappers the session itself scopes.
 
-        Agent kinds only, now that a session scopes agent runtimes and nothing else
-        (`D7`). A job or the shared tool runtime carries no session and will not appear
-        here however much of the session's work it is doing — use `list_session_tree`
-        for everything the session's runtimes own.
+        Agent kinds only, now that a session scopes agent runtimes and nothing else.
+        The shared shell execution runtime carries no session and does not appear.
         """
 
         with self._lock:
@@ -353,14 +338,9 @@ class RuntimeRegistry:
     def list_session_tree(self, session_id: str) -> tuple[RuntimeObject, ...]:
         """Return the session's runtimes and everything they own, transitively.
 
-        A session no longer names its jobs, so they have to be *reached* instead:
-        start from what the session scopes and follow ownership outward. Both relations
-        count, because they answer different questions and a runtime can be attached by
-        either — `parent_runtime_id` is who the work reports to, and
-        `created_by_runtime_id` is who called it into being.
-
-        This is what teardown needs. Filtering by session id alone would leave a
-        session's detached jobs running with nobody left to report to.
+        Start from session-scoped agents and follow runtime ownership outward.
+        `parent_runtime_id` is who work reports to; `created_by_runtime_id` is who
+        created the runtime.
         """
 
         with self._lock:
@@ -485,11 +465,7 @@ class RuntimeRegistry:
                     pass
 
     def stop_session(self, session_id: str, reason: str = "session stopped") -> None:
-        """Cancel and join every runtime the session owns, directly or through one.
-
-        The tree, not the session id: a job carries no session (`D7`), so stopping by
-        id alone would leave it running with nobody to report to.
-        """
+        """Cancel and join every runtime the session owns, directly or transitively."""
 
         runtimes = self.list_session_tree(session_id)
         for runtime in runtimes:
@@ -515,13 +491,6 @@ class RuntimeRegistry:
             runtimes = tuple(self._objects.values())
         for candidate in runtimes:
             if candidate.runtime_id != runtime_id:
-                if (
-                    not terminate
-                    and bool(
-                        getattr(candidate.module, "survive_parent_cancel", False)
-                    )
-                ):
-                    continue
                 candidate.cancel_source(runtime_id, reason)
         child_ids = [
             candidate.runtime_id
@@ -529,13 +498,6 @@ class RuntimeRegistry:
             if candidate.record.parent_runtime_id == runtime_id
         ]
         for child_id in child_ids:
-            child = self.get(child_id)
-            if (
-                not terminate
-                and child is not None
-                and bool(getattr(child.module, "survive_parent_cancel", False))
-            ):
-                continue
             self.cancel_runtime(child_id, reason, terminate=True)
         if terminate:
             runtime.request_cancel(reason)
@@ -544,24 +506,17 @@ class RuntimeRegistry:
         return True
 
     def stop_all(self, reason: str = "orchestrator stopped") -> None:
-        """Stop owned runtimes, detaching supervisor-backed durable jobs."""
+        """Stop and remove every owned runtime wrapper."""
 
         with self._lock:
             runtimes = tuple(self._objects.values())
         for runtime in runtimes:
-            if bool(getattr(runtime.module, "survive_shutdown", False)):
-                runtime.detach(reason)
-            else:
-                runtime.request_cancel(reason)
+            runtime.request_cancel(reason)
         for runtime in runtimes:
             runtime.wait(timeout=5.0)
         with self._lock:
             for runtime in runtimes:
-                if bool(getattr(runtime.module, "survive_shutdown", False)):
-                    runtime.release_ownership()
-                    self._objects.pop(runtime.runtime_id, None)
-                else:
-                    self.remove_terminal(runtime.runtime_id)
+                self.remove_terminal(runtime.runtime_id)
 
     def remove_terminal(self, runtime_id: str) -> bool:
         """Remove a terminal live wrapper while retaining its stored record."""

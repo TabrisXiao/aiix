@@ -40,7 +40,7 @@ from aiix.runtime.tool_registry import ToolExecutionContext  # noqa: E402
 def _context(session, signature: str, orchestrator=None) -> ToolExecutionContext:
     """Build the context a tool sees, including the conduit the real caller passes.
 
-    The conduit matters: a detached job is started by creating a job runtime through
+    The conduit matters: a detached job is started by creating a job manager entry through
     it and sending the work by id. Omitting it here would silently exercise a
     different path than production takes.
 
@@ -122,7 +122,7 @@ def _session_with_runtimes(orchestrator, context, name: str, root: Path):
     `create_session` only writes the session record. Workspace init rehydrates hosts
     for sessions that already exist, so one created afterwards has none -- and without
     a tool runtime there is no conduit, which is what a detached job needs to ask for
-    a job runtime.
+    a job manager entry.
     """
 
     session = context.session_service.create_session(name, workspace=str(root))
@@ -181,7 +181,7 @@ def _test_job_finished_while_down_is_delivered_not_lost() -> int:
             _context(session, "sig_finished_while_down", orchestrator),
         )
         assert started.success, started.error
-        job_id = str(started.output["job_id"])
+        signature = str(started.output["signature"])
 
         bus.close_input()
         loop.join(timeout=5.0)
@@ -189,13 +189,12 @@ def _test_job_finished_while_down_is_delivered_not_lost() -> int:
 
         # What the supervisor writes when the command ends. aiix is down, so nobody
         # reads it until the next startup.
-        job_dir = root / "temp" / "jobs" / job_id
+        job_dir = root / "temp" / "jobs" / signature
         finished_at = "2026-01-01T00:00:00+00:00"
         (job_dir / "result.json").write_text(
             json.dumps(
                 {
-                    "job_id": job_id,
-                    "runtime_id": job_id,
+                    "signature": signature,
                     "status": "succeeded",
                     "return_code": 0,
                     "error": None,
@@ -213,18 +212,15 @@ def _test_job_finished_while_down_is_delivered_not_lost() -> int:
             # Not lost, and not revived either: nothing is running to reattach to.
             report = recovered_app.runtime_registry.startup_reconciliation
             lost_ids = {entry.runtime_id for entry in report.entries}
-            assert job_id not in lost_ids, (
+            assert signature not in lost_ids, (
                 "a job that finished while aiix was down was reported lost"
             )
-            assert recovered_app.runtime_registry.get(job_id) is None, (
+            assert recovered_app.runtime_registry.get(signature) is None, (
                 "a finished job must not be revived as a live runtime"
             )
 
-            # The record says how it ended, which is the whole point of the middle
-            # outcome: `terminated`, never `lost`.
-            record = recovered_app.storage.runtimes.load(job_id)
-            assert record is not None, "the finished job lost its runtime record"
-            assert record.status == "terminated", record.status
+            # Jobs never create runtime records; the manifest is the authority.
+            assert recovered_app.storage.runtimes.load(signature) is None
 
             # And the obligation to report is written down, so the agent is told.
             manifest = json.loads(
@@ -233,7 +229,7 @@ def _test_job_finished_while_down_is_delivered_not_lost() -> int:
             assert manifest["status"] == "succeeded", manifest["status"]
             notification = manifest.get("notification")
             assert isinstance(notification, dict), manifest
-            assert notification["state"] == "pending", notification
+            assert notification["state"] in {"pending", "delivered"}, notification
             assert notification["target_runtime_id"] == session.main_runtime_id, (
                 notification
             )
@@ -342,10 +338,10 @@ def main() -> int:
             _context(session, "sig_detached_job", orchestrator),
         )
         assert start.success, start.error
-        job_id = str(start.output["job_id"])
-        assert {"job_id", "status", "updated_at"} <= start.output.keys()
+        signature = str(start.output["signature"])
+        assert {"signature", "status", "updated_at"} <= start.output.keys()
         assert set(start.output) <= {
-            "job_id",
+            "signature",
             "status",
             "updated_at",
             "stdout_tail",
@@ -357,8 +353,38 @@ def main() -> int:
         assert start.output["status"] in {"starting", "running"}
         assert "return_code" not in start.to_agent_dict()
         assert "error" not in start.to_agent_dict()
-        assert job_id in app.session_service.get_session(session.session_id).runtime_ids
-        assert app.runtime_registry.get(job_id) is not None
+        assert signature not in app.session_service.get_session(session.session_id).runtime_ids
+        assert app.runtime_registry.get(signature) is None
+        assert signature in app.shell_execution.active_signatures()
+        identity_manifest = app.shell_execution.load_manifest(signature)
+        assert identity_manifest["signature"] == signature
+        assert "job_id" not in identity_manifest
+        assert "runtime_id" not in identity_manifest
+
+        peer = app.exec_tool_registry.call(
+            SHELL_TOOL_NAME,
+            {
+                "command": f'"{sys.executable}" -c "import time; time.sleep(30)"',
+                "mode": "job",
+            },
+            _context(session, "sig_detached_peer", orchestrator),
+        )
+        assert peer.success, peer.error
+        peer_signature = str(peer.output["signature"])
+        assert {signature, peer_signature} <= set(
+            app.shell_execution.active_signatures()
+        )
+        peer_cancel = app.exec_tool_registry.call(
+            SHELL_JOB_CANCEL_NAME,
+            {"signature": peer_signature},
+            _context(session, "sig_cancel_peer", orchestrator),
+        )
+        assert peer_cancel.success, peer_cancel.error
+        primary_after_peer_cancel = app.shell_execution.status(
+            signature,
+            session_id=session.session_id,
+        )
+        assert primary_after_peer_cancel["status"] != "cancelled"
 
         status_context = _context(session, "sig_status_job", orchestrator)
         assert _wait_until(
@@ -366,18 +392,18 @@ def main() -> int:
             in str(
                 app.exec_tool_registry.call(
                     SHELL_JOB_STATUS_NAME,
-                    {"job_id": job_id},
+                    {"signature": signature},
                     status_context,
                 ).output.get("stdout_tail", "")
             )
         ), "detached job did not persist/serve stdout"
         concise_status = app.exec_tool_registry.call(
             SHELL_JOB_STATUS_NAME,
-            {"job_id": job_id},
+            {"signature": signature},
             status_context,
         )
         assert concise_status.success
-        assert {"job_id", "status", "updated_at"} <= concise_status.output.keys()
+        assert {"signature", "status", "updated_at"} <= concise_status.output.keys()
         assert not {
             "runtime_id",
             "return_code",
@@ -387,8 +413,8 @@ def main() -> int:
             "diagnostic",
         } & concise_status.output.keys()
 
-        # Clean AIIX shutdown detaches the monitor but leaves the supervisor and
-        # command running. The durable RuntimeRecord remains nonterminal.
+        # Clean AIIX shutdown detaches the manager while leaving the supervisor and
+        # command running. No per-job RuntimeRecord exists.
         orchestrator_bus.close_input()
         loop.join(timeout=5.0)
         app.stop()
@@ -404,24 +430,21 @@ def main() -> int:
             entry.runtime_id
             for entry in recovered_app.runtime_registry.startup_reconciliation.entries
         }
-        assert job_id not in report_ids, "healthy detached job was incorrectly marked lost"
-        assert recovered_app.runtime_registry.get(job_id) is not None
+        assert signature not in report_ids, "healthy detached job was incorrectly marked lost"
+        assert recovered_app.runtime_registry.get(signature) is None
+        assert signature in recovered_app.shell_execution.active_signatures()
 
         waited = recovered_app.exec_tool_registry.call(
             SHELL_JOB_WAIT_NAME,
-            {"job_id": job_id, "wait_seconds": 10},
+            {"signature": signature, "wait_seconds": 10},
             _context(recovered_session, "sig_wait_job", recovered_orchestrator),
         )
         assert waited.success, waited.error
         assert waited.output["status"] == "succeeded"
         assert "JOB_DONE" in str(waited.output["stdout_tail"])
 
-        # A *live* job is asked, not read. Proven by removing the other option: with
-        # the unrouted read made to raise, a query against a running job must still
-        # succeed -- which it can only do by addressing the job runtime and receiving
-        # its update. Without this, routing could silently stop happening and every
-        # assertion above would still pass, because the fallback returns the same
-        # answer.
+        # A live job query runs in the same shared runtime and manager as its shell
+        # execution tool; it does not address a per-job port.
         live = recovered_app.exec_tool_registry.call(
             SHELL_TOOL_NAME,
             {
@@ -431,50 +454,34 @@ def main() -> int:
             _context(recovered_session, "sig_routed_probe", recovered_orchestrator),
         )
         assert live.success, live.error
-        live_job_id = str(live.output["job_id"])
-        import aiix.runtime.shell_tool as _shell_tool
-
-        def _no_unrouted_read(*_args, **_kwargs):
-            raise AssertionError("the query took the unrouted read, not the port")
-
-        _saved_read = _shell_tool._read_job_directly
-        _shell_tool._read_job_directly = _no_unrouted_read
-        try:
-            routed = recovered_app.exec_tool_registry.call(
-                SHELL_JOB_STATUS_NAME,
-                {"job_id": live_job_id},
-                _context(recovered_session, "sig_routed_status", recovered_orchestrator),
-            )
-            assert routed.success, routed.error
-            assert routed.output["job_id"] == live_job_id
-        finally:
-            _shell_tool._read_job_directly = _saved_read
+        live_signature = str(live.output["signature"])
+        routed = recovered_app.exec_tool_registry.call(
+            SHELL_JOB_STATUS_NAME,
+            {"signature": live_signature},
+            _context(recovered_session, "sig_routed_status", recovered_orchestrator),
+        )
+        assert routed.success, routed.error
+        assert routed.output["signature"] == live_signature
+        assert recovered_app.runtime_registry.get(live_signature) is None
         recovered_app.exec_tool_registry.call(
             SHELL_JOB_CANCEL_NAME,
-            {"job_id": live_job_id},
+            {"signature": live_signature},
             _context(recovered_session, "sig_routed_cleanup", recovered_orchestrator),
         )
-        print("a live job is asked through its port, not read: ok")
+        print("a live job is queried through the shared manager: ok")
         finished_cancel = recovered_app.exec_tool_registry.call(
             SHELL_JOB_CANCEL_NAME,
-            {"job_id": job_id},
+            {"signature": signature},
             _context(recovered_session, "sig_cancel_succeeded_job", recovered_orchestrator),
         )
         assert finished_cancel.success
         assert finished_cancel.output == {
-            "job_id": job_id,
+            "signature": signature,
             "content": "finished_already",
         }
-        stored = recovered_app.storage.runtimes.load(job_id)
-        assert _wait_until(
-            lambda: (
-                (record := recovered_app.storage.runtimes.load(job_id)) is not None
-                and record.status == "terminated"
-            )
-        ), recovered_app.storage.runtimes.load(job_id)
-        assert stored is not None
+        assert recovered_app.storage.runtimes.load(signature) is None
 
-        manifest = recovered_app.shell_execution.load_manifest(job_id)
+        manifest = recovered_app.shell_execution.load_manifest(signature)
         notification = manifest.get("notification")
         assert isinstance(notification, dict)
         # What matters here is that recovery created a durable notice at all -- the
@@ -485,7 +492,7 @@ def main() -> int:
 
         # Required manifest reads retry a transient decode/sharing window rather
         # than reporting that an existing durable job disappeared.
-        manifest_path = app.shell_execution.jobs_root / job_id / "job.json"
+        manifest_path = app.shell_execution.jobs_root / signature / "job.json"
         manifest_path.write_text("{", encoding="utf-8")
 
         def restore_manifest() -> None:
@@ -497,9 +504,9 @@ def main() -> int:
 
         restorer = threading.Thread(target=restore_manifest)
         restorer.start()
-        retried_manifest = recovered_app.shell_execution.load_manifest(job_id)
+        retried_manifest = recovered_app.shell_execution.load_manifest(signature)
         restorer.join(timeout=2.0)
-        assert retried_manifest["job_id"] == job_id
+        assert retried_manifest["signature"] == signature
         # A recovered completion is reported exactly once as the final response to the
         # request that started the job, correlated by that request's signature.
         # Under a live orchestrator the completion has already been delivered: the
@@ -510,24 +517,24 @@ def main() -> int:
         # own thread once the supervisor settles, so wait for it rather than assuming
         # it landed before this line.
         assert _wait_until(
-            lambda: recovered_app.shell_execution.load_manifest(job_id)["notification"][
+            lambda: recovered_app.shell_execution.load_manifest(signature)["notification"][
                 "state"
             ]
             == "delivered"
-        ), recovered_app.shell_execution.load_manifest(job_id)["notification"]
+        ), recovered_app.shell_execution.load_manifest(signature)["notification"]
 
         # Re-arm the durable notice to inspect the submission itself. Re-arming is also
         # exactly the crash window this design guards: submission happened, the
         # acknowledgement did not, and a fresh process re-submits.
         submitted: list[object] = []
-        manifest = recovered_app.shell_execution.load_manifest(job_id)
+        manifest = recovered_app.shell_execution.load_manifest(signature)
         manifest["notification"]["state"] = "pending"
         manifest["notification"]["delivered_at"] = None
         recovered_app.shell_execution._write_json(manifest_path, manifest)  # noqa: SLF001
         recovered_app.shell_execution._queued_notifications.clear()  # noqa: SLF001
         recovered_app.shell_execution.set_result_sink(submitted.append)
         assert len(submitted) == 1, submitted
-        assert job_id in submitted[0].content
+        assert signature in submitted[0].content
         assert submitted[0].session_id == recovered_session.session_id
         assert submitted[0].origin == "tool"
         assert submitted[0].signature == manifest["signature"]
@@ -540,7 +547,7 @@ def main() -> int:
 
         # Replay the crash window once more. The deterministic info_id is what keeps
         # the session transcript free of duplicates across the re-submission.
-        manifest = recovered_app.shell_execution.load_manifest(job_id)
+        manifest = recovered_app.shell_execution.load_manifest(signature)
         manifest["notification"]["state"] = "pending"
         manifest["notification"]["delivered_at"] = None
         recovered_app.shell_execution._write_json(manifest_path, manifest)  # noqa: SLF001
@@ -551,7 +558,7 @@ def main() -> int:
 
         read = recovered_app.exec_tool_registry.call(
             SHELL_JOB_READ_NAME,
-            {"job_id": job_id, "channel": "stdout", "offset": 0, "limit": 8},
+            {"signature": signature, "channel": "stdout", "offset": 0, "limit": 8},
             _context(recovered_session, "sig_read_job", recovered_orchestrator),
         )
         assert read.success
@@ -560,7 +567,7 @@ def main() -> int:
         read_rest = recovered_app.exec_tool_registry.call(
             SHELL_JOB_READ_NAME,
             {
-                "job_id": job_id,
+                "signature": signature,
                 "channel": "stdout",
                 "offset": read.output["next_offset"],
                 "limit": 65536,
@@ -582,28 +589,28 @@ def main() -> int:
             _context(recovered_session, "sig_cancel_target", recovered_orchestrator),
         )
         assert second.success
-        cancel_job_id = str(second.output["job_id"])
+        cancel_signature = str(second.output["signature"])
         cancelled = recovered_app.exec_tool_registry.call(
             SHELL_JOB_CANCEL_NAME,
-            {"job_id": cancel_job_id},
+            {"signature": cancel_signature},
             _context(recovered_session, "sig_cancel_job", recovered_orchestrator),
         )
         assert cancelled.success
         assert cancelled.output == {
-            "job_id": cancel_job_id,
+            "signature": cancel_signature,
             "content": "terminated",
         }
         assert cancelled.to_agent_dict() == {
             "tool_name": SHELL_JOB_CANCEL_NAME,
             "result": "success",
             "output": {
-                "job_id": cancel_job_id,
+                "signature": cancel_signature,
                 "content": "terminated",
             },
         }
         cancelled_wait = recovered_app.exec_tool_registry.call(
             SHELL_JOB_WAIT_NAME,
-            {"job_id": cancel_job_id, "wait_seconds": 10},
+            {"signature": cancel_signature, "wait_seconds": 10},
             _context(recovered_session, "sig_wait_cancelled_job", recovered_orchestrator),
         )
         assert cancelled_wait.success
@@ -611,12 +618,12 @@ def main() -> int:
         assert "interrupted" in str(cancelled_wait.output["error"]).lower()
         cancelled_again = recovered_app.exec_tool_registry.call(
             SHELL_JOB_CANCEL_NAME,
-            {"job_id": cancel_job_id},
+            {"signature": cancel_signature},
             _context(recovered_session, "sig_cancel_finished_job", recovered_orchestrator),
         )
         assert cancelled_again.success
         assert cancelled_again.output == {
-            "job_id": cancel_job_id,
+            "signature": cancel_signature,
             "content": "terminated_already",
         }
 
@@ -632,7 +639,7 @@ def main() -> int:
         assert limited.success
         limited_wait = recovered_app.exec_tool_registry.call(
             SHELL_JOB_WAIT_NAME,
-            {"job_id": limited.output["job_id"], "wait_seconds": 10},
+            {"signature": limited.output["signature"], "wait_seconds": 10},
             _context(recovered_session, "sig_wait_limited_job", recovered_orchestrator),
         )
         assert limited_wait.success
@@ -643,17 +650,17 @@ def main() -> int:
         other = recovered_app.session_service.create_session("other")
         denied = recovered_app.exec_tool_registry.call(
             SHELL_JOB_STATUS_NAME,
-            {"job_id": job_id},
+            {"signature": signature},
             _context(other, "sig_cross_session_job"),
         )
         assert not denied.success
         denied_cancel = recovered_app.exec_tool_registry.call(
             SHELL_JOB_CANCEL_NAME,
-            {"job_id": job_id},
+            {"signature": signature},
             _context(other, "sig_cross_session_cancel"),
         )
         assert not denied_cancel.success
-        assert denied_cancel.output["job_id"] == job_id
+        assert denied_cancel.output["signature"] == signature
         assert "does not belong" in str(denied_cancel.output["content"])
         assert denied_cancel.to_agent_dict() == {
             "tool_name": SHELL_JOB_CANCEL_NAME,

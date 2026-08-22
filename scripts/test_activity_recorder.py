@@ -31,7 +31,7 @@ from aiix.orchestration.event_contract import (  # noqa: E402
 )
 from aiix.runtime.runtime_modules import (  # noqa: E402
     AgentRuntimeModule,
-    StandbyToolModule,
+    ShellExecutionRuntime,
 )
 from aiix_interface import InterfaceConfig  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
@@ -196,11 +196,11 @@ def _test_port_traffic_records_both_ends_and_payload() -> None:
             # Reached as a capability: an agent cannot name the tool runtime by id
             # (`D7`), and never needs to.
             tool_runtime_id = app.orchestrator.tool_runtime_id
-            port = main_runtime.conduit.get_any_port("standby_tool")
+            port = main_runtime.conduit.get_any_port("shell_execution")
             assert port is not None
             port.send(
                 build_package(
-                    StandbyToolModule.PortDataType.TOOL_EXEC,
+                    ShellExecutionRuntime.PortDataType.TOOL_EXEC,
                     signature="sig_probe",
                     tool_name="shell_command",
                 )
@@ -227,7 +227,7 @@ def _test_port_traffic_records_both_ends_and_payload() -> None:
             # And the payload, not just the data type.
             assert (
                 entry["data_type"]
-                == StandbyToolModule.PortDataType.TOOL_EXEC.value
+                == ShellExecutionRuntime.PortDataType.TOOL_EXEC.value
             ), entry
             assert entry["data"]["signature"] == "sig_probe", entry
             assert entry["data"]["tool_name"] == "shell_command", entry

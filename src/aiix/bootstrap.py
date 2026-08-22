@@ -45,7 +45,7 @@ from aiix.runtime.runtime_retention import (
     RuntimeRetentionPolicy,
 )
 from aiix.runtime.runtime_scheduler import RuntimeScheduler, RuntimeSchedulerLimits
-from aiix.runtime.shell_execution import ShellExecutionUnit
+from aiix.runtime.shell_execution import ShellJobManager
 from aiix.runtime.triage import AgentTriageService
 from aiix.runtime.shell_tool import build_default_tool_registry
 from aiix.security.secret_store import InMemorySecretStore
@@ -78,7 +78,7 @@ class ApplicationContext:
     runtime_registry: RuntimeRegistry
     runtime_scheduler: RuntimeScheduler
     runtime_retention: RuntimeRetentionManager
-    shell_execution: ShellExecutionUnit
+    shell_execution: ShellJobManager
     # How one agent turn runs. None in a composition with no outbound route, which is
     # what a read-only diagnostic build is: it can read state but cannot run a turn.
     agent_turn_executor: Any | None = None
@@ -139,6 +139,7 @@ class ApplicationContext:
             "message": (
                 f"{scheduler.active_runtimes} runtime lease(s); "
                 f"{scheduler.active_operations} operation lease(s); "
+                f"{scheduler.active_shell_jobs} shell job lease(s); "
                 f"{scheduler.waiting_admissions} waiting admission(s)."
             ),
         }
@@ -269,10 +270,9 @@ def build_application(
         scheduler=runtime_scheduler,
         conduit_factory=conduit_factory,
     )
-    shell_execution = ShellExecutionUnit(
+    shell_execution = ShellJobManager(
         storage.layout.temp_dir,
         runtime_registry,
-        storage.runtimes,
         session_service,
         monitor_interval_seconds=_positive_float(
             resolved_shell_defaults.get("monitor_interval_seconds"),
@@ -540,7 +540,7 @@ def build_orchestrator(
 
 def recover_startup_runtimes(
     *,
-    shell_execution: "ShellExecutionUnit",
+    shell_execution: "ShellJobManager",
     runtime_registry: RuntimeRegistry,
     runtimes: "RuntimeRepository",
     session_service: SessionService,
@@ -566,12 +566,9 @@ def recover_startup_runtimes(
     because step 2 refuses to run once any runtime exists.
     """
 
-    recoverable = shell_execution.prepare_startup_recovery()
-    reconciliation = runtime_registry.reconcile_startup(
-        recoverable_runtime_ids=recoverable,
-    )
+    shell_execution.prepare_startup_recovery()
+    reconciliation = runtime_registry.reconcile_startup()
     session_service.record_runtime_reconciliation(reconciliation)
-    shell_execution.reattach_recovered_jobs()
     _close_orphaned_background_work(reconciliation, runtimes, session_service)
 
 
@@ -597,7 +594,7 @@ def _close_orphaned_background_work(
     """
 
     for entry in report.entries:
-        if entry.status != "lost" or entry.runtime_kind not in {"job", "subagent"}:
+        if entry.status != "lost" or entry.runtime_kind != "subagent":
             continue
         record = runtimes.load(entry.runtime_id)
         if record is None or not record.parent_runtime_id or not record.signature:

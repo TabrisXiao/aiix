@@ -28,6 +28,8 @@ from aiix_interface.inbox import RenderNotice
 from aiix.orchestration.event_contract import (
     AgentMessage,
     RunResponse,
+    ShellJobCompleted,
+    ShellJobStarted,
     Source,
     SubagentCompleted,
     SubagentFailed,
@@ -179,6 +181,25 @@ def _stored_tool_result(content: object) -> dict[str, Any]:
     if not isinstance(result, dict):
         return {"success": False, "error": "Invalid persisted tool result."}
     return result
+
+
+def _stored_shell_job_completion(content: object) -> tuple[str, str] | None:
+    """Decode the durable background notice used to reconstruct job UI state."""
+
+    prefix = "Detached shell job completion:\n"
+    if not isinstance(content, str) or not content.startswith(prefix):
+        return None
+    try:
+        payload = json.loads(content[len(prefix) :])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("event") != (
+        "detached_shell_job_completed"
+    ):
+        return None
+    signature = str(payload.get("signature") or "")
+    status = str(payload.get("status") or "unknown")
+    return (signature, status) if signature else None
 
 
 def _first_agent_user_message(agent: dict[str, Any]) -> str | None:
@@ -548,6 +569,7 @@ class InterfaceProtocol:
 
             raw_messages = raw_agent.get("messages")
             if isinstance(raw_messages, list):
+                tool_arguments_by_signature: dict[str, dict[str, Any]] = {}
                 for message in raw_messages:
                     if not isinstance(message, dict):
                         continue
@@ -594,6 +616,10 @@ class InterfaceProtocol:
                                 else ""
                             )
                             arguments = tool_call.get("arguments")
+                            if tool_signature and isinstance(arguments, dict):
+                                tool_arguments_by_signature[tool_signature] = dict(
+                                    arguments
+                                )
                             timeline.append(
                                 (
                                     created_at,
@@ -619,6 +645,27 @@ class InterfaceProtocol:
                                 )
                             )
                             sequence += 1
+                    completion = _stored_shell_job_completion(message.get("content"))
+                    if completion is not None:
+                        job_signature, job_status = completion
+                        timeline.append(
+                            (
+                                created_at,
+                                sequence,
+                                build_workflow_package(
+                                    InterfaceEndpoint.PortDataType.SHELL_JOB_COMPLETED,
+                                    ShellJobCompleted(
+                                        signature=job_signature,
+                                        status=job_status,
+                                    ),
+                                    source=source,
+                                    session_id=session_id,
+                                    final=False,
+                                ),
+                            )
+                        )
+                        sequence += 1
+                        continue
                     if str(message.get("kind") or "") != "tool_result":
                         continue
                     result = _stored_tool_result(message.get("content"))
@@ -630,23 +677,40 @@ class InterfaceProtocol:
                     )
                     tool_name = str(message.get("name") or "tool")
                     if bool(result.get("success")):
-                        data_type = InterfaceEndpoint.PortDataType.TOOL_COMPLETED
-                        payload = ToolCompleted(
-                            signature=tool_signature,
-                            tool_name=tool_name,
-                            return_code=(
-                                int(result["return_code"])
-                                if isinstance(result.get("return_code"), int)
-                                else None
-                            ),
-                            result_status=(
-                                str(result["output"]["status"])
-                                if isinstance(result.get("output"), dict)
-                                and isinstance(result["output"].get("status"), str)
-                                else None
-                            ),
-                            runtime_id=resolved_runtime_id,
+                        arguments = tool_arguments_by_signature.get(tool_signature, {})
+                        is_detached_shell = (
+                            tool_name == "shell_command"
+                            and str(arguments.get("mode") or "foreground") == "job"
                         )
+                        if is_detached_shell:
+                            output = result.get("output")
+                            job_signature = (
+                                str(output.get("signature") or tool_signature)
+                                if isinstance(output, dict)
+                                else tool_signature
+                            )
+                            data_type = (
+                                InterfaceEndpoint.PortDataType.SHELL_JOB_STARTED
+                            )
+                            payload = ShellJobStarted(signature=job_signature)
+                        else:
+                            data_type = InterfaceEndpoint.PortDataType.TOOL_COMPLETED
+                            payload = ToolCompleted(
+                                signature=tool_signature,
+                                tool_name=tool_name,
+                                return_code=(
+                                    int(result["return_code"])
+                                    if isinstance(result.get("return_code"), int)
+                                    else None
+                                ),
+                                result_status=(
+                                    str(result["output"]["status"])
+                                    if isinstance(result.get("output"), dict)
+                                    and isinstance(result["output"].get("status"), str)
+                                    else None
+                                ),
+                                runtime_id=resolved_runtime_id,
+                            )
                     else:
                         data_type = InterfaceEndpoint.PortDataType.TOOL_FAILED
                         payload = ToolFailed(

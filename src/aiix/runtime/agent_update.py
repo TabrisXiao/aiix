@@ -5,8 +5,9 @@ says whether an update is worth thinking about — not by setting a flag of its 
 Keeping the choice inside a closed vocabulary means new kinds are added here, with
 their mark decided in the same place, rather than each producer inventing a policy.
 
-What an update is *about* travels alongside it in the package data (a job id, a status,
-the content itself). This enum answers only one question: does it wake the model?
+What an update is *about* travels alongside it in the package data (a job signature,
+a status, the content itself). This enum answers only one question: does it wake the
+model?
 """
 
 from __future__ import annotations

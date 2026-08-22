@@ -222,7 +222,6 @@ class RuntimeRetentionManager:
 
         errors: list[str] = []
         protected_ids = set(self._protected_runtime_ids())
-        protected_ids.update(self._pending_notification_runtime_ids())
         protected_paths = {
             path.resolve() for path in self._protected_artifact_paths()
         } | self._artifact_guard.snapshot()
@@ -261,26 +260,6 @@ class RuntimeRetentionManager:
         with self._lock:
             self._last_report = report
         return report
-
-    def _pending_notification_runtime_ids(self) -> set[str]:
-        """Protect records whose detached completion has not reached an agent."""
-
-        protected: set[str] = set()
-        jobs_root = self._temp_root / "jobs"
-        if not jobs_root.exists():
-            return protected
-        for manifest_path in jobs_root.glob("*/job.json"):
-            manifest = _read_json(manifest_path)
-            notification = manifest.get("notification") if manifest is not None else None
-            runtime_id = manifest.get("runtime_id") if manifest is not None else None
-            if (
-                isinstance(notification, dict)
-                and notification.get("state") == "pending"
-                and isinstance(runtime_id, str)
-                and runtime_id
-            ):
-                protected.add(runtime_id)
-        return protected
 
     def _run(self) -> None:
         """Clean immediately, then on interval or explicit wakeups."""

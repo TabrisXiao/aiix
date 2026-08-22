@@ -156,7 +156,7 @@ def main() -> int:
         controller.mark_dispatched("multi")
         controller.mark_accepted("multi")
         assert controller.get("multi").status == "accepted"
-        controller.respond("multi", {"runtime_id": "runtime_job_1"}, final=False)
+        controller.respond("multi", {"runtime_id": "sig_job_1"}, final=False)
         controller.respond("multi", {"progress": 2}, final=False)
         assert controller.get("multi").status == "accepted"
         assert controller.get("multi").latest_partial == {"progress": 2}
