@@ -20,7 +20,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix_cli.app import _build_cli_key_bindings, _serve  # noqa: E402
-from aiix.orchestration.event_contract import Event, EventType  # noqa: E402
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage  # noqa: E402
 from aiix_interface import (  # noqa: E402
     EventBus,
     GatewayClient,
@@ -47,7 +47,10 @@ class _RecordingRenderer:
     def reply_texts(self) -> list[str]:
         texts = []
         for item in self.items:
-            if isinstance(item, Event) and item.type is EventType.RUN_RESPONSE:
+            if (
+                isinstance(item, PortPackage)
+                and item.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
+            ):
                 texts.append(getattr(item.payload, "content", ""))
         return texts
 
@@ -55,8 +58,8 @@ class _RecordingRenderer:
         """Return whether the renderer received an interrupted terminal event."""
 
         return any(
-            isinstance(item, Event)
-            and item.type is EventType.RUN_RESPONSE
+            isinstance(item, PortPackage)
+            and item.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
             and getattr(item.payload, "mode", None) == "interrupted"
             for item in self.items
         )

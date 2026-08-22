@@ -16,7 +16,12 @@ from textual.geometry import Offset
 from textual.selection import Selection
 from textual.widgets import RichLog, Static
 
-from aiix.orchestration.event_contract import AgentMessage, Event, EventType, Source
+from aiix.orchestration.event_contract import (
+    AgentMessage,
+    Source,
+    build_workflow_package,
+)
+from aiix.orchestration.ports import InterfaceEndpoint
 from aiix_tui import __version__
 from aiix_tui.app import (
     AIIX_THEME,
@@ -233,14 +238,14 @@ async def _run() -> None:
                 }
                 pre_tool_text = "I will run both shell commands now."
                 app._on_event(  # noqa: SLF001
-                    Event(
-                        type=EventType.AGENT_MESSAGE,
-                        source=Source.ORCHESTRATOR,
-                        payload=AgentMessage(
+                    build_workflow_package(
+                        InterfaceEndpoint.PortDataType.AGENT_MESSAGE,
+                        AgentMessage(
                             info_id="info_pre_tool",
                             content=pre_tool_text,
                             runtime_id="runtime_agent_test",
                         ),
+                        source=Source.ORCHESTRATOR,
                     )
                 )
                 app._on_control_event(  # noqa: SLF001

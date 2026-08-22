@@ -7,16 +7,18 @@ what keeps a model-authored runtime from addressing a target it was not given.
 
 A package is deliberately small:
 
-    {"name": "<what the target should parse this as>", "data": { }}
+    {"data_type": Receiver.PortDataType.MEMBER, "data": { }}
 
-`name` is the topic the receiving runtime dispatches on. `data` is that topic's
-content. Sending is admission only: the return value says whether the target took the
-package, never what became of the work. Completion travels as later packages carrying
-the same signature.
+`data_type` is a member of the receiving class's public `PortDataType` enum. `data`
+is that type's content. Sending is admission only: the return value says whether the
+target took the package, never what became of the work. Completion travels as later
+packages carrying the same signature.
 """
 
 from __future__ import annotations
 
+from dataclasses import fields as dataclass_fields, is_dataclass
+from enum import Enum
 from typing import Any, Callable
 
 from aiix.domain.protocol import new_message_id
@@ -47,22 +49,118 @@ PORT_NO_HANDLER = "no_handler"
 ORCHESTRATOR_TARGET = "orchestrator"
 
 
-def build_package(name: str, **data: Any) -> dict[str, Any]:
-    """Build one package in the wire shape every port expects."""
+def _is_port_data_type(value: Any) -> bool:
+    """Return whether *value* is a string-valued receiver contract member."""
 
-    return {"name": name, "data": dict(data)}
+    return isinstance(value, Enum) and isinstance(value.value, str)
 
 
-def read_package(payload: Any) -> tuple[str, dict[str, Any]]:
-    """Return ``(name, data)`` for a package, or ``("", {})`` if it is not one."""
+class PortPackage(dict[str, Any]):
+    """The one addressed package envelope used by every participant.
+
+    Runtime packages use only `data_type` and `data`. Frontend workflow packages put
+    their typed payload and correlation metadata inside `data`; these convenience
+    properties expose those conventional fields without introducing a second
+    envelope.
+    """
+
+    @property
+    def data_type(self) -> Enum:
+        """Return the receiver-owned enum member selecting the handler."""
+
+        return self["data_type"]
+
+    @property
+    def data(self) -> dict[str, Any]:
+        """Return this package's data object."""
+
+        return self["data"]
+
+    @property
+    def payload(self) -> Any:
+        """Return the typed workflow payload when this is a workflow package."""
+
+        return self.data.get("payload")
+
+    @property
+    def source(self) -> Any:
+        """Return the semantic workflow producer, if one was recorded."""
+
+        return self.data.get("source")
+
+    @property
+    def signature(self) -> str | None:
+        """Return lifecycle correlation carried by a workflow package."""
+
+        value = self.data.get("signature")
+        return value if isinstance(value, str) else None
+
+    @property
+    def session_id(self) -> str | None:
+        """Return session correlation carried by a workflow package."""
+
+        value = self.data.get("session_id")
+        return value if isinstance(value, str) else None
+
+    @property
+    def final(self) -> bool | None:
+        """Return whether this workflow package closes its request."""
+
+        value = self.data.get("final")
+        return value if isinstance(value, bool) else None
+
+    def copy(self) -> "PortPackage":
+        """Copy the envelope while preserving its package behavior."""
+
+        return PortPackage({"data_type": self.data_type, "data": dict(self.data)})
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a recursively serializable package view for logs and bridges."""
+
+        return {
+            "data_type": self.data_type.value,
+            "data": _package_value(self.data),
+        }
+
+
+def _package_value(value: Any) -> Any:
+    """Serialize nested package values without changing in-process delivery."""
+
+    if is_dataclass(value):
+        return {
+            item.name: _package_value(getattr(value, item.name))
+            for item in dataclass_fields(value)
+            if getattr(value, item.name) is not None
+        }
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, tuple):
+        return tuple(_package_value(item) for item in value)
+    if isinstance(value, list):
+        return [_package_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _package_value(item) for key, item in value.items()}
+    return value
+
+
+def build_package(data_type: Enum, **data: Any) -> PortPackage:
+    """Build one package using a receiver-owned port data type."""
+
+    if not _is_port_data_type(data_type):
+        raise TypeError("data_type must be a string-valued PortDataType enum member")
+    return PortPackage({"data_type": data_type, "data": dict(data)})
+
+
+def read_package(payload: Any) -> tuple[Enum | None, dict[str, Any]]:
+    """Return ``(data_type, data)`` or ``(None, {})`` for a malformed package."""
 
     if not isinstance(payload, dict):
-        return "", {}
-    name = payload.get("name")
+        return None, {}
+    data_type = payload.get("data_type")
     data = payload.get("data")
-    if not isinstance(name, str) or not isinstance(data, dict):
-        return "", {}
-    return name, data
+    if not _is_port_data_type(data_type) or not isinstance(data, dict):
+        return None, {}
+    return data_type, data
 
 
 class InterfaceEndpoint:
@@ -77,6 +175,79 @@ class InterfaceEndpoint:
     the frontend's delivery channel. `runtime_id` exists so the endpoint answers to
     the same attribute a `RuntimeObject` would when something inspects a target.
     """
+
+    class PortDataType(str, Enum):
+        """Workflow packages an attached frontend endpoint accepts."""
+
+        # Inbound request copies are accepted only for developer activity tracing.
+        WORKSPACE_INIT = "request.workspace.init"
+        STATUS_CHECK = "request.backend.status_check"
+        SESSION_CREATE = "request.session.create"
+        SESSION_LIST = "request.session.list"
+        SESSION_RESUME = "request.session.resume"
+        SESSION_CONFIG_UPDATE = "request.session.update_config"
+        SESSION_STOP = "request.session.stop"
+        RUN_MESSAGE = "request.run.message"
+        RUN_STOP = "request.run.stop"
+        SECRET_SET = "request.secret.set"
+        SECRET_STATUS_REQUEST = "request.secret.status"
+        TOOL_CONFIRM = "request.tool.confirm"
+        RUNTIME_LIST = "request.runtime.list"
+        RUNTIME_STATUS_REQUEST = "request.runtime.status"
+        RUNTIME_CANCEL = "request.runtime.cancel"
+        RUNTIME_INSTRUCTION = "request.runtime.instruction"
+        RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
+        TOOL_EXEC = "request.tool.exec"
+
+        ACCEPTED = "signal.accepted"
+        ERROR = "signal.error"
+        WORKSPACE_STATUS = "signal.workspace.status"
+        BACKEND_STATUS = "signal.backend.status"
+        SECRET_STATUS = "signal.secret.status"
+        SESSION_STATUS = "signal.session.status"
+        SESSION_UPDATED = "signal.session.updated"
+        RUN_STATUS = "signal.run.status"
+        AGENT_INFERENCE = "signal.agent.inference"
+        AGENT_INSTRUCTION = "signal.agent.instruction"
+        TOOL_CALL_REQUESTED = "signal.tool.call_requested"
+        TOOL_STARTED = "signal.tool.started"
+        TOOL_COMPLETED = "signal.tool.completed"
+        TOOL_FAILED = "signal.tool.failed"
+        SUBAGENT_STARTED = "signal.subagent.started"
+        SUBAGENT_COMPLETED = "signal.subagent.completed"
+        SUBAGENT_FAILED = "signal.subagent.failed"
+        RUNTIME_CONTROL = "signal.runtime.control"
+        RUNTIME_SUBSCRIPTION = "signal.runtime.subscription"
+        RUNTIME_UPDATED = "signal.runtime.updated"
+
+        SESSION_CATALOG = "info.session.catalog"
+        SESSION_RESUMED = "info.session.resumed"
+        RUN_RESPONSE = "info.run.response"
+        INTERFACE_ATTACHED = "info.interface.attached"
+        RUNTIME_CATALOG = "info.runtime.catalog"
+        RUNTIME_STATUS = "info.runtime.status"
+        AGENT_MESSAGE = "info.agent.message"
+
+        STREAM_CHUNK = "stream.chunk"
+
+        @property
+        def closes_request(self) -> bool:
+            """Return whether this data type normally closes its request."""
+
+            return self.name in {
+                "ERROR",
+                "WORKSPACE_STATUS",
+                "BACKEND_STATUS",
+                "SECRET_STATUS",
+                "SESSION_STATUS",
+                "SESSION_CATALOG",
+                "SESSION_RESUMED",
+                "RUN_RESPONSE",
+                "INTERFACE_ATTACHED",
+                "RUNTIME_CATALOG",
+                "RUNTIME_STATUS",
+                "RUNTIME_SUBSCRIPTION",
+            }
 
     __slots__ = ("_interface_id", "_deliver")
 
@@ -116,13 +287,70 @@ class InterfaceEndpoint:
 
         _ = notify
         payload = instruction.payload
+        if isinstance(payload, PortPackage):
+            delivered = payload.copy()
+        elif isinstance(payload, dict):
+            delivered = PortPackage(payload)
+        else:
+            delivered = {"payload": payload}
         self._deliver(
             self._interface_id,
-            dict(payload) if isinstance(payload, dict) else {"payload": payload},
+            delivered,
             instruction.source,
         )
         if on_queued is not None:
             on_queued()
+
+
+class OrchestratorEndpoint(InterfaceEndpoint):
+    """The addressed frontend-facing endpoint owned by the orchestrator."""
+
+    class PortDataType(str, Enum):
+        """Workflow request packages the orchestrator endpoint accepts."""
+
+        WORKSPACE_INIT = "request.workspace.init"
+        STATUS_CHECK = "request.backend.status_check"
+        SESSION_CREATE = "request.session.create"
+        SESSION_LIST = "request.session.list"
+        SESSION_RESUME = "request.session.resume"
+        SESSION_CONFIG_UPDATE = "request.session.update_config"
+        SESSION_STOP = "request.session.stop"
+        RUN_MESSAGE = "request.run.message"
+        RUN_STOP = "request.run.stop"
+        SECRET_SET = "request.secret.set"
+        SECRET_STATUS_REQUEST = "request.secret.status"
+        TOOL_CONFIRM = "request.tool.confirm"
+        RUNTIME_LIST = "request.runtime.list"
+        RUNTIME_STATUS_REQUEST = "request.runtime.status"
+        RUNTIME_CANCEL = "request.runtime.cancel"
+        RUNTIME_INSTRUCTION = "request.runtime.instruction"
+        RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
+
+        @property
+        def is_emergency(self) -> bool:
+            """Return whether this request belongs on the emergency queue."""
+
+            return self in {self.RUN_STOP, self.RUNTIME_CANCEL}
+
+    __slots__ = ()
+
+
+def _supports_data_type(target: Any, data_type: Enum) -> bool:
+    """Return whether the resolved receiver publicly declares *data_type*.
+
+    Runtime addresses resolve to a `RuntimeObject`, but the receiver contract belongs
+    to its domain module. Endpoint addresses resolve directly to their receiver.
+    Enum-class identity is checked rather than the member's string value, so one
+    receiver cannot accidentally accept another receiver's similarly named member.
+    """
+
+    receiver = getattr(target, "module", target)
+    enum_type = getattr(type(receiver), "PortDataType", None)
+    return (
+        isinstance(enum_type, type)
+        and issubclass(enum_type, Enum)
+        and isinstance(data_type, enum_type)
+    )
 
 
 class Port:
@@ -181,14 +409,17 @@ class Port:
         again and nothing is delivered.
         """
 
-        name, data = read_package(package)
-        if not name:
+        data_type, data = read_package(package)
+        if data_type is None:
             self._record(package, PORT_UNKNOWN_DATA)
             return PORT_UNKNOWN_DATA
         runtime = self._resolve()
         if runtime is None:
             self._record(package, PORT_INVALID_TARGET)
             return PORT_INVALID_TARGET
+        if not _supports_data_type(runtime, data_type):
+            self._record(package, PORT_UNKNOWN_DATA)
+            return PORT_UNKNOWN_DATA
         # A report about a request names it `signature_id`; other packages carry a
         # plain `signature`. Either identifies the inbox entry.
         signature = data.get("signature") or data.get("signature_id")
@@ -218,7 +449,13 @@ class Port:
         self._record(package, PORT_SENT)
         try:
             runtime.queue_instruction(
-                RuntimeInstruction(signature, dict(package), self._source_id),
+                RuntimeInstruction(
+                    signature,
+                    package.copy()
+                    if isinstance(package, PortPackage)
+                    else PortPackage(package),
+                    self._source_id,
+                ),
                 on_queued=announce if on_queued is not None else None,
             )
         except RuntimeMailboxFullError:

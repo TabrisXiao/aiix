@@ -8,6 +8,7 @@ conversation.
 
 from __future__ import annotations
 
+from aiix.runtime.runtime_modules import SubagentRuntimeModule
 from aiix.runtime.subagent import SubagentService
 from aiix.runtime.tool_registry import ToolDefinition, ToolExecutionContext, ToolResult
 
@@ -121,9 +122,9 @@ def build_delegate_tool(
             session_config=context.session_config,
             parent_session_id=context.session_id or "",
             source_runtime_id=context.source_runtime_id or "",
-            parent_turn_signature=context.turn_signature or "",
+            parent_signature=context.turn_signature or "",
             parent_tool_signature=context.signature,
-            request_id=context.request_id,
+            frontend_signature=context.frontend_signature,
             origin_command_call_id=context.command_call_id,
             parent_runtime_id=context.source_runtime_id,
         )
@@ -153,7 +154,10 @@ def build_delegate_tool(
             if not runtime_id:
                 return
             context.conduit.get_port(runtime_id).send(
-                build_package("proceed", signature=context.signature)
+                build_package(
+                    SubagentRuntimeModule.PortDataType.PROCEED,
+                    signature=context.signature,
+                )
             )
 
         return ToolResult(

@@ -14,7 +14,7 @@ import sys
 import threading
 
 from aiix.bootstrap import build_orchestrator
-from aiix.orchestration.event_contract import Event
+from aiix.orchestration.ports import PortPackage
 from aiix_interface import (
     EventBus,
     GatewayClient,
@@ -38,7 +38,7 @@ def _render_output_item(
     `has_active_work()` clears exactly when the user sees a turn's terminal event.
     """
 
-    if isinstance(item, Event):
+    if isinstance(item, PortPackage):
         protocol.client.note_output(item)
     filtered = protocol.filter_output_item(item)
     if filtered is not None:

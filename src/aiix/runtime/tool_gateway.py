@@ -25,9 +25,9 @@ class ToolExecRequest:
     turn_signature: str = ""
     workspace: str = ""
     stream_id: str | None = None
-    # The originating gateway request id, threaded so the orchestrator can
+    # The originating frontend signature, threaded so the orchestrator can
     # correlate stream frames and nested (subagent) events back to the run.
-    request_id: str | None = None
+    frontend_signature: str | None = None
 
 
 class ToolGateway(Protocol):

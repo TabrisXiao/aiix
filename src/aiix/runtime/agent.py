@@ -22,6 +22,7 @@ from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.cancellation import CancellationToken, RunCancelled
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.model_gateway import ModelGateway, RequestedToolCall
+from aiix.runtime.runtime_modules import AgentRuntimeModule
 from aiix.runtime.runtime_object import RuntimeInstruction
 from aiix.orchestration.ports import read_package
 from aiix.runtime.agent_update import AgentUpdateType
@@ -35,12 +36,6 @@ from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
 from aiix.runtime.tool_registry import ToolDefinition, ToolRegistry, ToolResult
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
 from aiix.unit import AiixUnit
-
-
-# The package names an agent runtime implements. `session_input` is new input to
-# reason about; `update` is a report on work this agent asked another runtime to do.
-# Anything else is a gap, and is raised rather than guessed at.
-_AGENT_PACKAGE_NAMES = frozenset({"session_input", "update"})
 
 
 @dataclass(slots=True)
@@ -148,7 +143,7 @@ class SubagentEventInfo:
     """
 
     parent_session_id: str
-    parent_turn_signature: str
+    parent_signature: str
     parent_tool_signature: str
     subagent_type: str
     subagent_runtime_id: str
@@ -300,7 +295,7 @@ class AgentRuntime(AiixUnit):
         user_message: str | None = None,
         event_sink: RuntimeEventSink | None = None,
         cancellation: CancellationToken | None = None,
-        request_id: str | None = None,
+        frontend_signature: str | None = None,
         runtime_id: str | None = None,
         turn_signature: str | None = None,
         instruction_source: Callable[[], tuple[RuntimeInstruction, ...]] | None = None,
@@ -314,7 +309,8 @@ class AgentRuntime(AiixUnit):
     ) -> AgentRunResult:
         """Run the iterative model/tool loop for one trusted session input.
 
-        `request_id` is the originating gateway request; it is threaded onto each
+        `frontend_signature` identifies the originating frontend lifecycle. It is
+        threaded onto each
         tool-exec request so the orchestrator can correlate streamed tool output
         (and nested subagent activity) back to this run.
 
@@ -423,24 +419,23 @@ class AgentRuntime(AiixUnit):
                 return False
             applied = False
             for instruction in instruction_source():
-                # Everything in the inbox arrives as a port package: {"name", "data"}.
-                # `name` selects the handler this runtime should apply — `session_input`
-                # for new input, `update` for a report on work this agent requested.
-                package_name, raw_payload = read_package(instruction.payload)
-                # An agent handles each package name deliberately. A name it does not
-                # know is not something to skip quietly: silently dropping a package
-                # loses work whose sender believes it was delivered, and treating it
-                # as generic text applies it under a policy nobody chose. Fail where
-                # the gap is, not somewhere downstream.
-                if package_name and package_name not in _AGENT_PACKAGE_NAMES:
+                # Every inbox item carries one member of this receiver's public
+                # `PortDataType`. New input and reports share the envelope but retain
+                # deliberate, distinct handlers.
+                data_type, raw_payload = read_package(instruction.payload)
+                if (
+                    data_type is not None
+                    and not isinstance(data_type, AgentRuntimeModule.PortDataType)
+                ):
                     raise NotImplementedError(
-                        f"Agent runtime has no handler for package '{package_name}'."
+                        "Agent runtime has no handler for port data type "
+                        f"'{data_type.value}'."
                     )
                 # An `update` is a report about a request this agent filed, so its data
                 # is a RequestResponse. Anything else carries its text directly.
                 response = (
                     RequestResponse.from_dict(raw_payload)
-                    if package_name == "update"
+                    if data_type is AgentRuntimeModule.PortDataType.UPDATE
                     else None
                 )
                 content = (
@@ -729,7 +724,7 @@ class AgentRuntime(AiixUnit):
                                 event_sink=active_event_sink,
                                 session_config=session_config,
                                 cancellation=cancellation,
-                                request_id=request_id,
+                                frontend_signature=frontend_signature,
                                 source_runtime_id=runtime_id,
                                 conduit=conduit,
                                 request_graph=request_graph,
@@ -1077,7 +1072,7 @@ class AgentRuntime(AiixUnit):
         event_sink: RuntimeEventSink,
         session_config: dict[str, object] | None = None,
         cancellation: CancellationToken | None = None,
-        request_id: str | None = None,
+        frontend_signature: str | None = None,
         source_runtime_id: str | None = None,
         conduit: Any = None,
         request_graph: RuntimeRequestController | None = None,
@@ -1159,7 +1154,7 @@ class AgentRuntime(AiixUnit):
             turn_signature=turn_signature,
             workspace=workspace,
             stream_id=request.stream_id,
-            request_id=request_id,
+            frontend_signature=frontend_signature,
             source_runtime_id=source_runtime_id,
         )
         try:

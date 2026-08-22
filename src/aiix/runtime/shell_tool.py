@@ -178,6 +178,7 @@ def _ask_job(
         return _read_job_directly(shell_execution, job_id, action, session_id, payload)
 
     from aiix.orchestration.ports import PORT_ACCEPTED, build_package
+    from aiix.runtime.shell_execution import ShellJobModule
 
     port = conduit.get_port(job_id)
     signature = f"sig_job_query_{uuid4().hex[:12]}"
@@ -186,7 +187,7 @@ def _ask_job(
         requests.mark_dispatched(signature, job_id)
         outcome = port.send(
             build_package(
-                "shell_job_query",
+                ShellJobModule.PortDataType.QUERY,
                 signature_id=signature,
                 source_runtime_id=context.runtime_id or "",
                 session_id=session_id,

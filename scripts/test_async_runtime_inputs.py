@@ -14,12 +14,16 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix.domain.protocol import new_message_id  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
-    Event,
-    EventType,
     RunMessage,
     SessionCreate,
     Source,
     WorkspaceInit,
+    build_workflow_package,
+)
+from aiix.orchestration.ports import (  # noqa: E402
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
+    PortPackage,
 )
 from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall  # noqa: E402
 from aiix_interface import InterfaceInbox  # noqa: E402
@@ -60,26 +64,26 @@ class AsyncJobGateway:
         )
 
 
-def _submit(bus, event_type, payload, session_id=None) -> str:
-    request_id = new_message_id("req")
+def _submit(bus, data_type, payload, session_id=None) -> str:
+    signature = new_message_id("sig")
     bus.submit(
-        Event(
-            type=event_type,
+        build_workflow_package(
+            OrchestratorEndpoint.PortDataType(data_type.value),
+            payload,
             source=Source.FRONTEND,
-            payload=payload,
-            request_id=request_id,
+            signature=signature,
             session_id=session_id,
         )
     )
-    return request_id
+    return signature
 
 
-def _wait(inbox, predicate, timeout: float = 15.0) -> list[Event]:
-    events: list[Event] = []
+def _wait(inbox, predicate, timeout: float = 15.0) -> list[PortPackage]:
+    events: list[PortPackage] = []
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         item = inbox.poll(timeout=0.1)
-        if isinstance(item, Event):
+        if isinstance(item, PortPackage):
             events.append(item)
             if predicate(item):
                 return events
@@ -97,30 +101,30 @@ def main() -> int:
         loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
         loop.start()
         try:
-            _submit(bus, EventType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
-            _wait(inbox, lambda event: event.type is EventType.WORKSPACE_STATUS)
+            _submit(bus, InterfaceEndpoint.PortDataType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
+            _wait(inbox, lambda event: event.data_type is InterfaceEndpoint.PortDataType.WORKSPACE_STATUS)
             _submit(
                 bus,
-                EventType.SESSION_CREATE,
+                InterfaceEndpoint.PortDataType.SESSION_CREATE,
                 SessionCreate(session_config={"agent_category": "general_assistant"}),
             )
-            created = _wait(inbox, lambda event: event.type is EventType.SESSION_STATUS)
+            created = _wait(inbox, lambda event: event.data_type is InterfaceEndpoint.PortDataType.SESSION_STATUS)
             session_id = next(
                 event.session_id
                 for event in created
-                if event.type is EventType.ACCEPTED and event.session_id
+                if event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED and event.session_id
             )
 
-            original_request_id = _submit(
+            original_signature = _submit(
                 bus,
-                EventType.RUN_MESSAGE,
+                InterfaceEndpoint.PortDataType.RUN_MESSAGE,
                 RunMessage(content="run async job demo"),
                 session_id,
             )
             _wait(inbox,
                 lambda event: (
-                    event.request_id == original_request_id
-                    and event.type is EventType.RUN_RESPONSE
+                    event.signature == original_signature
+                    and event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
                     and event.payload.mode == "yielded"
                 ),
             )
@@ -128,16 +132,16 @@ def main() -> int:
 
             final_events = _wait(inbox,
                 lambda event: (
-                    event.type is EventType.RUN_RESPONSE
+                    event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
                     and event.payload.mode == "final"
                 ),
             )
             final = next(
                 event
                 for event in final_events
-                if event.type is EventType.RUN_RESPONSE
+                if event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
             )
-            assert final.request_id != original_request_id
+            assert final.signature != original_signature
             assert final.payload.content == "Observed the asynchronous shell-job completion."
             assert gateway.calls == 2
 

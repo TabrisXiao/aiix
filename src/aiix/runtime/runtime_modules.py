@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 import threading
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -35,6 +36,12 @@ class StandbyToolPayload:
 
 class AgentRuntimeModule:
     """Own one session agent engine inside its `RuntimeObject`."""
+
+    class PortDataType(str, Enum):
+        """Packages accepted by an agent runtime module."""
+
+        SESSION_INPUT = "agent.session.input"
+        UPDATE = "agent.update"
 
     def __init__(
         self,
@@ -69,6 +76,12 @@ class AgentRuntimeModule:
 
 class StandbyToolModule:
     """Adapt tool dispatch to one persistent session runtime."""
+
+    class PortDataType(str, Enum):
+        """Packages accepted by the shared standby tool runtime module."""
+
+        TOOL_EXEC = "standby_tool.tool.exec"
+        UPDATE = "standby_tool.update"
 
     def __init__(
         self,
@@ -109,6 +122,12 @@ class StandbyToolModule:
 
 class SubagentRuntimeModule:
     """Own one delegated-agent engine inside a one-shot `RuntimeObject`."""
+
+    class PortDataType(str, Enum):
+        """Packages accepted by a delegated-agent runtime module."""
+
+        TASK = "subagent.task"
+        PROCEED = "subagent.proceed"
 
     def __init__(
         self,

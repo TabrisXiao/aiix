@@ -1,6 +1,6 @@
 """Terminal presentation for the native CLI frontend.
 
-`CliRenderer` is the presentation half of the CLI: it turns contract `Event`s and
+`CliRenderer` is the presentation half of the CLI: it turns contract `PortPackage`s and
 frontend-local `RenderNotice` chrome drained from the frontend's own inbox into
 terminal text. It holds no transport, correlation, or run state — the session loop
 that drives it lives in `aiix_cli.app`.
@@ -15,7 +15,8 @@ import sys
 import threading
 from typing import Any, TextIO
 
-from aiix.orchestration.event_contract import Event, EventType, SessionCreate, Source
+from aiix.orchestration.event_contract import SessionCreate, Source
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 
 ORANGE = "\x1b[38;5;214m"
 GRAY = "\x1b[90m"
@@ -94,7 +95,7 @@ class CliRenderer:
         self._output_stream = output_stream or sys.stdout
         self._color_mode = self._detect_color_mode()
         # Requests echoed by `stream_activity`, buffered until their handshake reply
-        # arrives to couple onto the same trace line (request_id -> request label).
+        # arrives to couple onto the same trace line (signature -> request label).
         self._pending_requests: dict[str, str] = {}
         self._output_lock = threading.Lock()
         self._history_lock = threading.RLock()
@@ -128,16 +129,16 @@ class CliRenderer:
     # -- IO item rendering ------------------------------------------------------
 
     def render_item(self, item) -> None:
-        """Render one inbox item: a contract `Event` or frontend chrome.
+        """Render one inbox item: a contract `PortPackage` or frontend chrome.
 
-        Contract events drive the formatters directly off `event.type` and the
+        Contract events drive the formatters directly off `event.data_type` and the
         typed `event.payload.*` fields — there is no dict conversion in the render
-        path. `Event.to_dict()` is used only for `--raw`/`--log raw` serialization.
-        Everything upstream of the renderer passes typed `Event` objects.
+        path. `PortPackage.to_dict()` is used only for `--raw`/`--log raw` serialization.
+        Everything upstream of the renderer passes typed `PortPackage` objects.
         """
 
-        if isinstance(item, Event):
-            if item.type is EventType.STREAM_CHUNK:
+        if isinstance(item, PortPackage):
+            if item.data_type is InterfaceEndpoint.PortDataType.STREAM_CHUNK:
                 self.on_stream_chunk(item)
             else:
                 self.on_control_message(item)
@@ -167,8 +168,8 @@ class CliRenderer:
 
     # -- Item handlers ----------------------------------------------------------
 
-    def on_request_sent(self, request: Event) -> None:
-        """Log one outgoing request (a traced `Event`) when logging is enabled."""
+    def on_request_sent(self, request: PortPackage) -> None:
+        """Log one outgoing request (a traced `PortPackage`) when logging is enabled."""
 
         if self._raw:
             self._write_json(request.to_dict())
@@ -176,7 +177,7 @@ class CliRenderer:
         with self._output_lock:
             self._log_protocol_message(request)
 
-    def on_control_message(self, event: Event) -> None:
+    def on_control_message(self, event: PortPackage) -> None:
         """Log, show activity for, and present one incoming control event.
 
         When `stream_activity` is on, the orchestrator echoes each inbound request
@@ -192,7 +193,7 @@ class CliRenderer:
             self._display_control_message(event)
             self._present(event)
 
-    def on_stream_chunk(self, event: Event) -> None:
+    def on_stream_chunk(self, event: PortPackage) -> None:
         """Show one streamed tool stdout/stderr chunk."""
 
         if self._raw:
@@ -274,7 +275,7 @@ class CliRenderer:
             self._output_stream.flush()
             self._write_system_message(f"sys> [exit {return_code}]")
 
-    def _present(self, event: Event) -> None:
+    def _present(self, event: PortPackage) -> None:
         """Render the user-facing outcome of a chat turn."""
 
         if not self._interactive:
@@ -284,7 +285,7 @@ class CliRenderer:
 
         # A refusal is a handshake with `status="busy"`, not a type of its own.
         if (
-            event.type is EventType.ACCEPTED
+            event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED
             and getattr(payload, "status", None) == "busy"
         ):
             self._write_system_message(
@@ -292,12 +293,12 @@ class CliRenderer:
             )
             return
 
-        if event.type is EventType.ERROR:
+        if event.data_type is InterfaceEndpoint.PortDataType.ERROR:
             message = getattr(payload, "message", None)
             self._print_assistant_error(message if isinstance(message, str) and message else "Unknown backend error.")
             return
 
-        if event.type is EventType.RUN_RESPONSE:
+        if event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE:
             content = getattr(payload, "content", None)
             mode = str(getattr(payload, "mode", "final"))
             if mode == "interrupted":
@@ -307,7 +308,7 @@ class CliRenderer:
                 self._print_assistant(content if isinstance(content, str) else "")
             return
 
-        if event.type is EventType.AGENT_MESSAGE:
+        if event.data_type is InterfaceEndpoint.PortDataType.AGENT_MESSAGE:
             content = getattr(payload, "content", None)
             if isinstance(content, str) and content:
                 if event.source is Source.SUBAGENT:
@@ -317,7 +318,7 @@ class CliRenderer:
             return
 
         if (
-            event.type is EventType.TOOL_CALL_REQUESTED
+            event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED
             and bool(getattr(payload, "requires_confirmation", False))
         ):
             signature = str(getattr(payload, "signature", ""))
@@ -342,12 +343,12 @@ class CliRenderer:
         self._output_stream.write(f"\nerror> {text}\n")
         self._output_stream.flush()
 
-    def _log_protocol_message(self, event: Event) -> None:
+    def _log_protocol_message(self, event: PortPackage) -> None:
         """Print one contract event in the requested logging mode.
 
-        `raw` serializes the event (via `Event.to_dict()`, secrets masked) so a trace
+        `raw` serializes the event (via `PortPackage.to_dict()`, secrets masked) so a trace
         stays safe in a shared terminal. `format` builds the one-line activity trace
-        directly off the typed event — the echoed request anchors the line and each
+        directly off the typed package — the echoed request anchors the line and each
         later signal extends it.
         """
 
@@ -365,24 +366,24 @@ class CliRenderer:
     # Events whose payload carries one short, trace-worthy qualifier, shown in
     # parentheses after the step name — e.g. run.status(running), tool.started(shell).
     _TRACE_QUALIFIER_FIELD = {
-        EventType.ERROR: "code",
-        EventType.WORKSPACE_STATUS: "status",
-        EventType.BACKEND_STATUS: "status",
-        EventType.SESSION_STATUS: "status",
-        EventType.SESSION_UPDATED: "title",
-        EventType.RUN_STATUS: "status",
-        EventType.AGENT_INFERENCE: "phase",
-        EventType.TOOL_CALL_REQUESTED: "tool_name",
-        EventType.TOOL_STARTED: "tool_name",
-        EventType.TOOL_COMPLETED: "tool_name",
-        EventType.TOOL_FAILED: "tool_name",
-        EventType.TOOL_EXEC: "tool_name",
-        EventType.SUBAGENT_STARTED: "subagent_type",
-        EventType.SUBAGENT_COMPLETED: "subagent_type",
-        EventType.SUBAGENT_FAILED: "subagent_type",
+        InterfaceEndpoint.PortDataType.ERROR: "code",
+        InterfaceEndpoint.PortDataType.WORKSPACE_STATUS: "status",
+        InterfaceEndpoint.PortDataType.BACKEND_STATUS: "status",
+        InterfaceEndpoint.PortDataType.SESSION_STATUS: "status",
+        InterfaceEndpoint.PortDataType.SESSION_UPDATED: "title",
+        InterfaceEndpoint.PortDataType.RUN_STATUS: "status",
+        InterfaceEndpoint.PortDataType.AGENT_INFERENCE: "phase",
+        InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED: "tool_name",
+        InterfaceEndpoint.PortDataType.TOOL_STARTED: "tool_name",
+        InterfaceEndpoint.PortDataType.TOOL_COMPLETED: "tool_name",
+        InterfaceEndpoint.PortDataType.TOOL_FAILED: "tool_name",
+        InterfaceEndpoint.PortDataType.TOOL_EXEC: "tool_name",
+        InterfaceEndpoint.PortDataType.SUBAGENT_STARTED: "subagent_type",
+        InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED: "subagent_type",
+        InterfaceEndpoint.PortDataType.SUBAGENT_FAILED: "subagent_type",
     }
 
-    def _trace_event(self, event: Event) -> None:
+    def _trace_event(self, event: PortPackage) -> None:
         """Render one event as an activity-trace line.
 
         A request and its handshake reply are coupled onto one line
@@ -396,36 +397,41 @@ class CliRenderer:
         own line by the next event.
         """
 
-        request_id = event.request_id
+        signature = event.signature
         label = self._trace_label(event)
 
-        if event.type.value.startswith("request."):
-            if isinstance(request_id, str) and request_id:
-                self._flush_pending_request(request_id)
-                self._pending_requests[request_id] = label
+        if event.data_type.value.startswith("request."):
+            if isinstance(signature, str) and signature:
+                self._flush_pending_request(signature)
+                self._pending_requests[signature] = label
             else:
                 self._emit_trace_line(label)
             return
 
         if (
-            event.type in self._HANDSHAKE_TYPES
-            and isinstance(request_id, str)
-            and request_id in self._pending_requests
+            event.data_type in self._HANDSHAKE_TYPES
+            and isinstance(signature, str)
+            and signature in self._pending_requests
         ):
-            request_label = self._pending_requests.pop(request_id)
+            request_label = self._pending_requests.pop(signature)
             self._emit_trace_line(f"{request_label} --> {label}")
             return
 
-        if isinstance(request_id, str) and request_id:
-            self._flush_pending_request(request_id)
+        if isinstance(signature, str) and signature:
+            self._flush_pending_request(signature)
         self._emit_trace_line(label)
 
-    _HANDSHAKE_TYPES = frozenset({EventType.ACCEPTED, EventType.ERROR})
+    _HANDSHAKE_TYPES = frozenset(
+        {
+            InterfaceEndpoint.PortDataType.ACCEPTED,
+            InterfaceEndpoint.PortDataType.ERROR,
+        }
+    )
 
-    def _flush_pending_request(self, request_id: str) -> None:
+    def _flush_pending_request(self, signature: str) -> None:
         """Emit a buffered request that never got its handshake, on its own line."""
 
-        label = self._pending_requests.pop(request_id, None)
+        label = self._pending_requests.pop(signature, None)
         if label is not None:
             self._emit_trace_line(label)
 
@@ -434,7 +440,7 @@ class CliRenderer:
 
         self._append_plain_formatted_line(f"[trace] {text}")
 
-    def _trace_label(self, event: Event) -> str:
+    def _trace_label(self, event: PortPackage) -> str:
         """Return the trace segment for one event: its type suffix plus a qualifier.
 
         The `request.` / `signal.` / `info.` family prefix is dropped (the line
@@ -442,10 +448,10 @@ class CliRenderer:
         one is defined — e.g. `run.status(running)`, `tool.started(shell_command)`.
         """
 
-        value = event.type.value
+        value = event.data_type.value
         label = value.split(".", 1)[1] if "." in value else value
 
-        field_name = self._TRACE_QUALIFIER_FIELD.get(event.type)
+        field_name = self._TRACE_QUALIFIER_FIELD.get(event.data_type)
         if field_name is not None:
             qualifier = getattr(event.payload, field_name, None)
             if isinstance(qualifier, str) and qualifier:
@@ -458,10 +464,10 @@ class CliRenderer:
         rendered_line = self._fit_console_line(line_text)
         self._write_colored_log_block(rendered_line + "\n")
 
-    def _mask_sensitive_fields(self, event: Event) -> dict[str, Any]:
+    def _mask_sensitive_fields(self, event: PortPackage) -> dict[str, Any]:
         """Return the raw-log serialization of one event with secrets masked.
 
-        `Event.to_dict()` is the raw-log/wire view (kept out of the formatters).
+        `PortPackage.to_dict()` is the raw-log/wire view (kept out of the formatters).
         Only `SESSION_CREATE` carries a `session_config`, which may hold a raw
         `api_key`, so that is the one field masked before printing. The masked
         `session_config` is copied so the event's own payload stays untouched.
@@ -474,7 +480,10 @@ class CliRenderer:
         data = serialized.get("data")
         if not isinstance(data, dict):
             return serialized
-        session_config = data.get("session_config")
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return serialized
+        session_config = payload.get("session_config")
         if not isinstance(session_config, dict) or "api_key" not in session_config:
             return serialized
 
@@ -483,7 +492,7 @@ class CliRenderer:
         masked_config["api_key"] = (
             self._mask_value(raw_value) if isinstance(raw_value, str) else "***"
         )
-        data["session_config"] = masked_config
+        payload["session_config"] = masked_config
         return serialized
 
     def _mask_value(self, value: str) -> str:
@@ -493,7 +502,7 @@ class CliRenderer:
             return "*" * len(value)
         return "*" * (len(value) - 4) + value[-4:]
 
-    def _display_control_message(self, event: Event) -> None:
+    def _display_control_message(self, event: PortPackage) -> None:
         """Show important control-plane events in the interactive CLI.
 
         The CLI stays quiet for most protocol traffic unless logging is enabled,
@@ -506,7 +515,7 @@ class CliRenderer:
 
         payload = event.payload
 
-        if event.type is EventType.RUNTIME_CATALOG:
+        if event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_CATALOG:
             runtimes = tuple(getattr(payload, "runtimes", ()) or ())
             if not runtimes:
                 self._write_system_message("runtime> no runtimes found.")
@@ -518,7 +527,7 @@ class CliRenderer:
                 )
             return
 
-        if event.type is EventType.RUNTIME_STATUS:
+        if event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_STATUS:
             state = getattr(payload, "runtime", None)
             if state is not None:
                 self._write_system_message(
@@ -526,7 +535,7 @@ class CliRenderer:
                 )
             return
 
-        if event.type is EventType.RUNTIME_CONTROL:
+        if event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_CONTROL:
             action = str(getattr(payload, "action", "control"))
             runtime_id = str(getattr(payload, "runtime_id", "runtime"))
             status = str(getattr(payload, "status", "unknown"))
@@ -539,14 +548,14 @@ class CliRenderer:
             )
             return
 
-        if event.type is EventType.RUNTIME_SUBSCRIPTION:
+        if event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_SUBSCRIPTION:
             runtime_id = getattr(payload, "runtime_id", None) or "all"
             enabled = bool(getattr(payload, "enabled", False))
             action = "watching" if enabled else "stopped watching"
             self._write_system_message(f"runtime> {action} {runtime_id}.")
             return
 
-        if event.type is EventType.RUNTIME_UPDATED:
+        if event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_UPDATED:
             state = getattr(payload, "runtime", None)
             if state is not None:
                 self._write_system_message(
@@ -554,7 +563,7 @@ class CliRenderer:
                 )
             return
 
-        if event.type is EventType.TOOL_STARTED:
+        if event.data_type is InterfaceEndpoint.PortDataType.TOOL_STARTED:
             raw_tool_name = str(getattr(payload, "tool_name", "tool"))
             tool_name = self._format_system_tool_name(raw_tool_name)
             activity = (
@@ -567,7 +576,7 @@ class CliRenderer:
             self._write_system_message(f"sys> {tool_name} {activity}.")
             return
 
-        if event.type is EventType.TOOL_COMPLETED:
+        if event.data_type is InterfaceEndpoint.PortDataType.TOOL_COMPLETED:
             raw_tool_name = str(getattr(payload, "tool_name", "tool"))
             tool_name = self._format_system_tool_name(raw_tool_name)
             result_status = getattr(payload, "result_status", None)
@@ -579,7 +588,7 @@ class CliRenderer:
                 self._write_system_message(f"sys> {tool_name} finished.")
             return
 
-        if event.type is EventType.TOOL_FAILED:
+        if event.data_type is InterfaceEndpoint.PortDataType.TOOL_FAILED:
             tool_name = self._format_system_tool_name(str(getattr(payload, "tool_name", "tool")))
             error_text = getattr(payload, "error", None)
             if isinstance(error_text, str) and error_text:
@@ -588,17 +597,17 @@ class CliRenderer:
                 self._write_system_message(f"sys> {tool_name} failed.")
             return
 
-        if event.type is EventType.SUBAGENT_STARTED:
+        if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_STARTED:
             subagent_type = str(getattr(payload, "subagent_type", "subagent"))
             self._write_system_message(f"sys> delegating to {subagent_type} subagent...")
             return
 
-        if event.type is EventType.SUBAGENT_COMPLETED:
+        if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED:
             subagent_type = str(getattr(payload, "subagent_type", "subagent"))
             self._write_system_message(f"sys> {subagent_type} subagent finished.")
             return
 
-        if event.type is EventType.SUBAGENT_FAILED:
+        if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_FAILED:
             subagent_type = str(getattr(payload, "subagent_type", "subagent"))
             error_text = getattr(payload, "error", None)
             if isinstance(error_text, str) and error_text:

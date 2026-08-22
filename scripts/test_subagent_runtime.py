@@ -15,14 +15,18 @@ from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix_interface import InterfaceInbox  # noqa: E402
 from aiix.domain.protocol import new_message_id  # noqa: E402
 from aiix.orchestration.event_contract import (  # noqa: E402
-    Event,
-    EventType,
     Empty,
     RunMessage,
     RuntimeCancelRequest,
     SessionCreate,
     Source,
     WorkspaceInit,
+    build_workflow_package,
+)
+from aiix.orchestration.ports import (  # noqa: E402
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
+    PortPackage,
 )
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.runtime_modules import AgentRuntimeModule, SubagentRuntimeModule  # noqa: E402
@@ -51,26 +55,26 @@ class BlockingSubagentGateway:
         return self.inner.complete_context(context)
 
 
-def _send(bus, event_type, payload, session_id=None) -> str:
-    request_id = new_message_id("req")
+def _send(bus, data_type, payload, session_id=None) -> str:
+    signature = new_message_id("sig")
     bus.submit(
-        Event(
-            type=event_type,
+        build_workflow_package(
+            OrchestratorEndpoint.PortDataType(data_type.value),
+            payload,
             source=Source.FRONTEND,
-            payload=payload,
-            request_id=request_id,
+            signature=signature,
             session_id=session_id,
         )
     )
-    return request_id
+    return signature
 
 
-def _collect_until(inbox, predicate, timeout: float = 10.0) -> list[Event]:
-    events: list[Event] = []
+def _collect_until(inbox, predicate, timeout: float = 10.0) -> list[PortPackage]:
+    events: list[PortPackage] = []
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         item = inbox.poll(timeout=0.1)
-        if isinstance(item, Event):
+        if isinstance(item, PortPackage):
             events.append(item)
             if predicate(item):
                 return events
@@ -87,41 +91,41 @@ def main() -> int:
         loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
         loop.start()
         try:
-            _send(bus, EventType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
-            _collect_until(inbox, lambda event: event.type is EventType.WORKSPACE_STATUS)
+            _send(bus, InterfaceEndpoint.PortDataType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
+            _collect_until(inbox, lambda event: event.data_type is InterfaceEndpoint.PortDataType.WORKSPACE_STATUS)
 
             _send(
                 bus,
-                EventType.SESSION_CREATE,
+                InterfaceEndpoint.PortDataType.SESSION_CREATE,
                 SessionCreate(session_config={"agent_category": "general_assistant"}),
             )
             created = _collect_until(inbox,
-                lambda event: event.type is EventType.SESSION_STATUS,
+                lambda event: event.data_type is InterfaceEndpoint.PortDataType.SESSION_STATUS,
             )
             session_id = next(
                 event.session_id
                 for event in created
-                if event.type is EventType.ACCEPTED and event.session_id
+                if event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED and event.session_id
             )
 
             _send(
                 bus,
-                EventType.RUN_MESSAGE,
+                InterfaceEndpoint.PortDataType.RUN_MESSAGE,
                 RunMessage(content="run subagent demo"),
                 session_id,
             )
             events = _collect_until(inbox,
                 lambda event: (
-                    event.type is EventType.RUN_RESPONSE
+                    event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
                     and getattr(event.payload, "mode", None) == "final"
                 ),
                 timeout=15.0,
             )
             started = next(
-                event for event in events if event.type is EventType.SUBAGENT_STARTED
+                event for event in events if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_STARTED
             )
             completed = next(
-                event for event in events if event.type is EventType.SUBAGENT_COMPLETED
+                event for event in events if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED
             )
             runtime_id = started.payload.subagent_runtime_id
             assert runtime_id
@@ -153,34 +157,34 @@ def main() -> int:
         loop = threading.Thread(target=orchestrator.run_forever, daemon=True)
         loop.start()
         try:
-            _send(bus, EventType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
-            _collect_until(inbox, lambda event: event.type is EventType.WORKSPACE_STATUS)
+            _send(bus, InterfaceEndpoint.PortDataType.WORKSPACE_INIT, WorkspaceInit(path=temp_dir))
+            _collect_until(inbox, lambda event: event.data_type is InterfaceEndpoint.PortDataType.WORKSPACE_STATUS)
             _send(
                 bus,
-                EventType.SESSION_CREATE,
+                InterfaceEndpoint.PortDataType.SESSION_CREATE,
                 SessionCreate(session_config={"agent_category": "general_assistant"}),
             )
             created = _collect_until(inbox,
-                lambda event: event.type is EventType.SESSION_STATUS,
+                lambda event: event.data_type is InterfaceEndpoint.PortDataType.SESSION_STATUS,
             )
             session_id = next(
                 event.session_id
                 for event in created
-                if event.type is EventType.ACCEPTED and event.session_id
+                if event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED and event.session_id
             )
             _send(
                 bus,
-                EventType.RUN_MESSAGE,
+                InterfaceEndpoint.PortDataType.RUN_MESSAGE,
                 RunMessage(content="run subagent demo"),
                 session_id,
             )
             started_events = _collect_until(inbox,
-                lambda event: event.type is EventType.SUBAGENT_STARTED,
+                lambda event: event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_STARTED,
             )
             started = next(
                 event
                 for event in started_events
-                if event.type is EventType.SUBAGENT_STARTED
+                if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_STARTED
             )
             runtime_id = started.payload.subagent_runtime_id
             assert gateway.entered.wait(timeout=5.0)
@@ -194,9 +198,9 @@ def main() -> int:
             assert isinstance(subagent_runtime.module, SubagentRuntimeModule)
             assert main_runtime.module.engine is not subagent_runtime.module.engine
 
-            stop_request_id = _send(
+            stop_signature = _send(
                 bus,
-                EventType.RUNTIME_CANCEL,
+                InterfaceEndpoint.PortDataType.RUNTIME_CANCEL,
                 RuntimeCancelRequest(
                     runtime_id=runtime_id,
                     reason="test cancellation",
@@ -206,21 +210,21 @@ def main() -> int:
             )
             _collect_until(inbox,
                 lambda event: (
-                    event.request_id == stop_request_id
-                    and event.type is EventType.ACCEPTED
+                    event.signature == stop_signature
+                    and event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED
                 ),
             )
             gateway.release.set()
             terminal = _collect_until(inbox,
                 lambda event: (
-                    event.type is EventType.RUN_RESPONSE
+                    event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
                     and getattr(event.payload, "mode", None) == "final"
                 ),
                 timeout=15.0,
             )
             assert any(
-                event.type is EventType.SUBAGENT_FAILED for event in terminal
-            ), [event.type.value for event in terminal]
+                event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_FAILED for event in terminal
+            ), [event.data_type.value for event in terminal]
             record = context.storage.runtimes.load(runtime_id)
             assert record is not None and record.status == "terminated"
             assert context.runtime_registry.get(runtime_id) is None

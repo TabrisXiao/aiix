@@ -1,9 +1,9 @@
-"""aiix TUI wrapper over the shared interface protocol and typed event contract.
+"""aiix TUI wrapper over the shared interface protocol and typed port packages.
 
 The widgets in this module own presentation and frontend directives. Parsing,
 slash commands, terminal commands, secret continuations, correlation, and typed
 backend requests are provided by ``aiix_interface``. The orchestrator and TUI run
-in one process and communicate through a shared ``EventBus``.
+in one process and communicate through addressed ports plus an inbound ``EventBus``.
 """
 
 from __future__ import annotations
@@ -35,7 +35,8 @@ from textual.widgets import Button, Label, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
 from aiix.bootstrap import build_orchestrator
-from aiix.orchestration.event_contract import Event, EventType, Source
+from aiix.orchestration.event_contract import Source
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix_tui import __version__
 from aiix_interface import (
     EventBus,
@@ -868,10 +869,10 @@ class AiixApp(App[None], inherit_bindings=False):
         if self._orchestrator_thread is not None:
             self._orchestrator_thread.join(timeout=2)
 
-    def _consume_output_item(self, item: Event | RenderNotice) -> None:
+    def _consume_output_item(self, item: PortPackage | RenderNotice) -> None:
         """Track, apply protocol output policy, and schedule one visible item."""
 
-        if isinstance(item, Event):
+        if isinstance(item, PortPackage):
             self._client.note_output(item)
         filtered = self._protocol.filter_output_item(item)
         if filtered is not None:
@@ -879,15 +880,15 @@ class AiixApp(App[None], inherit_bindings=False):
 
     # --- Output rendering (main Textual thread) -----------------------------
 
-    def _render_output_item(self, item: Event | RenderNotice) -> None:
+    def _render_output_item(self, item: PortPackage | RenderNotice) -> None:
         """Render one typed backend event or frontend-local notice."""
 
-        if isinstance(item, Event):
+        if isinstance(item, PortPackage):
             self._inspect("event", item.to_dict())
             self._on_event(item)
             return
 
-        if item.kind == "request" and isinstance(item.payload, Event):
+        if item.kind == "request" and isinstance(item.payload, PortPackage):
             self._inspect("request", item.payload.to_dict())
         elif item.kind == "input" and isinstance(item.payload, dict):
             role = str(item.payload.get("role") or "user")
@@ -903,13 +904,13 @@ class AiixApp(App[None], inherit_bindings=False):
         elif item.kind == "closed":
             self._error("backend connection closed")
 
-    def _on_event(self, event: Event) -> None:
-        """Route one typed event to history or session chrome."""
+    def _on_event(self, event: PortPackage) -> None:
+        """Route one typed workflow package to history or session chrome."""
 
-        if event.type is EventType.STREAM_CHUNK:
+        if event.data_type is InterfaceEndpoint.PortDataType.STREAM_CHUNK:
             self._on_stream_chunk(event)
             return
-        if event.type is EventType.RUN_RESPONSE:
+        if event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE:
             content = str(getattr(event.payload, "content", "") or "")
             mode = str(getattr(event.payload, "mode", "final"))
             if mode == "interrupted":
@@ -920,7 +921,7 @@ class AiixApp(App[None], inherit_bindings=False):
             if not self._client.has_active_work():
                 self._end_run()
             return
-        if event.type is EventType.AGENT_MESSAGE:
+        if event.data_type is InterfaceEndpoint.PortDataType.AGENT_MESSAGE:
             content = str(getattr(event.payload, "content", "") or "")
             if content:
                 if event.source is Source.SUBAGENT:
@@ -930,18 +931,24 @@ class AiixApp(App[None], inherit_bindings=False):
             return
         # A refusal is a handshake with `status="busy"`, not a type of its own.
         if (
-            event.type is EventType.ACCEPTED
+            event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED
             and getattr(event.payload, "status", None) == "busy"
         ):
             self._system("the previous message is still running; use /stop to interrupt it")
             return
-        if event.type is EventType.ERROR:
+        if event.data_type is InterfaceEndpoint.PortDataType.ERROR:
             message = str(getattr(event.payload, "message", "Unknown backend error."))
             self._error(message)
             if not self._client.has_active_work():
                 self._end_run()
             return
-        self._on_control_event(event.to_dict())
+        serialized = event.to_dict()
+        self._on_control_event(
+            {
+                "type": serialized["data_type"],
+                "data": serialized["data"].get("payload", {}),
+            }
+        )
 
     def _render_interface_response(self, response: dict[str, Any]) -> None:
         """Render one structured result produced by ``InterfaceProtocol``."""
@@ -1157,7 +1164,7 @@ class AiixApp(App[None], inherit_bindings=False):
             self._progress_indent = max(0, self._progress_indent - 1)
             self._progress(f"{subagent} FAILED", style="red")
 
-    def _on_stream_chunk(self, event: Event) -> None:
+    def _on_stream_chunk(self, event: PortPackage) -> None:
         """Render one typed tool stdout/stderr chunk in the main history."""
 
         channel = str(getattr(event.payload, "channel", "stdout"))

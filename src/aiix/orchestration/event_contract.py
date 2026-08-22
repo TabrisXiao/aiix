@@ -1,9 +1,9 @@
-"""The typed event contract carried by the `EventBus`.
+"""Typed payloads carried by addressed frontend workflow packages.
 
-Every item crossing the bus is an `Event`: a small frozen, slotted envelope with a
-closed `EventType`, a `Source` signature, and a typed `Payload`. This replaces the
-free-form protocol dicts; see `docs/event-communication-contract.md` for the
-canonical contract and `EventContract.md` for implementation rationale.
+The universal envelope is `PortPackage`, and each receiving endpoint owns the
+closed `PortDataType` enum that selects its handler. This module owns the typed,
+frozen payload dataclasses plus `Source` and the helper that places workflow
+correlation inside a package's `data` object.
 
 Message families (by role):
 
@@ -14,106 +14,28 @@ Message families (by role):
   as the result (today ``info.run.response``).
 - ``stream.chunk`` — outbound streamed tool stdout/stderr.
 
-Everything here is `slots=True, frozen=True`: no per-instance ``__dict__``, cheap to
+Payloads are `slots=True, frozen=True`: no per-instance ``__dict__``, cheap to
 allocate, hashable, and safe to share across the dispatch loop, run workers, and tool
-executors without copying.
+executors without copying. There is no second frontend event envelope.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields as dataclass_fields, is_dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from aiix.orchestration.ports import PortPackage
 
 
 class Source(Enum):
-    """Which module produced the event (the `source` signature)."""
+    """Which module produced a workflow package."""
 
     FRONTEND = "frontend"
     AGENT_RUNTIME = "agent_runtime"
     ORCHESTRATOR = "orchestrator"
     SUBAGENT = "subagent"
-
-
-class EventType(Enum):
-    """The closed set of contract types. `.value` is the stable wire string."""
-
-    # -- inbound requests (source: FRONTEND) --
-    WORKSPACE_INIT = "request.workspace.init"
-    STATUS_CHECK = "request.backend.status_check"
-    SESSION_CREATE = "request.session.create"
-    SESSION_LIST = "request.session.list"
-    SESSION_RESUME = "request.session.resume"
-    SESSION_CONFIG_UPDATE = "request.session.update_config"
-    SESSION_STOP = "request.session.stop"
-    RUN_MESSAGE = "request.run.message"
-    RUN_STOP = "request.run.stop"
-    SECRET_SET = "request.secret.set"
-    SECRET_STATUS_REQUEST = "request.secret.status"
-    TOOL_CONFIRM = "request.tool.confirm"
-    RUNTIME_LIST = "request.runtime.list"
-    RUNTIME_STATUS_REQUEST = "request.runtime.status"
-    RUNTIME_CANCEL = "request.runtime.cancel"
-    RUNTIME_INSTRUCTION = "request.runtime.instruction"
-    RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
-    # -- inbound (source: AGENT_RUNTIME) --
-    TOOL_EXEC = "request.tool.exec"
-
-    # -- outbound signals: handshake (exactly one first reply per request) --
-    ACCEPTED = "signal.accepted"
-    ERROR = "signal.error"
-    # -- outbound signals: status / lifecycle / progress indicators --
-    WORKSPACE_STATUS = "signal.workspace.status"
-    BACKEND_STATUS = "signal.backend.status"
-    SECRET_STATUS = "signal.secret.status"
-    SESSION_STATUS = "signal.session.status"
-    SESSION_UPDATED = "signal.session.updated"
-    RUN_STATUS = "signal.run.status"
-    AGENT_INFERENCE = "signal.agent.inference"
-    AGENT_INSTRUCTION = "signal.agent.instruction"
-    TOOL_CALL_REQUESTED = "signal.tool.call_requested"
-    TOOL_STARTED = "signal.tool.started"
-    TOOL_COMPLETED = "signal.tool.completed"
-    TOOL_FAILED = "signal.tool.failed"
-    SUBAGENT_STARTED = "signal.subagent.started"
-    SUBAGENT_COMPLETED = "signal.subagent.completed"
-    SUBAGENT_FAILED = "signal.subagent.failed"
-    RUNTIME_CONTROL = "signal.runtime.control"
-    RUNTIME_SUBSCRIPTION = "signal.runtime.subscription"
-    RUNTIME_UPDATED = "signal.runtime.updated"
-
-    # -- outbound info: content the client consumes as the result --
-    SESSION_CATALOG = "info.session.catalog"
-    SESSION_RESUMED = "info.session.resumed"
-    RUN_RESPONSE = "info.run.response"
-    INTERFACE_ATTACHED = "info.interface.attached"
-    RUNTIME_CATALOG = "info.runtime.catalog"
-    RUNTIME_STATUS = "info.runtime.status"
-    AGENT_MESSAGE = "info.agent.message"
-
-    # -- stream plane --
-    STREAM_CHUNK = "stream.chunk"
-
-    @property
-    def closes_request(self) -> bool:
-        """Return whether an event of this type ends the request it answers.
-
-        The default answer for a type, used when an emitter does not state one. Most
-        types are unambiguous: a result closes, progress does not. `RUNTIME_CONTROL`
-        is the exception — it reports both `queued` and `applied` for one request — so
-        its emitters say which they mean rather than relying on this.
-
-        `signal.accepted` is deliberately *not* final: it is the handshake that opens
-        a request, not an answer to it.
-        """
-
-        return self in _CLOSING_EVENT_TYPES
-
-    @property
-    def is_emergency(self) -> bool:
-        """Return whether this type must ride the bus's emergency plane."""
-
-        return self in {EventType.RUN_STOP, EventType.RUNTIME_CANCEL}
 
 
 class Payload:
@@ -127,7 +49,33 @@ class Payload:
 
 @dataclass(slots=True, frozen=True)
 class Empty(Payload):
-    """Payload for events whose envelope already carries everything."""
+    """Payload for packages whose correlation metadata carries everything."""
+
+
+def build_workflow_package(
+    data_type: Enum,
+    payload: Payload | None = None,
+    *,
+    source: Source,
+    signature: str | None = None,
+    session_id: str | None = None,
+    final: bool | None = None,
+) -> "PortPackage":
+    """Build a frontend workflow message in the universal port-package envelope."""
+
+    from aiix.orchestration.ports import build_package
+
+    data: dict[str, Any] = {
+        "payload": payload if payload is not None else Empty(),
+        "source": source,
+    }
+    if signature is not None:
+        data["signature"] = signature
+    if session_id is not None:
+        data["session_id"] = session_id
+    if final is not None:
+        data["final"] = final
+    return build_package(data_type, **data)
 
 
 @dataclass(slots=True, frozen=True)
@@ -428,7 +376,7 @@ class SubagentStarted(Payload):
 
     subagent_type: str
     subagent_runtime_id: str
-    parent_turn_signature: str
+    parent_signature: str
     parent_tool_signature: str
     task_name: str | None = None
     task: str | None = None
@@ -440,7 +388,7 @@ class SubagentCompleted(Payload):
 
     subagent_type: str
     subagent_runtime_id: str
-    parent_turn_signature: str
+    parent_signature: str
     parent_tool_signature: str
     tool_calls: int = 0
     reference_count: int = 0
@@ -453,7 +401,7 @@ class SubagentFailed(Payload):
 
     subagent_type: str
     subagent_runtime_id: str
-    parent_turn_signature: str
+    parent_signature: str
     parent_tool_signature: str
     error: str
 
@@ -556,7 +504,7 @@ class RunResponse(Payload):
 class StreamChunk(Payload):
     """One tool stdout/stderr chunk — the highest-volume payload.
 
-    Correlation (`request_id`/`session_id`/`turn_signature`) lives on the envelope, so no
+    Correlation (`signature`/`session_id`) lives in package data, so no
     per-chunk headers dict is built. In-process, chunk order is preserved by the
     single-consumer output queue; a wire bridge would re-add a `seq` header (§7).
     """
@@ -566,71 +514,6 @@ class StreamChunk(Payload):
     channel: str
     content: str
     runtime_id: str = ""
-
-
-# The outbound types that end the request they answer. Everything not listed is
-# progress: it tells the requester where its work stands and leaves the request open.
-_CLOSING_EVENT_TYPES = frozenset(
-    {
-        # Refusals and failures end a request as surely as a result does.
-        EventType.ERROR,
-        # Results.
-        EventType.WORKSPACE_STATUS,
-        EventType.BACKEND_STATUS,
-        EventType.SECRET_STATUS,
-        EventType.SESSION_STATUS,
-        EventType.SESSION_CATALOG,
-        EventType.SESSION_RESUMED,
-        EventType.RUN_RESPONSE,
-        EventType.INTERFACE_ATTACHED,
-        EventType.RUNTIME_CATALOG,
-        EventType.RUNTIME_STATUS,
-        EventType.RUNTIME_SUBSCRIPTION,
-    }
-)
-
-
-# -- The envelope -------------------------------------------------------------
-
-
-@dataclass(slots=True, frozen=True)
-class Event:
-    """One item on the `EventBus`: a typed contract event with correlation."""
-
-    type: EventType
-    source: Source
-    payload: Payload = Empty()
-    request_id: str | None = None
-    session_id: str | None = None
-    turn_signature: str | None = None
-    # Whether this outbound event closes the request it answers (`G10`). Progress is
-    # non-final; a result is final. Consumers ask this instead of memorising which
-    # types happen to be terminal — a list that is wrong the moment one is added.
-    # `None` on inbound events, which close nothing.
-    final: bool | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return a minimal serializable view for tracing, `--raw`, or a wire bridge.
-
-        Only the in-process contract fields are emitted. A wire bridge is what adds
-        the wire-only fields at the boundary: `schema_version` / `id` / `timestamp` /
-        `direction`, plus a `seq` for stream-chunk ordering (see §7).
-        """
-
-        payload: dict[str, Any] = {
-            "type": self.type.value,
-            "source": self.source.value,
-            "data": payload_to_dict(self.payload),
-        }
-        if self.request_id is not None:
-            payload["request_id"] = self.request_id
-        if self.session_id is not None:
-            payload["session_id"] = self.session_id
-        if self.final is not None:
-            payload["final"] = self.final
-        if self.turn_signature is not None:
-            payload["turn_signature"] = self.turn_signature
-        return payload
 
 
 def payload_to_dict(payload: Payload) -> dict[str, Any]:

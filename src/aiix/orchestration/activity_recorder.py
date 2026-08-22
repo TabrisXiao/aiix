@@ -1,7 +1,7 @@
-"""Developer-mode recording of every event crossing the orchestration boundary.
+"""Developer-mode recording of every package crossing the orchestration boundary.
 
 The recorder is a passive observer. It never participates in delivery, never blocks
-the thread that produced an event, and never changes behavior — so developer mode
+the thread that produced a package, and never changes behavior — so developer mode
 debugs the same system that runs normally, rather than a parallel one.
 
 Records are JSON Lines: append-only, crash-safe (a truncated tail costs one line, not
@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from aiix.domain.protocol import utc_now_iso
-from aiix.orchestration.event_contract import Event
+from aiix.orchestration.ports import PortPackage
 
 # Payload fields whose values must never reach disk. `request.secret.set` carries the
 # raw credential, and the contract is careful to keep it out of every status payload —
@@ -58,7 +58,7 @@ def _prune(records_dir: Path, keep: int) -> None:
 
 
 class ActivityRecorder:
-    """Write every observed event to a workspace JSONL file, off the hot path."""
+    """Write every observed package to a workspace JSONL file, off the hot path."""
 
     def __init__(self, records_dir: Path, keep_recordings: int = KEEP_RECORDINGS) -> None:
         """Open one recording for this process run, retiring older ones."""
@@ -83,14 +83,14 @@ class ActivityRecorder:
 
         return self._path
 
-    def record(self, direction: str, event: Event) -> None:
-        """Observe one event. Never raises, never blocks the caller."""
+    def record(self, direction: str, package: PortPackage) -> None:
+        """Observe one package. Never raises, never blocks the caller."""
 
         try:
             entry = {
                 "at": utc_now_iso(),
                 "direction": direction,
-                **_redact(event.to_dict()),
+                **_redact(package.to_dict()),
             }
             self._queue.put_nowait(entry)
         except queue.Full:

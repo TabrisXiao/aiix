@@ -1,12 +1,12 @@
 """Shared identifier and timestamp helpers.
 
-The message envelope itself now lives in `aiix.orchestration.event_contract` as the
-typed `Event` contract — the orchestration layer, the runtime, and the frontend pass
-`Event` objects, not dicts, so there is no wire envelope in process.
+The in-process envelope lives in `aiix.orchestration.ports` as `PortPackage`.
+Workflow payloads live in `aiix.orchestration.event_contract`; receiver-owned
+`PortDataType` enums select their handlers.
 
 What remains here are the two primitives several layers share: stable prefixed ids
-(request ids, exec ids, record ids) and a UTC timestamp for stored records. A future
-wire bridge for a separate-process UI is what would re-introduce wire fields
+(workflow signatures, exec ids, record ids) and a UTC timestamp for stored records. A future
+wire bridge for a separate-process UI would introduce wire fields
 (`schema_version`, `id`, `timestamp`, `direction`) at the boundary, built on top of
 these helpers.
 """
