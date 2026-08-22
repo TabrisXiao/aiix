@@ -20,15 +20,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from aiix.orchestration.event_contract import EventType  # noqa: E402
+from aiix.orchestration.ports import InterfaceEndpoint  # noqa: E402
 from aiix_interface import InterfaceConfig  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
 
-def _has(app, event_type: EventType, **payload_match) -> bool:
+def _has(
+    app,
+    data_type: InterfaceEndpoint.PortDataType,
+    **payload_match,
+) -> bool:
     with app._lock:  # noqa: SLF001 - test reads the collected events directly
         for event in app.events:
-            if event.type is not event_type:
+            if event.data_type is not data_type:
                 continue
             if all(
                 getattr(event.payload, key, None) == value
@@ -47,11 +51,16 @@ def _wait_until(predicate, timeout: float = 10.0) -> bool:
     return False
 
 
-def _has_request(app, request_id: str, event_type: EventType, **payload_match) -> bool:
+def _has_request(
+    app,
+    signature: str,
+    data_type: InterfaceEndpoint.PortDataType,
+    **payload_match,
+) -> bool:
     with app._lock:  # noqa: SLF001 - test reads the collected events directly
         return any(
-            event.request_id == request_id
-            and event.type is event_type
+            event.signature == signature
+            and event.data_type is data_type
             and all(
                 getattr(event.payload, key, None) == value
                 for key, value in payload_match.items()
@@ -78,7 +87,7 @@ def main() -> int:
             # Start a run; the shell tool holds it active for ~4s.
             client.send_message("run mock stream tool")
             assert _wait_until(
-                lambda: _has(app, EventType.TOOL_STARTED)
+                lambda: _has(app, InterfaceEndpoint.PortDataType.TOOL_STARTED)
             ), "run never started its (long-running) tool"
 
             session = app.context.session_service.get_session(client.session_id)
@@ -90,7 +99,7 @@ def main() -> int:
                 lambda: _has_request(
                     app,
                     runtime_instruction_id,
-                    EventType.RUNTIME_CONTROL,
+                    InterfaceEndpoint.PortDataType.RUNTIME_CONTROL,
                     action="instruction",
                     status="queued",
                 )
@@ -99,7 +108,7 @@ def main() -> int:
             # A second message is queued as an instruction on the active runtime.
             client.send_message("second message while busy")
             assert _wait_until(
-                lambda: _has(app, EventType.AGENT_INSTRUCTION, status="queued")
+                lambda: _has(app, InterfaceEndpoint.PortDataType.AGENT_INSTRUCTION, status="queued")
             ), (
                 "expected a queued instruction for the second message"
             )
@@ -108,23 +117,23 @@ def main() -> int:
             # Interrupt the active run mid-flight; the shell subprocess is killed.
             client.interrupt_run()
             assert _wait_until(
-                lambda: _has(app, EventType.RUN_RESPONSE, mode="interrupted"), timeout=10.0
+                lambda: _has(app, InterfaceEndpoint.PortDataType.RUN_RESPONSE, mode="interrupted"), timeout=10.0
             ), "interrupt_run did not interrupt the active run"
             assert _wait_until(
-                lambda: _has(app, EventType.AGENT_INSTRUCTION, status="rejected")
+                lambda: _has(app, InterfaceEndpoint.PortDataType.AGENT_INSTRUCTION, status="rejected")
             ), "interrupt did not reject the queued instruction"
             assert _wait_until(
                 lambda: _has_request(
                     app,
                     runtime_instruction_id,
-                    EventType.RUNTIME_CONTROL,
+                    InterfaceEndpoint.PortDataType.RUNTIME_CONTROL,
                     action="instruction",
                     status="rejected",
                 )
             ), "interrupt did not close the generic runtime instruction lifecycle"
             print("interrupt + shell kill: ok")
 
-            assert not _has(app, EventType.RUN_RESPONSE, content="Mock stream tool finished."), (
+            assert not _has(app, InterfaceEndpoint.PortDataType.RUN_RESPONSE, content="Mock stream tool finished."), (
                 "interrupted run should not have produced its final reply"
             )
 

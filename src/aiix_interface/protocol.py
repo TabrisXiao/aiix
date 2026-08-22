@@ -27,8 +27,6 @@ from aiix.domain.protocol import new_message_id
 from aiix_interface.inbox import RenderNotice
 from aiix.orchestration.event_contract import (
     AgentMessage,
-    Event,
-    EventType,
     RunResponse,
     Source,
     SubagentCompleted,
@@ -37,7 +35,9 @@ from aiix.orchestration.event_contract import (
     ToolCallRequested,
     ToolCompleted,
     ToolFailed,
+    build_workflow_package,
 )
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix_interface.commands import (
     CommandContext,
     CommandHandler,
@@ -380,13 +380,16 @@ class InterfaceProtocol:
 
         if (
             self.config.suppress_tool_output
-            and isinstance(item, Event)
-            and item.type is EventType.STREAM_CHUNK
+            and isinstance(item, PortPackage)
+            and item.data_type is InterfaceEndpoint.PortDataType.STREAM_CHUNK
         ):
             return None
         return item
 
-    def replay_session(self, restored: dict[str, Any]) -> list[Event | RenderNotice]:
+    def replay_session(
+        self,
+        restored: dict[str, Any],
+    ) -> list[PortPackage | RenderNotice]:
         """Convert durable session state into ordinary interface output items.
 
         Frontends render these through the same paths used for live input,
@@ -394,7 +397,7 @@ class InterfaceProtocol:
         and chronology; presentation remains entirely frontend-owned.
         """
 
-        timeline: list[tuple[str, int, Event | RenderNotice]] = []
+        timeline: list[tuple[str, int, PortPackage | RenderNotice]] = []
         sequence = 0
         session_id = str(restored.get("session_id") or "") or None
 
@@ -406,16 +409,17 @@ class InterfaceProtocol:
                 role = str(message.get("role") or "")
                 content = str(message.get("content") or "")
                 if role == "user":
-                    item: Event | RenderNotice = RenderNotice(
+                    item: PortPackage | RenderNotice = RenderNotice(
                         kind="input",
                         payload={"role": "user", "content": content},
                     )
                 elif role == "assistant":
-                    item = Event(
-                        type=EventType.RUN_RESPONSE,
+                    item = build_workflow_package(
+                        InterfaceEndpoint.PortDataType.RUN_RESPONSE,
+                        RunResponse(content=content),
                         source=Source.AGENT_RUNTIME,
-                        payload=RunResponse(content=content),
                         session_id=session_id,
+                        final=True,
                     )
                 else:
                     continue
@@ -470,11 +474,12 @@ class InterfaceProtocol:
                     (
                         timestamp,
                         sequence,
-                        Event(
-                            type=EventType.RUN_RESPONSE,
+                        build_workflow_package(
+                            InterfaceEndpoint.PortDataType.RUN_RESPONSE,
+                            RunResponse(content="", mode="interrupted"),
                             source=Source.ORCHESTRATOR,
-                            payload=RunResponse(content="", mode="interrupted"),
                             session_id=session_id,
+                            final=True,
                         ),
                     )
                 )
@@ -488,7 +493,7 @@ class InterfaceProtocol:
     def _append_agent_replay_items(
         self,
         restored: dict[str, Any],
-        timeline: list[tuple[str, int, Event | RenderNotice]],
+        timeline: list[tuple[str, int, PortPackage | RenderNotice]],
         sequence: int,
         session_id: str | None,
     ) -> int:
@@ -504,7 +509,6 @@ class InterfaceProtocol:
             if not isinstance(raw_agent, dict):
                 continue
             resolved_runtime_id = str(runtime_id)
-            turn_signature = None
             source = (
                 Source.AGENT_RUNTIME
                 if resolved_runtime_id == main_runtime_id
@@ -518,15 +522,14 @@ class InterfaceProtocol:
                     (
                         str(raw_agent.get("created_at") or ""),
                         sequence,
-                        Event(
-                            type=EventType.SUBAGENT_STARTED,
-                            source=Source.SUBAGENT,
-                            payload=SubagentStarted(
+                        build_workflow_package(
+                            InterfaceEndpoint.PortDataType.SUBAGENT_STARTED,
+                            SubagentStarted(
                                 subagent_type=str(
                                     raw_agent.get("agent_type") or "subagent"
                                 ),
                                 subagent_runtime_id=resolved_runtime_id,
-                                parent_turn_signature="",
+                                parent_signature="",
                                 parent_tool_signature=parent_tool_signature,
                                 task_name=(
                                     str(raw_agent["task_name"])
@@ -535,8 +538,9 @@ class InterfaceProtocol:
                                 ),
                                 task=task,
                             ),
+                            source=Source.SUBAGENT,
                             session_id=session_id,
-                            turn_signature=turn_signature,
+                            final=False,
                         ),
                     )
                 )
@@ -566,16 +570,16 @@ class InterfaceProtocol:
                                 (
                                     created_at,
                                     sequence,
-                                    Event(
-                                        type=EventType.AGENT_MESSAGE,
-                                        source=source,
-                                        payload=AgentMessage(
+                                    build_workflow_package(
+                                        InterfaceEndpoint.PortDataType.AGENT_MESSAGE,
+                                        AgentMessage(
                                             info_id=info_id,
                                             content=message_content,
                                             runtime_id=resolved_runtime_id,
                                         ),
+                                        source=source,
                                         session_id=session_id,
-                                        turn_signature=turn_signature,
+                                        final=False,
                                     ),
                                 )
                             )
@@ -594,10 +598,9 @@ class InterfaceProtocol:
                                 (
                                     created_at,
                                     sequence,
-                                    Event(
-                                        type=EventType.TOOL_CALL_REQUESTED,
-                                        source=source,
-                                        payload=ToolCallRequested(
+                                    build_workflow_package(
+                                        InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED,
+                                        ToolCallRequested(
                                             signature=tool_signature,
                                             tool_name=str(
                                                 tool_call.get("name") or "tool"
@@ -609,8 +612,9 @@ class InterfaceProtocol:
                                             ),
                                             runtime_id=resolved_runtime_id,
                                         ),
+                                        source=source,
                                         session_id=session_id,
-                                        turn_signature=turn_signature,
+                                        final=False,
                                     ),
                                 )
                             )
@@ -626,7 +630,7 @@ class InterfaceProtocol:
                     )
                     tool_name = str(message.get("name") or "tool")
                     if bool(result.get("success")):
-                        event_type = EventType.TOOL_COMPLETED
+                        data_type = InterfaceEndpoint.PortDataType.TOOL_COMPLETED
                         payload = ToolCompleted(
                             signature=tool_signature,
                             tool_name=tool_name,
@@ -644,7 +648,7 @@ class InterfaceProtocol:
                             runtime_id=resolved_runtime_id,
                         )
                     else:
-                        event_type = EventType.TOOL_FAILED
+                        data_type = InterfaceEndpoint.PortDataType.TOOL_FAILED
                         payload = ToolFailed(
                             signature=tool_signature,
                             tool_name=tool_name,
@@ -657,12 +661,12 @@ class InterfaceProtocol:
                         (
                             created_at,
                             sequence,
-                            Event(
-                                type=event_type,
+                            build_workflow_package(
+                                data_type,
+                                payload,
                                 source=source,
-                                payload=payload,
                                 session_id=session_id,
-                                turn_signature=turn_signature,
+                                final=False,
                             ),
                         )
                     )
@@ -679,20 +683,20 @@ class InterfaceProtocol:
             if status == "completed" or (
                 status is None and _agent_has_final_response(raw_agent)
             ):
-                event_type = EventType.SUBAGENT_COMPLETED
+                data_type = InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED
                 payload = SubagentCompleted(
                     subagent_type=subagent_type,
                     subagent_runtime_id=resolved_runtime_id,
-                    parent_turn_signature="",
+                    parent_signature="",
                     parent_tool_signature=parent_tool_signature,
                     tool_calls=_agent_tool_call_count(raw_agent),
                 )
             else:
-                event_type = EventType.SUBAGENT_FAILED
+                data_type = InterfaceEndpoint.PortDataType.SUBAGENT_FAILED
                 payload = SubagentFailed(
                     subagent_type=subagent_type,
                     subagent_runtime_id=resolved_runtime_id,
-                    parent_turn_signature="",
+                    parent_signature="",
                     parent_tool_signature=parent_tool_signature,
                     error="Persisted subagent did not produce a final response.",
                 )
@@ -700,12 +704,12 @@ class InterfaceProtocol:
                 (
                     finished_at,
                     sequence,
-                    Event(
-                        type=event_type,
+                    build_workflow_package(
+                        data_type,
+                        payload,
                         source=Source.SUBAGENT,
-                        payload=payload,
                         session_id=session_id,
-                        turn_signature=turn_signature,
+                        final=False,
                     ),
                 )
             )
@@ -1060,10 +1064,10 @@ class InterfaceProtocol:
         """Turn plain language into a typed run event through the backend client."""
 
         try:
-            request_id = self._client.send_message(parsed.content)
+            signature = self._client.send_message(parsed.content)
         except InterfaceError as exc:
             return error_response(parsed.raw_input, str(exc), code="SEND_FAILED")
-        return conversation_response(parsed.raw_input, request_id, self.session_id)
+        return conversation_response(parsed.raw_input, signature, self.session_id)
 
     def _dispatch_internal_command(self, parsed: ParsedInput) -> InterfaceResponse:
         """Resolve and execute one shared `/` command."""

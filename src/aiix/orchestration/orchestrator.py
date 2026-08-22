@@ -1,14 +1,14 @@
 """The always-on orchestration layer for aiix.
 
 The orchestrator is the communication center between a frontend and the agent
-runtime. It reads every inbound `Event` from one `EventBus` (emergency plane first,
-then input) and sends every reply to each attached frontend's own port. It hosts
+runtime. It reads every inbound `PortPackage` from one `EventBus` (emergency plane
+first, then input) and sends every reply to each attached frontend's own port. It hosts
 the session, memory, and secret services and owns turn concurrency,
 interruption, and tool execution.
 
 Concurrency model
 -----------------
-- **One dispatch loop.** `run_forever` reads events sequentially and returns each to
+- **One dispatch loop.** `run_forever` reads packages sequentially and returns each to
   a handler quickly. Fast requests are serviced inline; long operations are handed
   to session-lifetime runtime wrappers owned by the runtime registry.
 - **One active agent turn per session.** A second `RUN_MESSAGE` becomes an ordered
@@ -43,8 +43,6 @@ from aiix.orchestration.event_contract import (
     AgentInstruction,
     BackendStatus,
     Error,
-    Event,
-    EventType,
     InterfaceAttached,
     RunMessage,
     RunResponse,
@@ -69,6 +67,7 @@ from aiix.orchestration.event_contract import (
     ToolExec,
     ToolConfirm,
     WorkspaceStatus,
+    build_workflow_package,
 )
 from aiix.orchestration.event_sink import GatewayEventSink
 from aiix.orchestration.turn_helpers import (
@@ -84,7 +83,9 @@ from aiix.orchestration.ports import (
     PORT_UNKNOWN_DATA,
     ORCHESTRATOR_TARGET,
     InterfaceEndpoint,
+    OrchestratorEndpoint,
     OrchestratorIO,
+    PortPackage,
     RuntimeConduit,
     build_package,
     read_package,
@@ -134,14 +135,17 @@ from aiix.unit import AiixUnit
 if TYPE_CHECKING:
     from aiix.bootstrap import ApplicationContext
 
+InboundDataType = OrchestratorEndpoint.PortDataType
+FrontendDataType = InterfaceEndpoint.PortDataType
+
 
 def _describe(value: Any) -> Any:
     """Return a JSON-safe view of one package payload.
 
-    Package data is not guaranteed serialisable — a `tool_exec` carries a whole
-    `Event` — and an observer must never fail on the traffic it is watching. Anything
-    that can describe itself does; anything else degrades to its repr rather than
-    taking the record down with it.
+    Package data is not guaranteed serialisable — the standby tool module's
+    `PortDataType.TOOL_EXEC` carries typed request records — and an observer must never fail
+    on the traffic it is watching. Anything that can describe itself does; anything
+    else degrades to its repr rather than taking the record down with it.
     """
 
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -162,10 +166,11 @@ def _describe(value: Any) -> Any:
 class RuntimeToolGateway:
     """Route signed tool requests to a standby tool runtime through a port.
 
-    The runtime calls `execute`; this gateway sends a `tool_exec` package to whichever
-    standby tool runtime the orchestrator supplies, then waits on the source
-    RuntimeObject's transient request controller. The orchestrator only routes the
-    response; no global pending response registry exists.
+    The runtime calls `execute`; this gateway sends a
+    `StandbyToolModule.PortDataType.TOOL_EXEC` package to whichever standby tool
+    runtime the orchestrator supplies, then waits on the source RuntimeObject's
+    transient request controller. The orchestrator only routes the response; no
+    global pending response registry exists.
     """
 
     def __init__(
@@ -198,9 +203,8 @@ class RuntimeToolGateway:
         if source_runtime is None:
             raise RuntimeError(f"Requesting runtime is unavailable: {source_runtime_id}")
         signature = exec_request.signature
-        request = Event(
-            type=EventType.TOOL_EXEC,
-            source=Source.AGENT_RUNTIME,
+        request = build_package(
+            StandbyToolModule.PortDataType.TOOL_EXEC,
             payload=ToolExec(
                 signature=signature,
                 tool_name=exec_request.tool_name,
@@ -209,9 +213,11 @@ class RuntimeToolGateway:
                 workspace=exec_request.workspace,
                 stream_id=exec_request.stream_id,
             ),
-            request_id=exec_request.request_id,
+            frontend_signature=exec_request.frontend_signature,
             session_id=exec_request.session_id,
             turn_signature=exec_request.turn_signature,
+            source=Source.AGENT_RUNTIME,
+            signature=signature,
         )
         try:
             # A runtime reaches another through a port, never the bus. `get_any_port`
@@ -229,9 +235,7 @@ class RuntimeToolGateway:
             # Remember who this went to: a later change to the same request has to
             # reach the same runtime, and reports never carry a routing identifier.
             source_runtime.requests.mark_dispatched(signature, port.target_id)
-            outcome = port.send(
-                build_package("tool_exec", signature=signature, request=request)
-            )
+            outcome = port.send(request)
             if outcome != PORT_ACCEPTED:
                 raise RuntimeError(f"Tool request was not accepted: {outcome}")
             result = source_runtime.requests.await_response(signature)
@@ -283,10 +287,10 @@ class Orchestrator(AiixUnit):
         # rather than to everyone. Entries are added when a request arrives through a
         # port and dropped when it closes or its interface detaches -- both, because a
         # request whose frontend leaves never closes.
-        self._request_origins: dict[str, str] = {}
+        self._signature_origins: dict[str, str] = {}
         # The Orchestrator's own address, so inbound traffic is addressed rather than
         # written to a plane.
-        self._self_endpoint = InterfaceEndpoint(
+        self._self_endpoint = OrchestratorEndpoint(
             ORCHESTRATOR_TARGET,
             self._deliver_to_self,
         )
@@ -399,9 +403,8 @@ class Orchestrator(AiixUnit):
             source_runtime = self._session_runtime(session_id, "agent")
             signature = new_message_id("sig_tool")
             source_runtime.requests.plan(signature, record)
-            tool_request = Event(
-                type=EventType.TOOL_EXEC,
-                source=Source.FRONTEND,
+            tool_request = build_package(
+                StandbyToolModule.PortDataType.TOOL_EXEC,
                 payload=ToolExec(
                     signature=signature,
                     tool_name=tool_name,
@@ -410,8 +413,10 @@ class Orchestrator(AiixUnit):
                     workspace=agent.workspace,
                     command_call_id=record.command_call_id,
                 ),
-                request_id=record.command_call_id,
+                frontend_signature=record.command_call_id,
                 session_id=session_id,
+                source=Source.FRONTEND,
+                signature=signature,
             )
             try:
                 # Same conduit the agent uses. Calling the handler directly would
@@ -429,13 +434,7 @@ class Orchestrator(AiixUnit):
                 if port is None:
                     raise RuntimeError("No standby tool runtime is available.")
                 source_runtime.requests.mark_dispatched(signature, port.target_id)
-                outcome = port.send(
-                    build_package(
-                        "tool_exec",
-                        signature=signature,
-                        request=tool_request,
-                    )
-                )
+                outcome = port.send(tool_request)
                 if outcome != PORT_ACCEPTED:
                     raise RuntimeError(f"Tool request was not accepted: {outcome}")
                 result = source_runtime.requests.await_response(signature)
@@ -505,8 +504,8 @@ class Orchestrator(AiixUnit):
         self.shutdown()
         self._bus.stop()
 
-    def handle(self, event: Event) -> None:
-        """Dispatch one inbound event, converting failures into error signals.
+    def handle(self, package: PortPackage) -> None:
+        """Dispatch one inbound package, converting failures into error signals.
 
         With `stream_activity` on, the event is first echoed back to the frontend
         (before dispatch, so the echo always precedes its own replies) — this is the
@@ -515,11 +514,16 @@ class Orchestrator(AiixUnit):
         """
 
         if self._stream_activity:
-            self._publish(event)
+            self._publish(
+                build_package(
+                    FrontendDataType(package.data_type.value),
+                    **dict(package.data),
+                )
+            )
         try:
-            self._dispatch(event)
+            self._dispatch(package)
         except Exception as exc:  # noqa: BLE001
-            self._reject(event, str(exc), code="REQUEST_FAILED")
+            self._reject(package, str(exc), code="REQUEST_FAILED")
 
     def shutdown(self) -> None:
         """Cancel in-flight runtime operations and join their workers."""
@@ -539,62 +543,61 @@ class Orchestrator(AiixUnit):
             self._activity_recorder.close()
             self._activity_recorder = None
 
-    def _dispatch(self, event: Event) -> None:
-        """Route one event to its handler based on the contract type."""
+    def _dispatch(self, package: PortPackage) -> None:
+        """Route one package to its handler based on the receiver data type."""
 
-        if event.type is EventType.WORKSPACE_INIT:
-            self._handle_workspace_init(event)
+        if package.data_type is InboundDataType.WORKSPACE_INIT:
+            self._handle_workspace_init(package)
             return
-        if event.type is EventType.STATUS_CHECK:
-            self._handle_status_check(event)
+        if package.data_type is InboundDataType.STATUS_CHECK:
+            self._handle_status_check(package)
             return
         if self._ctx is None:
             self._reject(
-                event,
+                package,
                 "The workspace is not initialized; send request.workspace.init first.",
                 code="NOT_INITIALIZED",
             )
             return
 
         handlers = {
-            EventType.SESSION_CREATE: self._handle_session_create,
-            EventType.SESSION_LIST: self._handle_session_list,
-            EventType.SESSION_RESUME: self._handle_session_resume,
-            EventType.SESSION_CONFIG_UPDATE: self._handle_session_config_update,
-            EventType.RUN_MESSAGE: self._handle_run_message,
-            EventType.RUN_STOP: self._handle_run_stop,
-            EventType.SESSION_STOP: self._handle_session_stop,
-            EventType.SECRET_SET: self._handle_secret_set,
-            EventType.SECRET_STATUS_REQUEST: self._handle_secret_status,
-            EventType.TOOL_CONFIRM: self._handle_tool_confirm,
-            EventType.RUNTIME_LIST: self._handle_runtime_list,
-            EventType.RUNTIME_STATUS_REQUEST: self._handle_runtime_status,
-            EventType.RUNTIME_CANCEL: self._handle_runtime_cancel,
-            EventType.RUNTIME_INSTRUCTION: self._handle_runtime_instruction,
-            EventType.RUNTIME_SUBSCRIBE: self._handle_runtime_subscribe,
+            InboundDataType.SESSION_CREATE: self._handle_session_create,
+            InboundDataType.SESSION_LIST: self._handle_session_list,
+            InboundDataType.SESSION_RESUME: self._handle_session_resume,
+            InboundDataType.SESSION_CONFIG_UPDATE: self._handle_session_config_update,
+            InboundDataType.RUN_MESSAGE: self._handle_run_message,
+            InboundDataType.RUN_STOP: self._handle_run_stop,
+            InboundDataType.SESSION_STOP: self._handle_session_stop,
+            InboundDataType.SECRET_SET: self._handle_secret_set,
+            InboundDataType.SECRET_STATUS_REQUEST: self._handle_secret_status,
+            InboundDataType.TOOL_CONFIRM: self._handle_tool_confirm,
+            InboundDataType.RUNTIME_LIST: self._handle_runtime_list,
+            InboundDataType.RUNTIME_STATUS_REQUEST: self._handle_runtime_status,
+            InboundDataType.RUNTIME_CANCEL: self._handle_runtime_cancel,
+            InboundDataType.RUNTIME_INSTRUCTION: self._handle_runtime_instruction,
+            InboundDataType.RUNTIME_SUBSCRIBE: self._handle_runtime_subscribe,
         }
-        handler = handlers.get(event.type)
+        handler = handlers.get(package.data_type)
         if handler is None:
             self._reject(
-                event,
-                f"Request type '{event.type.value}' is not implemented yet.",
+                package,
+                f"Request type '{package.data_type.value}' is not implemented yet.",
                 code="NOT_IMPLEMENTED",
             )
             return
-        handler(event)
+        handler(package)
 
     # -- Emit helpers -----------------------------------------------------------
 
     def _reply(
         self,
-        request: Event,
-        event_type: EventType,
+        request: PortPackage,
+        data_type: InterfaceEndpoint.PortDataType,
         payload,
         session_id: str | None = None,
-        turn_signature: str | None = None,
         final: bool | None = None,
     ) -> None:
-        """Emit one outbound event correlated to the originating request.
+        """Emit one outbound package correlated to the originating request.
 
         `final` says whether this closes the request. Left unset it comes from the
         type, which is right for everything whose answer does not depend on which
@@ -602,41 +605,53 @@ class Orchestrator(AiixUnit):
         """
 
         self._publish(
-            Event(
-                type=event_type,
+            build_workflow_package(
+                data_type,
+                payload,
                 source=Source.ORCHESTRATOR,
-                payload=payload,
-                request_id=request.request_id,
+                signature=request.signature,
                 session_id=session_id or request.session_id,
-                turn_signature=turn_signature or request.turn_signature,
-                final=event_type.closes_request if final is None else final,
+                final=data_type.closes_request if final is None else final,
             )
         )
 
     def _accept(
         self,
-        request: Event,
+        request: PortPackage,
         summary: str,
         session_id: str | None = None,
-        turn_signature: str | None = None,
+        active_signature: str | None = None,
     ) -> None:
         """Emit the acceptance handshake for a valid request."""
 
         self._reply(
             request,
-            EventType.ACCEPTED,
-            Accepted(request_type=request.type.value, summary=summary),
+            FrontendDataType.ACCEPTED,
+            Accepted(
+                request_type=request.data_type.value,
+                summary=summary,
+                active_signature=active_signature,
+            ),
             session_id,
-            turn_signature,
         )
 
-    def _reject(self, request: Event, message: str, code: str = "INVALID_REQUEST") -> None:
+    def _reject(
+        self,
+        request: PortPackage,
+        message: str,
+        code: str = "INVALID_REQUEST",
+    ) -> None:
         """Emit one recoverable error signal for a rejected request."""
 
         self._reply(
             request,
-            EventType.ERROR,
-            Error(request_type=request.type.value, code=code, message=message, recoverable=True),
+            FrontendDataType.ERROR,
+            Error(
+                request_type=request.data_type.value,
+                code=code,
+                message=message,
+                recoverable=True,
+            ),
         )
 
     # -- Workspace init ---------------------------------------------------------
@@ -657,8 +672,8 @@ class Orchestrator(AiixUnit):
             )
         return executor
 
-    def _publish(self, event: Event) -> None:
-        """Send one outbound event to every attached frontend, through its port.
+    def _publish(self, package: PortPackage) -> None:
+        """Send one outbound package to attached frontends through addressed ports.
 
         Frontend traffic takes the same route as runtime traffic, which is the point:
         one conduit means one place that sees everything, so the activity tap covers
@@ -677,30 +692,30 @@ class Orchestrator(AiixUnit):
         nobody is listening to would have said.
         """
 
-        self._record_outbound(event)
-        request_id = event.request_id
+        self._record_outbound(package)
+        signature = package.signature
         with self._lock:
-            origin = self._request_origins.get(request_id) if request_id else None
+            origin = self._signature_origins.get(signature) if signature else None
             targets = [origin] if origin is not None else list(self._interfaces)
         for interface_id in targets:
-            self.io.get_port(interface_id).send(build_package("event", event=event))
+            self.io.get_port(interface_id).send(package)
         # After delivery, never before: forgetting first would send the closing event
         # itself to everyone.
-        if request_id and event.final:
-            self._forget_origin(request_id)
+        if signature and package.final:
+            self._forget_origin(signature)
 
-    def _publish_to(self, interface_id: str, event: Event) -> None:
-        """Send one outbound event to a single frontend, through its own port.
+    def _publish_to(self, interface_id: str, package: PortPackage) -> None:
+        """Send one outbound package to a single frontend through its port.
 
         The addressed form of `_publish`, for the handshake reply that exists to be
         delivered on one specific port rather than broadcast to whoever is attached.
         """
 
-        self._record_outbound(event)
-        self.io.get_port(interface_id).send(build_package("event", event=event))
+        self._record_outbound(package)
+        self.io.get_port(interface_id).send(package)
 
-    def _record_outbound(self, event: Event) -> None:
-        """Offer one outbound event to the activity recorder, never affecting delivery.
+    def _record_outbound(self, package: PortPackage) -> None:
+        """Offer an outbound package to the recorder without affecting delivery.
 
         The tap lives here rather than on the bus because this is now the only place
         outbound traffic passes: the bus carries inbound events alone, and a frontend
@@ -712,7 +727,7 @@ class Orchestrator(AiixUnit):
         if recorder is None:
             return
         try:
-            recorder.record("out", event)
+            recorder.record("out", package)
         except Exception:  # noqa: BLE001
             pass
 
@@ -722,27 +737,29 @@ class Orchestrator(AiixUnit):
         package: dict,
         source_id: str = "",
     ) -> None:
-        """Accept one package addressed to the Orchestrator.
+        """Accept one workflow package addressed to the Orchestrator.
 
-        Still transitional, but only inbound: a frontend *addresses* the Orchestrator
-        rather than writing to a plane, while the input plane is still what carries the
-        bytes. An `event` package is unwrapped and submitted; this is where the
-        Orchestrator's own inbox takes its place when it gets one. Outbound has no
-        counterpart any more — there is nothing to unwrap into, because each frontend's
-        own inbox is the destination.
+        The endpoint's receiver-owned data type is the dispatch selector itself. The
+        admitted package is submitted unchanged to the priority bus after remembering
+        the verified sending interface; there is no nested event to unwrap.
         """
 
-        name, data = read_package(package)
-        event = data.get("event")
-        if name == "event" and isinstance(event, Event):
-            self._remember_origin(event, source_id)
-            self._bus.submit(event)
+        data_type, _data = read_package(package)
+        if isinstance(data_type, InboundDataType):
+            workflow_package = (
+                package
+                if isinstance(package, PortPackage)
+                else PortPackage(package)
+            )
+            self._remember_origin(workflow_package, source_id)
+            self._bus.submit(workflow_package)
             return
         raise NotImplementedError(
-            f"Orchestrator has no handler for package '{name or '(unnamed)'}'."
+            "Orchestrator has no handler for port data type "
+            f"'{getattr(data_type, 'value', '(untyped)')}'."
         )
 
-    def _remember_origin(self, event: Event, source_id: str) -> None:
+    def _remember_origin(self, package: PortPackage, source_id: str) -> None:
         """Note which interface a request arrived on, so its answers can go back there.
 
         The identity comes from `Port`, which stamps it from the id it was bound to at
@@ -751,16 +768,16 @@ class Orchestrator(AiixUnit):
         answer to, and its events broadcast.
         """
 
-        request_id = event.request_id
-        if not request_id or not source_id:
+        signature = package.signature
+        if not signature or not source_id:
             return
         with self._lock:
             if source_id not in self._interfaces:
                 return
-            self._request_origins[request_id] = source_id
+            self._signature_origins[signature] = source_id
 
-    def _forget_origin(self, request_id: str) -> None:
-        """Drop one request's origin once nothing further can answer it.
+    def _forget_origin(self, signature: str) -> None:
+        """Drop one workflow signature's origin once nothing can answer it.
 
         Without this the map grows for the life of the process, one entry per request
         ever sent. A closing event is the signal because it is the same signal the
@@ -768,7 +785,7 @@ class Orchestrator(AiixUnit):
         """
 
         with self._lock:
-            self._request_origins.pop(request_id, None)
+            self._signature_origins.pop(signature, None)
 
     def attach_interface(
         self,
@@ -798,11 +815,12 @@ class Orchestrator(AiixUnit):
             self._interfaces[interface_id] = InterfaceEndpoint(interface_id, deliver)
         self._publish_to(
             interface_id,
-            Event(
-                type=EventType.INTERFACE_ATTACHED,
+            build_workflow_package(
+                FrontendDataType.INTERFACE_ATTACHED,
+                InterfaceAttached(interface_id=interface_id),
                 source=Source.ORCHESTRATOR,
-                payload=InterfaceAttached(interface_id=interface_id),
-                request_id=new_message_id("req"),
+                signature=new_message_id("sig"),
+                final=True,
             ),
         )
         return interface_id
@@ -831,9 +849,9 @@ class Orchestrator(AiixUnit):
         with self._lock:
             existed = self._interfaces.pop(interface_id, None) is not None
             if existed:
-                self._request_origins = {
-                    request_id: origin
-                    for request_id, origin in self._request_origins.items()
+                self._signature_origins = {
+                    signature: origin
+                    for signature, origin in self._signature_origins.items()
                     if origin != interface_id
                 }
             abandoned = existed and not self._interfaces
@@ -1025,9 +1043,10 @@ class Orchestrator(AiixUnit):
         Ports are the reason the Orchestrator can watch everything: this traffic never
         touches the event bus, so without this tap it would be invisible.
 
-        The whole package is recorded, not just its topic. A log saying `tool_exec`
-        without the tool, arguments or signature says an exchange happened but not
-        what it was — which is no use for the thing developer mode exists to answer.
+        The whole package is recorded, not just its data type. A log saying
+        `standby_tool.tool.exec` without the tool, arguments or signature says an
+        exchange happened but not what it was — which is no use for the thing
+        developer mode exists to answer.
 
         `outcome` says what became of the send. A refused one is recorded as well as an
         accepted one: a message to a target that is gone is the line a trace most wants,
@@ -1037,19 +1056,18 @@ class Orchestrator(AiixUnit):
         recorder = self._activity_recorder
         if recorder is None:
             return
-        name, data = read_package(package)
+        data_type, data = read_package(package)
         recorder.record(
             "port",
-            Event(
-                type=EventType.RUNTIME_INSTRUCTION,
-                source=Source.ORCHESTRATOR,
-                payload=RuntimeInstructionRequest(
+            build_workflow_package(
+                InboundDataType.RUNTIME_INSTRUCTION,
+                RuntimeInstructionRequest(
                     runtime_id=target_id,
                     content=json.dumps(
                         {
                             "from": source_id,
                             "to": target_id,
-                            "name": name,
+                            "data_type": getattr(data_type, "value", None),
                             "outcome": outcome,
                             "data": _describe(data),
                         },
@@ -1057,6 +1075,7 @@ class Orchestrator(AiixUnit):
                         sort_keys=True,
                     ),
                 ),
+                source=Source.ORCHESTRATOR,
             ),
         )
 
@@ -1098,7 +1117,7 @@ class Orchestrator(AiixUnit):
             # Recording is observational: failing to start it must not stop startup.
             self._activity_recorder = None
 
-    def _handle_workspace_init(self, request: Event) -> None:
+    def _handle_workspace_init(self, request: PortPackage) -> None:
         """Establish the workspace and bind the services to it.
 
         This is the first step of startup. On success the orchestrator becomes
@@ -1131,8 +1150,8 @@ class Orchestrator(AiixUnit):
         # object, correlated to the request that asked for it. Everything it emits
         # then travels the same outbound route as everything else.
         context.subagent_service.set_event_sink_factory(
-            lambda request_id: GatewayEventSink(
-                request_id,
+            lambda signature: GatewayEventSink(
+                signature,
                 publish=self._publish,
             )
         )
@@ -1195,7 +1214,7 @@ class Orchestrator(AiixUnit):
         self._accept(request, "Workspace ready.")
         self._reply(
             request,
-            EventType.WORKSPACE_STATUS,
+            FrontendDataType.WORKSPACE_STATUS,
             WorkspaceStatus(
                 status="ready",
                 root=str(workspace.root),
@@ -1205,7 +1224,7 @@ class Orchestrator(AiixUnit):
 
     # -- Fast, runtime-independent requests -------------------------------------
 
-    def _handle_status_check(self, request: Event) -> None:
+    def _handle_status_check(self, request: PortPackage) -> None:
         """Confirm the orchestration layer is alive and ready."""
 
         own_status = self.check_status()
@@ -1234,13 +1253,13 @@ class Orchestrator(AiixUnit):
         self._accept(request, "Request accepted.")
         self._reply(
             request,
-            EventType.BACKEND_STATUS,
+            FrontendDataType.BACKEND_STATUS,
             BackendStatus(status=readiness, message=own_status.message, units=units),
         )
 
     # -- Frontend runtime controls ---------------------------------------------
 
-    def _handle_runtime_list(self, request: Event) -> None:
+    def _handle_runtime_list(self, request: PortPackage) -> None:
         """Return the complete live/durable runtime tree for one session."""
 
         session_id = self._runtime_request_session(request)
@@ -1254,12 +1273,12 @@ class Orchestrator(AiixUnit):
         self._accept(request, "Runtime catalog ready.", session_id=session_id)
         self._reply(
             request,
-            EventType.RUNTIME_CATALOG,
+            FrontendDataType.RUNTIME_CATALOG,
             RuntimeCatalog(runtimes=states),
             session_id=session_id,
         )
 
-    def _handle_runtime_status(self, request: Event) -> None:
+    def _handle_runtime_status(self, request: PortPackage) -> None:
         """Return one live snapshot or durable terminal runtime record."""
 
         session_id = self._runtime_request_session(request)
@@ -1285,12 +1304,12 @@ class Orchestrator(AiixUnit):
         self._accept(request, "Runtime status ready.", session_id=session_id)
         self._reply(
             request,
-            EventType.RUNTIME_STATUS,
+            FrontendDataType.RUNTIME_STATUS,
             RuntimeStatusPayload(runtime=_runtime_state(state)),
             session_id=session_id,
         )
 
-    def _handle_runtime_cancel(self, request: Event) -> None:
+    def _handle_runtime_cancel(self, request: PortPackage) -> None:
         """Cancel runtime work after validating session ownership."""
 
         session_id = self._runtime_request_session(request)
@@ -1325,7 +1344,7 @@ class Orchestrator(AiixUnit):
         accepted = reply is not None and reply.message_type is RuntimeMessageType.ACCEPTED
         self._reply(
             request,
-            EventType.RUNTIME_CONTROL,
+            FrontendDataType.RUNTIME_CONTROL,
             RuntimeControl(
                 action="cancel",
                 runtime_id=payload.runtime_id,
@@ -1338,7 +1357,7 @@ class Orchestrator(AiixUnit):
             final=True,
         )
 
-    def _handle_runtime_instruction(self, request: Event) -> None:
+    def _handle_runtime_instruction(self, request: PortPackage) -> None:
         """Deliver an instruction to a live runtime's safe-checkpoint mailbox."""
 
         session_id = self._runtime_request_session(request)
@@ -1390,7 +1409,7 @@ class Orchestrator(AiixUnit):
 
         outcome = self.io.get_port(payload.runtime_id).send(
             build_package(
-                "session_input",
+                AgentRuntimeModule.PortDataType.SESSION_INPUT,
                 content=payload.content,
                 request=request,
                 runtime_control=True,
@@ -1408,7 +1427,7 @@ class Orchestrator(AiixUnit):
             return
         self._reply(
             request,
-            EventType.RUNTIME_CONTROL,
+            FrontendDataType.RUNTIME_CONTROL,
             RuntimeControl(
                 action="instruction",
                 runtime_id=payload.runtime_id,
@@ -1420,7 +1439,7 @@ class Orchestrator(AiixUnit):
             final=False,
         )
 
-    def _handle_runtime_subscribe(self, request: Event) -> None:
+    def _handle_runtime_subscribe(self, request: PortPackage) -> None:
         """Enable or disable lifecycle projections for a session runtime scope."""
 
         session_id = self._runtime_request_session(request)
@@ -1462,12 +1481,12 @@ class Orchestrator(AiixUnit):
         self._accept(request, "Runtime subscription updated.", session_id=session_id)
         self._reply(
             request,
-            EventType.RUNTIME_SUBSCRIPTION,
+            FrontendDataType.RUNTIME_SUBSCRIPTION,
             RuntimeSubscription(runtime_id=runtime_id, enabled=payload.enabled),
             session_id=session_id,
         )
 
-    def _runtime_request_session(self, request: Event) -> str | None:
+    def _runtime_request_session(self, request: PortPackage) -> str | None:
         """Validate that a frontend runtime request names a durable session."""
 
         session_id = request.session_id
@@ -1483,7 +1502,7 @@ class Orchestrator(AiixUnit):
 
     def _route_frontend_runtime(
         self,
-        request: Event,
+        request: PortPackage,
         session_id: str,
         runtime_id: str,
         message_type: RuntimeMessageType,
@@ -1502,7 +1521,7 @@ class Orchestrator(AiixUnit):
                 source_runtime_id=None,
                 target_runtime_id=runtime_id,
                 session_id=session_id,
-                signature=request.request_id or new_message_id("runtime_control"),
+                signature=request.signature or new_message_id("runtime_control"),
                 payload=payload if payload is not None else RuntimeEmpty(),
             )
         )
@@ -1522,11 +1541,12 @@ class Orchestrator(AiixUnit):
         if not watched:
             return
         self._publish(
-            Event(
-                type=EventType.RUNTIME_UPDATED,
+            build_workflow_package(
+                FrontendDataType.RUNTIME_UPDATED,
+                RuntimeUpdated(runtime=_runtime_state(snapshot)),
                 source=Source.ORCHESTRATOR,
-                payload=RuntimeUpdated(runtime=_runtime_state(snapshot)),
                 session_id=session_id,
+                final=False,
             )
         )
 
@@ -1550,7 +1570,7 @@ class Orchestrator(AiixUnit):
             return None
         return registry.owning_session_id(snapshot.runtime_id)
 
-    def _handle_session_create(self, request: Event) -> None:
+    def _handle_session_create(self, request: PortPackage) -> None:
         """Create one new session."""
 
         payload = request.payload
@@ -1563,12 +1583,12 @@ class Orchestrator(AiixUnit):
         self._accept(request, "Session created.", session_id=session.session_id)
         self._reply(
             request,
-            EventType.SESSION_STATUS,
+            FrontendDataType.SESSION_STATUS,
             SessionStatus(status="created"),
             session_id=session.session_id,
         )
 
-    def _handle_session_list(self, request: Event) -> None:
+    def _handle_session_list(self, request: PortPackage) -> None:
         """Return newest-first summaries of all durable sessions."""
 
         sessions = [
@@ -1628,11 +1648,11 @@ class Orchestrator(AiixUnit):
         self._accept(request, "Session catalog ready.")
         self._reply(
             request,
-            EventType.SESSION_CATALOG,
+            FrontendDataType.SESSION_CATALOG,
             SessionCatalog(sessions=summaries),
         )
 
-    def _handle_session_resume(self, request: Event) -> None:
+    def _handle_session_resume(self, request: PortPackage) -> None:
         """Reactivate one durable session and return its visible history."""
 
         payload = request.payload
@@ -1645,9 +1665,9 @@ class Orchestrator(AiixUnit):
         if self.has_active_run(session_id):
             self._reply(
                 request,
-                EventType.ACCEPTED,
+                FrontendDataType.ACCEPTED,
                 Accepted(
-                    request_type=request.type.value,
+                    request_type=request.data_type.value,
                     summary="The session is busy with an active run.",
                     status="busy",
                 ),
@@ -1667,7 +1687,7 @@ class Orchestrator(AiixUnit):
         main_agent = _main_agent(session)
         self._reply(
             request,
-            EventType.SESSION_RESUMED,
+            FrontendDataType.SESSION_RESUMED,
             SessionResumed(
                 title=session.title,
                 status=session.status,
@@ -1700,7 +1720,7 @@ class Orchestrator(AiixUnit):
             session_id=session_id,
         )
 
-    def _handle_session_config_update(self, request: Event) -> None:
+    def _handle_session_config_update(self, request: PortPackage) -> None:
         """Merge a validated configuration update into an existing session."""
 
         session_id = request.session_id
@@ -1714,9 +1734,9 @@ class Orchestrator(AiixUnit):
         if self.has_active_run(session_id):
             self._reply(
                 request,
-                EventType.ACCEPTED,
+                FrontendDataType.ACCEPTED,
                 Accepted(
-                    request_type=request.type.value,
+                    request_type=request.data_type.value,
                     summary="The session is busy with an active run.",
                     status="busy",
                     active_signature=_active_signature(
@@ -1734,12 +1754,12 @@ class Orchestrator(AiixUnit):
         self._accept(request, "Session configuration updated.", session_id=session_id)
         self._reply(
             request,
-            EventType.SESSION_UPDATED,
+            FrontendDataType.SESSION_UPDATED,
             _session_updated_payload(session, title_source="frontend"),
             session_id=session_id,
         )
 
-    def _handle_session_stop(self, request: Event) -> None:
+    def _handle_session_stop(self, request: PortPackage) -> None:
         """Stop a session, cancelling any run still active on it."""
 
         session_id = request.session_id
@@ -1757,10 +1777,13 @@ class Orchestrator(AiixUnit):
 
         self._accept(request, "Session stopped.", session_id=session_id)
         self._reply(
-            request, EventType.SESSION_STATUS, SessionStatus(status="stopped"), session_id=session_id
+            request,
+            FrontendDataType.SESSION_STATUS,
+            SessionStatus(status="stopped"),
+            session_id=session_id,
         )
 
-    def _handle_secret_set(self, request: Event) -> None:
+    def _handle_secret_set(self, request: PortPackage) -> None:
         """Store or clear a model-provider secret in the in-memory secret store."""
 
         payload = request.payload
@@ -1777,7 +1800,7 @@ class Orchestrator(AiixUnit):
         self._accept(request, summary)
         self._emit_secret_status(request, secret_name)
 
-    def _handle_secret_status(self, request: Event) -> None:
+    def _handle_secret_status(self, request: PortPackage) -> None:
         """Report whether a named secret is available, adopting one from the env."""
 
         secret_name = str(getattr(request.payload, "secret_name", None) or DEFAULT_SECRET_NAME)
@@ -1785,12 +1808,12 @@ class Orchestrator(AiixUnit):
         self._accept(request, "Secret status.")
         self._emit_secret_status(request, secret_name)
 
-    def _emit_secret_status(self, request: Event, secret_name: str) -> None:
+    def _emit_secret_status(self, request: PortPackage, secret_name: str) -> None:
         """Emit the current status of one named secret (never the raw value)."""
 
         self._reply(
             request,
-            EventType.SECRET_STATUS,
+            FrontendDataType.SECRET_STATUS,
             SecretStatus(
                 secret_name=secret_name,
                 is_set=self._ctx.secret_store.has_secret(secret_name),
@@ -1798,7 +1821,7 @@ class Orchestrator(AiixUnit):
             ),
         )
 
-    def _handle_tool_confirm(self, request: Event) -> None:
+    def _handle_tool_confirm(self, request: PortPackage) -> None:
         """Answer the open confirmation request a paused agent is waiting on.
 
         There is no confirmation broker any more. The agent that asked holds the
@@ -1985,19 +2008,23 @@ class Orchestrator(AiixUnit):
         if runtime is None:
             return
         for instruction in runtime.drain_instructions():
-            name, data = read_package(instruction.payload)
-            request = data.get("request")
-            if name == "update":
+            data_type, data = read_package(instruction.payload)
+            if data_type is StandbyToolModule.PortDataType.UPDATE:
                 # An answer to something this runtime asked. Applying it to its own
                 # controller is what unblocks the tool waiting on `await_response`;
                 # nothing about it is work, so it never starts an operation.
                 self._apply_tool_update(runtime, data)
                 continue
-            if name and name != "tool_exec":
+            if (
+                data_type is not None
+                and data_type is not StandbyToolModule.PortDataType.TOOL_EXEC
+            ):
                 raise NotImplementedError(
-                    f"Standby tool runtime has no handler for package '{name}'."
+                    "Standby tool runtime has no handler for port data type "
+                    f"'{data_type.value}'."
                 )
-            if not isinstance(request, Event):
+            request = instruction.payload
+            if not isinstance(request, PortPackage):
                 continue
             if not self._handle_tool_exec(request):
                 try:
@@ -2037,7 +2064,7 @@ class Orchestrator(AiixUnit):
         """Return explicit opt-in concurrency metadata for one tool operation."""
 
         request = operation.request
-        payload = request.payload if isinstance(request, Event) else None
+        payload = request.payload if isinstance(request, PortPackage) else None
         definition = (
             self._exec_tools.get_definition(payload.tool_name)
             if isinstance(payload, ToolExec) and self._exec_tools is not None
@@ -2086,11 +2113,11 @@ class Orchestrator(AiixUnit):
         if not snapshot.pending_instructions or snapshot.active_operations:
             return
         session_id = snapshot.session_id
-        request = Event(
-            type=EventType.RUN_MESSAGE,
+        request = build_workflow_package(
+            InboundDataType.RUN_MESSAGE,
+            RunMessage(content="", origin="runtime"),
             source=Source.ORCHESTRATOR,
-            payload=RunMessage(content="", origin="runtime"),
-            request_id=new_message_id("req_wake"),
+            signature=new_message_id("sig_wake"),
             session_id=session_id,
         )
         try:
@@ -2111,7 +2138,7 @@ class Orchestrator(AiixUnit):
     def _start_wake_turn(
         self,
         runtime: "RuntimeObject",
-        request: Event,
+        request: PortPackage,
         session_id: str,
         adapter_type: str,
     ) -> None:
@@ -2133,7 +2160,7 @@ class Orchestrator(AiixUnit):
     def _start_wake_operation(
         self,
         runtime: "RuntimeObject",
-        request: Event,
+        request: PortPackage,
         session_id: str,
         adapter_type: str,
     ) -> bool:
@@ -2143,7 +2170,7 @@ class Orchestrator(AiixUnit):
             runtime.start_operation(
                 RuntimeOperationKey(
                     source_runtime_id="orchestrator",
-                    signature=request.request_id or new_message_id("turn"),
+                    signature=request.signature or new_message_id("turn"),
                 ),
                 AgentTurnPayload(
                     request=request,
@@ -2171,7 +2198,7 @@ class Orchestrator(AiixUnit):
     # -- Run control ------------------------------------------------------------
 
     def _submit_background_result(self, result: BackgroundResult) -> None:
-        """Send one background result to the session agent as an `update` package.
+        """Send a background result with the agent receiver's `UPDATE` data type.
 
         Nothing in the transport promises a response to a request. This is simply an
         update naming the signature it concerns; the agent decides what an update about
@@ -2198,7 +2225,7 @@ class Orchestrator(AiixUnit):
         )
         outcome = self.io.get_port(runtime.runtime_id).send(
             build_package(
-                "update",
+                AgentRuntimeModule.PortDataType.UPDATE,
                 **response.to_dict(),
                 # How the agent should treat it, and how to persist it. A finished
                 # result is worth reasoning about, unlike a status report.
@@ -2224,7 +2251,7 @@ class Orchestrator(AiixUnit):
             return False
         return runtime.check_status().active_operations > 0
 
-    def _handle_run_stop(self, request: Event) -> None:
+    def _handle_run_stop(self, request: PortPackage) -> None:
         """Interrupt the active run for one session.
 
         Serviced on the dispatch loop from the emergency plane, so it fires the run's
@@ -2246,7 +2273,7 @@ class Orchestrator(AiixUnit):
                     source_runtime_id=None,
                     target_runtime_id=agent_runtime.runtime_id,
                     session_id=session_id,
-                    signature=request.request_id or new_message_id("runtime_control"),
+                    signature=request.signature or new_message_id("runtime_control"),
                     payload=RuntimeCancel(
                         reason="run interrupted",
                         terminate=False,
@@ -2260,13 +2287,13 @@ class Orchestrator(AiixUnit):
                 request,
                 "Run interrupt requested.",
                 session_id=session_id,
-                turn_signature=active_signature,
+                active_signature=active_signature,
             )
             return
 
         self._reject(request, "No active run exists for the requested session.")
 
-    def _handle_run_message(self, request: Event) -> None:
+    def _handle_run_message(self, request: PortPackage) -> None:
         """Route one conversation turn to a dedicated worker thread.
 
         `RUN_MESSAGE` is the hot path: it carries only `content` plus an existing
@@ -2291,9 +2318,9 @@ class Orchestrator(AiixUnit):
         if direct_tool_call_active:
             self._reply(
                 request,
-                EventType.ACCEPTED,
+                FrontendDataType.ACCEPTED,
                 Accepted(
-                    request_type=request.type.value,
+                    request_type=request.data_type.value,
                     summary="The session is busy with an active run.",
                     status="busy",
                 ),
@@ -2332,15 +2359,15 @@ class Orchestrator(AiixUnit):
                 self._accept(request, "Instruction accepted.", session_id=session_id)
                 self._reply(
                     request,
-                    EventType.AGENT_INSTRUCTION,
+                    FrontendDataType.AGENT_INSTRUCTION,
                     AgentInstruction(status="queued", runtime_id=runtime.runtime_id),
                     session_id=session_id,
                 )
 
-            signature = request.request_id or new_message_id("instruction")
+            signature = request.signature or new_message_id("instruction")
             outcome = self.io.get_port(runtime.runtime_id).send(
                 build_package(
-                    "session_input",
+                    AgentRuntimeModule.PortDataType.SESSION_INPUT,
                     signature=signature,
                     content=content,
                     role=role,
@@ -2361,7 +2388,7 @@ class Orchestrator(AiixUnit):
 
         key = RuntimeOperationKey(
             source_runtime_id="frontend",
-            signature=request.request_id or new_message_id("turn"),
+            signature=request.signature or new_message_id("turn"),
         )
         agent = self._ctx.session_service.get_agent(session_id, runtime.runtime_id)
         started = runtime.start_operation(
@@ -2397,7 +2424,7 @@ class Orchestrator(AiixUnit):
                 code=("RUNTIME_OVERLOADED" if started.retryable else "BUSY"),
             )
 
-    def _handle_tool_exec(self, request: Event) -> bool:
+    def _handle_tool_exec(self, request: PortPackage) -> bool:
         """Start one signed tool request on the session's Standby Tool Runtime.
 
         Returns whether the operation started. A refusal here is capacity, not
@@ -2542,11 +2569,15 @@ class Orchestrator(AiixUnit):
             return ToolResult(tool_name="tool", success=False, error="Invalid tool request.")
 
         session_id = request.session_id or ""
-        turn_signature = request.turn_signature or ""
+        turn_signature = str(request.data.get("turn_signature") or "")
+        frontend_signature = request.data.get("frontend_signature")
+        frontend_signature = (
+            str(frontend_signature) if isinstance(frontend_signature, str) else None
+        )
 
         # A fresh sink bound to the parent request correlates stream chunks (and any
         # nested subagent events) back to the originating run.
-        sink = GatewayEventSink(request.request_id, publish=self._publish)
+        sink = GatewayEventSink(frontend_signature, publish=self._publish)
         session_config: dict[str, object] | None = None
         try:
             session_config = self._ctx.session_service.get_agent_config(
@@ -2565,7 +2596,7 @@ class Orchestrator(AiixUnit):
             turn_signature=turn_signature,
             workspace=payload.workspace,
             stream_id=payload.stream_id,
-            request_id=request.request_id,
+            frontend_signature=frontend_signature,
         )
         context = ToolExecutionContext(
             signature=payload.signature,
@@ -2578,7 +2609,7 @@ class Orchestrator(AiixUnit):
             session_config=session_config,
             cancellation=runtime_context.cancellation,
             command_call_id=payload.command_call_id,
-            request_id=request.request_id,
+            frontend_signature=frontend_signature,
             runtime_id=runtime_context.runtime_id,
             source_runtime_id=runtime_context.key.source_runtime_id,
             # The tool runtime's own conduit. A tool that starts background work

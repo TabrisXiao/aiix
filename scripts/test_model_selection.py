@@ -11,10 +11,14 @@ from pathlib import Path
 
 from aiix.bootstrap import build_orchestrator
 from aiix.orchestration.event_contract import (
-    Event,
-    EventType,
     SessionConfigUpdate,
     Source,
+    build_workflow_package,
+)
+from aiix.orchestration.ports import (
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
+    PortPackage,
 )
 from aiix.runtime.usage_cost_plugin import OpenAIUsageCostPlugin
 from aiix_interface import EventBus, GatewayClient, InterfaceConfig, InterfaceProtocol
@@ -28,8 +32,8 @@ def _wait_for_backend_model(inbox, orchestrator, session_id: str, expected: str)
     while time.monotonic() < deadline:
         item = inbox.poll(timeout=0.05)
         if (
-            isinstance(item, Event)
-            and item.type is EventType.SESSION_UPDATED
+            isinstance(item, PortPackage)
+            and item.data_type is InterfaceEndpoint.PortDataType.SESSION_UPDATED
             and item.session_id == session_id
         ):
             current = orchestrator.context.session_service.get_session_config(
@@ -165,11 +169,11 @@ def main() -> int:
             )
 
             bus.put_input(
-                Event(
-                    type=EventType.SESSION_CONFIG_UPDATE,
+                build_workflow_package(
+                    OrchestratorEndpoint.PortDataType.SESSION_CONFIG_UPDATE,
+                    SessionConfigUpdate(session_config={"model": "missing-model"}),
                     source=Source.FRONTEND,
-                    payload=SessionConfigUpdate(session_config={"model": "missing-model"}),
-                    request_id="req_bad_model",
+                    signature="sig_bad_model",
                     session_id=client.session_id,
                 )
             )
@@ -178,9 +182,9 @@ def main() -> int:
             while time.monotonic() < deadline:
                 item = client.inbox.poll(timeout=0.05)
                 if (
-                    isinstance(item, Event)
-                    and item.type is EventType.ERROR
-                    and item.request_id == "req_bad_model"
+                    isinstance(item, PortPackage)
+                    and item.data_type is InterfaceEndpoint.PortDataType.ERROR
+                    and item.signature == "sig_bad_model"
                 ):
                     model_error = item
                     break

@@ -1,4 +1,4 @@
-"""aiix TUI wrapper built with the shared interface protocol and event contract."""
+"""aiix TUI wrapper built with the shared interface and port-package contracts."""
 
 __all__ = ["__version__"]
 

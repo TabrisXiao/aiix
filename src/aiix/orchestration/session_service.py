@@ -566,7 +566,7 @@ class SessionService:
         session_id: str,
         runtime_id: str,
         turn_signature: str,
-        request_id: str | None,
+        frontend_signature: str | None,
     ) -> SessionRecord:
         """Record minimal identity needed to explain an interrupted active turn."""
 
@@ -580,7 +580,7 @@ class SessionService:
             recovery["active_turn"] = {
                 "runtime_id": runtime_id,
                 "turn_signature": turn_signature,
-                "request_id": request_id,
+                "frontend_signature": frontend_signature,
                 "status": "running",
                 "started_at": timestamp,
                 "updated_at": timestamp,

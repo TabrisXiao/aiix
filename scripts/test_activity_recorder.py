@@ -19,13 +19,19 @@ from aiix.orchestration.event_bus import EventBus  # noqa: E402
 from aiix.orchestration.ports import (  # noqa: E402
     PORT_INVALID_TARGET,
     PORT_UNKNOWN_DATA,
+    InterfaceEndpoint,
+    OrchestratorEndpoint,
     build_package,
 )
 from aiix.orchestration.event_contract import (  # noqa: E402
-    Event,
-    EventType,
+    Empty,
     SecretSet,
     Source,
+    build_workflow_package,
+)
+from aiix.runtime.runtime_modules import (  # noqa: E402
+    AgentRuntimeModule,
+    StandbyToolModule,
 )
 from aiix_interface import InterfaceConfig  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
@@ -46,11 +52,11 @@ def _test_redacts_credentials() -> None:
         recorder = ActivityRecorder(Path(temp_dir) / "dev_act_records")
         recorder.record(
             "in",
-            Event(
-                type=EventType.SECRET_SET,
+            build_workflow_package(
+                OrchestratorEndpoint.PortDataType.SECRET_SET,
+                SecretSet(value="sk-super-secret", secret_name="openai_api_key"),
                 source=Source.FRONTEND,
-                payload=SecretSet(value="sk-super-secret", secret_name="openai_api_key"),
-                request_id="req_secret",
+                signature="sig_secret",
             ),
         )
         recorder.close()
@@ -58,11 +64,11 @@ def _test_redacts_credentials() -> None:
         raw = recorder.path.read_text(encoding="utf-8")
         assert "sk-super-secret" not in raw, raw
         records = _read_records(recorder.path)
-        assert records[0]["data"]["value"] == "[redacted]"
+        assert records[0]["data"]["payload"]["value"] == "[redacted]"
         # Redaction must not swallow the surrounding context.
-        assert records[0]["data"]["secret_name"] == "openai_api_key"
+        assert records[0]["data"]["payload"]["secret_name"] == "openai_api_key"
         assert records[0]["direction"] == "in"
-        assert records[0]["type"] == "request.secret.set"
+        assert records[0]["data_type"] == "request.secret.set"
     print("credential redaction: ok")
 
 
@@ -101,17 +107,19 @@ def _test_records_both_directions() -> None:
         orchestrator, _ = build_orchestrator(bus=bus)
         orchestrator._activity_recorder = recorder  # noqa: SLF001
         bus.put_input(
-            Event(
-                type=EventType.STATUS_CHECK,
+            build_workflow_package(
+                OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                Empty(),
                 source=Source.FRONTEND,
-                request_id="req_in",
+                signature="sig_in",
             )
         )
         orchestrator._publish(  # noqa: SLF001
-            Event(
-                type=EventType.ACCEPTED,
+            build_workflow_package(
+                InterfaceEndpoint.PortDataType.ACCEPTED,
+                Empty(),
                 source=Source.ORCHESTRATOR,
-                request_id="req_in",
+                signature="sig_in",
             )
         )
         recorder.close()
@@ -191,10 +199,11 @@ def _test_port_traffic_records_both_ends_and_payload() -> None:
             port = main_runtime.conduit.get_any_port("standby_tool")
             assert port is not None
             port.send(
-                {
-                    "name": "tool_exec",
-                    "data": {"signature": "sig_probe", "tool_name": "shell_command"},
-                }
+                build_package(
+                    StandbyToolModule.PortDataType.TOOL_EXEC,
+                    signature="sig_probe",
+                    tool_name="shell_command",
+                )
             )
 
             recorder = app.orchestrator._activity_recorder  # noqa: SLF001
@@ -204,7 +213,9 @@ def _test_port_traffic_records_both_ends_and_payload() -> None:
                 for record in _read_records(recorder.path):
                     if record["direction"] != "port":
                         continue
-                    content = record.get("data", {}).get("content", "")
+                    content = (
+                        record.get("data", {}).get("payload", {}).get("content", "")
+                    )
                     if "sig_probe" in content:
                         entry = json.loads(content)
                         break
@@ -213,13 +224,16 @@ def _test_port_traffic_records_both_ends_and_payload() -> None:
             # Both ends: a log naming only the receiver describes half an exchange.
             assert entry["from"] == session.main_runtime_id, entry
             assert entry["to"] == tool_runtime_id, entry
-            # And the payload, not just the topic.
-            assert entry["name"] == "tool_exec", entry
+            # And the payload, not just the data type.
+            assert (
+                entry["data_type"]
+                == StandbyToolModule.PortDataType.TOOL_EXEC.value
+            ), entry
             assert entry["data"]["signature"] == "sig_probe", entry
             assert entry["data"]["tool_name"] == "shell_command", entry
         finally:
             app.stop()
-    print("port records name both ends and the payload: ok")
+    print("port records data type, both ends, and the payload: ok")
 
 
 def _test_enabled_records_real_traffic() -> None:
@@ -257,8 +271,8 @@ def _test_enabled_records_real_traffic() -> None:
             # `port` for the hop that carries it to a particular frontend.
             assert {"in", "out", "port"} <= directions, directions
             assert any(
-                record["type"] == "request.run.message" for record in records
-            ), sorted({record["type"] for record in records})
+                record["data_type"] == "request.run.message" for record in records
+            ), sorted({record["data_type"] for record in records})
             assert recorder.path.parent.name == "dev_act_records"
         finally:
             app.stop()
@@ -279,16 +293,16 @@ def _test_refused_sends_are_recorded() -> None:
         orchestrator._activity_recorder = recorder  # noqa: SLF001
 
         assert orchestrator.io.get_port("runtime_not_here").send(
-            build_package("update", content="GHOST")
+            build_package(AgentRuntimeModule.PortDataType.UPDATE, content="GHOST")
         ) == PORT_INVALID_TARGET
-        # Malformed too: a package with no name never reaches a target either.
+        # Malformed too: a package with no data type never reaches a target either.
         assert orchestrator.io.get_port("runtime_not_here").send(
             {"not": "a package"}
         ) == PORT_UNKNOWN_DATA
         recorder.close()
 
         bodies = [
-            json.loads(record["data"]["content"])
+            json.loads(record["data"]["payload"]["content"])
             for record in _read_records(recorder.path)
             if record["direction"] == "port"
         ]
@@ -316,25 +330,40 @@ def _test_every_inbound_route_is_recorded() -> None:
         bus = EventBus()
         bus.set_recorder(recorder)
         bus.put_input(
-            Event(type=EventType.STATUS_CHECK, source=Source.FRONTEND, request_id="req_direct")
+            build_workflow_package(
+                OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                Empty(),
+                source=Source.FRONTEND,
+                signature="sig_direct",
+            )
         )
         bus.submit(
-            Event(type=EventType.STATUS_CHECK, source=Source.FRONTEND, request_id="req_port")
+            build_workflow_package(
+                OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                Empty(),
+                source=Source.FRONTEND,
+                signature="sig_port",
+            )
         )
-        # Emergency events route by the event's own type, whichever door they came in.
+        # Emergency packages route by their own data type, whichever door they use.
         bus.submit(
-            Event(type=EventType.RUN_STOP, source=Source.FRONTEND, request_id="req_stop")
+            build_workflow_package(
+                OrchestratorEndpoint.PortDataType.RUN_STOP,
+                Empty(),
+                source=Source.FRONTEND,
+                signature="sig_stop",
+            )
         )
         recorder.close()
 
         inbound = {
-            record["request_id"]
+            record["data"]["signature"]
             for record in _read_records(recorder.path)
             if record["direction"] == "in"
         }
-        assert inbound == {"req_direct", "req_port", "req_stop"}, inbound
+        assert inbound == {"sig_direct", "sig_port", "sig_stop"}, inbound
         # And the emergency one really did take the emergency plane.
-        assert bus.read_next(timeout=0.5).request_id == "req_stop"
+        assert bus.read_next(timeout=0.5).signature == "sig_stop"
     print("every inbound route is recorded: ok")
 
 
@@ -363,8 +392,11 @@ def _test_the_frontend_has_one_inbound_route() -> None:
             # An *interactive* request, not a startup one: startup already went by
             # port, so looking only for "some port record from the frontend" would
             # pass whether or not this change happened.
-            request_id = app.client.send_message("hello there")
-            assert app.wait_for(lambda event: event.type is EventType.RUN_RESPONSE)
+            signature = app.client.send_message("hello there")
+            assert app.wait_for(
+                lambda package: package.data_type
+                is InterfaceEndpoint.PortDataType.RUN_RESPONSE
+            )
 
             def port_sends_of(request: str) -> list[dict]:
                 found = []
@@ -372,19 +404,19 @@ def _test_the_frontend_has_one_inbound_route() -> None:
                     if record["direction"] != "port":
                         continue
                     try:
-                        body = json.loads(record["data"]["content"])
+                        body = json.loads(record["data"]["payload"]["content"])
                     except (KeyError, ValueError):
                         continue
-                    event = body.get("data", {}).get("event")
-                    if isinstance(event, dict) and event.get("request_id") == request:
+                    data = body.get("data", {})
+                    if data.get("signature") == request:
                         found.append(body)
                 return found
 
             deadline = time.monotonic() + 5.0
-            carried = port_sends_of(request_id)
+            carried = port_sends_of(signature)
             while time.monotonic() < deadline and not carried:
                 time.sleep(0.05)
-                carried = port_sends_of(request_id)
+                carried = port_sends_of(signature)
 
             assert carried, (
                 "the run message reached the orchestrator with no port record: it "
@@ -395,9 +427,11 @@ def _test_the_frontend_has_one_inbound_route() -> None:
                 "the run message was recorded, but not as sent by the frontend: "
                 f"{sorted({body['from'] for body in carried})}"
             )
-            assert {body["name"] for body in outbound} == {"event"}, outbound
+            assert {body["data_type"] for body in outbound} == {
+                OrchestratorEndpoint.PortDataType.RUN_MESSAGE.value
+            }, outbound
             assert all(
-                body["data"]["event"]["type"] == "request.run.message"
+                body["data"]["signature"] == signature
                 for body in outbound
             ), outbound
         finally:

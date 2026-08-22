@@ -47,9 +47,9 @@ class ToolExecutionContext:
     # Present only for interface-originated direct tool calls. It links tools
     # that create durable objects (such as subagents) back to session history.
     command_call_id: str | None = None
-    # The originating gateway request id, so coordination tools (the delegate
+    # The originating frontend signature, so coordination tools (the delegate
     # tool) can thread turn correlation into nested subagent execution.
-    request_id: str | None = None
+    frontend_signature: str | None = None
     # Runtime routing identity for coordination tools that create child work.
     runtime_id: str | None = None
     source_runtime_id: str | None = None

@@ -22,9 +22,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from aiix_interface import (  # noqa: E402
-    Event,
     EventBus,
-    EventType,
     GatewayClient,
     InMemorySecretStore,
     InputKind,
@@ -36,7 +34,9 @@ from aiix.orchestration.event_contract import (  # noqa: E402
     Source,
     StreamChunk,
     ToolStarted,
+    build_workflow_package,
 )
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage  # noqa: E402
 from aiix_interface.config import bundled_config_text  # noqa: E402
 from aiix_interface.commands import command_response  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
@@ -341,7 +341,7 @@ def main() -> int:
             assert "command_tool_calls" not in json.dumps(after_contexts)
 
             with client._inflight_lock:  # noqa: SLF001
-                client._inflight.add("req_busy_direct_tool_test")  # noqa: SLF001
+                client._inflight.add("sig_busy_direct_tool_test")  # noqa: SLF001
             try:
                 blocked_call = protocol.handle_input(
                     '/core.tool_call.shell_command "echo SHOULD_NOT_RUN"'
@@ -349,7 +349,7 @@ def main() -> int:
             finally:
                 with client._inflight_lock:  # noqa: SLF001
                     client._inflight.discard(  # noqa: SLF001
-                        "req_busy_direct_tool_test"
+                        "sig_busy_direct_tool_test"
                     )
             assert blocked_call.status["code"] == "COMMAND_FAILED"
             assert len(
@@ -359,8 +359,8 @@ def main() -> int:
             ) == 4
             print("direct core tool-call commands: ok")
 
-            # Conversation input crosses the backend boundary as the typed event
-            # contract, not as a raw string or free-form dict.
+            # Conversation input crosses the backend boundary as a typed addressed
+            # package, not as a raw string or free-form dict.
             contract_bus = EventBus()
             contract_client = GatewayClient(
                 config,
@@ -371,42 +371,45 @@ def main() -> int:
             contract_protocol = InterfaceProtocol(contract_client)
             contract_response = contract_protocol.handle_input("typed contract")
             inbound = contract_bus.read_next(timeout=0.1)
-            assert isinstance(inbound, Event)
-            assert inbound.type is EventType.RUN_MESSAGE
+            assert isinstance(inbound, PortPackage)
+            assert inbound.data_type.value == "request.run.message"
             assert inbound.source is Source.FRONTEND
             assert inbound.session_id == "sess_protocol_contract"
+            assert inbound.signature and inbound.signature.startswith("sig_")
+            assert "request_id" not in inbound.data
+            assert "turn_signature" not in inbound.data
             assert isinstance(inbound.payload, RunMessage)
             assert inbound.payload.content == "typed contract"
-            assert contract_response.data["request_id"] == inbound.request_id
-            print("language input to typed EventContract: ok")
+            assert contract_response.data["signature"] == inbound.signature
+            print("language input to typed addressed package: ok")
 
             # Shared setup policy hides backend tool stdout/stderr while preserving
             # lifecycle events that let every frontend show running/finished/failed.
-            stream_event = Event(
-                type=EventType.STREAM_CHUNK,
-                source=Source.ORCHESTRATOR,
-                payload=StreamChunk(
+            stream_event = build_workflow_package(
+                InterfaceEndpoint.PortDataType.STREAM_CHUNK,
+                StreamChunk(
                     stream_id="stream_test",
                     signature="sig_tool_test",
                     channel="stdout",
                     content="hidden output",
                 ),
-            )
-            started_event = Event(
-                type=EventType.TOOL_STARTED,
                 source=Source.ORCHESTRATOR,
-                payload=ToolStarted(
+            )
+            started_event = build_workflow_package(
+                InterfaceEndpoint.PortDataType.TOOL_STARTED,
+                ToolStarted(
                     signature="sig_tool_test",
                     tool_name="shell_command",
                 ),
+                source=Source.ORCHESTRATOR,
             )
             assert config.suppress_tool_output is True
             assert config.tool_call_policy == "auto"
             assert contract_protocol.filter_output_item(stream_event) is None
             assert contract_protocol.filter_output_item(started_event) is started_event
             serialized_started = started_event.to_dict()
-            assert serialized_started["data"]["signature"] == "sig_tool_test"
-            assert "tool_call_id" not in serialized_started["data"]
+            assert serialized_started["data"]["payload"]["signature"] == "sig_tool_test"
+            assert "tool_call_id" not in serialized_started["data"]["payload"]
             config.suppress_tool_output = False
             assert contract_protocol.filter_output_item(stream_event) is stream_event
             config.suppress_tool_output = True
@@ -554,7 +557,7 @@ def main() -> int:
             conversation = protocol.handle_input("what's up?")
             _assert_sections(conversation)
             assert conversation.kind == "conversation"
-            assert conversation.data.get("request_id")
+            assert conversation.data.get("signature")
             print("conversation dispatch: ok")
 
             # 7. `//` escape sends a literal message beginning with `/`.

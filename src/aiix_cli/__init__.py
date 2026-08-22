@@ -5,7 +5,7 @@ A thin frontend over the in-process orchestration layer: it gives user input to
 holds no parser, command system, agent, session, or transport logic — those live
 in the backend (`aiix`) and shared frontend toolkit (`aiix_interface`).
 
-- `renderer` — `CliRenderer`, the terminal presentation of contract events.
+- `renderer` — `CliRenderer`, the terminal presentation of workflow packages.
 - `app`      — the session loop, argument parsing, and the `main` entry point.
 """
 
