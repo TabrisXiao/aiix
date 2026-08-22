@@ -43,7 +43,7 @@ CLI/TUI
   -> inbound EventBus (emergency before ordinary input)
   -> Orchestrator
   -> RuntimeObject operation
-  -> AgentRuntime / standby tool / subagent / shell-job module
+  -> AgentRuntime / ShellExecutionRuntime / subagent
   -> Orchestrator package publisher
   -> addressed frontend port
   -> that frontend's InterfaceInbox
@@ -74,9 +74,12 @@ Important communication distinctions:
 | Kind | Ownership | Lifetime |
 | --- | --- | --- |
 | `agent` | One per active session | Persistent session host; one operation at a time |
-| `standby_tool` | One per orchestrator, shared by all sessions | Persistent process host; multiple admitted operations |
+| `shell_execution` | One `ShellExecutionRuntime` per orchestrator, shared by all sessions | Persistent tool host and manager for every shell job |
 | `subagent` | Fresh child per delegation | One-shot; never replayed after a crash |
-| `job` | Fresh child per shell command | One-shot; detached supervisor-backed jobs may survive restart |
+
+Shell jobs are not runtimes. `ShellJobManager` inside `ShellExecutionRuntime` owns
+all active jobs. A job's originating `signature` is its durable identity and spool
+directory name; `session_id` is ownership/routing metadata only.
 
 `RuntimeObject` owns worker threads, cancellation, bounded instructions, transient
 requests, operation artifacts, and lifecycle transitions. `RuntimeRegistry` owns the
@@ -94,7 +97,13 @@ runtime record, worker, or operation artifact is published.
 - A runtime status describes executor lifecycle. Work success/failure travels in a
   final signed response.
 - Agent runtimes advertise tool definitions but execute tools only through the
-  orchestrator-owned shared standby tool runtime.
+  orchestrator-owned shared `ShellExecutionRuntime`.
+- Shell start/status/wait/read/cancel are tool operations inside that same runtime;
+  do not create a job runtime, job port, self-addressed package, or runtime record.
+- Frontends render `signal.tool.completed` as shell success only for foreground
+  commands. Detached commands use `signal.shell_job.started` and
+  `signal.shell_job.completed` lines keyed by the job signature; keep the normal
+  `terminal>` prefix color and color only their status text orange.
 - The main agent has shell/job tools and `start_subagent`, but no `apply_patch`.
   Coding subagents have shell/job tools and structured `apply_patch`, but no recursive
   delegation.
@@ -131,7 +140,7 @@ runtime record, worker, or operation artifact is published.
 | Runtime lifecycle/control | `runtime/runtime_object.py` | registry, router, scheduler, frontend runtime commands |
 | Runtime request/update semantics | `runtime/runtime_request.py` | agent instruction handling, shell/subagent result reporting, router |
 | Sessions/messages/recovery metadata | `orchestration/session_service.py` | `domain/models.py`, storage adapter, replay paths |
-| Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, standby tool execution |
+| Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, shared shell execution |
 | Canonical context/memory | `runtime/agentic_context_engineering.py` | `domain/inference.py`, `memory.py`, prompts/profiles |
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, subagent profiles, isolation/lifecycle tests |
@@ -167,6 +176,11 @@ For a new runtime work package:
 4. distinguish admission from later `update`/`close` reports;
 5. put waiting state in the requesting runtime's `RuntimeRequestController`;
 6. add cancellation, overload, unknown-package, and recovery coverage.
+
+For shell jobs, do not use this runtime-package checklist: jobs are manager-owned
+work. Add a `TOOL_EXEC` handler/tool contract, acquire a shell-job scheduler lease
+before publishing its signature-keyed spool, enforce session ownership, and cover
+manager recovery/cancellation/retention.
 
 ## Data and configuration
 

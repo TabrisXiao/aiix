@@ -17,9 +17,11 @@ class RuntimeSchedulerLimits:
     max_child_runtimes_per_parent: int = 8
     max_active_operations: int = 64
     max_active_operations_per_session: int = 16
-    max_standby_tool_operations_per_session: int = 8
+    max_shell_execution_operations_per_session: int = 8
     max_tool_operations: int = 4
     max_provider_operations: int = 8
+    max_active_shell_jobs: int = 64
+    max_active_shell_jobs_per_session: int = 8
     max_waiters: int = 64
     admission_timeout_seconds: float = 0.0
     max_instructions_per_runtime: int = 32
@@ -58,11 +60,15 @@ class RuntimeSchedulerLimits:
             max_active_operations_per_session=positive_int(
                 "max_active_operations_per_session"
             ),
-            max_standby_tool_operations_per_session=positive_int(
-                "max_standby_tool_operations_per_session"
+            max_shell_execution_operations_per_session=positive_int(
+                "max_shell_execution_operations_per_session"
             ),
             max_tool_operations=positive_int("max_tool_operations"),
             max_provider_operations=positive_int("max_provider_operations"),
+            max_active_shell_jobs=positive_int("max_active_shell_jobs"),
+            max_active_shell_jobs_per_session=positive_int(
+                "max_active_shell_jobs_per_session"
+            ),
             max_waiters=positive_int("max_waiters"),
             admission_timeout_seconds=max(0.0, timeout),
             max_instructions_per_runtime=positive_int(
@@ -140,6 +146,8 @@ class RuntimeSchedulerSnapshot:
     session_runtimes: dict[str, int]
     session_operations: dict[str, int]
     resource_operations: dict[str, int]
+    active_shell_jobs: int
+    session_shell_jobs: dict[str, int]
 
 
 class RuntimeLease:
@@ -172,6 +180,8 @@ class RuntimeScheduler:
         self._active_operations = 0
         self._session_operations: Counter[str] = Counter()
         self._resource_operations: Counter[tuple[str, str]] = Counter()
+        self._shell_job_signatures: set[str] = set()
+        self._session_shell_jobs: Counter[str] = Counter()
         self._waiting_admissions = 0
 
     def acquire_runtime(
@@ -302,6 +312,64 @@ class RuntimeScheduler:
 
         return admission, RuntimeLease(release)
 
+    def acquire_shell_job(
+        self,
+        signature: str,
+        session_id: str,
+        *,
+        recovered: bool = False,
+    ) -> tuple[RuntimeAdmission, RuntimeLease | None]:
+        """Admit one durable job before its spool or supervisor is published.
+
+        Recovered jobs already exist outside this process. They are restored even if
+        a newly lowered limit is exceeded; the excess prevents new admission until
+        enough recovered work finishes.
+        """
+
+        with self._condition:
+            if signature in self._shell_job_signatures:
+                return (
+                    RuntimeAdmission.rejected(
+                        "duplicate_shell_job",
+                        f"Shell job is already active: {signature}",
+                    ),
+                    None,
+                )
+            if not recovered:
+                if len(self._shell_job_signatures) >= self.limits.max_active_shell_jobs:
+                    return (
+                        RuntimeAdmission.rejected(
+                            "global_shell_job_limit",
+                            "Global active shell-job limit reached.",
+                            retryable=True,
+                        ),
+                        None,
+                    )
+                if (
+                    self._session_shell_jobs[session_id]
+                    >= self.limits.max_active_shell_jobs_per_session
+                ):
+                    return (
+                        RuntimeAdmission.rejected(
+                            "session_shell_job_limit",
+                            f"Session active shell-job limit reached: {session_id}",
+                            retryable=True,
+                        ),
+                        None,
+                    )
+            self._shell_job_signatures.add(signature)
+            self._session_shell_jobs[session_id] += 1
+
+        def release() -> None:
+            with self._condition:
+                if signature not in self._shell_job_signatures:
+                    return
+                self._shell_job_signatures.remove(signature)
+                self._decrement(self._session_shell_jobs, session_id)
+                self._condition.notify_all()
+
+        return RuntimeAdmission.admitted(), RuntimeLease(release)
+
     def snapshot(self) -> RuntimeSchedulerSnapshot:
         """Return current capacity use for health and diagnostics."""
 
@@ -317,6 +385,8 @@ class RuntimeScheduler:
                 session_runtimes=dict(self._session_runtimes),
                 session_operations=dict(self._session_operations),
                 resource_operations=resources,
+                active_shell_jobs=len(self._shell_job_signatures),
+                session_shell_jobs=dict(self._session_shell_jobs),
             )
 
     def _wait_for_capacity(self, blocked, reserve, timeout: float | None) -> RuntimeAdmission:
@@ -360,8 +430,8 @@ class RuntimeScheduler:
                 self._waiting_admissions -= 1
 
     def _resource_limit(self, claim: RuntimeResourceClaim) -> int | None:
-        if claim.category == "standby_tool":
-            return self.limits.max_standby_tool_operations_per_session
+        if claim.category == "shell_execution":
+            return self.limits.max_shell_execution_operations_per_session
         if claim.category == "tool":
             return self.limits.max_tool_operations
         if claim.category == "provider":

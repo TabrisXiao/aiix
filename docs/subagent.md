@@ -125,7 +125,9 @@ messages never carry the tag; it exists only in the provider-facing projection.
 
 ## Ownership, status, and cancellation
 
-- The orchestrator owns all main, standby-tool, subagent, and job RuntimeObjects.
+- The orchestrator owns the main, shared `ShellExecutionRuntime`, and subagent
+  `RuntimeObject` instances. Shell jobs are signature-keyed managed work inside the
+  shared runtime, not `RuntimeObject` instances.
 - A subagent is one-shot: it becomes terminal after its single task and is removed
   from the live registry while its lifecycle RuntimeRecord remains durable.
 - The returned runtime ID is for status, cancellation, observability, and debug
@@ -137,14 +139,17 @@ messages never carry the tag; it exists only in the provider-facing projection.
 
 Detached shell jobs use the same continuation rule:
 
-1. `shell_command(mode="job")` returns its job ID and the tool turn is appended.
+1. `shell_command(mode="job")` returns its originating signature and the tool turn
+   is appended.
 2. The current agent turn yields without another inference.
 3. The durable job supervisor completes and submits a role=user, origin=tool
    runtime input containing concise status and bounded output.
 4. That request wakes the main Agent Runtime and produces one response.
 
-Shell completion notifications remain durable in the job manifest. Deterministic
-information IDs and `save_message_once` make recovery delivery idempotent.
+Shell completion notifications remain durable in the signature-keyed job manifest.
+Deterministic information IDs and `save_message_once` make recovery delivery
+idempotent. `session_id` records ownership and recovery routing; it is not part of
+the job identity.
 
 ## Implementation routing
 

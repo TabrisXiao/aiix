@@ -64,7 +64,7 @@ def build_delegate_tool(
             },
             "required": ["subagent_type", "task_name", "task"],
         },
-        # Delegation must not hold the standby tool's exclusive operation lock:
+        # Delegation must not hold the shell execution runtime's exclusive lock:
         # the subagent may issue nested shell/apply_patch operations.
         concurrency_class="coordination",
     )

@@ -586,7 +586,7 @@ class SubagentService:
             BackgroundResult(
                 session_id=session_id,
                 signature=parent_tool_signature,
-                runtime_id=runtime_id,
+                reporter_signature=runtime_id,
                 origin="subagent",
                 content="Subagent completion:\n" + json.dumps(
                     payload,

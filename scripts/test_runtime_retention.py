@@ -35,7 +35,7 @@ def _record(
     timestamp = _timestamp(days_ago)
     return RuntimeRecord(
         runtime_id=runtime_id,
-        runtime_kind="job",
+        runtime_kind="subagent",
         session_id=session_id,
         parent_runtime_id="runtime_parent",
         signature=f"sig_{runtime_id}",
@@ -54,15 +54,15 @@ def _tree_size(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
-def _job(root: Path, job_id: str, status: str, days_ago: float, size: int) -> Path:
-    job_dir = root / job_id
+def _job(root: Path, signature: str, status: str, days_ago: float, size: int) -> Path:
+    job_dir = root / signature
     job_dir.mkdir(parents=True)
     updated_at = _timestamp(days_ago)
     (job_dir / "job.json").write_text(
         json.dumps(
             {
-                "job_id": job_id,
-                "runtime_id": job_id,
+                "schema_version": 2,
+                "signature": signature,
                 "status": status,
                 "updated_at": updated_at,
             }
@@ -83,9 +83,6 @@ def main() -> int:
         repository.save(_record("runtime_new", status="terminated", days_ago=1))
         repository.save(_record("runtime_active", status="running", days_ago=60))
         repository.save(_record("runtime_protected", status="lost", days_ago=60))
-        repository.save(
-            _record("runtime_job_pending", status="terminated", days_ago=60)
-        )
 
         operations = storage.layout.temp_dir / "operations"
         old_operation = operations / "runtime_source" / "sig_old"
@@ -96,10 +93,10 @@ def main() -> int:
         os.utime(old_operation, (old_epoch, old_epoch))
 
         jobs = storage.layout.temp_dir / "jobs"
-        old_job = _job(jobs, "runtime_job_old", "succeeded", 20, 80)
-        new_job = _job(jobs, "runtime_job_new", "failed", 1, 40)
-        active_job = _job(jobs, "runtime_job_active", "running", 20, 100)
-        pending_job = _job(jobs, "runtime_job_pending", "succeeded", 60, 20)
+        old_job = _job(jobs, "sig_job_old", "succeeded", 20, 80)
+        new_job = _job(jobs, "sig_job_new", "failed", 1, 40)
+        active_job = _job(jobs, "sig_job_active", "running", 20, 100)
+        pending_job = _job(jobs, "sig_job_pending", "succeeded", 60, 20)
         pending_manifest = json.loads(
             (pending_job / "job.json").read_text(encoding="utf-8")
         )
@@ -110,7 +107,7 @@ def main() -> int:
         (pending_job / "job.json").write_text(
             json.dumps(pending_manifest), encoding="utf-8"
         )
-        corrupt_job = jobs / "runtime_job_corrupt"
+        corrupt_job = jobs / "sig_job_corrupt"
         _write_bytes(corrupt_job / "unknown.bin", 25)
 
         job_quota = (
@@ -142,7 +139,6 @@ def main() -> int:
         assert repository.load("runtime_new") is not None
         assert repository.load("runtime_active") is not None
         assert repository.load("runtime_protected") is not None
-        assert repository.load("runtime_job_pending") is not None
         assert report.deleted_runtime_records == 1
         assert not repository.delete_terminal("runtime_active")
 

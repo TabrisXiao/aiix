@@ -196,7 +196,7 @@ async def _run() -> None:
                 assert "[agent] idle" in _transcript(app)
                 # The tool runtime is the orchestrator's, not this session's
                 # (`D7`), so a session's runtime list does not carry it.
-                assert "[standby_tool]" not in _transcript(app)
+                assert "[shell_execution]" not in _transcript(app)
                 app._clear_transcript()  # noqa: SLF001
 
                 app._assistant(  # noqa: SLF001
@@ -289,21 +289,64 @@ async def _run() -> None:
                 assert failed_history.index("echo first") < failed_history.index("Success")
                 assert failed_history.index("Success") < failed_history.index("echo second")
                 assert failed_history.index("echo second") < failed_history.index("Failed:")
+                detached_shell = {
+                    "signature": "sig_detached_shell",
+                    "tool_name": "shell_command",
+                    "arguments": {"command": "echo detached", "mode": "job"},
+                }
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.call_requested", "data": detached_shell}
+                )
+                app._on_control_event(  # noqa: SLF001
+                    {
+                        "type": "signal.shell_job.started",
+                        "data": {"signature": "sig_detached_shell"},
+                    }
+                )
+                job_started_history = app._conversation_history()  # noqa: SLF001
+                assert "terminal> echo detached" in job_started_history
+                assert (
+                    "terminal> Started the job sig_detached_shell"
+                    in job_started_history
+                )
+                assert job_started_history.count("Success") == 1
+                app._on_control_event(  # noqa: SLF001
+                    {
+                        "type": "signal.shell_job.completed",
+                        "data": {
+                            "signature": "sig_detached_shell",
+                            "status": "succeeded",
+                        },
+                    }
+                )
+                job_done_history = app._conversation_history()  # noqa: SLF001
+                assert "terminal> Job sig_detached_shell is done." in job_done_history
+                job_status_lines = [
+                    line
+                    for line in transcript.lines
+                    if "sig_detached_shell" in line.text
+                    and ("Started the job" in line.text or "is done" in line.text)
+                ]
+                assert len(job_status_lines) == 2
+                assert all(
+                    any("#fea62b" in str(segment.style).lower() for segment in line)
+                    for line in job_status_lines
+                )
                 status_check = {
                     "signature": "sig_shell_job_status",
                     "tool_name": "shell_job_status",
-                    "arguments": {"job_id": "runtime_job_example"},
+                    "arguments": {"signature": "sig_job_example"},
                 }
                 app._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.call_requested", "data": status_check}
                 )
                 checking_history = app._conversation_history()  # noqa: SLF001
                 assert (
-                    "shell job status: job_id=runtime_job_example (checking)"
+                    "shell job status: signature=sig_job_example (checking)"
                     in checking_history
                 )
                 assert (
-                    "shell job status: job_id=runtime_job_example (running)"
+                    "shell job status: signature=sig_job_example (running)"
                     not in checking_history
                 )
                 app._on_control_event(  # noqa: SLF001
@@ -667,6 +710,72 @@ async def _run() -> None:
                             },
                             {
                                 "sys": {
+                                    "info_id": "info_saved_job_assistant",
+                                    "parent_id": "info_saved_result",
+                                },
+                                "role": "agent",
+                                "origin": "agent",
+                                "kind": "message",
+                                "content": "",
+                                "created_at": "2026-02-02T09:59:59.305000+00:00",
+                                "tool_calls": [
+                                    {
+                                        "sys": {
+                                            "info_id": "sig_saved_job",
+                                            "parent_id": "info_saved_job_assistant",
+                                        },
+                                        "name": "shell_command",
+                                        "arguments": {
+                                            "command": "echo saved job",
+                                            "mode": "job",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "sys": {
+                                    "info_id": "info_saved_job_result",
+                                    "parent_id": "sig_saved_job",
+                                },
+                                "role": "user",
+                                "origin": "tool",
+                                "kind": "tool_result",
+                                "name": "shell_command",
+                                "content": json.dumps(
+                                    {
+                                        "tool_name": "shell_command",
+                                        "success": True,
+                                        "output": {
+                                            "signature": "sig_saved_job",
+                                            "status": "running",
+                                        },
+                                    }
+                                ),
+                                "created_at": "2026-02-02T09:59:59.306000+00:00",
+                                "tool_calls": [],
+                            },
+                            {
+                                "sys": {
+                                    "info_id": "info_job_completion_saved_job",
+                                    "parent_id": "info_saved_job_result",
+                                },
+                                "role": "user",
+                                "origin": "tool",
+                                "kind": "message",
+                                "name": None,
+                                "content": "Detached shell job completion:\n"
+                                + json.dumps(
+                                    {
+                                        "event": "detached_shell_job_completed",
+                                        "signature": "sig_saved_job",
+                                        "status": "succeeded",
+                                    }
+                                ),
+                                "created_at": "2026-02-02T09:59:59.307000+00:00",
+                                "tool_calls": [],
+                            },
+                            {
+                                "sys": {
                                     "info_id": "info_saved_patch_assistant",
                                     "parent_id": "info_saved_result",
                                 },
@@ -738,6 +847,10 @@ async def _run() -> None:
                 assert "run> delegating to coding_engineer..." in replayed
                 assert "terminal> echo saved" in replayed
                 assert "Success" in replayed
+                assert "terminal> echo saved job" in replayed
+                assert "terminal> Started the job sig_saved_job" in replayed
+                assert "terminal> Job sig_saved_job is done." in replayed
+                assert replayed.count("Success") == 1
                 assert "Running ..." not in replayed
                 assert "run>   apply patch failed: saved failure" in replayed
                 assert "run> coding_engineer done" in replayed
@@ -760,6 +873,8 @@ async def _run() -> None:
 
                 assert line_has_style("delegating to coding_engineer", "cyan")
                 assert line_has_style("Success", "green")
+                assert line_has_style("Started the job sig_saved_job", "#fea62b")
+                assert line_has_style("Job sig_saved_job is done", "#fea62b")
                 assert line_has_style("apply patch failed", "red")
 
         with tempfile.TemporaryDirectory() as interrupted_workspace_text:

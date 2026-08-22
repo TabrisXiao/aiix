@@ -38,17 +38,18 @@ These decisions are currently in scope for the prototype unless later updated.
 - Runtime recovery: workspace initialization marks orphaned nonterminal
   in-process records `lost`, records session/agent recovery metadata, and
   recreates stable hosts for non-stopped sessions before accepting work.
-- Durable shell jobs: foreground and detached modes share a supervisor-backed
-  Job Runtime and `temp/jobs` spool. Detached jobs survive ordinary shutdown and
-  support status, wait, bounded log read, cancel, and startup reattachment.
+- Durable shell jobs: foreground and detached modes are managed by the process-wide
+  `ShellExecutionRuntime` and use a signature-keyed `temp/jobs` spool. Detached jobs
+  survive ordinary shutdown and support status, wait, bounded log read, cancel, and
+  startup reattachment without per-job runtime records.
 - Runtime retention: terminal records use age/per-session/global limits, while
   inactive operation and terminal job artifacts use age/byte quotas. Active or
   diagnostically corrupt artifacts are protected and quota shortfalls are visible
   in backend health.
-- Tool operation rule: signed operations execute in the persistent Standby Tool
-  Runtime and are exclusive by default. Normal tool calls do not get their own
-  runtime records. The shell tool explicitly opts into parallel execution for
-  independent signed groups.
+- Tool operation rule: signed operations execute in the persistent
+  `ShellExecutionRuntime` and are exclusive by default. Normal tool calls and shell
+  jobs do not get their own runtime records. The shell tool explicitly opts into
+  parallel execution for independent signed groups.
 - Delegation rule: each delegated agent runs in a one-shot child `RuntimeObject`.
   Its transcript remains in a nested `AgentRecord`; its minimal runtime lifecycle
   remains queryable after the live wrapper is removed.

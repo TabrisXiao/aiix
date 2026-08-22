@@ -23,6 +23,7 @@ from aiix.orchestration.event_contract import (
     AgentMessage,
     Payload,
     RunStatus,
+    ShellJobStarted,
     Source,
     StreamChunk,
     SubagentCompleted,
@@ -213,6 +214,15 @@ class GatewayEventSink(RuntimeEventSink):
                 runtime_id=request.runtime_id,
             ),
             request.session_id,
+        )
+
+    def on_shell_job_started(self, session_id: str, signature: str) -> None:
+        """Emit the detached-job acknowledgement instead of foreground success."""
+
+        self.emit(
+            InterfaceEndpoint.PortDataType.SHELL_JOB_STARTED,
+            ShellJobStarted(signature=signature),
+            session_id,
         )
 
     def on_tool_failed(self, request: ToolCallRequest, result: ToolResult) -> None:
