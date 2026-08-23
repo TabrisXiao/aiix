@@ -88,7 +88,6 @@ class SessionService:
         self._config_manager = config_manager
         self._workspace = workspace
         self._message_lock = threading.RLock()
-        self._synchronize_agent_model_properties()
         self._recover_interrupted_command_tool_calls()
         self._recover_active_turns()
         self._recover_pending_tool_interactions()
@@ -110,6 +109,9 @@ class SessionService:
         timestamp = utc_now_iso()
         resolved_session_id = session_id or f"sess_{uuid4().hex[:12]}"
         main_runtime_id = f"runtime_agent_{uuid4().hex[:12]}"
+        resolved_workspace = str(workspace or self._workspace).strip()
+        if not resolved_workspace:
+            raise ValueError("Session workspace must be a non-empty string.")
         resolved_config = self._config_manager.resolve_config(session_config)
         main_agent = self._build_agent_record(
             runtime_id=main_runtime_id,
@@ -119,12 +121,13 @@ class SessionService:
             task_name=None,
             appended_message=None,
             timestamp=timestamp,
-            workspace=workspace,
+            workspace=resolved_workspace,
         )
         session = SessionRecord(
             session_id=resolved_session_id,
             title=title,
             status="active",
+            workspace=resolved_workspace,
             updated_at=timestamp,
             main_runtime_id=main_agent.runtime_id,
             runtime_ids=[main_runtime_id],
@@ -142,7 +145,7 @@ class SessionService:
         session = self._storage.sessions.load(session_id)
         if session is None:
             raise SessionNotFoundError(f"Unknown session: {session_id}")
-        return session
+        return self._hydrate_session(session)
 
     @_serialised
     def create_agent(
@@ -153,10 +156,7 @@ class SessionService:
         agent_config: dict[str, object] | None = None,
         parent_runtime_id: str | None = None,
         task_name: str | None = None,
-        workspace: str | None = None,
         model: str | None = None,
-        adapter_type: str | None = None,
-        credential_name: str | None = None,
         appended_message: str | None = None,
         runtime_id: str | None = None,
         metadata: dict[str, object] | None = None,
@@ -165,9 +165,7 @@ class SessionService:
 
         session = self.get_session(session_id)
         if parent_runtime_id is not None:
-            parent_agent = self._find_agent(session, parent_runtime_id)
-            if workspace is None:
-                workspace = parent_agent.workspace
+            self._find_agent(session, parent_runtime_id)
         config_override = dict(agent_config or {})
         if model is not None:
             config_override["model"] = model
@@ -182,15 +180,8 @@ class SessionService:
             appended_message=appended_message,
             timestamp=timestamp,
             metadata=metadata,
-            workspace=workspace,
+            workspace=session.workspace,
         )
-        explicit_properties = {
-            "workspace": workspace,
-            "model": model,
-            "adapter_type": adapter_type,
-            "credential_name": credential_name,
-        }
-        self._apply_explicit_agent_properties(agent, explicit_properties)
         if agent.runtime_id in session.runtime_ids:
             raise ValueError(f"Runtime already exists in session: {agent.runtime_id}")
         session.agents[agent.runtime_id] = agent
@@ -229,11 +220,16 @@ class SessionService:
         *,
         properties: dict[str, object] | None = None,
     ) -> AgentRecord:
-        """Update one agent's runtime config and first-class properties."""
+        """Update one agent's behavior, selected model, or appended prompt."""
 
         session = self.get_session(session_id)
         agent = self._find_agent(session, runtime_id)
         provided = properties or {}
+        unsupported = set(provided) - {"model", "appended_message"}
+        if unsupported:
+            raise ValueError(
+                "Unsupported agent properties: " + ", ".join(sorted(unsupported))
+            )
         config_override = dict(agent_config or {})
         if "model" in provided:
             config_override["model"] = provided["model"]
@@ -242,26 +238,6 @@ class SessionService:
             base_config=self._effective_agent_config(agent),
         )
         self._apply_agent_config(agent, resolved_config)
-        if "workspace" in provided:
-            workspace = str(provided["workspace"]).strip()
-            if not workspace:
-                raise ValueError("Agent workspace must be a non-empty string.")
-            agent.workspace = workspace
-        if "model" in provided:
-            model = str(provided["model"]).strip()
-            if not model:
-                raise ValueError("Agent model must be a non-empty string.")
-            agent.model = model
-        if "adapter_type" in provided:
-            adapter_type = str(provided["adapter_type"]).strip().lower()
-            if not adapter_type:
-                raise ValueError("Agent adapter_type must be a non-empty string.")
-            agent.adapter_type = adapter_type
-        if "credential_name" in provided:
-            credential_name = str(provided["credential_name"]).strip()
-            if not credential_name:
-                raise ValueError("Agent credential_name must be a non-empty string.")
-            agent.credential_name = credential_name
         if "appended_message" in provided:
             appended_message = provided["appended_message"]
             agent.appended_message = (
@@ -393,7 +369,10 @@ class SessionService:
     def list_sessions(self) -> list[SessionRecord]:
         """Return stored sessions for history or debugging views."""
 
-        return self._storage.sessions.list_all()
+        return [
+            self._hydrate_session(session)
+            for session in self._storage.sessions.list_all()
+        ]
 
     @_serialised
     def touch_session(self, session_id: str, status: str | None = None) -> SessionRecord:
@@ -1038,44 +1017,26 @@ class SessionService:
                 session.updated_at = timestamp
                 self._storage.sessions.save(session)
 
-    def _synchronize_agent_model_properties(self) -> None:
-        """Make the current model catalog authoritative for stored agents.
+    def _hydrate_session(self, session: SessionRecord) -> SessionRecord:
+        """Resolve non-persisted agent properties for runtime consumers."""
 
-        Adapter and credential values are persisted on each agent for inspection,
-        but they are derived properties of the agent's model. Re-resolving them
-        on startup prevents stale duplicated metadata from overriding a changed
-        workspace catalog. This does not accept removed adapter aliases: an
-        unsupported value in `core.models` remains invalid at the gateway.
-        """
-
-        for session in self._storage.sessions.list_all():
-            changed = False
-            timestamp = utc_now_iso()
-            for agent in session.agents.values():
-                try:
-                    properties = self._config_manager.resolve_agent_properties(
-                        {"model": agent.model},
-                        workspace=agent.workspace,
-                        appended_message=agent.appended_message,
-                    )
-                except ValueError:
-                    # Preserve the record so normal model validation can report
-                    # an unconfigured model with its full user-facing context.
-                    continue
-                adapter_type = str(properties["adapter_type"])
-                credential_name = str(properties["credential_name"])
-                if (
-                    agent.adapter_type == adapter_type
-                    and agent.credential_name == credential_name
-                ):
-                    continue
-                agent.adapter_type = adapter_type
-                agent.credential_name = credential_name
-                agent.updated_at = timestamp
-                changed = True
-            if changed:
-                session.updated_at = timestamp
-                self._storage.sessions.save(session)
+        for agent in session.agents.values():
+            agent.workspace = session.workspace
+            try:
+                properties = self._config_manager.resolve_agent_properties(
+                    {"model": agent.model},
+                    workspace=session.workspace,
+                    appended_message=agent.appended_message,
+                )
+            except ValueError:
+                # Keep the record inspectable. The normal configuration path will
+                # report the unknown model before a provider request is attempted.
+                agent.adapter_type = ""
+                agent.credential_name = ""
+                continue
+            agent.adapter_type = str(properties["adapter_type"])
+            agent.credential_name = str(properties["credential_name"])
+        return session
 
     def _recover_pending_tool_interactions(self) -> None:
         """Turn pre-crash confirmation waits into explicit interrupted metadata."""
@@ -1145,24 +1106,6 @@ class SessionService:
         agent.adapter_type = str(properties["adapter_type"])
         agent.credential_name = str(properties["credential_name"])
         agent.updated_at = utc_now_iso()
-
-    @staticmethod
-    def _apply_explicit_agent_properties(
-        agent: AgentRecord,
-        properties: dict[str, str | None],
-    ) -> None:
-        """Apply non-empty first-class overrides when creating an agent."""
-
-        for name in ("workspace", "model", "adapter_type", "credential_name"):
-            raw_value = properties.get(name)
-            if raw_value is None:
-                continue
-            value = str(raw_value).strip()
-            if not value:
-                raise ValueError(f"Agent {name} must be a non-empty string.")
-            if name == "adapter_type":
-                value = value.lower()
-            setattr(agent, name, value)
 
     @staticmethod
     def _behavior_config(agent_config: dict[str, object]) -> dict[str, object]:

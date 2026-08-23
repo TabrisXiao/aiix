@@ -317,7 +317,7 @@ Notes:
 
 - `title` is optional
 - `workspace` is optional; reference frontends send their current working
-  directory, which becomes the main agent's file/tool workspace
+  directory, which becomes the whole session's file/tool workspace
 - `session_config` is optional
 - if no config is provided, backend default config is used
 - if `session_config.api_key` is provided, it is kept in memory and not persisted
@@ -325,8 +325,8 @@ Notes:
 - this generated context is backend-owned and should not be rendered as a normal chat message
 - the initial title sent here may be provisional
 - the backend may rename the session later after first-turn triage by sending `signal.session.updated`
-- nested agents inherit their parent agent's workspace unless an explicit
-  per-agent workspace overrides it
+- every nested agent uses the session workspace; per-agent workspace overrides do
+  not exist
 
 Expected orchestrator flow:
 
@@ -896,16 +896,8 @@ Current `conversation_status` fields:
 - `total_cached_input_tokens`
 - `total_output_tokens`
 - `total_tokens`
-- `estimated_cost_usd`
-- `last_turn_signature`
+- `total_estimated_cost_usd`
 - `last_turn_status`
-- `last_turn_model_calls`
-- `last_turn_tool_calls`
-- `last_turn_input_tokens`
-- `last_turn_cached_input_tokens`
-- `last_turn_output_tokens`
-- `last_turn_total_tokens`
-- `last_turn_estimated_cost_usd`
 - `updated_at`
 
 Frontend guidance:
@@ -917,7 +909,9 @@ Frontend guidance:
 - optionally show the selected agent category in frontend chrome or session details
 - if `session_metadata.conversation_status` is present, treat it as the latest backend-owned conversation status snapshot for that session
 - the frontend may show token totals and estimated spend from this block
-- `estimated_cost_usd` is an in-app estimate based on API usage and bundled model pricing, not the billing dashboard source of truth
+- `total_estimated_cost_usd` is the cumulative estimate for this agent record based
+  on API usage and bundled model pricing; it is not a billing-dashboard source of
+  truth and does not include sibling/subagent records
 
 Example:
 
@@ -939,16 +933,8 @@ Example:
         "total_cached_input_tokens": 0,
         "total_output_tokens": 13,
         "total_tokens": 39,
-        "estimated_cost_usd": 0.0000312,
-        "last_turn_signature": "req_turn_123",
+        "total_estimated_cost_usd": 0.0000312,
         "last_turn_status": "completed",
-        "last_turn_model_calls": 2,
-        "last_turn_tool_calls": 1,
-        "last_turn_input_tokens": 26,
-        "last_turn_cached_input_tokens": 0,
-        "last_turn_output_tokens": 13,
-        "last_turn_total_tokens": 39,
-        "last_turn_estimated_cost_usd": 0.0000312,
         "updated_at": "2026-07-13T23:08:51.878130Z"
       }
     }
@@ -980,7 +966,9 @@ Data:
 - `status`
 - `updated_at`
 - `main_runtime_id`
-- `agents` — complete ID-keyed durable agent records
+- `agents` — compact ID-keyed durable agent records; the key supplies `runtime_id`,
+  child records carry `profile`, and derived workspace/adapter/credential fields are
+  absent
 - `session_config`
 - `session_metadata`
 - `messages` — ordered visible `user` and `assistant` messages

@@ -177,7 +177,7 @@ class SessionConfigManager:
         workspace: str,
         appended_message: str | None = None,
     ) -> dict[str, Any]:
-        """Resolve the first-class model properties stored on one agent."""
+        """Resolve the runtime model properties for one agent."""
 
         model = str(agent_config.get("model", "")).strip()
         backend = self._model_catalog.require(model)

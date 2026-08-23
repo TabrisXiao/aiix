@@ -60,13 +60,18 @@ def main() -> int:
         app = InProcApp(config, secret_store=secret_store)
         client = app.client
         protocol = app.protocol
-        app.start()
+        original_workspace = Path.cwd()
+        os.chdir(temp_dir)
+        try:
+            app.start()
+        finally:
+            os.chdir(original_workspace)
         try:
             active_session = app.context.session_service.get_session(client.session_id)
             main_runtime_id = active_session.main_runtime_id
             assert Path(
                 active_session.agents[active_session.main_runtime_id].workspace
-            ).resolve() == Path.cwd().resolve()
+            ).resolve() == Path(temp_dir).resolve()
 
             # Debug context dumping includes one canonical context per agent and
             # defaults to ./ctx.json.
@@ -258,11 +263,6 @@ def main() -> int:
             main_message_count = len(main_before_tools.messages)
             initial_runtime_ids = set(session_before_tools.agents)
 
-            app.context.session_service.update_agent_config(
-                client.session_id,
-                main_before_tools.runtime_id,
-                properties={"workspace": temp_dir},
-            )
             patch_call = protocol.handle_input(
                 '/core.tool_call.apply_patch "*** Begin Patch\n'
                 "*** Add File: direct-core-tool.txt\n"
