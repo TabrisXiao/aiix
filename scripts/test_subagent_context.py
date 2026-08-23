@@ -349,7 +349,8 @@ def main() -> int:
         ):
             failures.append("major agent received the wrong tool surface")
         if any(
-            set(call.tool_names) != {"apply_patch", "shell_command", *job_tools}
+            set(call.tool_names)
+            != {"apply_patch", "shell_command", "yield_control", *job_tools}
             for call in subagent_calls
         ):
             failures.append("coding subagent received the wrong tool surface")

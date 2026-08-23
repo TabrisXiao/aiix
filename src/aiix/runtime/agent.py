@@ -132,6 +132,9 @@ class RuntimeEventSink(Protocol):
     def on_subagent_completed(self, info: "SubagentEventInfo") -> None:
         """Receive notice that a delegated subagent run completed."""
 
+    def on_subagent_yielded(self, info: "SubagentEventInfo") -> None:
+        """Receive notice that a delegated subagent explicitly yielded."""
+
     def on_subagent_failed(self, info: "SubagentEventInfo") -> None:
         """Receive notice that a delegated subagent run failed."""
 
@@ -156,6 +159,8 @@ class SubagentEventInfo:
     reference_count: int = 0
     confidence: float = 0.0
     error: str | None = None
+    summary: str | None = None
+    handoff_job_signatures: tuple[str, ...] = ()
 
 
 class NullRuntimeEventSink:
@@ -243,6 +248,11 @@ class NullRuntimeEventSink:
 
         _ = info
 
+    def on_subagent_yielded(self, info: "SubagentEventInfo") -> None:
+        """Ignore a subagent yield event."""
+
+        _ = info
+
     def on_subagent_failed(self, info: "SubagentEventInfo") -> None:
         """Ignore a subagent failure event."""
 
@@ -309,6 +319,7 @@ class AgentRuntime(AiixUnit):
         instruction_source: Callable[[], tuple[RuntimeInstruction, ...]] | None = None,
         instruction_applied: Callable[[RuntimeInstruction], None] | None = None,
         instruction_rejected: Callable[[RuntimeInstruction], None] | None = None,
+        receiver_update_data_type: object | None = None,
         request_controller: RuntimeRequestController | None = None,
         conduit: Any = None,
         input_role: str = "user",
@@ -413,6 +424,11 @@ class AgentRuntime(AiixUnit):
         # Whether anything applied from the inbox is worth waking the model for. A turn
         # started only to drain status updates records them and stops without inferring.
         inference_worthy = False
+        accepted_update_data_type = (
+            AgentRuntimeModule.PortDataType.UPDATE
+            if receiver_update_data_type is None
+            else receiver_update_data_type
+        )
 
         def apply_pending_instructions() -> bool:
             """Persist queued instructions at a model-loop safe checkpoint.
@@ -431,10 +447,12 @@ class AgentRuntime(AiixUnit):
                 # `PortDataType`. New input and reports share the envelope but retain
                 # deliberate, distinct handlers.
                 data_type, raw_payload = read_package(instruction.payload)
-                if (
-                    data_type is not None
-                    and not isinstance(data_type, AgentRuntimeModule.PortDataType)
-                ):
+                accepts_data_type = (
+                    isinstance(data_type, AgentRuntimeModule.PortDataType)
+                    if receiver_update_data_type is None
+                    else data_type is accepted_update_data_type
+                )
+                if data_type is not None and not accepts_data_type:
                     raise NotImplementedError(
                         "Agent runtime has no handler for port data type "
                         f"'{data_type.value}'."
@@ -443,7 +461,7 @@ class AgentRuntime(AiixUnit):
                 # is a RequestResponse. Anything else carries its text directly.
                 response = (
                     RequestResponse.from_dict(raw_payload)
-                    if data_type is AgentRuntimeModule.PortDataType.UPDATE
+                    if data_type is accepted_update_data_type
                     else None
                 )
                 content = (
@@ -632,7 +650,10 @@ class AgentRuntime(AiixUnit):
                 )
                 normalized_tool_calls = [
                     RequestedToolCall(
-                        id=new_message_id("sig_tool"),
+                        id=(
+                            tool_call.execution_signature
+                            or new_message_id("sig_tool")
+                        ),
                         name=tool_call.name,
                         arguments=self._tool_registry.resolve_arguments(
                             tool_call.name,
@@ -1166,7 +1187,7 @@ class AgentRuntime(AiixUnit):
             if tool_result.success:
                 if not (
                     tool_name == "shell_command"
-                    and tool_result.yield_after_append
+                    and str(payload.get("mode", "foreground")) == "job"
                 ):
                     event_sink.on_tool_completed(request, tool_result)
             else:

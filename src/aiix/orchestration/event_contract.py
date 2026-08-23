@@ -411,6 +411,19 @@ class SubagentCompleted(Payload):
 
 
 @dataclass(slots=True, frozen=True)
+class SubagentYielded(Payload):
+    """A delegated subagent explicitly handed control back to its parent."""
+
+    subagent_type: str
+    subagent_runtime_id: str
+    parent_signature: str
+    parent_tool_signature: str
+    summary: str
+    handoff_job_signatures: tuple[str, ...] = ()
+    tool_calls: int = 0
+
+
+@dataclass(slots=True, frozen=True)
 class SubagentFailed(Payload):
     """A delegated subagent run failed."""
 

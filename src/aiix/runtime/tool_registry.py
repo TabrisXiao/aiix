@@ -19,6 +19,10 @@ class ToolDefinition:
     concurrency_class: str = "exclusive"
     argument_defaults: dict[str, object] = field(default_factory=dict)
     workspace_argument: str | None = None
+    # Coordination tools can be available to an agent runtime without becoming
+    # interface commands. Direct calls always originate as the session's main agent,
+    # so exposing a subagent-only lifecycle control there would be misleading.
+    direct_callable: bool = True
 
 
 @dataclass(slots=True)

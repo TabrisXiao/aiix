@@ -34,6 +34,7 @@ from aiix.orchestration.event_contract import (
     SubagentCompleted,
     SubagentFailed,
     SubagentStarted,
+    SubagentYielded,
     ToolCallRequested,
     ToolCompleted,
     ToolFailed,
@@ -262,6 +263,34 @@ def _agent_turn_status(agent: dict[str, Any]) -> str | None:
         else None
     )
     return str(status) if isinstance(status, str) and status else None
+
+
+def _agent_yield_details(agent: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """Return the last committed explicit handoff from a delegated transcript."""
+
+    messages = agent.get("messages")
+    if not isinstance(messages, list):
+        return "Subagent yielded to its parent.", ()
+    for message in reversed(messages):
+        if (
+            not isinstance(message, dict)
+            or message.get("kind") != "tool_result"
+            or message.get("name") != "yield_control"
+        ):
+            continue
+        result = _stored_tool_result(message.get("content"))
+        output = result.get("output")
+        if not isinstance(output, dict):
+            break
+        summary = str(output.get("summary") or "Subagent yielded to its parent.")
+        raw_signatures = output.get("handoff_job_signatures")
+        signatures = (
+            tuple(str(item) for item in raw_signatures if isinstance(item, str))
+            if isinstance(raw_signatures, list)
+            else ()
+        )
+        return summary, signatures
+    return "Subagent yielded to its parent.", ()
 
 
 def _subagent_parent_tool_signatures(
@@ -744,7 +773,19 @@ class InterfaceProtocol:
             subagent_type = str(raw_agent.get("profile") or "subagent")
             parent_tool_signature = parent_tool_signatures.get(resolved_runtime_id, "")
             status = _agent_turn_status(raw_agent)
-            if status == "completed" or (
+            if status == "yielded":
+                summary, handoff_job_signatures = _agent_yield_details(raw_agent)
+                data_type = InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED
+                payload = SubagentYielded(
+                    subagent_type=subagent_type,
+                    subagent_runtime_id=resolved_runtime_id,
+                    parent_signature="",
+                    parent_tool_signature=parent_tool_signature,
+                    summary=summary,
+                    handoff_job_signatures=handoff_job_signatures,
+                    tool_calls=_agent_tool_call_count(raw_agent),
+                )
+            elif status == "completed" or (
                 status is None and _agent_has_final_response(raw_agent)
             ):
                 data_type = InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED
@@ -1062,6 +1103,29 @@ class InterfaceProtocol:
             }
         except (OSError, UnicodeError, json.JSONDecodeError, RuntimeError, ValueError) as exc:
             raise InterfaceError(f"Could not create debug bundle: {exc}") from exc
+
+    def make_replay(self, test_name: str) -> dict[str, Any]:
+        """Create a scripted mock-agent replay from the active session file."""
+
+        if not self.session_id:
+            raise InterfaceError("No active session exists.")
+        session_path = self.config.sessions_dir / f"{self.session_id}.json"
+        try:
+            from aiix_test.replay_producer import ReplayProducer
+
+            destination, artifact = ReplayProducer.produce(
+                session_path,
+                test_name,
+            )
+            return {
+                "path": str(destination),
+                "test_name": str(artifact["test_name"]),
+                "session_id": self.session_id,
+                "actions": len(artifact.get("actions", [])),
+                "actors": len(artifact.get("actors", [])),
+            }
+        except (OSError, ImportError, ValueError, json.JSONDecodeError) as exc:
+            raise InterfaceError(f"Could not create replay: {exc}") from exc
 
     @staticmethod
     def _write_snapshot(destination: Path, content: bytes) -> None:

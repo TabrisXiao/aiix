@@ -49,6 +49,7 @@ class BlockingSubagentGateway:
             "shell_job_read",
             "shell_job_status",
             "shell_job_wait",
+            "yield_control",
         } and not self.release.is_set():
             self.entered.set()
             self.release.wait(timeout=10.0)

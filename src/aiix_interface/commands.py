@@ -385,6 +385,11 @@ def build_default_registry() -> CommandRegistry:
         _cmd_debug_dump,
         "Bundle session, config, and chat history: /debug.dump [folder_path].",
     )
+    registry.register(
+        "debug.make_replay",
+        _cmd_debug_make_replay,
+        "Create a deterministic workflow replay: /debug.make_replay <test_name>.",
+    )
     registry.register("reinit", _cmd_reinit, "Recreate the .aiix workspace (reset config).")
     registry.register("exit", _cmd_exit, "Quit the frontend.")
     registry.register("quit", _cmd_exit, "Quit the frontend.")
@@ -1020,6 +1025,27 @@ def _cmd_debug_dump(ctx: CommandContext) -> InterfaceResponse:
         f"Debug bundle dumped to: {written_path}",
         code="DEBUG_DUMPED",
         data=bundle,
+    )
+
+
+def _cmd_debug_make_replay(ctx: CommandContext) -> InterfaceResponse:
+    """Convert the active durable session into a mock replay artifact."""
+
+    test_name = ctx.argument.strip()
+    if (
+        len(test_name) >= 2
+        and test_name[0] in {'"', "'"}
+        and test_name[-1] == test_name[0]
+    ):
+        test_name = test_name[1:-1]
+    if not test_name:
+        raise InterfaceError("Usage: /debug.make_replay <test_name>")
+    replay = ctx.protocol.make_replay(test_name)
+    return command_response(
+        ctx.raw_input,
+        f"Replay created at: {replay['path']}",
+        code="REPLAY_CREATED",
+        data=replay,
     )
 
 

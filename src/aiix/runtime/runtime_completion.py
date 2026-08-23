@@ -15,10 +15,10 @@ class BackgroundResult:
     tool-call signature, which is what lets the open request be closed rather than a
     fresh, uncorrelated message being appended.
 
-    The submitting service is bound to an orchestrator-owned session, so source and
-    target runtime IDs are deliberately absent: the orchestrator derives routing, and
-    a model-authored runtime cannot address or spoof a target. ``origin`` preserves
-    provenance for the context projection.
+    ``target_runtime_id`` is chosen by trusted runtime infrastructure, never copied
+    from model-authored package data. It lets a job report to the subagent that
+    started it, while an explicit durable handoff can redirect that same completion
+    to the parent.
     """
 
     session_id: str
@@ -30,6 +30,7 @@ class BackgroundResult:
     # This is correlation content, not a runtime address.
     reporter_signature: str = ""
     success: bool = True
+    target_runtime_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.session_id.strip():
@@ -42,6 +43,8 @@ class BackgroundResult:
             raise ValueError("Background result content must not be empty.")
         if not self.info_id.strip():
             raise ValueError("Background result info_id must not be empty.")
+        if self.target_runtime_id is not None and not self.target_runtime_id.strip():
+            raise ValueError("Background result target_runtime_id must not be empty.")
 
 
-BackgroundResultSink = Callable[[BackgroundResult], None]
+BackgroundResultSink = Callable[[BackgroundResult], bool]

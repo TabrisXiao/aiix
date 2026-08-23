@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "kind": "mock_replay_session",
+  "test_name": "job",
+  "source": {
+    "session_id": "sess_092a91dffed4",
+    "title": "Run 20-Second Wait Job",
+    "workspace": "C:\\Users\\Tabris\\project\\aiix"
+  },
+  "session": {
+    "title": "Replay: job",
+    "config": {
+      "agent_category": "task_execution_assistant",
+      "instruction_names": [
+        "core_identity",
+        "reasoning_loop",
+        "delegation_policy",
+        "task_execution_assistant"
+      ],
+      "enable_session_memory": true,
+      "max_iterations": 8,
+      "user_system_prompt": "",
+      "enable_long_term_memory": false,
+      "enable_user_profile_memory": false,
+      "model": "gpt-5.6-luna"
+    }
+  },
+  "runtime": {
+    "shell": {
+      "confirm_side_effecting": false,
+      "monitor_interval_seconds": 0.1,
+      "heartbeat_interval_seconds": 1.0,
+      "stale_after_seconds": 10.0,
+      "cancel_grace_seconds": 5.0,
+      "default_max_runtime_seconds": null,
+      "result_tail_bytes": 32768
+    },
+    "runtime": {
+      "max_active_runtimes": 256,
+      "max_active_runtimes_per_session": 32,
+      "max_child_runtimes_per_parent": 8,
+      "max_active_operations": 64,
+      "max_active_operations_per_session": 16,
+      "max_standby_tool_operations_per_session": 8,
+      "max_tool_operations": 4,
+      "max_provider_operations": 8,
+      "max_waiters": 64,
+      "admission_timeout_seconds": 0.0,
+      "max_instructions_per_runtime": 32,
+      "max_requests_per_runtime": 64,
+      "retention": {
+        "cleanup_interval_seconds": 300.0,
+        "terminal_record_max_age_days": 90.0,
+        "terminal_records_per_session": 1000,
+        "terminal_records_global": 10000,
+        "operation_artifact_max_age_days": 14.0,
+        "operation_artifact_max_bytes": 536870912,
+        "job_artifact_max_age_days": 30.0,
+        "job_artifact_max_bytes": 2147483648
+      }
+    }
+  },
+  "actions": [
+    {
+      "kind": "message",
+      "content": "please ask a subagent to run a job for just waiting 20 s",
+      "source_info_id": "info_ede2c5c5bcac",
+      "created_at": "2026-08-23T18:08:39.829214Z",
+      "wait_for_main_responses": 2
+    }
+  ],
+  "actors": [
+    {
+      "actor_id": "main",
+      "selector": {
+        "role": "main"
+      },
+      "responses": [
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_8f7155160b8e",
+              "name": "start_subagent",
+              "arguments": {
+                "subagent_type": "coding_engineer",
+                "task_name": "wait-20-seconds",
+                "task": "Run a job whose only purpose is to wait for 20 seconds, then report that the wait is complete. Do not inspect or modify the repository and do not perform any other work.",
+                "context_hints": "The user explicitly requested a subagent to run a 20-second waiting job."
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "The subagent completed the 20-second wait successfully without inspecting or modifying the repository.",
+          "tool_calls": []
+        }
+      ]
+    },
+    {
+      "actor_id": "coding_engineer_1",
+      "selector": {
+        "role": "child",
+        "agent_type": "coding_engineer",
+        "initial_message": "Run a job whose only purpose is to wait for 20 seconds, then report that the wait is complete. Do not inspect or modify the repository and do not perform any other work.\n\nContext hints:\nThe user explicitly requested a subagent to run a 20-second waiting job.",
+        "task_name": "wait-20-seconds"
+      },
+      "responses": [
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_91cf23f3791f",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "job",
+                "command": "powershell -NoProfile -Command \"Start-Sleep -Seconds 20\"",
+                "working_directory": "C:\\Users\\Tabris\\project\\aiix",
+                "max_runtime_seconds": 30
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_c95b9c02784d",
+              "name": "shell_job_wait",
+              "arguments": {
+                "signature": "sig_tool_91cf23f3791f",
+                "wait_seconds": 30
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "CRITICAL STEPS:\n- Started a job whose sole operation was a 20-second wait.\n- The job completed successfully after the wait.\n\nRESULT:\nThe 20-second wait is complete. No repository inspection or modification was performed.\n\nREFERENCES:\n- None (no repository work)\n\nCONFIDENCE: 1.0",
+          "tool_calls": []
+        }
+      ]
+    }
+  ]
+}
