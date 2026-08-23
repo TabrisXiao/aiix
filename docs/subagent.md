@@ -33,7 +33,7 @@ Orchestrator
   |-- SubagentService
   |     |-- profile resolution
   |     |-- child AgentRecord creation
-  |     |-- TASK/PROCEED inbox handling
+  |     |-- TASK/PROCEED/UPDATE inbox handling
   |     |-- final-answer parsing
   |     `-- completion reporting
   |
@@ -63,12 +63,13 @@ The main and delegated agents intentionally advertise different tools:
 | Runtime | Advertised tools |
 | --- | --- |
 | Main agent | `start_subagent`, `shell_command`, and shell-job tools |
-| `coding_engineer` subagent | `apply_patch`, `shell_command`, and shell-job tools |
+| `coding_engineer` subagent | `apply_patch`, `shell_command`, shell-job tools, and `yield_control` |
 
 The main agent does not receive `apply_patch`. The subagent registry does not contain
-`start_subagent`, which is the recursion guard. Both agents still execute their tools
-through the orchestrator-owned shared `ShellExecutionRuntime`; the subagent does not
-own a private shell runtime.
+`start_subagent`, which is the recursion guard. The main agent and direct interface
+tool surface do not expose `yield_control`; it is an execution lifecycle decision. Both
+agents execute their tools through the orchestrator-owned shared
+`ShellExecutionRuntime`; the subagent does not own a private shell runtime.
 
 `src/aiix/config/subagent_profiles.json` is the configured profile catalog used to build
 the `start_subagent` schema. A profile supplies:
@@ -118,7 +119,9 @@ Main Agent Runtime inbox
 exactly:
 
 - `TASK` (`subagent.task`): the full delegated-work specification;
-- `PROCEED` (`subagent.proceed`): permission to pass the transcript commit gate.
+- `PROCEED` (`subagent.proceed`): permission to pass the transcript commit gate;
+- `UPDATE` (`subagent.update`): a signed report, including a shell-job completion,
+  for the running child's safe-checkpoint instruction queue.
 
 A port send reports only mailbox admission. It does not report that the task ran or
 succeeded.
@@ -240,6 +243,29 @@ If no recognized headings exist, the whole response becomes the result with defa
 confidence `0.5`. The result text is truncated to the profile's `summary_budget`;
 critical steps and references are retained separately.
 
+### 7.1 Detached work and explicit yield
+
+`shell_command(mode="job")` acknowledges a running manager-owned job but does not
+set `yield_after_append` when the caller is a subagent. The manifest initially names
+that child runtime as its notification target. A completion is delivered through an
+addressed `subagent.update`; the regular `AgentRuntime` applies it at a safe
+checkpoint and can continue the delegated task with the result.
+
+The child alone decides whether to hand control back early. Its subagent-only
+`yield_control` tool accepts a concise `summary` and zero or more active
+`handoff_job_signatures`. Its model-facing contract refers only to the current
+execution and its caller; the runtime resolves the internal parent relationship. It
+validates that every named job belongs to the same session and
+was launched by that child. After the successful tool result is appended, its
+callback writes a durable `handoff.json` routing override beside each job spool and
+the child ends with `status = "yielded"`.
+
+The compact parent report uses `result = "yielded"`; it closes the original
+`start_subagent` request and is inference-worthy in the same way as a normal compact
+completion. Yield is a successful coordination outcome, not a failed execution. A
+job that was not named remains owned by the child, so callers should wait for it or
+include it in the explicit handoff before ending the one-shot runtime.
+
 The service produces a `BackgroundResult` containing a compact JSON report. Its
 `signature` is the parent's `start_subagent` tool-call signature, its reporter key is
 the child runtime ID, and its origin is `subagent`. The orchestrator translates this
@@ -289,6 +315,7 @@ The bracket packages are:
 | --- | --- |
 | `signal.subagent.started` | Child operation was admitted and is beginning |
 | `signal.subagent.completed` | Child returned a successful parsed result |
+| `signal.subagent.yielded` | Child explicitly handed control and selected jobs to its parent |
 | `signal.subagent.failed` | Child setup or execution failed |
 
 Their typed payloads contain the child runtime/type and parent turn/tool
@@ -305,8 +332,10 @@ completion is the compact signed `agent.update` described above; the
 the parent agent.
 
 Session replay reconstructs child start, nested agent/tool activity, and terminal
-completed/failed signals from stored `AgentRecord` data. It recovers parent tool
-correlation from persisted tool results or direct-command creation metadata. Replay
+completed/yielded/failed signals from stored `AgentRecord` data. Yield summary and
+job signatures come from the committed `yield_control` tool result. Replay
+recovers parent tool correlation from persisted tool results or direct-command
+creation metadata. Replay
 does not rerun the child.
 
 ## 9. Direct core-tool delegation
@@ -340,8 +369,10 @@ before the direct-call wrapper invokes `after_append` and sends `PROCEED`.
   runtime cancellation or session stop.
 
 If a subagent starts a detached shell job, the job is still manager-owned work, not a
-child runtime. Its durable notification target is redirected to the session's main
-agent so completion is not lost when the one-shot subagent wrapper disappears.
+child runtime. Its notification initially targets that live child. Only
+`yield_control` redirects selected jobs to the main agent, and the redirect is a
+separate durable spool file so the detached supervisor cannot overwrite it while
+updating its manifest.
 
 ### Clean shutdown and process loss
 
@@ -367,6 +398,8 @@ next turn. Reconciliation metadata is also attached to the session and child age
 | `TASK` package is not admitted | Child is cancelled; tool start fails |
 | Profile/AgentRecord/operation setup fails after admission | Failed lifecycle signal plus compact failure completion |
 | Model/tool loop fails or child is cancelled | Failed lifecycle signal plus compact failure completion |
+| Child explicitly calls `yield_control` | Yielded lifecycle signal plus compact successful handoff completion |
+| A named job finishes before handoff commit | Handoff is rejected; no false transfer is recorded |
 | Completion reaches a missing transient request | Report is still persisted and can wake the parent |
 | Process exits with child nonterminal | Runtime becomes `lost`; no replay; deterministic parent transcript notice |
 
@@ -379,6 +412,8 @@ next turn. Reconciliation metadata is also attached to the session and child age
 - Never copy the detailed child transcript into the main transcript.
 - Never give the child `start_subagent` or give the main agent `apply_patch` under the
   current capability split.
+- Never infer a subagent yield from detached job launch; only `yield_control` may
+  produce the yielded outcome or redirect job ownership.
 - Never persist result payloads in `RuntimeRecord`.
 - Never replay unfinished child inference during recovery.
 - Keep completion correlated by the parent tool-call signature, and keep child
@@ -394,6 +429,7 @@ next turn. Reconciliation metadata is also attached to the session and child age
 | Child creation, gate, execution, parsing, completion | `src/aiix/runtime/subagent.py` |
 | Receiver data types and wrapper hooks | `src/aiix/runtime/runtime_modules.py` |
 | Parent yield and update application | `src/aiix/runtime/agent.py` |
+| Explicit yield and job handoff | `src/aiix/runtime/shell_tool.py`, `shell_execution.py` |
 | Turn recovery ordering | `src/aiix/orchestration/agent_turn.py` |
 | Tool inversion, runtime factory, completion routing | `src/aiix/orchestration/orchestrator.py` |
 | Addressed ports and bound conduits | `src/aiix/orchestration/ports.py` |
@@ -408,6 +444,8 @@ Focused executable checks:
 - `python scripts/test_subagent_context.py` — tool-surface and transcript isolation;
 - `python scripts/test_subagent_runtime.py` — one-shot lifecycle and explicit
   cancellation;
+- `python scripts/test_subagent_yield.py` — explicit yielded outcome and durable
+  detached-job handoff;
 - `python scripts/test_multi_agent_session.py` — concurrent parent/child session
   writes;
 - `python scripts/test_ports.py` — addressed creation, task admission, and package

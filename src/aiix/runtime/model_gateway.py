@@ -25,6 +25,10 @@ class RequestedToolCall:
     id: str
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+    # Provider call IDs are not execution identities, so AgentRuntime normally
+    # mints a fresh signature. Scripted gateways may set this field to replay an
+    # already-recorded tool/job identity and every later reference to it exactly.
+    execution_signature: str | None = None
 
 
 @dataclass(slots=True)

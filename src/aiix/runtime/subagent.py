@@ -59,6 +59,8 @@ class SubagentResult:
     confidence: float = 0.0
     tool_calls: int = 0
     error: str | None = None
+    status: str = "completed"
+    handoff_job_signatures: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -178,6 +180,12 @@ class SubagentService:
             if data_type is SubagentRuntimeModule.PortDataType.PROCEED:
                 self._release_gate(runtime_id)
                 continue
+            if data_type is SubagentRuntimeModule.PortDataType.UPDATE:
+                # The running AgentRuntime consumes reports at its own safe
+                # checkpoints. The inbox callback only classifies the package; it
+                # must not steal an update from the active operation.
+                runtime.queue_instruction(instruction, notify=False)
+                continue
             if data_type is not SubagentRuntimeModule.PortDataType.TASK:
                 raise NotImplementedError(
                     "Subagent runtime has no handler for port data type "
@@ -250,6 +258,7 @@ class SubagentService:
                     result="",
                     runtime_id=runtime_id,
                     error=message,
+                    status="failed",
                 ),
                 parent_tool_signature,
             )
@@ -319,13 +328,22 @@ class SubagentService:
             """Submit the terminal result as a fresh main-agent request."""
 
             try:
-                sink.on_subagent_completed(
-                    event_info(
-                        tool_calls=result.tool_calls,
-                        reference_count=len(result.references),
-                        confidence=result.confidence,
+                if result.status == "yielded":
+                    sink.on_subagent_yielded(
+                        event_info(
+                            tool_calls=result.tool_calls,
+                            summary=result.result,
+                            handoff_job_signatures=result.handoff_job_signatures,
+                        )
                     )
-                )
+                else:
+                    sink.on_subagent_completed(
+                        event_info(
+                            tool_calls=result.tool_calls,
+                            reference_count=len(result.references),
+                            confidence=result.confidence,
+                        )
+                    )
             except Exception:  # noqa: BLE001
                 pass
             self._submit_completion(
@@ -346,6 +364,7 @@ class SubagentService:
                 result="",
                 runtime_id=runtime_id,
                 error=str(exc),
+                status="failed",
             )
             try:
                 sink.on_subagent_failed(event_info(error=str(exc)))
@@ -447,7 +466,25 @@ class SubagentService:
             turn_signature=runtime_context.key.signature,
             request_controller=runtime_context.requests,
             conduit=runtime_context.conduit,
+            instruction_source=runtime_context.drain_instructions,
+            receiver_update_data_type=SubagentRuntimeModule.PortDataType.UPDATE,
         )
+        if run_result.status == "yielded":
+            for callback in run_result.after_yield:
+                callback()
+            summary, handoff_job_signatures = self._yield_details(
+                parent_session_id,
+                runtime_id,
+            )
+            return SubagentResult(
+                subagent_type=profile.subagent_type,
+                success=True,
+                result=summary[: profile.summary_budget],
+                runtime_id=runtime_id,
+                tool_calls=run_result.tool_call_count,
+                status="yielded",
+                handoff_job_signatures=handoff_job_signatures,
+            )
         if run_result.status != "completed":
             raise RuntimeError(f"Subagent run ended with status: {run_result.status}")
         critical_steps, result, references, confidence = self._parse_final_answer(
@@ -463,6 +500,35 @@ class SubagentService:
             confidence=confidence,
             tool_calls=run_result.tool_call_count,
         )
+
+    def _yield_details(
+        self,
+        session_id: str,
+        runtime_id: str,
+    ) -> tuple[str, tuple[str, ...]]:
+        """Read the committed yield tool result from the subagent transcript."""
+
+        for message in reversed(
+            self._session_service.list_messages(session_id, runtime_id=runtime_id)
+        ):
+            if message.kind != "tool_result" or message.name != "yield_control":
+                continue
+            try:
+                payload = json.loads(message.content)
+            except (TypeError, json.JSONDecodeError):
+                break
+            output = payload.get("output") if isinstance(payload, dict) else None
+            if not isinstance(output, dict):
+                break
+            summary = str(output.get("summary") or "Subagent yielded to its parent.")
+            raw_signatures = output.get("handoff_job_signatures")
+            signatures = (
+                tuple(str(item) for item in raw_signatures if isinstance(item, str))
+                if isinstance(raw_signatures, list)
+                else ()
+            )
+            return summary, signatures
+        return "Subagent yielded to its parent.", ()
 
     def start(
         self,
@@ -575,7 +641,7 @@ class SubagentService:
             "runtime_id": runtime_id,
             "subagent_type": subagent_type,
             "task_name": task_name,
-            "result": "success" if result.success else "failed",
+            "result": result.status if result.success else "failed",
             "content": result.result if result.success else (result.error or "Subagent failed."),
         }
         if result.critical_steps:
@@ -598,6 +664,11 @@ class SubagentService:
                     + runtime_id.removeprefix("runtime_subagent_")
                 ),
                 success=result.success,
+                target_runtime_id=(
+                    self._runtime_registry.get(runtime_id).record.parent_runtime_id
+                    if self._runtime_registry.get(runtime_id) is not None
+                    else None
+                ),
             )
         )
 

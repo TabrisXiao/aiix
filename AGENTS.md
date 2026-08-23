@@ -19,6 +19,11 @@ Top-level packages:
   correlation, workspace config, secret-vault integration, and session replay;
 - `src/aiix_cli/`: plain terminal frontend;
 - `src/aiix_tui/`: Textual frontend.
+- `src/aiix_test/`: deterministic mock-agent gateway, session-to-replay producer,
+  and replay runner. Generated replay cases live in `src/test/replays/`; the runtime
+  package avoids the name `test` because that is Python's standard-library suite.
+  `aiix --replay <path>` runs a case automatically in an isolated, read-only TUI
+  replay session.
 
 ## Start every task here
 
@@ -105,8 +110,10 @@ runtime record, worker, or operation artifact is published.
   `signal.shell_job.completed` lines keyed by the job signature; keep the normal
   `terminal>` prefix color and color only their status text orange.
 - The main agent has shell/job tools and `start_subagent`, but no `apply_patch`.
-  Coding subagents have shell/job tools and structured `apply_patch`, but no recursive
-  delegation.
+  Coding subagents have shell/job tools, structured `apply_patch`, and the explicit
+  `yield_control` lifecycle tool, but no recursive delegation. Starting a detached
+  job never implicitly yields a subagent: its completion targets the child until that
+  tool durably hands selected jobs to the parent. `yielded` is not failure.
 - A second message during an active agent turn is queued as a safe-checkpoint
   instruction. A stale model response that omitted it is discarded.
 - Runtime `UPDATE` data types explicitly state `stage=update|close`; only `close`
@@ -152,6 +159,7 @@ runtime record, worker, or operation artifact is published.
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
 | CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
 | TUI | `aiix_tui/app.py` | `test_tui_interface.py` |
+| Deterministic workflow replay | `aiix_test/replay_producer.py`, `mock_agent.py` | `replay_runner.py`, `test_replay_module.py`, `src/test/replays/` |
 
 ## Cross-layer change checklists
 
@@ -228,12 +236,13 @@ Focused architecture checks:
 - tools/confirmation: `test_core_tool_arguments.py`,
   `test_tool_confirmation.py`, `test_apply_patch_tool.py`
 - delegation: `test_subagent_context.py`, `test_subagent_runtime.py`,
-  `test_multi_agent_session.py`
+  `test_subagent_yield.py`, `test_multi_agent_session.py`
 - shell/background work: `test_shell_jobs.py`, `test_async_runtime_inputs.py`
 - providers: `test_model_selection.py`, `test_openai_gateways.py`,
   `test_anthropic_gateway.py`
 - frontends: `test_cli_mock_stream.py`, `test_cli_interrupt.py`,
   `test_tui_interface.py`
+- mock-agent workflow replay: `test_replay_module.py`
 
 The full regression pass is:
 

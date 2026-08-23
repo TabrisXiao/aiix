@@ -140,6 +140,7 @@ class SubagentRuntimeModule:
 
         TASK = "subagent.task"
         PROCEED = "subagent.proceed"
+        UPDATE = "subagent.update"
 
     def __init__(
         self,

@@ -102,6 +102,7 @@ from aiix.runtime.runtime_modules import (
     AgentTurnPayload,
     ShellExecutionRuntime,
     ShellExecutionPayload,
+    SubagentRuntimeModule,
 )
 from aiix.runtime.agent import AgentRuntime, ToolApprovalDecision
 from aiix.runtime.agent_update import AgentUpdateType
@@ -352,6 +353,7 @@ class Orchestrator(AiixUnit):
                     "input_schema": dict(definition.input_schema),
                 }
                 for definition in self._exec_tools.list_definitions()
+                if definition.direct_callable
             ],
         }
 
@@ -379,6 +381,7 @@ class Orchestrator(AiixUnit):
         definitions = {
             definition.name: definition
             for definition in self._exec_tools.list_definitions()
+            if definition.direct_callable
         }
         if tool_name not in definitions:
             raise KeyError(tool_name)
@@ -2197,7 +2200,7 @@ class Orchestrator(AiixUnit):
 
     # -- Run control ------------------------------------------------------------
 
-    def _submit_background_result(self, result: BackgroundResult) -> None:
+    def _submit_background_result(self, result: BackgroundResult) -> bool:
         """Send a background result with the agent receiver's `UPDATE` data type.
 
         Nothing in the transport promises a response to a request. This is simply an
@@ -2208,12 +2211,56 @@ class Orchestrator(AiixUnit):
         """
 
         if self._runtime_registry is None or self._ctx is None:
-            return
-        try:
-            runtime = self._session_runtime(result.session_id, "agent")
-        except Exception:  # noqa: BLE001
-            return
+            return False
+        runtime = (
+            self._runtime_registry.get(result.target_runtime_id)
+            if result.target_runtime_id
+            else None
+        )
+        if runtime is None and result.target_runtime_id is None:
+            try:
+                runtime = self._session_runtime(result.session_id, "agent")
+            except Exception:  # noqa: BLE001
+                return False
+        if runtime is None:
+            return False
+        snapshot = runtime.check_status()
+        if snapshot.session_id != result.session_id:
+            return False
+        if snapshot.runtime_kind == "agent":
+            update_data_type = AgentRuntimeModule.PortDataType.UPDATE
+        elif snapshot.runtime_kind == "subagent":
+            if snapshot.active_operations == 0:
+                return False
+            update_data_type = SubagentRuntimeModule.PortDataType.UPDATE
+        else:
+            return False
 
+        response = RequestResponse(
+            signature_id=result.signature,
+            # This is the last report for that request: the work is over.
+            stage=RequestStage.CLOSE,
+            # The reporter's key for the work, so the requester can name this job
+            # inside the reporting runtime.
+            reporter_signature_id=result.reporter_signature,
+            content={"text": result.content, "success": result.success},
+        )
+        outcome = self.io.get_port(runtime.runtime_id).send(
+            build_package(
+                update_data_type,
+                **response.to_dict(),
+                # How the agent should treat it, and how to persist it. A finished
+                # result is worth reasoning about, unlike a status report.
+                type=AgentUpdateType.UPDATE.value,
+                role="user",
+                origin=result.origin,
+                info_id=result.info_id,
+            )
+        )
+        if outcome != PORT_ACCEPTED:
+            # A closed runtime or a full inbox. The durable record of the work stays on
+            # disk either way; nothing here should damage the reporting runtime.
+            return False
         if result.origin == "tool" and result.info_id.startswith(
             "info_job_completion_"
         ):
@@ -2231,32 +2278,7 @@ class Orchestrator(AiixUnit):
                     final=False,
                 )
             )
-
-        response = RequestResponse(
-            signature_id=result.signature,
-            # This is the last report for that request: the work is over.
-            stage=RequestStage.CLOSE,
-            # The reporter's key for the work, so the requester can name this job
-            # inside the reporting runtime.
-            reporter_signature_id=result.reporter_signature,
-            content={"text": result.content, "success": result.success},
-        )
-        outcome = self.io.get_port(runtime.runtime_id).send(
-            build_package(
-                AgentRuntimeModule.PortDataType.UPDATE,
-                **response.to_dict(),
-                # How the agent should treat it, and how to persist it. A finished
-                # result is worth reasoning about, unlike a status report.
-                type=AgentUpdateType.UPDATE.value,
-                role="user",
-                origin=result.origin,
-                info_id=result.info_id,
-            )
-        )
-        if outcome != PORT_ACCEPTED:
-            # A closed runtime or a full inbox. The durable record of the work stays on
-            # disk either way; nothing here should damage the reporting runtime.
-            return
+        return True
 
     def has_active_run(self, session_id: str | None) -> bool:
         """Return whether the session-lifetime agent runtime has active work."""

@@ -407,6 +407,7 @@ class CliRenderer:
         InterfaceEndpoint.PortDataType.TOOL_EXEC: "tool_name",
         InterfaceEndpoint.PortDataType.SUBAGENT_STARTED: "subagent_type",
         InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED: "subagent_type",
+        InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED: "subagent_type",
         InterfaceEndpoint.PortDataType.SUBAGENT_FAILED: "subagent_type",
     }
 
@@ -640,6 +641,16 @@ class CliRenderer:
         if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED:
             subagent_type = str(getattr(payload, "subagent_type", "subagent"))
             self._write_system_message(f"sys> {subagent_type} subagent finished.")
+            return
+
+        if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED:
+            subagent_type = str(getattr(payload, "subagent_type", "subagent"))
+            summary = str(
+                getattr(payload, "summary", "Subagent yielded to its parent.")
+            )
+            self._write_system_message(
+                f"sys> {subagent_type} subagent yielded: {summary}"
+            )
             return
 
         if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_FAILED:

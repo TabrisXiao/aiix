@@ -109,7 +109,9 @@ def build_session_canonical_contexts(
             tools = all_tool_definitions
             if agent.runtime_id == session.main_runtime_id:
                 tools = [
-                    tool for tool in all_tool_definitions if tool.name != "apply_patch"
+                    tool
+                    for tool in all_tool_definitions
+                    if tool.name not in {"apply_patch", "yield_control"}
                 ]
             else:
                 tools = [
