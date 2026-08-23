@@ -111,8 +111,10 @@ runtime record, worker, or operation artifact is published.
   instruction. A stale model response that omitted it is discarded.
 - Runtime `UPDATE` data types explicitly state `stage=update|close`; only `close`
   ends a request.
-- Sessions own durable agent records and transcripts. Runtime records contain only
-  lifecycle identity and status.
+- Sessions own one workspace plus durable agent records and transcripts. Nested
+  agent JSON is sparse: runtime identity comes from the map key, main identity from
+  `main_runtime_id`, and adapter/credential selectors are derived from `model` when
+  loaded. Runtime records contain only lifecycle identity and status.
 - Each session is one self-contained JSON file. Hold the `SessionService` lock across
   every session read-modify-write.
 - Persistence goes through repository protocols. Keep filesystem-specific behavior

@@ -439,11 +439,22 @@ The storage layer is defined by repository protocols. The current adapter,
   dev_act_records/<process-run>.jsonl
 ```
 
-A session file is self-contained. `SessionRecord` owns session metadata, recovery
-metadata, runtime references, direct command-tool history, and a mapping of
-`AgentRecord`s. Each agent owns its independent configuration, model properties,
-metadata, and ordered `MessageRecord` transcript. Messages and tool calls use unique
-information IDs and parent IDs so provider turns can be reconstructed precisely.
+A session file is self-contained. `SessionRecord` owns the file/tool `workspace`,
+session metadata, recovery metadata, runtime references, direct command-tool
+history, and a mapping of `AgentRecord`s keyed by runtime ID. Every agent in the
+session uses that one workspace. Each agent owns its selected `model`, behavioral
+configuration, metadata, and ordered `MessageRecord` transcript. Messages and tool
+calls use unique information IDs and parent IDs so provider turns can be
+reconstructed precisely.
+
+Nested agent JSON is deliberately sparse. It does not repeat its map-key
+`runtime_id`, the session `workspace`, or model-derived `adapter_type` and
+`credential_name`. The main agent is identified by `main_runtime_id`; child records
+alone persist a `profile`. Optional `appended_message`, `parent_runtime_id`, and
+`task_name` keys are omitted when absent. `SessionService` rehydrates the complete
+in-memory `AgentRecord` from the session envelope and current model catalog whenever
+it loads a session, so runtime and canonical inference contexts still receive the
+resolved identity, workspace, adapter, and credential selector.
 
 The session schema is a hard cutover: unsupported schema versions are ignored rather
 than migrated by compatibility readers. `SessionService` serializes every
@@ -461,8 +472,9 @@ The frontend owns creation of the integrated workspace `config.json`. It combine
 backend's bundled `core` defaults with interface sections. On workspace init the
 backend recursively layers only `config.json.core` over its bundled core defaults.
 
-Session configuration persists safe behavioral keys and derives adapter/credential
-properties from the model catalog. Prompt names resolve through `PromptCollection`.
+Session configuration persists safe behavioral keys and the selected model. Adapter
+and credential-selector properties are derived from the current model catalog and
+are not duplicated in agent JSON. Prompt names resolve through `PromptCollection`.
 First-message triage selects a title and agent profile; failure falls back to
 heuristics. ACE resolves profile prompts and the optional user prompt into ordered
 instruction blocks.

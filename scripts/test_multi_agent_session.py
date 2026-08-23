@@ -1,4 +1,4 @@
-"""Verify the canonical schema-v8 runtime-native session format."""
+"""Verify the canonical schema-v10 compact session format."""
 
 from __future__ import annotations
 
@@ -133,7 +133,6 @@ def main() -> int:
             agent_type="coding_engineer",
             parent_runtime_id=main_agent.runtime_id,
             task_name="verify schema",
-            workspace=str(root / "nested-workspace"),
             model="claude-sonnet-4-6",
             appended_message="Use the nested-agent constraints.",
             agent_config={
@@ -163,7 +162,7 @@ def main() -> int:
         stored_nested = persisted.agents[nested.runtime_id]
         assert stored_nested.parent_runtime_id == main_agent.runtime_id
         assert stored_nested.task_name == "verify schema"
-        assert stored_nested.workspace == str(root / "nested-workspace")
+        assert stored_nested.workspace == str(project_workspace)
         assert stored_nested.model == "claude-sonnet-4-6"
         assert stored_nested.adapter_type == "anthropic"
         assert stored_nested.credential_name == "claude_api_key"
@@ -183,12 +182,29 @@ def main() -> int:
 
         session_path = root / "sessions" / f"{session.session_id}.json"
         raw = json.loads(session_path.read_text(encoding="utf-8"))
-        assert raw["schema_version"] == 9
+        assert raw["schema_version"] == 10
+        assert raw["workspace"] == str(project_workspace)
         assert "agents" in raw and raw["main_runtime_id"] == main_agent.runtime_id
         assert raw["command_tool_calls"][0]["command_call_id"] == (
             running_command.command_call_id
         )
         assert not ({"session_config", "messages", "runs"} & raw.keys())
+        raw_main = raw["agents"][main_agent.runtime_id]
+        raw_nested = raw["agents"][nested.runtime_id]
+        duplicated_agent_fields = {
+            "runtime_id",
+            "agent_type",
+            "workspace",
+            "adapter_type",
+            "credential_name",
+        }
+        assert not (duplicated_agent_fields & raw_main.keys())
+        assert not (duplicated_agent_fields & raw_nested.keys())
+        assert raw_nested["profile"] == "coding_engineer"
+        assert "profile" not in raw_main
+        assert "appended_message" not in raw_main
+        assert "parent_runtime_id" not in raw_main
+        assert "task_name" not in raw_main
 
         unsupported_id = "sess_unsupported_schema"
         (root / "sessions" / f"{unsupported_id}.json").write_text(
@@ -212,9 +228,8 @@ def main() -> int:
         ]
         app.stop()
 
-        # Provider properties are derived from the current model catalog. A
-        # stale duplicated value in a schema-v8 session must not override it or
-        # resurrect the removed generic `openai` adapter alias.
+        # Provider properties are derived from the current model catalog. Even
+        # ignored extra keys cannot override it or resurrect a removed adapter.
         stale = json.loads(session_path.read_text(encoding="utf-8"))
         stale_main = stale["agents"][session.main_runtime_id]
         stale_main["model"] = "gpt-5.6-luna"

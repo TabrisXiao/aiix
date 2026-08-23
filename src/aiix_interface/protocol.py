@@ -547,7 +547,7 @@ class InterfaceProtocol:
                             InterfaceEndpoint.PortDataType.SUBAGENT_STARTED,
                             SubagentStarted(
                                 subagent_type=str(
-                                    raw_agent.get("agent_type") or "subagent"
+                                    raw_agent.get("profile") or "subagent"
                                 ),
                                 subagent_runtime_id=resolved_runtime_id,
                                 parent_signature="",
@@ -741,7 +741,7 @@ class InterfaceProtocol:
             finished_at = str(
                 raw_agent.get("updated_at") or raw_agent.get("created_at") or ""
             )
-            subagent_type = str(raw_agent.get("agent_type") or "subagent")
+            subagent_type = str(raw_agent.get("profile") or "subagent")
             parent_tool_signature = parent_tool_signatures.get(resolved_runtime_id, "")
             status = _agent_turn_status(raw_agent)
             if status == "completed" or (

@@ -66,9 +66,13 @@ def main() -> int:
             else ""
         )
         effective_shell_arguments = None
+        conversation_statuses: list[dict[str, object]] = []
         for session_path in (Path(temp_dir) / "sessions").glob("sess_*.json"):
             session_payload = json.loads(session_path.read_text(encoding="utf-8"))
             for agent in session_payload.get("agents", {}).values():
+                status = agent.get("metadata", {}).get("conversation_status")
+                if isinstance(status, dict):
+                    conversation_statuses.append(status)
                 for message in agent.get("messages", []):
                     for tool_call in message.get("tool_calls", []):
                         arguments = tool_call.get("arguments", {})
@@ -160,6 +164,36 @@ def main() -> int:
         raise RuntimeError("Persisted shell tool request is missing effective mode.")
     if not effective_shell_arguments.get("working_directory"):
         raise RuntimeError("Persisted shell tool request is missing effective working directory.")
+    if not conversation_statuses:
+        raise RuntimeError("Persisted conversation status was not found.")
+    expected_status_fields = {
+        "provider",
+        "model",
+        "total_model_calls",
+        "total_input_tokens",
+        "total_cached_input_tokens",
+        "total_output_tokens",
+        "total_tokens",
+        "total_estimated_cost_usd",
+        "last_turn_status",
+        "updated_at",
+    }
+    removed_status_fields = {
+        "estimated_cost_usd",
+        "last_turn_signature",
+        "last_turn_model_calls",
+        "last_turn_tool_calls",
+        "last_turn_input_tokens",
+        "last_turn_cached_input_tokens",
+        "last_turn_output_tokens",
+        "last_turn_total_tokens",
+        "last_turn_estimated_cost_usd",
+    }
+    for status in conversation_statuses:
+        if set(status) != expected_status_fields:
+            raise RuntimeError(f"Unexpected conversation status shape: {status}")
+        if removed_status_fields & set(status):
+            raise RuntimeError(f"Redundant last-turn status fields persisted: {status}")
     plain_leaked = [
         fragment for fragment in suppressed_fragments if fragment in plain_completed.stdout
     ]

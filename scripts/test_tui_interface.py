@@ -76,8 +76,6 @@ def _seed_session(
     sessions_dir = workspace / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     session_config = {
-        "model": "gpt-4.1-mini",
-        "credential_name": "openai_api_key",
         "agent_category": "general_assistant",
         "instruction_names": ["core_identity", "reasoning_loop"],
         "user_system_prompt": "",
@@ -116,10 +114,11 @@ def _seed_session(
             }
         )
     payload = {
-        "schema_version": 9,
+        "schema_version": 10,
         "session_id": session_id,
         "title": title,
         "status": "idle",
+        "workspace": str(workspace),
         "updated_at": updated_at,
         "main_runtime_id": "runtime_agent_main",
         "runtime_ids": [
@@ -128,15 +127,7 @@ def _seed_session(
         ],
         "agents": {
             "runtime_agent_main": {
-                "runtime_id": "runtime_agent_main",
-                "agent_type": "main",
-                "workspace": str(workspace),
                 "model": "gpt-4.1-mini",
-                "adapter_type": "openai_chat_completion",
-                "credential_name": "openai_api_key",
-                "appended_message": None,
-                "parent_runtime_id": None,
-                "task_name": None,
                 "config": session_config,
                 "metadata": (
                     {"conversation_status": {"last_turn_status": run_status}}
@@ -652,13 +643,8 @@ async def _run() -> None:
                 ],
                 extra_agents={
                     "runtime_subagent_saved": {
-                        "runtime_id": "runtime_subagent_saved",
-                        "agent_type": "coding_engineer",
-                        "workspace": str(command_workspace),
+                        "profile": "coding_engineer",
                         "model": "gpt-4.1-mini",
-                        "adapter_type": "openai_chat_completion",
-                        "credential_name": "openai_api_key",
-                        "appended_message": None,
                         "parent_runtime_id": "runtime_agent_main",
                         "task_name": "saved task",
                         "config": {},
