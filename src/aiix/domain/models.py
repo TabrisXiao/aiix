@@ -7,7 +7,7 @@ from typing import Any
 
 from aiix.domain.inference import InformationMetadata
 
-SESSION_SCHEMA_VERSION = 9
+SESSION_SCHEMA_VERSION = 10
 
 # Session-lifetime hosts: exactly one per session. Asking for one by kind returns the
 # session's own, creating it if the session has none yet.
@@ -179,7 +179,13 @@ class CommandToolCallRecord:
 
 @dataclass(slots=True)
 class AgentRecord:
-    """Represent one independently configured agent inside a session."""
+    """Represent one resolved agent inside a session.
+
+    Runtime identity, workspace, and model-catalog properties are populated by the
+    session service. They remain available to runtime consumers but are deliberately
+    omitted from the nested durable record when they can be recovered from the
+    surrounding session or current model catalog.
+    """
 
     runtime_id: str
     agent_type: str
@@ -197,21 +203,54 @@ class AgentRecord:
     messages: list["MessageRecord"] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert the record into a plain serializable dictionary."""
+        """Convert the record into its compact nested session representation."""
 
-        return asdict(self)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "config": dict(self.config),
+            "metadata": dict(self.metadata),
+            "messages": [message.to_dict() for message in self.messages],
+        }
+        if self.agent_type != "main":
+            payload["profile"] = self.agent_type
+        if self.appended_message is not None:
+            payload["appended_message"] = self.appended_message
+        if self.parent_runtime_id is not None:
+            payload["parent_runtime_id"] = self.parent_runtime_id
+        if self.task_name is not None:
+            payload["task_name"] = self.task_name
+        return payload
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "AgentRecord":
-        """Build an agent record from stored JSON data."""
+    def from_dict(
+        cls,
+        payload: dict[str, Any],
+        *,
+        runtime_id: str,
+        workspace: str,
+        is_main: bool,
+    ) -> "AgentRecord":
+        """Build an unresolved in-memory agent from compact stored JSON data."""
+
+        raw_profile = payload.get("profile")
+        if is_main:
+            if raw_profile is not None:
+                raise ValueError("The main agent cannot declare a child profile.")
+            agent_type = "main"
+        else:
+            agent_type = str(raw_profile or "").strip()
+            if not agent_type:
+                raise ValueError("Every child agent must declare a profile.")
 
         return cls(
-            runtime_id=str(payload["runtime_id"]),
-            agent_type=str(payload["agent_type"]),
-            workspace=str(payload["workspace"]),
+            runtime_id=runtime_id,
+            agent_type=agent_type,
+            workspace=workspace,
             model=str(payload["model"]),
-            adapter_type=str(payload["adapter_type"]),
-            credential_name=str(payload["credential_name"]),
+            adapter_type="",
+            credential_name="",
             created_at=str(payload["created_at"]),
             updated_at=str(payload["updated_at"]),
             appended_message=(
@@ -250,6 +289,7 @@ class SessionRecord:
     session_id: str
     title: str
     status: str
+    workspace: str
     updated_at: str
     main_runtime_id: str
     runtime_ids: list[str] = field(default_factory=list)
@@ -262,7 +302,25 @@ class SessionRecord:
     def to_dict(self) -> dict[str, Any]:
         """Convert the record into a plain serializable dictionary."""
 
-        return asdict(self)
+        return {
+            "schema_version": self.schema_version,
+            "session_id": self.session_id,
+            "title": self.title,
+            "status": self.status,
+            "workspace": self.workspace,
+            "updated_at": self.updated_at,
+            "main_runtime_id": self.main_runtime_id,
+            "runtime_ids": list(self.runtime_ids),
+            "agents": {
+                runtime_id: agent.to_dict()
+                for runtime_id, agent in self.agents.items()
+            },
+            "command_tool_calls": [
+                command_call.to_dict() for command_call in self.command_tool_calls
+            ],
+            "session_metadata": dict(self.session_metadata),
+            "recovery_payload": dict(self.recovery_payload),
+        }
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "SessionRecord":
@@ -275,19 +333,25 @@ class SessionRecord:
                 f"expected {SESSION_SCHEMA_VERSION}."
             )
         main_runtime_id = str(payload["main_runtime_id"])
+        workspace = str(payload["workspace"]).strip()
+        if not workspace:
+            raise ValueError("Session workspace must be a non-empty string.")
         raw_agents = payload.get("agents")
         if not isinstance(raw_agents, dict) or not raw_agents:
             raise ValueError("Session agents must be a non-empty object.")
         if any(not isinstance(item, dict) for item in raw_agents.values()):
             raise ValueError("Every session agent must be an object.")
         agents = {
-            str(runtime_id): AgentRecord.from_dict(item)
+            str(runtime_id): AgentRecord.from_dict(
+                item,
+                runtime_id=str(runtime_id),
+                workspace=workspace,
+                is_main=str(runtime_id) == main_runtime_id,
+            )
             for runtime_id, item in raw_agents.items()
         }
         if main_runtime_id not in agents:
             raise ValueError(f"Session main runtime does not own an agent: {main_runtime_id}")
-        if any(key != agent.runtime_id for key, agent in agents.items()):
-            raise ValueError("Session agent keys must match their runtime_id fields.")
         if agents[main_runtime_id].parent_runtime_id is not None:
             raise ValueError("The main agent cannot have a parent_runtime_id.")
         missing_parents = {
@@ -364,6 +428,7 @@ class SessionRecord:
             session_id=str(payload["session_id"]),
             title=str(payload["title"]),
             status=str(payload["status"]),
+            workspace=workspace,
             updated_at=str(payload["updated_at"]),
             main_runtime_id=main_runtime_id,
             runtime_ids=runtime_ids,

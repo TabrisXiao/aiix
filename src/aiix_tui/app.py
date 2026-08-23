@@ -1347,7 +1347,7 @@ class AiixApp(App[None], inherit_bindings=False):
         total_tokens = conv.get("total_tokens")
         if isinstance(total_tokens, (int, float)):
             parts.append(f"{int(total_tokens)} tok")
-        cost = conv.get("estimated_cost_usd")
+        cost = conv.get("total_estimated_cost_usd")
         if isinstance(cost, (int, float)):
             parts.append(f"~${cost:.5f}")
         self.query_one("#status", Static).update(" | ".join(parts))

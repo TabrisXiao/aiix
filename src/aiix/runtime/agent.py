@@ -542,11 +542,9 @@ class AgentRuntime(AiixUnit):
                         session_metadata=self._update_conversation_status(
                             session_id=session_id,
                             runtime_id=resolved_runtime_id,
-                            turn_signature=turn_signature,
                             run_status="yielded",
                             session_config=session_config,
                             usage_snapshots=usage_snapshots,
-                            tool_call_count=0,
                         ),
                     )
 
@@ -614,11 +612,9 @@ class AgentRuntime(AiixUnit):
                     updated_metadata = self._update_conversation_status(
                         session_id=session_id,
                         runtime_id=resolved_runtime_id,
-                        turn_signature=turn_signature,
                         run_status="completed",
                         session_config=session_config,
                         usage_snapshots=usage_snapshots,
-                        tool_call_count=tool_call_count,
                     )
                     return AgentRunResult(
                         turn_signature=turn_signature,
@@ -831,11 +827,9 @@ class AgentRuntime(AiixUnit):
                         updated_metadata = self._update_conversation_status(
                             session_id=session_id,
                             runtime_id=resolved_runtime_id,
-                            turn_signature=turn_signature,
                             run_status="yielded",
                             session_config=session_config,
                             usage_snapshots=usage_snapshots,
-                            tool_call_count=tool_call_count,
                         )
                         return AgentRunResult(
                             turn_signature=turn_signature,
@@ -873,11 +867,9 @@ class AgentRuntime(AiixUnit):
             updated_metadata = self._update_conversation_status(
                 session_id=session_id,
                 runtime_id=resolved_runtime_id,
-                turn_signature=turn_signature,
                 run_status="interrupted",
                 session_config=session_config,
                 usage_snapshots=usage_snapshots,
-                tool_call_count=tool_call_count,
             )
             return AgentRunResult(
                 turn_signature=turn_signature,
@@ -898,11 +890,9 @@ class AgentRuntime(AiixUnit):
             self._update_conversation_status(
                 session_id=session_id,
                 runtime_id=resolved_runtime_id,
-                turn_signature=turn_signature,
                 run_status="failed",
                 session_config=session_config,
                 usage_snapshots=usage_snapshots,
-                tool_call_count=tool_call_count,
             )
             raise
 
@@ -1195,11 +1185,9 @@ class AgentRuntime(AiixUnit):
         self,
         session_id: str,
         runtime_id: str,
-        turn_signature: str,
         run_status: str,
         session_config: dict[str, object],
         usage_snapshots: list[UsageSnapshot],
-        tool_call_count: int,
     ):
         """Persist the latest conversation cost/status summary on the session.
 
@@ -1227,7 +1215,9 @@ class AgentRuntime(AiixUnit):
         )
         previous_output_tokens = self._coerce_int(existing_status.get("total_output_tokens"))
         previous_total_tokens = self._coerce_int(existing_status.get("total_tokens"))
-        previous_estimated_cost = self._coerce_float(existing_status.get("estimated_cost_usd"))
+        previous_estimated_cost = self._coerce_float(
+            existing_status.get("total_estimated_cost_usd")
+        )
 
         model = self._resolve_status_model_name(session_config, usage_snapshots)
         provider = (
@@ -1244,16 +1234,11 @@ class AgentRuntime(AiixUnit):
             "total_cached_input_tokens": previous_cached_input_tokens + run_cached_input_tokens,
             "total_output_tokens": previous_output_tokens + run_output_tokens,
             "total_tokens": previous_total_tokens + run_total_tokens,
-            "estimated_cost_usd": round(previous_estimated_cost + run_estimated_cost_usd, 8),
-            "last_turn_signature": turn_signature,
+            "total_estimated_cost_usd": round(
+                previous_estimated_cost + run_estimated_cost_usd,
+                8,
+            ),
             "last_turn_status": run_status,
-            "last_turn_model_calls": run_model_call_count,
-            "last_turn_tool_calls": tool_call_count,
-            "last_turn_input_tokens": run_input_tokens,
-            "last_turn_cached_input_tokens": run_cached_input_tokens,
-            "last_turn_output_tokens": run_output_tokens,
-            "last_turn_total_tokens": run_total_tokens,
-            "last_turn_estimated_cost_usd": round(run_estimated_cost_usd, 8),
             "updated_at": utc_now_iso(),
         }
         updated_agent = self._session_service.update_agent_metadata(
