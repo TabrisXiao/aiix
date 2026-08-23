@@ -30,7 +30,6 @@ from aiix.runtime.shell_job_store import (
 from aiix.runtime.tool_registry import ToolExecutionContext, ToolResult
 
 if TYPE_CHECKING:
-    from aiix.orchestration.session_service import SessionService
     from aiix.runtime.runtime_registry import RuntimeRegistry
 
 _WINDOWS_TIMEOUT_STDIN_ERROR = (
@@ -59,7 +58,6 @@ class ShellJobManager:
         self,
         temp_root: Path,
         runtime_registry: "RuntimeRegistry",
-        session_service: "SessionService",
         *,
         monitor_interval_seconds: float = 0.1,
         heartbeat_interval_seconds: float = 1.0,
@@ -75,7 +73,6 @@ class ShellJobManager:
             result_tail_bytes=result_tail_bytes,
         )
         self.runtime_registry = runtime_registry
-        self.session_service = session_service
         self.monitor_interval_seconds = max(0.05, monitor_interval_seconds)
         self.default_max_runtime_seconds = default_max_runtime_seconds
         self.cancel_grace_seconds = max(0.25, cancel_grace_seconds)
@@ -347,22 +344,12 @@ class ShellJobManager:
                 error="max_runtime_seconds must be greater than zero.",
             )
 
-        notification_target = source_runtime_id
-        source_runtime = self.runtime_registry.get(source_runtime_id)
-        if (
-            mode == "job"
-            and source_runtime is not None
-            and source_runtime.check_status().runtime_kind == "subagent"
-        ):
-            notification_target = self.session_service.get_session(
-                session_id
-            ).main_runtime_id
         try:
             manifest, created = self._prepare_job(
                 signature=signature,
                 session_id=session_id,
                 source_runtime_id=source_runtime_id,
-                notification_target_runtime_id=notification_target,
+                notification_target_runtime_id=source_runtime_id,
                 command=command,
                 cwd=cwd,
                 detached=mode == "job",
@@ -384,6 +371,11 @@ class ShellJobManager:
             return ToolResult(tool_name="shell_command", success=False, error=str(exc))
 
         if mode == "job":
+            source_runtime = self.runtime_registry.get(source_runtime_id)
+            source_is_subagent = (
+                source_runtime is not None
+                and source_runtime.check_status().runtime_kind == "subagent"
+            )
             notify_started = getattr(context.event_sink, "on_shell_job_started", None)
             if callable(notify_started):
                 notify_started(session_id, signature)
@@ -392,9 +384,83 @@ class ShellJobManager:
                 tool_name="shell_command",
                 success=True,
                 output=_agent_job_status(self.status(signature, session_id=session_id)),
-                yield_after_append=True,
+                # A session agent returns control to the frontend while detached work
+                # continues. A subagent stays alive and decides whether to wait,
+                # finish other work, or explicitly call yield_control.
+                yield_after_append=not source_is_subagent,
             )
         return self._wait_foreground(signature, context)
+
+    def prepare_subagent_handoff(
+        self,
+        *,
+        source_runtime_id: str,
+        session_id: str,
+        signatures: tuple[str, ...],
+        summary: str,
+    ) -> dict[str, object]:
+        """Validate a subagent yield and return its post-commit handoff action.
+
+        Validation happens while the tool call is executing. The returned callback
+        writes the durable routing override only after the successful tool result is
+        appended to the subagent transcript, so recovery can always explain why a
+        completion changed owners.
+        """
+
+        if not source_runtime_id or not session_id:
+            raise ShellJobError("Yield requires subagent runtime/session correlation.")
+        runtime = self.runtime_registry.get(source_runtime_id)
+        if runtime is None or runtime.check_status().runtime_kind != "subagent":
+            raise ShellJobError("The current execution does not support yielding control.")
+        parent_runtime_id = str(runtime.record.parent_runtime_id or "")
+        if not parent_runtime_id:
+            raise ShellJobError("Subagent has no parent runtime to yield to.")
+        parent = self.runtime_registry.get(parent_runtime_id)
+        if (
+            parent is None
+            or parent.check_status().runtime_kind != "agent"
+            or parent.check_status().session_id != session_id
+        ):
+            raise ShellJobError("Subagent parent runtime is unavailable.")
+
+        with self._condition:
+            for signature in signatures:
+                manifest = self._require_session_job(signature, session_id)
+                if not bool(manifest.get("detached")):
+                    raise ShellJobError(f"Shell job is not detached: {signature}")
+                if str(manifest.get("source_runtime_id") or "") != source_runtime_id:
+                    raise ShellJobError(
+                        f"Shell job was not started by this subagent: {signature}"
+                    )
+                if str(manifest.get("status")) in SHELL_JOB_TERMINAL_STATUSES:
+                    raise ShellJobError(f"Shell job is already finished: {signature}")
+
+        def commit() -> None:
+            timestamp = utc_now_iso()
+            with self._condition:
+                for signature in signatures:
+                    # Revalidate under the same lock used by completion dispatch. A
+                    # job that won the race remains with the subagent; pretending it
+                    # transferred would make its durable history false.
+                    manifest = self._require_session_job(signature, session_id)
+                    if str(manifest.get("status")) in SHELL_JOB_TERMINAL_STATUSES:
+                        raise ShellJobError(
+                            f"Shell job finished before handoff committed: {signature}"
+                        )
+                    self._write_json(
+                        self._job_dir(signature) / "handoff.json",
+                        {
+                            "schema_version": 1,
+                            "signature": signature,
+                            "session_id": session_id,
+                            "source_runtime_id": source_runtime_id,
+                            "target_runtime_id": parent_runtime_id,
+                            "summary": summary,
+                            "created_at": timestamp,
+                        },
+                    )
+
+        return {"parent_runtime_id": parent_runtime_id, "commit": commit}
 
     def _prepare_job(
         self,
@@ -862,9 +928,24 @@ class ShellJobManager:
         if not notification_id or notification_id in self._queued_notifications:
             return
         signature = str(manifest["signature"])
-        self._queued_notifications.add(notification_id)
+        with self._condition:
+            handoff = self._read_json_optional(
+                self._job_dir(signature) / "handoff.json"
+            )
+            target_runtime_id = str(notification.get("target_runtime_id") or "")
+            if (
+                isinstance(handoff, dict)
+                and int(handoff.get("schema_version", 0)) == 1
+                and str(handoff.get("signature") or "") == signature
+                and str(handoff.get("session_id") or "")
+                == str(manifest.get("session_id") or "")
+                and str(handoff.get("source_runtime_id") or "")
+                == str(manifest.get("source_runtime_id") or "")
+            ):
+                target_runtime_id = str(handoff.get("target_runtime_id") or "")
+            self._queued_notifications.add(notification_id)
         try:
-            self._result_sink(
+            accepted = self._result_sink(
                 BackgroundResult(
                     session_id=str(manifest["session_id"]),
                     signature=signature,
@@ -873,11 +954,17 @@ class ShellJobManager:
                     content=self._format_completion_notification(manifest),
                     info_id=notification_id,
                     success=str(manifest.get("status")) == "succeeded",
+                    target_runtime_id=target_runtime_id or None,
                 )
             )
         except Exception:
             self._queued_notifications.discard(notification_id)
             raise
+        # Legacy/local observers often return None after appending. Only an explicit
+        # False means the addressed runtime refused the report and it must be retried.
+        if accepted is False:
+            self._queued_notifications.discard(notification_id)
+            return
         self.store.mark_notification_delivered(signature, notification_id)
 
     def _format_completion_notification(self, manifest: dict[str, Any]) -> str:

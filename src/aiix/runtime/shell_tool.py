@@ -54,6 +54,7 @@ SHELL_JOB_STATUS_NAME = "shell_job_status"
 SHELL_JOB_WAIT_NAME = "shell_job_wait"
 SHELL_JOB_READ_NAME = "shell_job_read"
 SHELL_JOB_CANCEL_NAME = "shell_job_cancel"
+YIELD_CONTROL_NAME = "yield_control"
 
 SHELL_JOB_DEFINITIONS = (
     ToolDefinition(
@@ -105,10 +106,39 @@ SHELL_JOB_DEFINITIONS = (
     ),
 )
 
+YIELD_CONTROL_DEFINITION = ToolDefinition(
+    name=YIELD_CONTROL_NAME,
+    description=(
+        "End the current execution and return control to its caller. Starting a job "
+        "does not yield automatically: wait for it when the result is needed here, "
+        "or name active jobs whose eventual completions should be handed to the "
+        "caller. This tool is available only when yielding is supported."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "summary": {
+                "type": "string",
+                "description": "A concise handoff summary for the parent agent.",
+            },
+            "handoff_job_signatures": {
+                "type": "array",
+                "items": {"type": "string"},
+                "uniqueItems": True,
+                "description": "Active shell-job signatures to transfer to the parent.",
+            },
+        },
+        "required": ["summary"],
+    },
+    concurrency_class="exclusive",
+    direct_callable=False,
+)
+
 
 def build_default_tool_registry(
     *,
     include_apply_patch: bool = True,
+    include_yield_control: bool = False,
     shell_execution: "ShellJobManager | None" = None,
 ) -> ToolRegistry:
     """Create the default tool registry for the prototype runtime.
@@ -128,7 +158,71 @@ def build_default_tool_registry(
                 definition,
                 _build_job_handler(shell_execution, definition.name),
             )
+        if include_yield_control:
+            registry.register(
+                YIELD_CONTROL_DEFINITION,
+                _build_yield_control_handler(shell_execution),
+            )
     return registry
+
+
+def _build_yield_control_handler(
+    shell_execution: "ShellJobManager",
+) -> Callable[[dict[str, object], ToolExecutionContext], ToolResult]:
+    """Bind explicit subagent handoff to the shared shell-job manager."""
+
+    def handle(payload: dict[str, object], context: ToolExecutionContext) -> ToolResult:
+        summary = payload.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            return ToolResult(
+                tool_name=YIELD_CONTROL_NAME,
+                success=False,
+                error="A non-empty summary is required.",
+            )
+        raw_signatures = payload.get("handoff_job_signatures", [])
+        if not isinstance(raw_signatures, list) or any(
+            not isinstance(item, str) or not item.strip() for item in raw_signatures
+        ):
+            return ToolResult(
+                tool_name=YIELD_CONTROL_NAME,
+                success=False,
+                error=(
+                    "handoff_job_signatures must be an array of non-empty strings."
+                ),
+            )
+        signatures = tuple(dict.fromkeys(str(item) for item in raw_signatures))
+        try:
+            handoff = shell_execution.prepare_subagent_handoff(
+                source_runtime_id=str(context.source_runtime_id or ""),
+                session_id=str(context.session_id or ""),
+                signatures=signatures,
+                summary=summary.strip(),
+            )
+        except (TypeError, ValueError, RuntimeError) as exc:
+            return ToolResult(
+                tool_name=YIELD_CONTROL_NAME,
+                success=False,
+                error=str(exc),
+            )
+        output: dict[str, object] = {
+            "status": "yielded",
+            "summary": summary.strip(),
+            "handoff_job_signatures": list(signatures),
+        }
+        return ToolResult(
+            tool_name=YIELD_CONTROL_NAME,
+            success=True,
+            output=output,
+            agent_payload={
+                "tool_name": YIELD_CONTROL_NAME,
+                "result": "yielded",
+                "output": output,
+            },
+            yield_after_append=True,
+            after_append=handoff["commit"],
+        )
+
+    return handle
 
 
 _JOB_QUERY_ACTIONS = {

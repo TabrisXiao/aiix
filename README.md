@@ -43,6 +43,15 @@ Resume an existing session:
 aiix --load
 ```
 
+Run a generated workflow replay automatically in the TUI:
+
+```powershell
+aiix --replay .\src\test\replays\<test_name>.json
+```
+
+Replay mode uses the scripted mock agent, needs no provider credential, and leaves
+the completed transcript open read-only for inspection. Press `Q` to exit it.
+
 ### Interactive CLI
 
 Start the installed CLI:

@@ -129,6 +129,7 @@ def main() -> int:
                 "shell_job_read",
                 "shell_job_status",
                 "shell_job_wait",
+                "yield_control",
             }
 
             explicit_dump_path = Path(temp_dir) / "context dumps" / "current.json"

@@ -273,7 +273,6 @@ def build_application(
     shell_execution = ShellJobManager(
         storage.layout.temp_dir,
         runtime_registry,
-        session_service,
         monitor_interval_seconds=_positive_float(
             resolved_shell_defaults.get("monitor_interval_seconds"),
             0.1,
@@ -358,6 +357,7 @@ def build_application(
     # tools (but no delegate tool, which is the recursion guard). Memory stays
     # disabled so it is a stateless worker whose behavior comes from its profile.
     subagent_tool_registry = build_default_tool_registry(
+        include_yield_control=True,
         shell_execution=shell_execution
     )
     def build_subagent_runtime() -> AgentRuntime:
@@ -386,7 +386,10 @@ def build_application(
     # The execution registry is a superset because it handles inverted calls for
     # both runtimes. The major agent advertises only shell + delegation; the
     # coding subagent additionally advertises apply_patch.
-    exec_tool_registry = build_default_tool_registry(shell_execution=shell_execution)
+    exec_tool_registry = build_default_tool_registry(
+        include_yield_control=True,
+        shell_execution=shell_execution,
+    )
     delegate_definition, delegate_handler = build_delegate_tool(subagent_service)
     exec_tool_registry.register(delegate_definition, delegate_handler)
     main_tool_registry = build_default_tool_registry(

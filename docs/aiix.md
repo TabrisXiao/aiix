@@ -142,6 +142,11 @@ terminal> Started the job <signature>
 terminal> Job <signature> is done.
 ```
 
+The TUI renders shell-job control tools with quoted action titles, such as
+`run> shell job "wait": ...`, so the action is visually distinct from the job label.
+It suppresses the redundant `start_subagent` tool-completion line and uses the child
+lifecycle signal to render `run> started subagent for <task_name>`.
+
 Every frontend request has a unique `signature`. Its acceptance, progress, stream,
 result, and error packages echo that signature, and exactly one package with
 `final=True` closes it. `session_id` is included only for session-scoped traffic;
@@ -371,9 +376,9 @@ stored in session-level `command_tool_calls`, not in the agent transcript.
 ## 7. Delegation
 
 The main agent sees shell/job tools plus `start_subagent`; it does not see
-`apply_patch`. The configured `coding_engineer` subagent sees shell/job tools and the
-workspace-scoped structured `apply_patch`, but no delegation tool, which prevents
-recursive delegation.
+`apply_patch` or `yield_control`. The configured `coding_engineer` subagent sees
+shell/job tools, the workspace-scoped structured `apply_patch`, and the lifecycle
+tool `yield_control`, but no delegation tool, which prevents recursive delegation.
 
 `start_subagent` is asynchronous:
 
@@ -390,6 +395,14 @@ recursive delegation.
    workflow package sink.
 7. Completion is parsed into critical steps, result, references, and confidence, then
    sent as a signed `BackgroundResult` to the parent agent runtime.
+
+Starting a detached shell job does not implicitly yield a subagent. Its completion is
+addressed back to the live child as `subagent.update`, so the child can wait, inspect
+other work, or continue reasoning. Only a successful `yield_control` call ends the
+child as `yielded`. That tool may name active job signatures; after its tool result is
+committed, `handoff.json` files durably redirect those completions to the parent. A
+yield produces `signal.subagent.yielded` and a compact parent result whose outcome is
+`yielded`; it is never projected as failure.
 
 Only the compact completion crosses into the parent transcript. The detailed
 subagent transcript remains isolated in the nested `AgentRecord`.
@@ -413,12 +426,15 @@ set and one monitor loop for all active commands. Foreground mode blocks its adm
 tool operation until terminal state and emits `stream.chunk` output. Detached
 `mode="job"` launches a supervisor, returns the same tool signature after the job is
 running, and releases the tool-operation slot while a shell-job lease remains active.
+A main-agent turn yields back to its frontend after this acknowledgement. A subagent
+turn does not: its job remains addressed to that child until completion or an
+explicit durable `yield_control` handoff.
 
 Status, wait, read, and cancel are ordinary `TOOL_EXEC` calls to the same shared
 runtime and invoke its owned manager directly; there is no per-job port or internal
 self-addressing hop. Cancelling one signature cannot cancel the shared runtime or
-another job. Detached completion is persisted and delivered once to the owning
-session agent as `AgentRuntimeModule.PortDataType.UPDATE` and separately projected
+another job. Detached completion is persisted and delivered once to its current
+notification owner as that receiver's `UPDATE` package, and is separately projected
 to the frontend as `signal.shell_job.completed`. Detached jobs survive normal AIIX
 shutdown; session stop cancels every job whose manifest owns that `session_id`.
 
@@ -553,6 +569,13 @@ local interface actions enqueue; only the consumer renders. Startup blocking cal
 temporarily drain the inbox before that consumer is started, preventing competing
 readers.
 
+The TUI inserts one keyed gray `thinking...` transcript entry when a chat turn
+starts; the first main-agent content replaces that entry instead of adding a second
+line. Its status bar omits transient labels such as `ready` and uses light-blue,
+identity-backed counts for active detached work, for example
+`1 shell job, 2 subagents`. Model and cumulative usage details remain alongside that
+activity summary when available.
+
 ## 14. Observability and health
 
 When developer activity recording is enabled, `ActivityRecorder` passively records
@@ -618,9 +641,72 @@ The implementation relies on these rules:
 | Persistence | `src/aiix/domain/models.py`, `src/aiix/storage/base.py`, `filesystem.py` |
 | Recovery/retention | `src/aiix/bootstrap.py`, `runtime_registry.py`, `runtime_retention.py` |
 | Shared frontend protocol | `src/aiix_interface/protocol.py`, `gateway_client.py`, `commands.py` |
+| Deterministic workflow replay | `src/aiix_test/mock_agent.py`, `replay_producer.py`, `replay_runner.py`; cases in `src/test/replays/` |
 | Frontends | `src/aiix_cli/`, `src/aiix_tui/` |
 
-## 17. Verification map
+## 17. Deterministic local-workflow replay
+
+The test-support package is imported as `aiix_test`. Its executable package uses
+that name instead of `test` because Python already reserves `test` for its standard
+library suite; generated repository cases still live under the requested
+`src/test/replays/` folder.
+
+`ReplayProducer` converts one durable session JSON file into a versioned
+`mock_replay_session` JSON script. The script deliberately separates:
+
+- `actions`: ordered frontend inputs (`message` and interface-originated
+  `direct_tool` calls), each with the cumulative main-agent response checkpoint that
+  must be reached before the next action;
+- `actors`: one response queue for the main agent and one for each recorded child
+  agent. Every response preserves its exact message plus the names, arguments, and
+  signatures of its tool calls;
+- `session`: the behavior configuration used to create the isolated replay session;
+- `runtime`: shell policy and scheduler settings copied from the `config.json`
+  adjacent to a canonical session file;
+- `source`: diagnostic identity and the original agent workspace.
+
+`MockAgent` is a provider-neutral scripted model gateway. A JSON response containing
+only `message` returns that message verbatim. A response containing `tool_calls`
+returns real `RequestedToolCall` values to `AgentRuntime`; the ordinary addressed
+tool path, policy, `ShellExecutionRuntime`, subagent runtime, and persistence then do
+the work. The mock never fabricates a tool result. Scripted calls carry their
+recorded execution signatures so detached-job references remain stable throughout
+the replay. The producer annotates calls with the approval or rejection inferred
+from their durable tool result, and the runner repeats that decision whenever the
+recorded shell policy asks. Child runtimes bind to actor scripts by profile and their
+initial task;
+repeated identical delegations consume matching actors in creation order.
+
+`ReplayRunner` creates a fresh AIIX data workspace, composes the normal in-process
+orchestrator with `MockAgent`, feeds the recorded actions through `GatewayClient`,
+and admits model responses only at the script checkpoints. This gate makes a
+recorded mid-turn user message deterministic: it reaches the runtime before a model
+response that originally observed it can be consumed. By default, tool execution
+uses the source session's agent workspace; callers can pass `agent_workspace` to
+redirect it to an isolated checkout or temporary directory. A successful run
+requires every scripted response to be consumed and every frontend request to close.
+
+From the TUI, `/debug.make_replay <test_name>` snapshots the active durable session
+to `src/test/replays/<test_name>.json`. The command is registered in the shared
+interface protocol and is consequently also available in the CLI. Test names are
+restricted to letters, numbers, dot, underscore, and hyphen. Set
+`AIIX_REPLAY_CASES_DIR` to redirect output for CI or disposable runs.
+
+`aiix --replay <path_to_replay_file>` runs that script automatically in the Textual
+TUI. Startup composes the ordinary orchestrator with the replay's `MockAgent`, uses
+an isolated temporary AIIX data workspace configured with the recorded shell policy
+and scheduler limits, and executes tools in the source agent workspace named by the
+artifact. The TUI's existing connection worker remains the sole inbox consumer: it
+renders each mimicked input and ordinary workflow package while applying recorded
+tool-confirmation decisions before the renderer would open a modal. `--replay` and
+`--load` are mutually exclusive. After all actor queues and frontend requests close,
+the completed transcript remains open read-only with `Replay finished. Press Q to
+exit.` in the composer. `Q` exits only in that completed replay state, and the
+temporary data workspace is removed during shutdown. The status bar labels the
+active model as `MOCK`; the recorded source model remains internal session context
+and is not presented as the model executing the replay.
+
+## 18. Verification map
 
 The repository uses executable assertion scripts rather than a single pytest suite.
 The most architecture-relevant checks are:
@@ -637,11 +723,14 @@ The most architecture-relevant checks are:
 - tool inversion and confirmations: `scripts/test_core_tool_arguments.py`,
   `scripts/test_tool_confirmation.py`;
 - subagent isolation/lifecycle: `scripts/test_subagent_context.py`,
-  `scripts/test_subagent_runtime.py`, `scripts/test_multi_agent_session.py`;
+  `scripts/test_subagent_runtime.py`, `scripts/test_subagent_yield.py`,
+  `scripts/test_multi_agent_session.py`;
 - shell durability and asynchronous input: `scripts/test_shell_jobs.py`,
   `scripts/test_async_runtime_inputs.py`;
 - model adapters: `scripts/test_openai_gateways.py`,
   `scripts/test_anthropic_gateway.py`, `scripts/test_model_selection.py`;
 - frontend behavior: `scripts/test_cli_mock_stream.py`,
   `scripts/test_cli_interrupt.py`, `scripts/test_tui_interface.py`;
+- replay production and real orchestrator consumption:
+  `scripts/test_replay_module.py`;
 - concurrency smoke pass: `scripts/smoke_concurrency.py`.

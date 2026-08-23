@@ -29,6 +29,7 @@ from aiix.orchestration.event_contract import (
     SubagentCompleted,
     SubagentFailed,
     SubagentStarted,
+    SubagentYielded,
     ToolCallRequested,
     ToolCompleted,
     ToolFailed,
@@ -269,6 +270,23 @@ class GatewayEventSink(RuntimeEventSink):
                 tool_calls=info.tool_calls,
                 reference_count=info.reference_count,
                 confidence=info.confidence,
+            ),
+            info.parent_session_id,
+            source=Source.SUBAGENT,
+        )
+    def on_subagent_yielded(self, info: SubagentEventInfo) -> None:
+        """Emit one indicator marking an explicit subagent handoff."""
+
+        self.emit(
+            InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED,
+            SubagentYielded(
+                subagent_type=info.subagent_type,
+                subagent_runtime_id=info.subagent_runtime_id,
+                parent_signature=info.parent_signature,
+                parent_tool_signature=info.parent_tool_signature,
+                summary=info.summary or "Subagent yielded to its parent.",
+                handoff_job_signatures=info.handoff_job_signatures,
+                tool_calls=info.tool_calls,
             ),
             info.parent_session_id,
             source=Source.SUBAGENT,

@@ -217,6 +217,7 @@ class InterfaceEndpoint:
         SHELL_JOB_COMPLETED = "signal.shell_job.completed"
         SUBAGENT_STARTED = "signal.subagent.started"
         SUBAGENT_COMPLETED = "signal.subagent.completed"
+        SUBAGENT_YIELDED = "signal.subagent.yielded"
         SUBAGENT_FAILED = "signal.subagent.failed"
         RUNTIME_CONTROL = "signal.runtime.control"
         RUNTIME_SUBSCRIPTION = "signal.runtime.subscription"

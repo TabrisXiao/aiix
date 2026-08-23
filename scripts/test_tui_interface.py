@@ -26,6 +26,7 @@ from aiix_tui import __version__
 from aiix_tui.app import (
     AIIX_THEME,
     HIDE_TERMINAL_CURSOR,
+    THINKING_STYLE,
     AiixApp,
     ConfirmationScreen,
     SessionOptionList,
@@ -180,6 +181,26 @@ async def _run() -> None:
                     await pilot.pause(0.05)
                 assert app._connected, _transcript(app)
                 assert _transcript(app) == ""
+                status_widget = app.query_one("#status", Static)
+                assert "ready" not in str(status_widget.render()).lower()
+
+                app._begin_run()  # noqa: SLF001
+                thinking_history = app._conversation_history()  # noqa: SLF001
+                assert thinking_history == "aiix> thinking..."
+                thinking_lines = [
+                    line for line in transcript.lines if "thinking..." in line.text
+                ]
+                assert len(thinking_lines) == 1
+                assert any(
+                    THINKING_STYLE.lower() in str(segment.style).lower()
+                    for segment in thinking_lines[0]
+                )
+                app._assistant("The actual response.")  # noqa: SLF001
+                replaced_history = app._conversation_history()  # noqa: SLF001
+                assert "thinking..." not in replaced_history
+                assert replaced_history == "aiix> The actual response."
+                app._end_run()  # noqa: SLF001
+                app._clear_transcript()  # noqa: SLF001
 
                 await _submit(app, pilot, "/runtime.list")
                 # One: the session's agent (`D7`).
@@ -301,6 +322,61 @@ async def _run() -> None:
                     in job_started_history
                 )
                 assert job_started_history.count("Success") == 1
+                first_subagent = {
+                    "subagent_type": "coding_engineer",
+                    "subagent_runtime_id": "runtime_subagent_first",
+                    "task_name": "inspect runtime routing",
+                }
+                second_subagent = {
+                    "subagent_type": "coding_engineer",
+                    "subagent_runtime_id": "runtime_subagent_second",
+                    "task_name": "verify detached work",
+                }
+                start_subagent_tool = {
+                    "signature": "sig_start_subagent",
+                    "tool_name": "start_subagent",
+                    "arguments": {
+                        "subagent_type": "coding_engineer",
+                        "task_name": "inspect runtime routing",
+                        "task": "Inspect the runtime routing implementation.",
+                    },
+                }
+                app._on_control_event(  # noqa: SLF001
+                    {
+                        "type": "signal.tool.call_requested",
+                        "data": start_subagent_tool,
+                    }
+                )
+                app._on_control_event(  # noqa: SLF001
+                    {
+                        "type": "signal.tool.completed",
+                        "data": start_subagent_tool,
+                    }
+                )
+                assert "start subagent finished" not in app._conversation_history()
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.subagent.started", "data": first_subagent}
+                )
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.subagent.started", "data": second_subagent}
+                )
+                assert "started subagent for inspect runtime routing" in (
+                    app._conversation_history()  # noqa: SLF001
+                )
+                assert "started subagent for verify detached work" in (
+                    app._conversation_history()  # noqa: SLF001
+                )
+                activity_status = status_widget.render()
+                assert "1 shell job, 2 subagents" in str(activity_status)
+                assert "ready" not in str(activity_status).lower()
+                assert any(
+                    "125, 211, 252" in repr(span.style)
+                    for span in activity_status.spans
+                ), activity_status.spans
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.subagent.completed", "data": first_subagent}
+                )
+                assert "1 shell job, 1 subagent" in str(status_widget.render())
                 app._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.shell_job.completed",
@@ -309,6 +385,21 @@ async def _run() -> None:
                             "status": "succeeded",
                         },
                     }
+                )
+                assert "1 subagent" in str(status_widget.render())
+                assert "shell job" not in str(status_widget.render())
+                app._on_control_event(  # noqa: SLF001
+                    {
+                        "type": "signal.subagent.yielded",
+                        "data": dict(
+                            second_subagent,
+                            summary="detached work handed to parent",
+                        ),
+                    }
+                )
+                assert "subagent" not in str(status_widget.render())
+                assert "coding_engineer yielded: detached work handed to parent" in (
+                    app._conversation_history()  # noqa: SLF001
                 )
                 job_done_history = app._conversation_history()  # noqa: SLF001
                 assert "terminal> Job sig_detached_shell is done." in job_done_history
@@ -333,11 +424,11 @@ async def _run() -> None:
                 )
                 checking_history = app._conversation_history()  # noqa: SLF001
                 assert (
-                    "shell job status: signature=sig_job_example (checking)"
+                    'shell job "status": signature=sig_job_example (checking)'
                     in checking_history
                 )
                 assert (
-                    "shell job status: signature=sig_job_example (running)"
+                    'shell job "status": signature=sig_job_example (running)'
                     not in checking_history
                 )
                 app._on_control_event(  # noqa: SLF001
@@ -347,7 +438,32 @@ async def _run() -> None:
                     }
                 )
                 assert (  # noqa: SLF001
-                    "shell job status: running" in app._conversation_history()
+                    'shell job "status": running' in app._conversation_history()
+                )
+                wait_check = {
+                    "signature": "sig_shell_job_wait",
+                    "tool_name": "shell_job_wait",
+                    "arguments": {
+                        "signature": "sig_job_example",
+                        "wait_seconds": 30,
+                    },
+                }
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.call_requested", "data": wait_check}
+                )
+                assert (  # noqa: SLF001
+                    'shell job "wait": signature=sig_job_example, '
+                    "wait_seconds=30 (waiting)"
+                    in app._conversation_history()
+                )
+                app._on_control_event(  # noqa: SLF001
+                    {
+                        "type": "signal.tool.completed",
+                        "data": dict(wait_check, result_status="succeeded"),
+                    }
+                )
+                assert (  # noqa: SLF001
+                    'shell job "wait": succeeded' in app._conversation_history()
                 )
                 app._clear_transcript()  # noqa: SLF001
                 composer.replace_text("copy from input")
@@ -830,7 +946,7 @@ async def _run() -> None:
                     '"coding_engineer" "saved task" "inspect saved state"'
                     in replayed
                 )
-                assert "run> delegating to coding_engineer..." in replayed
+                assert "run> started subagent for saved task" in replayed
                 assert "terminal> echo saved" in replayed
                 assert "Success" in replayed
                 assert "terminal> echo saved job" in replayed
@@ -840,7 +956,7 @@ async def _run() -> None:
                 assert "Running ..." not in replayed
                 assert "run>   apply patch failed: saved failure" in replayed
                 assert "run> coding_engineer done" in replayed
-                assert replayed.index("delegating to coding_engineer") < replayed.index(
+                assert replayed.index("started subagent for saved task") < replayed.index(
                     "terminal> echo saved"
                 )
                 assert replayed.index("Success") < replayed.index(
@@ -857,7 +973,7 @@ async def _run() -> None:
                         color in str(segment.style) for segment in rendered_line
                     )
 
-                assert line_has_style("delegating to coding_engineer", "cyan")
+                assert line_has_style("started subagent for saved task", "cyan")
                 assert line_has_style("Success", "green")
                 assert line_has_style("Started the job sig_saved_job", "#fea62b")
                 assert line_has_style("Job sig_saved_job is done", "#fea62b")
