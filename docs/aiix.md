@@ -63,7 +63,8 @@ The frontend startup sequence is:
 4. The client sends `request.workspace.init` through its port to the orchestrator.
 5. The orchestrator creates an `ApplicationContext` for that workspace. The context
    composes storage, session/config services, memory and triage, model adapters,
-   tools, runtime registry/scheduler/retention, shell execution, and subagent support.
+   enabled feature modules, tools, runtime registry/scheduler/retention, shell
+   execution, and subagent support.
 6. Startup recovery classifies old runtime records and durable job manifests before
    any new runtime is admitted.
 7. Non-stopped sessions receive fresh session-lifetime agent runtime wrappers.
@@ -282,6 +283,7 @@ during recovery; a live wrapper does not transition itself to `lost`.
 | `agent` | One main runtime per active session | Session lifetime, max one operation | Stable ID from the session; a fresh idle wrapper is rehydrated after restart |
 | `shell_execution` | One `ShellExecutionRuntime` per orchestrator, shared by all sessions | Process lifetime, up to eight tool operations plus managed shell jobs | Has no session ID; recreated at startup and attaches healthy durable jobs |
 | `subagent` | Fresh child for each delegation | One-shot | Session-scoped agent transcript is durable; interrupted execution is marked lost and never replayed |
+| `module.<id>.<kind>` | Created by the orchestrator from an enabled module's registered factory | Module-declared one-shot or process-persistent wrapper | Interrupted work is marked lost; module recovery/reattachment is not yet supported |
 
 The `RuntimeRegistry` is the orchestrator-owned live index. It creates wrappers only
 after scheduler admission, gives each wrapper its bound conduit, persists the minimal
@@ -450,6 +452,8 @@ The storage layer is defined by repository protocols. The current adapter,
   runtimes/<runtime_id>.json
   profiles/<user_id>.json
   memories/<memory_id>.json
+  modules/<module_id>/
+  module_data/<module_id>/
   temp/operations/<source>/<signature>/
   temp/jobs/<signature>/
   dev_act_records/<process-run>.jsonl
@@ -509,6 +513,29 @@ Credential Manager, macOS Keychain, or a frontend-only memory store. The backend
 receives selected credentials into `aiix.security.InMemorySecretStore` and can also
 adopt known provider environment variables. Raw values are excluded from session
 configuration, status payloads, and activity records.
+
+### 10.1 Optional feature modules
+
+Official feature modules live under `src/modules/<module_id>/` and use the fixed
+`module.py:create_module` convention. They ship with AIIX and require no per-module
+metadata. External modules are installed under `<workspace>/modules/<module_id>/`;
+their persistent private data lives separately under
+`<workspace>/module_data/<module_id>/`. `core.modules.<id>.enabled` controls
+activation and `settings` carries module-owned configuration. Installed modules are
+off by default and disabled modules are never imported.
+
+`ModuleManager` loads enabled modules at composition time and gives them a restricted
+registrar rather than the application context. Modules may contribute namespaced
+tools, canonical context providers, lifecycle units, and custom runtime factories.
+Tools still execute through the shared shell execution runtime. Custom runtime kinds
+use `module.<id>.<kind>` and are created by the orchestrator as real `RuntimeObject`
+wrappers; their implementation receives the ordinary operation context and bound
+runtime conduit. No module receives routing or runtime-creation authority.
+
+`aiix-module` installs, lists, enables, disables, diagnoses, and uninstalls external
+modules. Activation changes require restart. `AIIX_DISABLE_MODULES=1` provides a
+startup recovery mode. See `docs/modules.md` for the developer contract and package
+formats.
 
 ## 11. Recovery and retention
 
@@ -614,6 +641,10 @@ The implementation relies on these rules:
 - Provider translation stays behind model adapters; runtime code consumes canonical
   inference structures.
 - Raw secrets never enter normal storage or observability output.
+- Feature modules declare contributions through `ModuleRegistrar`; the orchestrator
+  remains the only authority that creates and publishes their runtime wrappers.
+- Disabled modules are not imported, external modules cannot shadow official IDs,
+  and module tool/runtime names are module-namespaced.
 - Persistence goes through repository interfaces, and session read-modify-write is
   serialized across agents.
 - Retention never deletes a live/protected runtime or artifact.
@@ -636,6 +667,7 @@ The implementation relies on these rules:
 | Canonical context | `src/aiix/runtime/agentic_context_engineering.py`, `src/aiix/domain/inference.py` |
 | Model routing | `src/aiix/runtime/model_gateway.py`, `anthropic_gateway.py` |
 | Tools | `src/aiix/runtime/tool_registry.py`, `tool_gateway.py`, `tool_policy.py` |
+| Feature modules | `src/aiix/modules/`, official modules in `src/modules/`, `docs/modules.md` |
 | Delegation | `src/aiix/runtime/delegate_tool.py`, `subagent.py` |
 | Shell/jobs | `src/aiix/runtime/shell_execution.py`, `shell_job_store.py`, `shell_job_runner.py` |
 | Persistence | `src/aiix/domain/models.py`, `src/aiix/storage/base.py`, `filesystem.py` |
@@ -733,4 +765,6 @@ The most architecture-relevant checks are:
   `scripts/test_cli_interrupt.py`, `scripts/test_tui_interface.py`;
 - replay production and real orchestrator consumption:
   `scripts/test_replay_module.py`;
+- feature module discovery, contributions, runtimes, and installation:
+  `scripts/test_module_system.py`;
 - concurrency smoke pass: `scripts/smoke_concurrency.py`.

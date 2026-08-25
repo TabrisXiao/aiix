@@ -14,6 +14,7 @@ from aiix.config.models import ModelCatalog
 from aiix.config.prompt_collection import PromptCollection
 from aiix.config.session_config import SessionConfigManager
 from aiix.config.subagent_profiles import SubagentProfileRegistry
+from aiix.modules.manager import ModuleManager
 from aiix.orchestration.session_service import SessionService
 from aiix.orchestration.turn_helpers import (
     _main_agent,
@@ -79,6 +80,7 @@ class ApplicationContext:
     runtime_scheduler: RuntimeScheduler
     runtime_retention: RuntimeRetentionManager
     shell_execution: ShellJobManager
+    module_manager: ModuleManager
     # How one agent turn runs. None in a composition with no outbound route, which is
     # what a read-only diagnostic build is: it can read state but cannot run a turn.
     agent_turn_executor: Any | None = None
@@ -98,6 +100,7 @@ class ApplicationContext:
             "model_gateway": status_of(self.model_gateway),
             "tool_runtime": status_of(self.exec_tool_registry),
         }
+        statuses.update(self.module_manager.unit_statuses())
         active_snapshots = [
             runtime.check_status()
             for session in self.session_service.list_sessions()
@@ -160,6 +163,7 @@ class ApplicationContext:
 
         self.runtime_retention.stop()
         self.runtime_registry.stop_all("application context stopped")
+        self.module_manager.stop()
         for registry in self.agent_tool_registries:
             registry.stop()
         self.exec_tool_registry.stop()
@@ -177,6 +181,7 @@ class ApplicationContext:
         start_gateway = getattr(self.model_gateway, "start", None)
         if callable(start_gateway):
             start_gateway()
+        self.module_manager.start()
         self.exec_tool_registry.start()
         for registry in self.agent_tool_registries:
             registry.start()
@@ -192,6 +197,9 @@ def build_application(
     model_defaults: dict | None = None,
     shell_defaults: dict | None = None,
     runtime_defaults: dict | None = None,
+    modules_config: dict | None = None,
+    official_modules_root: Path | None = None,
+    external_modules_root: Path | None = None,
     conduit_factory: "Callable[[str], object] | None" = None,
     event_publisher: "Callable[[object], None] | None" = None,
 ) -> ApplicationContext:
@@ -270,6 +278,14 @@ def build_application(
         scheduler=runtime_scheduler,
         conduit_factory=conduit_factory,
     )
+    module_manager = ModuleManager(
+        workspace_root=resolved_data_root,
+        config=modules_config,
+        runtime_registry=runtime_registry,
+        official_root=official_modules_root,
+        external_root=external_modules_root,
+    )
+    module_manager.load_enabled()
     shell_execution = ShellJobManager(
         storage.layout.temp_dir,
         runtime_registry,
@@ -370,6 +386,7 @@ def build_application(
             context_engineer=AgenticContextEngineer(
                 prompt_collection=prompt_collection,
                 memory_service=None,
+                module_manager=module_manager,
             ),
             memory_service=None,
             tool_call_policy=shell_policy,
@@ -397,6 +414,12 @@ def build_application(
         shell_execution=shell_execution,
     )
     main_tool_registry.register(delegate_definition, delegate_handler)
+    module_manager.install_tool_contributions(
+        main=main_tool_registry,
+        subagent=subagent_tool_registry,
+        execution=exec_tool_registry,
+    )
+    module_manager.start()
 
     def build_main_agent_runtime() -> AgentRuntime:
         """Create an engine owned by one session-lifetime Agent Runtime."""
@@ -408,6 +431,7 @@ def build_application(
             context_engineer=AgenticContextEngineer(
                 prompt_collection=prompt_collection,
                 memory_service=memory_service,
+                module_manager=module_manager,
             ),
             memory_service=memory_service,
             tool_call_policy=shell_policy,
@@ -458,6 +482,7 @@ def build_application(
         runtime_scheduler=runtime_scheduler,
         runtime_retention=runtime_retention,
         shell_execution=shell_execution,
+        module_manager=module_manager,
     )
 
 
@@ -522,6 +547,9 @@ def build_orchestrator(
         model_defaults = core_config.get("models")
         shell_defaults = core_config.get("shell")
         runtime_defaults = core_config.get("runtime")
+        modules_config = core_config.get("modules")
+        if modules_config is not None and not isinstance(modules_config, dict):
+            raise ValueError("core.modules must be an object.")
         return build_application(
             data_root=workspace.root,
             model_gateway=model_gateway,
@@ -532,6 +560,7 @@ def build_orchestrator(
             runtime_defaults=(
                 runtime_defaults if isinstance(runtime_defaults, dict) else None
             ),
+            modules_config=modules_config,
             conduit_factory=for_runtime,
             event_publisher=publish_event,
         )

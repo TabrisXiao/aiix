@@ -50,6 +50,8 @@ TEMP_DIRNAME = "temp"
 SESSIONS_DIRNAME = "sessions"
 PROFILES_DIRNAME = "profiles"
 MEMORIES_DIRNAME = "memories"
+MODULES_DIRNAME = "modules"
+MODULE_DATA_DIRNAME = "module_data"
 
 
 class WorkspaceError(RuntimeError):
@@ -92,6 +94,18 @@ class Workspace:
 
         return self.root / MEMORIES_DIRNAME
 
+    @property
+    def modules_dir(self) -> Path:
+        """Return the folder holding installed external module code."""
+
+        return self.root / MODULES_DIRNAME
+
+    @property
+    def module_data_dir(self) -> Path:
+        """Return the persistent private-data root for enabled modules."""
+
+        return self.root / MODULE_DATA_DIRNAME
+
     def to_dict(self) -> dict[str, str]:
         """Return the resolved paths for reporting back to a frontend."""
 
@@ -102,6 +116,8 @@ class Workspace:
             "sessions_dir": str(self.sessions_dir),
             "profiles_dir": str(self.profiles_dir),
             "memories_dir": str(self.memories_dir),
+            "modules_dir": str(self.modules_dir),
+            "module_data_dir": str(self.module_data_dir),
         }
 
 
@@ -153,6 +169,8 @@ def initialize_workspace(path: str | Path) -> Workspace:
             workspace.sessions_dir,
             workspace.profiles_dir,
             workspace.memories_dir,
+            workspace.modules_dir,
+            workspace.module_data_dir,
         ):
             folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:

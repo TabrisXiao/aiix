@@ -40,6 +40,7 @@ class FilesystemLayout:
         self.runtimes_dir = root / "runtimes"
         self.temp_dir = root / "temp"
         self.dev_act_records_dir = root / "dev_act_records"
+        self.module_data_dir = root / "module_data"
 
     def ensure_exists(self) -> None:
         """Create the directory layout if it does not already exist."""
@@ -52,6 +53,7 @@ class FilesystemLayout:
             self.runtimes_dir,
             self.temp_dir,
             self.dev_act_records_dir,
+            self.module_data_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
 

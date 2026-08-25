@@ -1,6 +1,7 @@
 {
   "core": {
     "stream_activity": false,
+    "modules": {},
     "agent": {
       "model": "gpt-4.1-mini",
       "agent_category": "",

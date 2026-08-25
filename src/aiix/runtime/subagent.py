@@ -131,7 +131,7 @@ class SubagentService:
 
     def create_subagent_runtime(
         self,
-        session_id: str,
+        session_id: str | None,
         source_runtime_id: str,
     ) -> "RuntimeObject | None":
         """Mint one fresh subagent runtime, ready to be sent its task as a package.

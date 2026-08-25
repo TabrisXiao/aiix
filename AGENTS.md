@@ -19,6 +19,8 @@ Top-level packages:
   correlation, workspace config, secret-vault integration, and session replay;
 - `src/aiix_cli/`: plain terminal frontend;
 - `src/aiix_tui/`: Textual frontend.
+- `src/modules/`: optional official feature modules. Each module uses the folder name
+  as its ID and exports `module.py:create_module`; official modules have no manifest.
 - `src/aiix_test/`: deterministic mock-agent gateway, session-to-replay producer,
   and replay runner. Generated replay cases live in `src/test/replays/`; the runtime
   package avoids the name `test` because that is Python's standard-library suite.
@@ -94,6 +96,9 @@ runtime record, worker, or operation artifact is published.
 ## Architectural invariants
 
 - The orchestrator is the only routing and runtime-creation authority.
+- Optional modules contribute through `ModuleRegistrar`. Their custom runtime kinds
+  use `module.<module_id>.<kind>` and are wrapped/admitted by the orchestrator-owned
+  registry; disabled modules are not imported.
 - Frontends and runtimes communicate only through addressed `PortPackage` objects;
   do not add a parallel envelope or direct cross-runtime object calls.
 - A port send reports mailbox admission, not work completion.
@@ -157,6 +162,7 @@ runtime record, worker, or operation artifact is published.
 | Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
 | Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
+| Optional feature modules | `src/aiix/modules/`, `src/modules/` | `bootstrap.py`, tool/context registries, module runtime and installer tests |
 | CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
 | TUI | `aiix_tui/app.py` | `test_tui_interface.py` |
 | Deterministic workflow replay | `aiix_test/replay_producer.py`, `mock_agent.py` | `replay_runner.py`, `test_replay_module.py`, `src/test/replays/` |
@@ -197,6 +203,7 @@ manager recovery/cancellation/retention.
 - Session/runtime/message records: `src/aiix/domain/models.py`
 - Canonical model-facing records: `src/aiix/domain/inference.py`
 - Filesystem repositories and layout: `src/aiix/storage/filesystem.py`
+- Feature-module framework and guide: `src/aiix/modules/`, `docs/modules.md`
 - Backend defaults: `src/aiix/config/default_config.json`
 - Interface defaults: `src/aiix_interface/default_config.json`
 - Main profiles/prompts: `src/aiix/config/agent_profiles.json`,
@@ -243,6 +250,7 @@ Focused architecture checks:
 - frontends: `test_cli_mock_stream.py`, `test_cli_interrupt.py`,
   `test_tui_interface.py`
 - mock-agent workflow replay: `test_replay_module.py`
+- optional feature modules: `test_module_system.py`
 
 The full regression pass is:
 

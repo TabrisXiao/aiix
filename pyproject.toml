@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
   "anthropic>=0.40.0",
   "openai>=1.66.0",
+  "packaging>=23.0",
   "prompt_toolkit>=3.0",
   # CLI input-line paste: Windows reads the clipboard natively (ctypes); other
   # platforms use pyperclip. The Ctrl+V handler degrades gracefully if it is absent.
@@ -25,6 +26,7 @@ tui = [
 [project.scripts]
 aiix = "aiix_tui.app:main"
 aiixc = "aiix_cli.app:main"
+aiix-module = "aiix.modules.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -35,3 +37,4 @@ where = ["src"]
 [tool.setuptools.package-data]
 aiix = ["config/*.json", "config/prompts/*.md"]
 aiix_interface = ["*.json"]
+modules = ["*/module.py", "*/resources/*"]

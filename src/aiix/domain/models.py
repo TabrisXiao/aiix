@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -36,6 +37,10 @@ RUNTIME_KINDS = set(
     SESSION_HOST_RUNTIME_KINDS
     | PER_REQUEST_RUNTIME_KINDS
     | ORCHESTRATOR_RUNTIME_KINDS
+)
+
+MODULE_RUNTIME_KIND_PATTERN = re.compile(
+    r"^module\.[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$"
 )
 
 # A runtime status describes the *runtime*. How its work turned out is carried by the
@@ -83,7 +88,10 @@ class RuntimeRecord:
     def __post_init__(self) -> None:
         """Reject unsupported kinds and lifecycle states at the domain boundary."""
 
-        if self.runtime_kind not in RUNTIME_KINDS:
+        if (
+            self.runtime_kind not in RUNTIME_KINDS
+            and not MODULE_RUNTIME_KIND_PATTERN.fullmatch(self.runtime_kind)
+        ):
             raise ValueError(f"Unsupported runtime kind: {self.runtime_kind}")
         if self.status not in RUNTIME_STATUSES:
             raise ValueError(f"Unsupported runtime status: {self.status}")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiix.config.prompt_collection import PromptCollection
 from aiix.domain.inference import (
@@ -30,11 +30,13 @@ class AgenticContextEngineer:
         self,
         prompt_collection: PromptCollection | None = None,
         memory_service: SimpleMemoryService | None = None,
+        module_manager: "ModuleManager | None" = None,
     ) -> None:
         """Store the prompt collection used to resolve internal instructions."""
 
         self._prompt_collection = prompt_collection or PromptCollection()
         self._memory_service = memory_service
+        self._module_manager = module_manager
 
     def prepare_context(
         self,
@@ -124,6 +126,20 @@ class AgenticContextEngineer:
                             ),
                         )
                     )
+
+        if self._module_manager is not None:
+            from aiix.modules.contracts import ModuleContextRequest
+
+            instruction_blocks.extend(
+                self._module_manager.contribute_context(
+                    ModuleContextRequest(
+                        origin=origin,
+                        target=target,
+                        messages=tuple(messages),
+                        session_config=dict(session_config),
+                    )
+                )
+            )
 
         if not instruction_blocks and fallback_system_prompt and fallback_system_prompt.strip():
             instruction_blocks.append(

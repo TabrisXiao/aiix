@@ -299,7 +299,7 @@ class Orchestrator(AiixUnit):
         # How each per-request runtime kind is minted. Registered during workspace
         # composition; empty until then, which is why a port to one is None before it.
         self._runtime_factories: dict[
-            str, Callable[[str, str], "RuntimeObject | None"]
+            str, Callable[[str | None, str], "RuntimeObject | None"]
         ] = {}
         self._runtime_router: RuntimeRouter | None = None
         self._runtime_subscription_remove: Callable[[], None] | None = None
@@ -1015,7 +1015,7 @@ class Orchestrator(AiixUnit):
     def register_runtime_factory(
         self,
         runtime_kind: str,
-        factory: "Callable[[str, str], RuntimeObject | None]",
+        factory: "Callable[[str | None, str], RuntimeObject | None]",
     ) -> None:
         """Register how one per-request runtime kind is minted.
 
@@ -1024,10 +1024,17 @@ class Orchestrator(AiixUnit):
         ready to be sent its work as a package.
         """
 
-        if runtime_kind not in PER_REQUEST_RUNTIME_KINDS:
+        from aiix.modules.manager import is_module_runtime_kind
+
+        if (
+            runtime_kind not in PER_REQUEST_RUNTIME_KINDS
+            and not is_module_runtime_kind(runtime_kind)
+        ):
             raise ValueError(
                 f"Only per-request runtime kinds are minted on demand: {runtime_kind}"
             )
+        if runtime_kind in self._runtime_factories:
+            raise ValueError(f"Runtime factory is already registered: {runtime_kind}")
         self._runtime_factories[runtime_kind] = factory
 
     def _observe_port_send(
@@ -1162,6 +1169,17 @@ class Orchestrator(AiixUnit):
             "subagent",
             context.subagent_service.create_subagent_runtime,
         )
+        for runtime_kind in context.module_manager.runtime_kinds:
+            self.register_runtime_factory(
+                runtime_kind,
+                lambda session_id, source_runtime_id, kind=runtime_kind: (
+                    context.module_manager.create_runtime(
+                        kind,
+                        session_id,
+                        source_runtime_id,
+                    )
+                ),
+            )
         # No attachment here: a frontend asks for its own port with
         # `request.interface.attach`. Until one does, `_publish` has nobody to address
         # and writes to the plane, which is what keeps a frontend that never

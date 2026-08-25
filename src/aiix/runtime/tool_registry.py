@@ -142,6 +142,8 @@ class ToolRegistry(AiixUnit):
     ) -> None:
         """Register a tool under its stable definition name."""
 
+        if definition.name in self._tools:
+            raise ValueError(f"Tool is already registered: {definition.name}")
         self._tools[definition.name] = RegisteredTool(definition=definition, handler=handler)
 
     def get_definition(self, name: str) -> ToolDefinition | None:

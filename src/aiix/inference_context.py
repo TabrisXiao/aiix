@@ -16,6 +16,7 @@ from aiix.domain.inference import (
     InferenceOrigin,
     InferenceTarget,
 )
+from aiix.orchestration.workspace import Workspace, load_core_config
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.tool_gateway import DisabledToolGateway
 
@@ -80,15 +81,42 @@ def build_session_canonical_contexts(
     # using. Safe by construction now — building an application does not recover
     # runtimes, so there is no way for this to declare the live application's runtimes
     # lost. It used to need `recover_runtimes=False` to say so.
+    core_config = load_core_config(Workspace(resolved_workspace))
     application = build_application(
         data_root=resolved_workspace,
         tool_gateway=DisabledToolGateway(),
+        agent_defaults=(
+            core_config.get("agent")
+            if isinstance(core_config.get("agent"), dict)
+            else None
+        ),
+        model_defaults=(
+            core_config.get("models")
+            if isinstance(core_config.get("models"), dict)
+            else None
+        ),
+        shell_defaults=(
+            core_config.get("shell")
+            if isinstance(core_config.get("shell"), dict)
+            else None
+        ),
+        runtime_defaults=(
+            core_config.get("runtime")
+            if isinstance(core_config.get("runtime"), dict)
+            else None
+        ),
+        modules_config=(
+            core_config.get("modules")
+            if isinstance(core_config.get("modules"), dict)
+            else None
+        ),
     )
     try:
         session = application.session_service.get_session(normalized_session_id)
         context_engineer = AgenticContextEngineer(
             prompt_collection=PromptCollection(),
             memory_service=application.memory_service,
+            module_manager=application.module_manager,
         )
         all_tool_definitions = application.exec_tool_registry.list_definitions()
         contexts: list[CanonicalInferenceContext] = []
