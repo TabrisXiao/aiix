@@ -628,6 +628,8 @@ new snapshots replace it in place. Successful nodes show `Done` in dark green,
 active or review-waiting nodes show blinking orange `Running...`, pending nodes show
 `Pending` in light blue, and node names remain white. The create progress line shows
 only the workflow title instead of serializing the graph arguments.
+Successful `workflow_complete_node` request and completion lines are suppressed
+because the task-flow snapshot already shows the transition; failures remain visible.
 
 ## 14. Observability and health
 
@@ -738,7 +740,11 @@ repeated identical delegations consume matching actors in creation order.
 `ReplayRunner` creates a fresh AIIX data workspace, restores the recorded module
 configuration, composes the normal in-process orchestrator with `MockAgent`, feeds
 the recorded actions through `GatewayClient`, and admits model responses only at
-the script checkpoints. This gate makes a
+the script checkpoints. A checkpoint ending in a no-tool response must fully close
+before the next action is sent, while a tool-call checkpoint remains available for
+deterministic mid-turn input. Workflow and node-attempt identifiers are rebound from
+the live canonical context because replay execution creates fresh durable IDs. These
+rules make a
 recorded mid-turn user message deterministic: it reaches the runtime before a model
 response that originally observed it can be consumed. By default, tool execution
 uses the source session's agent workspace; callers can pass `agent_workspace` to

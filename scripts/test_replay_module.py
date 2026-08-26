@@ -205,6 +205,136 @@ def main() -> int:
         assert parsed_args.replay == tui_replay
         asyncio.run(_exercise_tui_replay(tui_replay))
 
+    workflow_artifact = {
+        "schema_version": 1,
+        "kind": "mock_replay_session",
+        "test_name": "workflow_identifier_replay",
+        "source": {
+            "session_id": "sess_workflow_source",
+            "title": "Workflow replay",
+            "workspace": "unused",
+        },
+        "session": {
+            "title": "Replay: workflow identifiers",
+            "config": {"model": "gpt-4.1-mini", "agent_category": "coding"},
+        },
+        "runtime": {
+            "modules": {
+                "workflow": {
+                    "enabled": True,
+                    "settings": {
+                        "default_advance_mode": "automatic",
+                        "max_nodes": 100,
+                        "max_audit_events": 500,
+                    },
+                }
+            }
+        },
+        "actions": [
+            {
+                "kind": "message",
+                "content": "create the recorded workflow",
+                "created_at": "2026-08-26T01:00:00+00:00",
+                "wait_for_main_responses": 2,
+            },
+            {
+                "kind": "message",
+                "content": "execute the recorded workflow",
+                "created_at": "2026-08-26T01:01:00+00:00",
+                "wait_for_main_responses": 4,
+            },
+        ],
+        "actors": [
+            {
+                "actor_id": "main",
+                "selector": {"role": "main"},
+                "responses": [
+                    {
+                        "message": "",
+                        "tool_calls": [
+                            {
+                                "signature": "sig_replay_create_workflow",
+                                "name": "workflow_create",
+                                "arguments": {
+                                    "title": "Identifier replay",
+                                    "goal": "Verify regenerated workflow identifiers.",
+                                    "terminal_node_id": "verify",
+                                    "advance_mode": "automatic",
+                                    "failure_policy": "pause",
+                                    "nodes": [
+                                        {
+                                            "node_id": "verify",
+                                            "title": "Verify identifiers",
+                                            "objective": "Complete the replay node.",
+                                            "acceptance_criteria": [
+                                                "The node uses live replay identifiers."
+                                            ],
+                                            "depends_on": [],
+                                            "kind": "verification",
+                                            "rank": 1,
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                    },
+                    {"message": "The workflow was created.", "tool_calls": []},
+                    {
+                        "message": "",
+                        "tool_calls": [
+                            {
+                                "signature": "sig_replay_start_workflow",
+                                "name": "workflow_start",
+                                "arguments": {"workflow_id": "wf_recorded_source"},
+                            }
+                        ],
+                    },
+                    {
+                        "message": "",
+                        "tool_calls": [
+                            {
+                                "signature": "sig_replay_complete_workflow",
+                                "name": "workflow_complete_node",
+                                "arguments": {
+                                    "workflow_id": "wf_recorded_source",
+                                    "node_id": "verify",
+                                    "attempt_id": "attempt_recorded_source",
+                                    "outcome": "succeeded",
+                                    "summary": "Live replay identifiers were used.",
+                                    "criteria": [
+                                        {
+                                            "criterion": (
+                                                "The node uses live replay identifiers."
+                                            ),
+                                            "passed": True,
+                                        }
+                                    ],
+                                    "evidence": [],
+                                },
+                            }
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        agent_workspace = root / "agent_workspace"
+        agent_workspace.mkdir()
+        result = ReplayRunner(workflow_artifact).run(
+            root / "replay_workspace",
+            agent_workspace=agent_workspace,
+        )
+        flow_updates = [
+            event.data["payload"]
+            for event in result.events
+            if event.data_type is InterfaceEndpoint.PortDataType.TASK_FLOW_UPDATED
+        ]
+        assert flow_updates[-1].status == "completed"
+        assert flow_updates[-1].flow_id != "wf_recorded_source"
+        assert flow_updates[-1].nodes[0].status == "succeeded"
+
     subagent_artifact = {
         "schema_version": 1,
         "kind": "mock_replay_session",

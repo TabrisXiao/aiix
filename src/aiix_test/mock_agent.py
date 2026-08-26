@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from copy import deepcopy
 from pathlib import Path
@@ -13,6 +14,8 @@ from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall
 from aiix.unit import AiixUnit
 
 REPLAY_SCHEMA_VERSION = 1
+_WORKFLOW_ID_INSTRUCTION = re.compile(r"workflow '([^']+)'")
+_WORKFLOW_ATTEMPT_INSTRUCTION = re.compile(r"^Attempt ID:\s*(\S+)\s*$", re.MULTILINE)
 
 
 def load_replay(source: Path | str | Mapping[str, Any]) -> dict[str, Any]:
@@ -156,7 +159,9 @@ class MockAgent(AiixUnit):
             self._indices[actor_id] = index + 1
 
         available_tools = {tool.name for tool in context.tools}
-        parsed = self.response_from_json(response)
+        parsed = self.response_from_json(
+            self._resolve_workflow_identifiers(response, context)
+        )
         unavailable = {call.name for call in parsed.tool_calls} - available_tools
         if unavailable:
             raise RuntimeError(
@@ -164,6 +169,69 @@ class MockAgent(AiixUnit):
                 + ", ".join(sorted(unavailable))
             )
         return parsed
+
+    @classmethod
+    def _resolve_workflow_identifiers(
+        cls,
+        response: Mapping[str, Any],
+        context: CanonicalInferenceContext,
+    ) -> dict[str, Any]:
+        """Rebind runtime-generated workflow IDs in scripted tool arguments."""
+
+        resolved = deepcopy(dict(response))
+        workflow_id = ""
+        attempt_id = ""
+        for message in context.messages:
+            if message.kind == "tool_result":
+                try:
+                    payload = json.loads(message.content)
+                except (TypeError, ValueError):
+                    payload = None
+                candidate = cls._find_string_field(payload, "workflow_id")
+                if candidate:
+                    workflow_id = candidate
+            if message.origin == "workflow":
+                workflow_match = _WORKFLOW_ID_INSTRUCTION.search(message.content)
+                if workflow_match:
+                    workflow_id = workflow_match.group(1)
+                attempt_match = _WORKFLOW_ATTEMPT_INSTRUCTION.search(message.content)
+                if attempt_match:
+                    attempt_id = attempt_match.group(1)
+
+        raw_calls = resolved.get("tool_calls")
+        if not isinstance(raw_calls, list):
+            return resolved
+        for raw_call in raw_calls:
+            if not isinstance(raw_call, dict):
+                continue
+            name = str(raw_call.get("name") or "")
+            arguments = raw_call.get("arguments")
+            if not name.startswith("workflow_") or not isinstance(arguments, dict):
+                continue
+            if workflow_id and "workflow_id" in arguments:
+                arguments["workflow_id"] = workflow_id
+            if name == "workflow_complete_node" and attempt_id:
+                arguments["attempt_id"] = attempt_id
+        return resolved
+
+    @classmethod
+    def _find_string_field(cls, value: Any, field: str) -> str:
+        """Find the first non-empty string field in a decoded JSON value."""
+
+        if isinstance(value, Mapping):
+            candidate = value.get(field)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+            for item in value.values():
+                found = cls._find_string_field(item, field)
+                if found:
+                    return found
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                found = cls._find_string_field(item, field)
+                if found:
+                    return found
+        return ""
 
     def _resolve_actor(self, context: CanonicalInferenceContext) -> str:
         runtime_id = context.origin.runtime_id

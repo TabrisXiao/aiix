@@ -319,6 +319,45 @@ async def _run() -> None:
                     pinned_history.rindex("task flow:")
                 )
 
+                complete_node = {
+                    "signature": "sig_workflow_complete_node_tui",
+                    "tool_name": "workflow_complete_node",
+                    "arguments": {
+                        "workflow_id": "wf_tui_flow",
+                        "node_id": "task2",
+                        "attempt_id": "attempt_tui",
+                        "outcome": "succeeded",
+                        "summary": "The node acceptance criteria were met.",
+                        "criteria": [
+                            {"criterion": "The task completed.", "passed": True}
+                        ],
+                        "evidence": [],
+                    },
+                }
+                history_before_completion = app._conversation_history()  # noqa: SLF001
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.call_requested", "data": complete_node}
+                )
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.completed", "data": complete_node}
+                )
+                assert app._conversation_history() == history_before_completion  # noqa: SLF001
+
+                app._on_control_event(  # noqa: SLF001
+                    {
+                        "type": "signal.tool.failed",
+                        "data": {**complete_node, "error": "criterion failed"},
+                    }
+                )
+                failed_completion_history = app._conversation_history()  # noqa: SLF001
+                assert "workflow complete node failed: criterion failed" in (
+                    failed_completion_history
+                )
+                assert failed_completion_history.endswith(  # noqa: SLF001
+                    app._history_entries[-1]
+                )
+                assert app._history_entries[-1].startswith("task flow:")  # noqa: SLF001
+
                 await _submit(app, pilot, "/runtime.list")
                 # One: the session's agent (`D7`).
                 await _wait_for(app, pilot, "runtime> 1 runtime(s):")

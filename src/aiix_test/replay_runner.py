@@ -73,6 +73,28 @@ class ReplayRunner:
             str(self.replay.get("source", {}).get("workspace") or Path.cwd())
         ).expanduser().resolve()
 
+    def main_checkpoint_closes_turn(self, count: int) -> bool:
+        """Report whether a cumulative main checkpoint ends with a final response."""
+
+        main = next(
+            (
+                actor
+                for actor in self.replay.get("actors", [])
+                if isinstance(actor, dict)
+                and isinstance(actor.get("selector"), dict)
+                and actor["selector"].get("role") == "main"
+            ),
+            None,
+        )
+        responses = main.get("responses") if isinstance(main, dict) else None
+        if not isinstance(responses, list) or count <= 0 or count > len(responses):
+            return False
+        response = responses[count - 1]
+        if not isinstance(response, dict):
+            return False
+        tool_calls = response.get("tool_calls", [])
+        return isinstance(tool_calls, list) and not tool_calls
+
     def prepare_config(self, workspace: Path | str) -> InterfaceConfig:
         """Create an isolated interface/backend configuration for this replay."""
 
@@ -178,6 +200,17 @@ class ReplayRunner:
                     deadline,
                     f"main response {target}",
                 )
+                if self.main_checkpoint_closes_turn(target):
+                    self._wait_until(
+                        lambda: (
+                            not client.has_active_work()
+                            and not orchestrator.has_active_run(session_id)
+                        ),
+                        client,
+                        events,
+                        deadline,
+                        f"turn completion at main response {target}",
+                    )
 
             self._wait_until(
                 lambda: not any(self.mock_agent.remaining().values()),
@@ -187,11 +220,14 @@ class ReplayRunner:
                 "all scripted model responses",
             )
             self._wait_until(
-                lambda: not client.has_active_work(),
+                lambda: (
+                    not client.has_active_work()
+                    and not orchestrator.has_active_run(session_id)
+                ),
                 client,
                 events,
                 deadline,
-                "frontend request completion",
+                "frontend and agent completion",
             )
             self._drain_available(client, events)
             self.mock_agent.assert_consumed()

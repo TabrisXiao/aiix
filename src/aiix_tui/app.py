@@ -901,15 +901,29 @@ class AiixApp(App[None], inherit_bindings=False):
                 deadline,
                 f"main response {target}",
             )
+            if self._replay.main_checkpoint_closes_turn(target):
+                self._wait_for_replay(
+                    lambda: (
+                        not self._client.has_active_work()
+                        and not self._orchestrator.has_active_run(
+                            self._client.session_id
+                        )
+                    ),
+                    deadline,
+                    f"turn completion at main response {target}",
+                )
         self._wait_for_replay(
             lambda: not any(self._replay.mock_agent.remaining().values()),
             deadline,
             "all scripted model responses",
         )
         self._wait_for_replay(
-            lambda: not self._client.has_active_work(),
+            lambda: (
+                not self._client.has_active_work()
+                and not self._orchestrator.has_active_run(self._client.session_id)
+            ),
             deadline,
-            "frontend request completion",
+            "frontend and agent completion",
         )
         while True:
             item = self._client.inbox.poll(timeout=0)
@@ -1235,6 +1249,9 @@ class AiixApp(App[None], inherit_bindings=False):
                 signature = str(data.get("signature") or "").strip()
                 if signature:
                     self._workflow_create_signatures.add(signature)
+            if tool_name == "workflow_complete_node":
+                self._set_run_state("updating workflow...")
+                return
             if tool_name == "start_subagent":
                 # The tool acknowledgement means only that delegation was admitted.
                 # The child lifecycle signal below has the task name and is the one
@@ -1306,6 +1323,8 @@ class AiixApp(App[None], inherit_bindings=False):
             label, _ = self._describe_tool(data)
             tool_name = str(data.get("tool_name") or "")
             if tool_name == "start_subagent":
+                return
+            if tool_name == "workflow_complete_node":
                 return
             if label == "shell":
                 self._set_shell_status(data, "Success", style="bold green")

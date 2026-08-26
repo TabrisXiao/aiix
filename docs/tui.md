@@ -112,6 +112,8 @@ processing messages inserted directly above it.
 `Done` is dark green, `Running...` is blinking orange, `Pending` is light blue, and
 task names are white. The create progress entry includes only the workflow title and
 does not print serialized graph arguments.
+Successful `workflow_complete_node` request and completion lines are omitted because
+the task-flow snapshot already reports the node result. Tool failures remain visible.
 
 The header keeps the `aiix` identity and package version visible while its center
 section updates with the session title and selected agent category. The history is
