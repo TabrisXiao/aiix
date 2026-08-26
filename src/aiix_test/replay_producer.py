@@ -97,7 +97,7 @@ class ReplayProducer:
             if isinstance(core, dict):
                 runtime_config = {
                     key: dict(core[key])
-                    for key in ("shell", "runtime")
+                    for key in ("shell", "runtime", "modules")
                     if isinstance(core.get(key), dict)
                 }
         return cls.from_session(

@@ -13,7 +13,7 @@ import types
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
@@ -27,10 +27,17 @@ from aiix.modules.contracts import (
     ModuleHostContext,
     ModuleRegistrar,
     ModuleRuntimeCreateContext,
+    ModuleTaskFlowSnapshot,
     RuntimeContribution,
     ToolAudience,
 )
-from aiix.orchestration.ports import PortPackage, read_package
+from aiix.orchestration.event_contract import (
+    Source,
+    TaskFlowNode,
+    TaskFlowUpdated,
+    build_workflow_package,
+)
+from aiix.orchestration.ports import InterfaceEndpoint, PortPackage, read_package
 from aiix.runtime.runtime_object import (
     RuntimeInstruction,
     RuntimeOperationKey,
@@ -97,6 +104,7 @@ class ModuleManager(AiixUnit):
         official_root: Path | None = None,
         external_root: Path | None = None,
         data_root: Path | None = None,
+        event_publisher: Callable[[object], None] | None = None,
     ) -> None:
         super().__init__()
         self.workspace_root = workspace_root.resolve()
@@ -116,12 +124,14 @@ class ModuleManager(AiixUnit):
             else self.workspace_root / MODULE_DATA_DIRNAME
         )
         self._runtime_registry = runtime_registry
+        self._event_publisher = event_publisher
         self._configured = _normalize_module_config(config)
         self._available: dict[str, ModuleDescriptor] = {}
         self._loaded: dict[str, _LoadedModule] = {}
         self._runtime_contributions: dict[str, RuntimeContribution] = {}
         self._errors: dict[str, str] = {}
         self._started_units: list[Any] = []
+        self._task_flow_unsubscribers: list[Callable[[], None]] = []
 
     @property
     def enabled_ids(self) -> tuple[str, ...]:
@@ -456,9 +466,23 @@ class ModuleManager(AiixUnit):
 
     def _on_start(self) -> None:
         self._started_units = []
+        self._task_flow_unsubscribers = []
         try:
             for module_id in sorted(self._loaded):
                 loaded = self._loaded[module_id]
+                if self._event_publisher is not None:
+                    for contribution in loaded.contributions.task_flows:
+                        remove = contribution.source.subscribe_task_flow(
+                            lambda snapshot, source_id=module_id: self._publish_task_flow(
+                                source_id, snapshot
+                            )
+                        )
+                        if not callable(remove):
+                            raise ModuleError(
+                                f"Module '{module_id}' task-flow source did not return "
+                                "an unsubscribe callback."
+                            )
+                        self._task_flow_unsubscribers.append(remove)
                 for unit in (loaded.instance, *loaded.contributions.units):
                     if unit in self._started_units:
                         continue
@@ -467,6 +491,12 @@ class ModuleManager(AiixUnit):
                         start()
                         self._started_units.append(unit)
         except BaseException:
+            for remove in reversed(self._task_flow_unsubscribers):
+                try:
+                    remove()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._task_flow_unsubscribers = []
             for unit in reversed(self._started_units):
                 stop = getattr(unit, "stop", None)
                 if callable(stop):
@@ -478,11 +508,61 @@ class ModuleManager(AiixUnit):
             raise
 
     def _on_stop(self) -> None:
+        for remove in reversed(self._task_flow_unsubscribers):
+            try:
+                remove()
+            except Exception:  # noqa: BLE001
+                pass
+        self._task_flow_unsubscribers = []
         for unit in reversed(self._started_units):
             stop = getattr(unit, "stop", None)
             if callable(stop):
                 stop()
         self._started_units = []
+
+    def _publish_task_flow(
+        self, module_id: str, snapshot: ModuleTaskFlowSnapshot
+    ) -> None:
+        """Validate and project one module snapshot through the orchestrator route."""
+
+        if self._event_publisher is None:
+            return
+        if not isinstance(snapshot, ModuleTaskFlowSnapshot):
+            self._errors[module_id] = "Task-flow source returned an invalid snapshot."
+            return
+        if not snapshot.session_id or not snapshot.flow_id or not snapshot.name:
+            self._errors[module_id] = "Task-flow snapshot identifiers must not be empty."
+            return
+        try:
+            nodes = tuple(
+                TaskFlowNode(
+                    node_id=node.node_id,
+                    name=node.name,
+                    status=node.status,
+                )
+                for node in snapshot.nodes
+            )
+            if not nodes or any(
+                not node.node_id or not node.name or not node.status for node in nodes
+            ):
+                raise ValueError("Task-flow nodes must have an id, name, and status.")
+            package = build_workflow_package(
+                InterfaceEndpoint.PortDataType.TASK_FLOW_UPDATED,
+                TaskFlowUpdated(
+                    flow_id=snapshot.flow_id,
+                    name=snapshot.name,
+                    status=snapshot.status,
+                    revision=int(snapshot.revision),
+                    nodes=nodes,
+                    module_id=module_id,
+                ),
+                source=Source.ORCHESTRATOR,
+                session_id=snapshot.session_id,
+                final=False,
+            )
+            self._event_publisher(package)
+        except Exception as exc:  # noqa: BLE001
+            self._errors[module_id] = str(exc)
 
 
 def is_module_runtime_kind(runtime_kind: str) -> bool:

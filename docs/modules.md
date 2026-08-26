@@ -225,6 +225,50 @@ Providers run in stable priority, module-ID, and registration order. They must n
 mutate messages or depend on provider SDK request shapes. A provider failure fails
 the inference and marks module health as an error.
 
+## Contributing a task flow
+
+A module with ordered work can register an object implementing
+`subscribe_task_flow(listener)`. It must call the listener with complete
+`ModuleTaskFlowSnapshot` values and return an idempotent unsubscribe callback:
+
+```python
+from aiix.modules import ModuleTaskFlowNode, ModuleTaskFlowSnapshot
+
+
+class FlowSource:
+    def subscribe_task_flow(self, listener):
+        self.listener = listener
+        return lambda: setattr(self, "listener", None)
+
+    def publish(self, session_id):
+        self.listener(
+            ModuleTaskFlowSnapshot(
+                session_id=session_id,
+                flow_id="flow_build",
+                name="build",
+                status="running",
+                revision=1,
+                nodes=(
+                    ModuleTaskFlowNode("inspect", "Inspect", "succeeded"),
+                    ModuleTaskFlowNode("implement", "Implement", "running"),
+                ),
+            )
+        )
+
+
+class BuildModule:
+    def __init__(self):
+        self.flows = FlowSource()
+
+    def register(self, registrar):
+        registrar.add_task_flow_source(self.flows)
+```
+
+The source does not receive a frontend or orchestrator object. `ModuleManager`
+validates snapshots and converts them to session-scoped
+`signal.task_flow.updated` packages. Frontends therefore consume one generic task
+sequence without importing module code.
+
 ## Lifecycle and health
 
 The module object and objects passed to `registrar.add_unit()` may implement:
@@ -394,6 +438,96 @@ Additional rules:
 
 Interrupted module runtimes are currently marked `lost` during startup. There is no
 module-specific recovery or reattachment protocol yet.
+
+## Official workflow module
+
+The repository ships an optional official `workflow` module under
+`src/modules/workflow/`. It provides a durable, revisioned dependency graph that
+assigns exactly one node at a time to the session's main agent. Enable it and restart
+AIIX:
+
+```powershell
+aiix-module enable workflow
+```
+
+New workspaces include the module and its settings in `config.json` with
+`enabled: false`; enabling it changes that switch to `true`. Existing workspaces can
+use the command above or add the equivalent configuration manually.
+
+The equivalent workspace configuration is:
+
+```json
+{
+  "core": {
+    "modules": {
+      "workflow": {
+        "enabled": true,
+        "settings": {
+          "default_advance_mode": "automatic",
+          "max_nodes": 100,
+          "max_audit_events": 500
+        }
+      }
+    }
+  }
+}
+```
+
+The module contributes these main-agent tools; all except
+`workflow_complete_node` are also directly callable through
+`/core.tool_call.<tool_name>`:
+
+- `workflow_create`, `workflow_validate`, `workflow_get`, and `workflow_patch`;
+- `workflow_start`, `workflow_pause`, `workflow_resume`, and `workflow_cancel`;
+- `workflow_approve` and `workflow_retry_node`;
+- main-agent-only `workflow_complete_node` for structured node outcomes and
+  acceptance-criterion evidence.
+
+Creation accepts a title, overall goal, terminal node ID, and an array of nodes. A
+node carries `node_id`, `title`, `objective`, `acceptance_criteria`, `depends_on`,
+`kind=task|verification|human_gate`, `rank`, and optional `instructions`. Node IDs
+are stable lowercase identifiers. The graph must be acyclic, every dependency must
+exist, and every node must be an ancestor of the terminal node.
+
+`workflow_patch` uses optimistic concurrency: callers provide `base_revision` and
+an atomic operation array. Supported operations are `add_node`, `update_node`,
+`remove_node`, `set_dependencies`, `set_terminal`, and `update_workflow`. Only
+pending nodes are editable. The driver pins a running attempt to its definition
+revision, reloads the latest graph after completion, and then selects the next ready
+node by `(rank, node_id)`.
+
+The module's process-persistent `module.workflow.driver` runtime performs only
+coordination. It sends a typed `AgentRuntimeModule.SESSION_INPUT` package for one
+claimed node and waits for the agent to call `workflow_complete_node`; project tools
+still execute through the ordinary shared shell execution runtime. The canonical
+context provider repeats the overall goal, current node, acceptance criteria, and
+the instruction not to start downstream work.
+
+The store also contributes a task-flow source. Creation immediately publishes the
+rank-ordered node sequence, and every durable node transition publishes a complete
+replacement snapshot. The TUI displays it above the transcript and restores the
+latest saved snapshot when the module starts.
+
+Workflow files are private module data under:
+
+```text
+<AIIX_HOME>/module_data/workflow/sessions/<session-hash>/workflows/<workflow-id>.json
+```
+
+Writes are atomic and revisioned. On startup, the module changes an in-progress node
+to `interrupted`, pauses its workflow, and clears the stale driver ID. Retry the
+interrupted node and call `workflow_resume`; it is never replayed automatically.
+
+Use `advance_mode=review_each_node` when the user needs a guaranteed inspection and
+editing boundary after every completed node. The current direct-tool surface rejects
+calls while the main agent is actively running, so user-originated direct patches
+are reliable at these review boundaries rather than during an uninterrupted node.
+
+The focused executable coverage is:
+
+```powershell
+python scripts/test_workflow_module.py
+```
 
 ## External folder module
 

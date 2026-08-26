@@ -85,12 +85,17 @@ selected model's `credential_name`.
 
 ## Layout
 
-The interface is arranged as four persistent regions:
+The interface has four persistent regions:
 
 ```text
 ┌────────────── aiix / session context / version ──────────────┐
 │                                                              │
 │                    conversation history                      │
+│ run> created workflow: name  wf_identifier                   │
+│ workflow name flow:                                          │
+│   Done        completed task                                 │
+│   Running...  active task                                    │
+│   Pending     future task                                    │
 │                                                              │
 ├──────────────────────────────────────────────────────────────┤
 │ > message composer (grows from one to four wrapped lines)    │
@@ -98,6 +103,15 @@ The interface is arranged as four persistent regions:
 │ model | run status | usage       command candidates / help   │
 └──────────────────────────────────────────────────────────────┘
 ```
+
+The task flow is an ordinary keyed transcript entry, not a separate panel. Its first
+snapshot is buffered until `workflow_create` completes, then inserted immediately
+after `run> created workflow: <name>  <workflow_id>`; later snapshots replace that
+same entry. The flow stays pinned as the final transcript entry, with subsequent
+processing messages inserted directly above it.
+`Done` is dark green, `Running...` is blinking orange, `Pending` is light blue, and
+task names are white. The create progress entry includes only the workflow title and
+does not print serialized graph arguments.
 
 The header keeps the `aiix` identity and package version visible while its center
 section updates with the session title and selected agent category. The history is
@@ -267,6 +281,7 @@ The output worker drains both item types carried by the output plane:
 The wrapper renders:
 
 - `info.run.response` in the transcript;
+- `signal.task_flow.updated` as a replaceable sequential-flow transcript entry;
 - run/inference state in the status line;
 - tool, subagent, and stream events as compact `run>` lines in the transcript;
 - runtime query/control results and opt-in lifecycle updates as aligned

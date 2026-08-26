@@ -7,6 +7,9 @@ from aiix.modules.contracts import (
     ModuleHostContext,
     ModuleRegistrar,
     ModuleRuntimeCreateContext,
+    ModuleTaskFlowNode,
+    ModuleTaskFlowSnapshot,
+    TaskFlowSource,
     ToolAudience,
 )
 from aiix.modules.manager import ModuleError, ModuleManager
@@ -20,5 +23,8 @@ __all__ = [
     "ModuleManager",
     "ModuleRegistrar",
     "ModuleRuntimeCreateContext",
+    "ModuleTaskFlowNode",
+    "ModuleTaskFlowSnapshot",
+    "TaskFlowSource",
     "ToolAudience",
 ]

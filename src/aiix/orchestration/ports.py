@@ -222,6 +222,7 @@ class InterfaceEndpoint:
         RUNTIME_CONTROL = "signal.runtime.control"
         RUNTIME_SUBSCRIPTION = "signal.runtime.subscription"
         RUNTIME_UPDATED = "signal.runtime.updated"
+        TASK_FLOW_UPDATED = "signal.task_flow.updated"
 
         SESSION_CATALOG = "info.session.catalog"
         SESSION_RESUMED = "info.session.resumed"

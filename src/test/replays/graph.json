@@ -1,0 +1,336 @@
+{
+  "schema_version": 1,
+  "kind": "mock_replay_session",
+  "test_name": "graph",
+  "source": {
+    "session_id": "sess_d0f48154324c",
+    "title": "Create Repository Sanity Check Workflow",
+    "workspace": "C:\\Users\\Tabris\\project\\aiix"
+  },
+  "session": {
+    "title": "Replay: graph",
+    "config": {
+      "instruction_names": [
+        "core_identity",
+        "reasoning_loop",
+        "delegation_policy",
+        "task_execution_assistant"
+      ],
+      "enable_long_term_memory": false,
+      "enable_user_profile_memory": false,
+      "max_iterations": 8,
+      "enable_session_memory": true,
+      "agent_category": "task_execution_assistant",
+      "user_system_prompt": "",
+      "model": "gpt-4.1-mini"
+    }
+  },
+  "runtime": {
+    "shell": {
+      "confirm_side_effecting": false,
+      "monitor_interval_seconds": 0.1,
+      "heartbeat_interval_seconds": 1.0,
+      "stale_after_seconds": 10.0,
+      "cancel_grace_seconds": 5.0,
+      "default_max_runtime_seconds": null,
+      "result_tail_bytes": 32768
+    },
+    "runtime": {
+      "max_active_runtimes": 256,
+      "max_active_runtimes_per_session": 32,
+      "max_child_runtimes_per_parent": 8,
+      "max_active_operations": 64,
+      "max_active_operations_per_session": 16,
+      "max_shell_execution_operations_per_session": 8,
+      "max_tool_operations": 4,
+      "max_provider_operations": 8,
+      "max_active_shell_jobs": 64,
+      "max_active_shell_jobs_per_session": 8,
+      "max_waiters": 64,
+      "admission_timeout_seconds": 0.0,
+      "max_instructions_per_runtime": 32,
+      "max_requests_per_runtime": 64,
+      "retention": {
+        "cleanup_interval_seconds": 300.0,
+        "terminal_record_max_age_days": 90.0,
+        "terminal_records_per_session": 1000,
+        "terminal_records_global": 10000,
+        "operation_artifact_max_age_days": 14.0,
+        "operation_artifact_max_bytes": 536870912,
+        "job_artifact_max_age_days": 30.0,
+        "job_artifact_max_bytes": 2147483648
+      }
+    },
+    "modules": {
+      "workflow": {
+        "enabled": true,
+        "settings": {
+          "default_advance_mode": "automatic",
+          "max_nodes": 100,
+          "max_audit_events": 500
+        }
+      }
+    }
+  },
+  "actions": [
+    {
+      "kind": "message",
+      "content": "Create a workflow graph named \"Repository sanity check\". Do not start it yet.\n\nGoal: verify that the current repository and Python environment are accessible.\n\nUse automatic advancement and pause on failure.\n\nCreate these nodes:\n\n1. inspect\n   Title: Inspect repository\n   Objective: Run `git status --short` from the repository root without modifying anything.\n   Acceptance criteria:\n   - The command finishes successfully.\n   - The current repository status is summarized.\n   - No files are modified.\n   Dependencies: none.\n\n2. python\n   Title: Check Python\n   Objective: Run `python --version`.\n   Acceptance criteria:\n   - The command exits successfully.\n   - The detected Python version is reported.\n   Dependencies: inspect.\n\n3. verify\n   Title: Verify sanity check\n   Objective: Confirm that the previous nodes met their acceptance criteria and provide a concise final summary.\n   Acceptance criteria:\n   - The repository was accessible.\n   - Python was available.\n   - No repository files were modified by this workflow.\n   Dependencies: python.\n   Kind: verification.\n   This is the terminal node.",
+      "source_info_id": "info_9b0908afcc73",
+      "created_at": "2026-08-25T21:33:13.122774Z",
+      "wait_for_main_responses": 2
+    },
+    {
+      "kind": "message",
+      "content": "execute the workflow",
+      "source_info_id": "info_0d2212e9d758",
+      "created_at": "2026-08-25T21:33:28.060158Z",
+      "wait_for_main_responses": 8
+    }
+  ],
+  "actors": [
+    {
+      "actor_id": "main",
+      "selector": {
+        "role": "main"
+      },
+      "responses": [
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_5c00d8f06958",
+              "name": "workflow_create",
+              "arguments": {
+                "advance_mode": "automatic",
+                "failure_policy": "pause",
+                "title": "Repository sanity check",
+                "goal": "verify that the current repository and Python environment are accessible",
+                "terminal_node_id": "verify",
+                "nodes": [
+                  {
+                    "node_id": "inspect",
+                    "title": "Inspect repository",
+                    "objective": "Run `git status --short` from the repository root without modifying anything.",
+                    "acceptance_criteria": [
+                      "The command finishes successfully.",
+                      "The current repository status is summarized.",
+                      "No files are modified."
+                    ],
+                    "depends_on": [],
+                    "kind": "task",
+                    "rank": 1
+                  },
+                  {
+                    "node_id": "python",
+                    "title": "Check Python",
+                    "objective": "Run `python --version`.",
+                    "acceptance_criteria": [
+                      "The command exits successfully.",
+                      "The detected Python version is reported."
+                    ],
+                    "depends_on": [
+                      "inspect"
+                    ],
+                    "kind": "task",
+                    "rank": 2
+                  },
+                  {
+                    "node_id": "verify",
+                    "title": "Verify sanity check",
+                    "objective": "Confirm that the previous nodes met their acceptance criteria and provide a concise final summary.",
+                    "acceptance_criteria": [
+                      "The repository was accessible.",
+                      "Python was available.",
+                      "No repository files were modified by this workflow."
+                    ],
+                    "depends_on": [
+                      "python"
+                    ],
+                    "kind": "verification",
+                    "rank": 3
+                  }
+                ]
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "I have created the workflow graph named \"Repository sanity check\" as requested. It includes the three nodes: \"inspect,\" \"python,\" and \"verify,\" with automatic advancement and pausing on failure. The workflow is currently in draft status and not started yet.\n\nLet me know if you would like me to start the workflow or if you need any other actions.",
+          "tool_calls": []
+        },
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_739461cb19b6",
+              "name": "workflow_start",
+              "arguments": {
+                "workflow_id": "wf_51c46246f12444b19dc6f02f9d6e5f96"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_b64d85eb0e5b",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "git status --short",
+                "working_directory": "C:\\Users\\Tabris\\project\\aiix"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_02d4d6017aa2",
+              "name": "workflow_complete_node",
+              "arguments": {
+                "workflow_id": "wf_51c46246f12444b19dc6f02f9d6e5f96",
+                "node_id": "inspect",
+                "attempt_id": "attempt_74aae809cf6247729fbd1780dfc43cf0",
+                "outcome": "succeeded",
+                "summary": "The `git status --short` command executed successfully. The repository has multiple modified tracked files and several untracked files and directories. No files were changed by running this command.",
+                "criteria": [
+                  {
+                    "criterion": "The command finishes successfully.",
+                    "passed": true
+                  },
+                  {
+                    "criterion": "The current repository status is summarized.",
+                    "passed": true,
+                    "evidence": [
+                      {
+                        "modified_tracked_files": [
+                          "AGENTS.md",
+                          "docs/aiix.md",
+                          "docs/modules.md",
+                          "docs/tui.md",
+                          "scripts/test_replay_module.py",
+                          "scripts/test_tui_interface.py",
+                          "src/aiix/bootstrap.py",
+                          "src/aiix/config/default_config.json",
+                          "src/aiix/modules/__init__.py",
+                          "src/aiix/modules/contracts.py",
+                          "src/aiix/modules/manager.py",
+                          "src/aiix/orchestration/event_contract.py",
+                          "src/aiix/orchestration/ports.py",
+                          "src/aiix/runtime/agent.py",
+                          "src/aiix_test/replay_producer.py",
+                          "src/aiix_test/replay_runner.py",
+                          "src/aiix_tui/app.py"
+                        ],
+                        "untracked_files": [
+                          "recheck/",
+                          "scripts/test_workflow_module.py",
+                          "src/modules/workflow/",
+                          "src/test/replays/test.json",
+                          "wtest/"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "criterion": "No files are modified.",
+                    "passed": true
+                  }
+                ],
+                "evidence": []
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_015abf6f1e26",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "python --version",
+                "working_directory": "C:\\Users\\Tabris\\project\\aiix"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_cdf3a58a7cc6",
+              "name": "workflow_complete_node",
+              "arguments": {
+                "workflow_id": "wf_51c46246f12444b19dc6f02f9d6e5f96",
+                "node_id": "python",
+                "attempt_id": "attempt_6c39a3b669df4a0599721d92a6796a2a",
+                "outcome": "succeeded",
+                "summary": "The `python --version` command exited successfully and reported Python 3.14.4.",
+                "criteria": [
+                  {
+                    "criterion": "The command exits successfully.",
+                    "passed": true
+                  },
+                  {
+                    "criterion": "The detected Python version is reported.",
+                    "passed": true,
+                    "evidence": [
+                      {
+                        "version": "Python 3.14.4"
+                      }
+                    ]
+                  }
+                ],
+                "evidence": []
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_0ef786d2bbef",
+              "name": "workflow_complete_node",
+              "arguments": {
+                "workflow_id": "wf_51c46246f12444b19dc6f02f9d6e5f96",
+                "node_id": "verify",
+                "attempt_id": "attempt_6451f666245e4f3d8b9550eab8b38f4a",
+                "outcome": "succeeded",
+                "summary": "The repository was confirmed accessible with no modifications made during the workflow. Python 3.14.4 was detected and available. All acceptance criteria were met successfully.",
+                "criteria": [
+                  {
+                    "criterion": "The repository was accessible.",
+                    "passed": true
+                  },
+                  {
+                    "criterion": "Python was available.",
+                    "passed": true
+                  },
+                  {
+                    "criterion": "No repository files were modified by this workflow.",
+                    "passed": true
+                  }
+                ],
+                "evidence": []
+              },
+              "confirmation": "approve"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

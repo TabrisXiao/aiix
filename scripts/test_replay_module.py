@@ -76,7 +76,19 @@ def main() -> int:
             "title": "Replay: simple shell",
             "config": {"model": "gpt-4.1-mini", "agent_category": "general_assistant"},
         },
-        "runtime": {"shell": {"confirm_side_effecting": True}},
+        "runtime": {
+            "shell": {"confirm_side_effecting": True},
+            "modules": {
+                "workflow": {
+                    "enabled": True,
+                    "settings": {
+                        "default_advance_mode": "automatic",
+                        "max_nodes": 100,
+                        "max_audit_events": 500,
+                    },
+                }
+            },
+        },
         "actions": [
             {
                 "kind": "message",
@@ -103,7 +115,34 @@ def main() -> int:
                                     )
                                 },
                                 "confirmation": "approve",
-                            }
+                            },
+                            {
+                                "signature": "sig_replay_workflow",
+                                "name": "workflow_create",
+                                "arguments": {
+                                    "title": "Replay workflow",
+                                    "goal": "Verify module tools remain available in replay.",
+                                    "terminal_node_id": "verify",
+                                    "advance_mode": "review_each_node",
+                                    "failure_policy": "pause",
+                                    "nodes": [
+                                        {
+                                            "node_id": "verify",
+                                            "title": "Verify replay",
+                                            "objective": (
+                                                "Confirm the workflow tool executes."
+                                            ),
+                                            "acceptance_criteria": [
+                                                "The workflow is created in draft state."
+                                            ],
+                                            "depends_on": [],
+                                            "kind": "verification",
+                                            "rank": 1,
+                                        }
+                                    ],
+                                },
+                                "confirmation": "approve",
+                            },
                         ],
                     },
                     {
@@ -127,11 +166,13 @@ def main() -> int:
         event_types = [event.data_type for event in result.events]
         assert InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED in event_types
         assert InterfaceEndpoint.PortDataType.TOOL_COMPLETED in event_types
+        assert InterfaceEndpoint.PortDataType.TASK_FLOW_UPDATED in event_types
         assert InterfaceEndpoint.PortDataType.RUN_RESPONSE in event_types
         requested = next(
             event
             for event in result.events
             if event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED
+            and event.data["payload"].signature == "sig_replay_shell"
         )
         assert requested.data["payload"].signature == "sig_replay_shell"
         assert requested.data["payload"].requires_confirmation is True
@@ -149,6 +190,7 @@ def main() -> int:
             "The recorded command finished.",
         ]
         assert generated["runtime"]["shell"]["confirm_side_effecting"] is True
+        assert generated["runtime"]["modules"]["workflow"]["enabled"] is True
         written = ReplayProducer.write(generated, root / "cases")
         assert json.loads(written.read_text(encoding="utf-8")) == generated
 

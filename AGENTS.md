@@ -96,7 +96,8 @@ runtime record, worker, or operation artifact is published.
 ## Architectural invariants
 
 - The orchestrator is the only routing and runtime-creation authority.
-- Optional modules contribute through `ModuleRegistrar`. Their custom runtime kinds
+- Optional modules contribute tools, context, lifecycle units, task-flow sources,
+  and custom runtimes through `ModuleRegistrar`. Their custom runtime kinds
   use `module.<module_id>.<kind>` and are wrapped/admitted by the orchestrator-owned
   registry; disabled modules are not imported.
 - Frontends and runtimes communicate only through addressed `PortPackage` objects;

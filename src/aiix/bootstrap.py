@@ -284,6 +284,7 @@ def build_application(
         runtime_registry=runtime_registry,
         official_root=official_modules_root,
         external_root=external_modules_root,
+        event_publisher=event_publisher,
     )
     module_manager.load_enabled()
     shell_execution = ShellJobManager(

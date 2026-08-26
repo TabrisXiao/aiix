@@ -90,7 +90,7 @@ class ReplayRunner:
         if isinstance(replay_runtime, dict) and replay_runtime:
             config_payload = json.loads(config.config_path.read_text(encoding="utf-8"))
             core = config_payload.setdefault("core", {})
-            for key in ("shell", "runtime"):
+            for key in ("shell", "runtime", "modules"):
                 values = replay_runtime.get(key)
                 if isinstance(values, dict):
                     current = core.setdefault(key, {})

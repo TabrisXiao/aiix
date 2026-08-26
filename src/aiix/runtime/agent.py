@@ -978,7 +978,7 @@ class AgentRuntime(AiixUnit):
                 "parent_id": parent_id,
             },
             "name": tool_call.name,
-            "arguments": dict(tool_call.arguments),
+            "arguments": tool_call.to_dict()["arguments"],
         }
 
     @staticmethod

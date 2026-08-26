@@ -37,7 +37,7 @@ from textual.widgets import Button, Label, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
 from aiix.bootstrap import build_orchestrator
-from aiix.orchestration.event_contract import Source
+from aiix.orchestration.event_contract import Source, TaskFlowUpdated
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix_tui import __version__
 from aiix_interface import (
@@ -59,6 +59,9 @@ SHELL_JOB_STATUS_STYLE = "bold #FEA62B"
 THINKING_ENTRY_ID = "assistant-thinking"
 THINKING_STYLE = "bold #8B949E"
 ACTIVITY_STATUS_STYLE = "bold #7DD3FC"
+TASK_FLOW_DONE_STYLE = "bold #2E8B57"
+TASK_FLOW_RUNNING_STYLE = "bold blink #FEA62B"
+TASK_FLOW_PENDING_STYLE = "#7DD3FC"
 REPLAY_MODEL_LABEL = "MOCK"
 
 # App-wide Textual colors. CSS variables such as `$panel`, `$accent`, and
@@ -656,6 +659,9 @@ class AiixApp(App[None], inherit_bindings=False):
         self._history_entries: list[str] = []
         self._transcript_entries: list[Any] = []
         self._transcript_entry_indices: dict[str, int] = {}
+        self._pinned_transcript_entry_ids: set[str] = set()
+        self._workflow_create_signatures: set[str] = set()
+        self._pending_task_flows: dict[str, TaskFlowUpdated] = {}
         self._client = GatewayClient(
             self._config,
             self._bus,
@@ -1046,6 +1052,15 @@ class AiixApp(App[None], inherit_bindings=False):
     def _on_event(self, event: PortPackage) -> None:
         """Route one typed workflow package to history or session chrome."""
 
+        if event.data_type is InterfaceEndpoint.PortDataType.TASK_FLOW_UPDATED:
+            if event.session_id and event.session_id != self._client.session_id:
+                return
+            if isinstance(event.payload, TaskFlowUpdated):
+                if self._workflow_create_signatures:
+                    self._pending_task_flows[event.payload.flow_id] = event.payload
+                else:
+                    self._render_task_flow(event.payload)
+            return
         if event.data_type is InterfaceEndpoint.PortDataType.STREAM_CHUNK:
             self._on_stream_chunk(event)
             return
@@ -1216,6 +1231,10 @@ class AiixApp(App[None], inherit_bindings=False):
         if message_type == "signal.tool.call_requested":
             label, detail = self._describe_tool(data)
             tool_name = str(data.get("tool_name") or "")
+            if tool_name == "workflow_create":
+                signature = str(data.get("signature") or "").strip()
+                if signature:
+                    self._workflow_create_signatures.add(signature)
             if tool_name == "start_subagent":
                 # The tool acknowledgement means only that delegation was admitted.
                 # The child lifecycle signal below has the task name and is the one
@@ -1302,6 +1321,9 @@ class AiixApp(App[None], inherit_bindings=False):
                 )
                 self._progress(f"{label}: {result_status}", style=style)
                 return
+            if tool_name == "workflow_create":
+                self._finish_workflow_create(data, succeeded=True)
+                return
             return_code = data.get("return_code")
             suffix = f" (exit {return_code})" if return_code is not None else ""
             self._progress(f"{label} finished{suffix}", style="green")
@@ -1313,6 +1335,8 @@ class AiixApp(App[None], inherit_bindings=False):
                 self._set_shell_status(data, f"Failed: {error}", style="bold red")
                 return
             self._progress(f"{label} failed: {error}", style="red")
+            if str(data.get("tool_name") or "") == "workflow_create":
+                self._finish_workflow_create(data, succeeded=False)
             return
         if message_type == "signal.subagent.started":
             subagent = str(data.get("subagent_type", "subagent"))
@@ -1362,6 +1386,64 @@ class AiixApp(App[None], inherit_bindings=False):
         for line in text.splitlines():
             if line:
                 self._progress(f"{channel}: {line}", style="dim")
+
+    @staticmethod
+    def _task_flow_text(flow: TaskFlowUpdated) -> Text:
+        """Format one complete workflow snapshot for the main transcript."""
+
+        status_presentation = {
+            "succeeded": ("Done", TASK_FLOW_DONE_STYLE),
+            "skipped": ("Done", TASK_FLOW_DONE_STYLE),
+            "running": ("Running...", TASK_FLOW_RUNNING_STYLE),
+            "awaiting_review": ("Running...", TASK_FLOW_RUNNING_STYLE),
+            "pending": ("Pending", TASK_FLOW_PENDING_STYLE),
+            "failed": ("Failed", "bold red"),
+            "blocked": ("Blocked", "bold red"),
+            "interrupted": ("Paused", "bold yellow"),
+            "cancelled": ("Cancelled", "dim"),
+        }
+        text = Text()
+        text.append(f"{flow.name} flow:\n", style="bold white")
+        for index, node in enumerate(flow.nodes):
+            label, style = status_presentation.get(
+                node.status, (node.status.title() or "Unknown", "dim")
+            )
+            text.append(f"  {label:<12}", style=style)
+            text.append(node.name, style="white")
+            if index < len(flow.nodes) - 1:
+                text.append("\n")
+        return text
+
+    def _render_task_flow(self, flow: TaskFlowUpdated) -> None:
+        """Append or replace one task flow inside the normal transcript."""
+
+        entry_id = f"task-flow:{flow.flow_id}"
+        text = self._task_flow_text(flow)
+        if not self._replace_transcript(entry_id, text, renderable=text):
+            self._write_transcript(text, entry_id=entry_id, pinned=True)
+
+    def _finish_workflow_create(
+        self,
+        data: dict[str, Any],
+        *,
+        succeeded: bool,
+    ) -> None:
+        """Render the created identity and release its buffered task-flow snapshot."""
+
+        signature = str(data.get("signature") or "").strip()
+        if signature:
+            self._workflow_create_signatures.discard(signature)
+        if self._workflow_create_signatures:
+            return
+        snapshots = tuple(self._pending_task_flows.values())
+        self._pending_task_flows.clear()
+        if succeeded:
+            for snapshot in snapshots:
+                self._progress(
+                    f"created workflow: {snapshot.name}  {snapshot.flow_id}",
+                    style="green",
+                )
+                self._render_task_flow(snapshot)
 
     def _runtime_message(self, text: str) -> None:
         """Render runtime control output with the shared aligned transcript writer."""
@@ -1443,11 +1525,17 @@ class AiixApp(App[None], inherit_bindings=False):
         arguments = data.get("arguments")
         detail = ""
         if isinstance(arguments, dict):
-            command = arguments.get("command")
-            if isinstance(command, str):
-                detail = command
+            if name == "workflow_create":
+                title = arguments.get("title")
+                detail = title if isinstance(title, str) else ""
             else:
-                detail = ", ".join(f"{key}={value}" for key, value in arguments.items())
+                command = arguments.get("command")
+                if isinstance(command, str):
+                    detail = command
+                else:
+                    detail = ", ".join(
+                        f"{key}={value}" for key, value in arguments.items()
+                    )
         return label, detail
 
     # --- UI helpers ----------------------------------------------------------
@@ -1770,16 +1858,37 @@ class AiixApp(App[None], inherit_bindings=False):
         *,
         entry_id: str | None = None,
         renderable: Any | None = None,
+        pinned: bool = False,
     ) -> None:
-        """Write styled content and mirror its plain text for safe history dumps."""
+        """Write content, keeping pinned status entries after ordinary output."""
 
         visible = content if renderable is None else renderable
         with self._history_lock:
-            self._log().write(visible)
-            self._transcript_entries.append(visible)
-            self._history_entries.append(content.plain)
+            pinned_indices = (
+                ()
+                if pinned
+                else tuple(
+                    self._transcript_entry_indices[pinned_id]
+                    for pinned_id in self._pinned_transcript_entry_ids
+                    if pinned_id in self._transcript_entry_indices
+                )
+            )
+            index = min(pinned_indices, default=len(self._history_entries))
+            if index == len(self._history_entries):
+                self._log().write(visible)
+                self._transcript_entries.append(visible)
+                self._history_entries.append(content.plain)
+            else:
+                self._transcript_entries.insert(index, visible)
+                self._history_entries.insert(index, content.plain)
+                for key, current in tuple(self._transcript_entry_indices.items()):
+                    if current >= index:
+                        self._transcript_entry_indices[key] = current + 1
+                self._rerender_transcript_locked()
             if entry_id is not None:
-                self._transcript_entry_indices[entry_id] = len(self._history_entries) - 1
+                self._transcript_entry_indices[entry_id] = index
+                if pinned:
+                    self._pinned_transcript_entry_ids.add(entry_id)
 
     def _replace_transcript(
         self,
@@ -1799,6 +1908,7 @@ class AiixApp(App[None], inherit_bindings=False):
             self._history_entries[index] = content.plain
             if final:
                 self._transcript_entry_indices.pop(entry_id, None)
+                self._pinned_transcript_entry_ids.discard(entry_id)
             self._rerender_transcript_locked()
             return True
 
@@ -1809,6 +1919,7 @@ class AiixApp(App[None], inherit_bindings=False):
             index = self._transcript_entry_indices.pop(entry_id, None)
             if index is None:
                 return False
+            self._pinned_transcript_entry_ids.discard(entry_id)
             self._transcript_entries.pop(index)
             self._history_entries.pop(index)
             for key, current in tuple(self._transcript_entry_indices.items()):
@@ -1839,6 +1950,7 @@ class AiixApp(App[None], inherit_bindings=False):
             self._history_entries.clear()
             self._transcript_entries.clear()
             self._transcript_entry_indices.clear()
+            self._pinned_transcript_entry_ids.clear()
 
     def _conversation_history(self) -> str:
         """Return a thread-safe snapshot of the conversation panel's plain text."""

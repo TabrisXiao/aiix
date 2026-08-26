@@ -148,6 +148,13 @@ The TUI renders shell-job control tools with quoted action titles, such as
 It suppresses the redundant `start_subagent` tool-completion line and uses the child
 lifecycle signal to render `run> started subagent for <task_name>`.
 
+Enabled modules may register a task-flow source through `ModuleRegistrar`. Complete
+module snapshots are validated by `ModuleManager`, projected as the typed
+`signal.task_flow.updated` package, and published through the orchestrator. The TUI
+uses each snapshot to append or replace one live sequential-flow entry in the main
+transcript; modules never receive a frontend handle or publish interface packages
+directly.
+
 Every frontend request has a unique `signature`. Its acceptance, progress, stream,
 result, and error packages echo that signature, and exactly one package with
 `final=True` closes it. `session_id` is included only for session-scoped traffic;
@@ -537,6 +544,14 @@ modules. Activation changes require restart. `AIIX_DISABLE_MODULES=1` provides a
 startup recovery mode. See `docs/modules.md` for the developer contract and package
 formats.
 
+The optional official `workflow` module contributes a durable revisioned DAG, a
+canonical guardrail block, namespaced graph/control tools, and the serial
+`module.workflow.driver` runtime. Its graph and run state live only under
+`module_data/workflow`; the driver sends one ordinary typed session input at a time
+to the existing main agent. Module runtimes are not restart-reattachable, so startup
+marks an executing workflow node interrupted and pauses the durable workflow for an
+explicit retry and resume. See `docs/modules.md` for its tool and graph contracts.
+
 ## 11. Recovery and retention
 
 Recovery runs exactly once during workspace initialization and before any runtime is
@@ -602,6 +617,17 @@ line. Its status bar omits transient labels such as `ready` and uses light-blue,
 identity-backed counts for active detached work, for example
 `1 shell job, 2 subagents`. Model and cumulative usage details remain alongside that
 activity summary when available.
+
+A session-scoped `signal.task_flow.updated` snapshot appends or replaces a keyed
+entry in the normal transcript. The initial snapshot is buffered until the
+`workflow_create` completion signal arrives. The TUI then writes
+`run> created workflow: <name>  <workflow_id>` and keeps the sequence immediately
+after that identity line. Once present, the task-flow entry is pinned to the end of
+the transcript: later processing output is inserted immediately above it, while
+new snapshots replace it in place. Successful nodes show `Done` in dark green,
+active or review-waiting nodes show blinking orange `Running...`, pending nodes show
+`Pending` in light blue, and node names remain white. The create progress line shows
+only the workflow title instead of serializing the graph arguments.
 
 ## 14. Observability and health
 
@@ -693,8 +719,8 @@ library suite; generated repository cases still live under the requested
   agent. Every response preserves its exact message plus the names, arguments, and
   signatures of its tool calls;
 - `session`: the behavior configuration used to create the isolated replay session;
-- `runtime`: shell policy and scheduler settings copied from the `config.json`
-  adjacent to a canonical session file;
+- `runtime`: shell policy, scheduler settings, and module activation/settings copied
+  from the `config.json` adjacent to a canonical session file;
 - `source`: diagnostic identity and the original agent workspace.
 
 `MockAgent` is a provider-neutral scripted model gateway. A JSON response containing
@@ -709,9 +735,10 @@ recorded shell policy asks. Child runtimes bind to actor scripts by profile and 
 initial task;
 repeated identical delegations consume matching actors in creation order.
 
-`ReplayRunner` creates a fresh AIIX data workspace, composes the normal in-process
-orchestrator with `MockAgent`, feeds the recorded actions through `GatewayClient`,
-and admits model responses only at the script checkpoints. This gate makes a
+`ReplayRunner` creates a fresh AIIX data workspace, restores the recorded module
+configuration, composes the normal in-process orchestrator with `MockAgent`, feeds
+the recorded actions through `GatewayClient`, and admits model responses only at
+the script checkpoints. This gate makes a
 recorded mid-turn user message deterministic: it reaches the runtime before a model
 response that originally observed it can be consumed. By default, tool execution
 uses the source session's agent workspace; callers can pass `agent_workspace` to
@@ -767,4 +794,6 @@ The most architecture-relevant checks are:
   `scripts/test_replay_module.py`;
 - feature module discovery, contributions, runtimes, and installation:
   `scripts/test_module_system.py`;
+- official workflow graph, persistence, context, tools, and serial driver:
+  `scripts/test_workflow_module.py`;
 - concurrency smoke pass: `scripts/smoke_concurrency.py`.

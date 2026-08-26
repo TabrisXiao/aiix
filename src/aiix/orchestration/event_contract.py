@@ -326,6 +326,27 @@ class AgentInstruction(Payload):
 
 
 @dataclass(slots=True, frozen=True)
+class TaskFlowNode(Payload):
+    """One named task and its current module-owned execution status."""
+
+    node_id: str
+    name: str
+    status: str
+
+
+@dataclass(slots=True, frozen=True)
+class TaskFlowUpdated(Payload):
+    """A complete sequential task-flow snapshot for live frontend replacement."""
+
+    flow_id: str
+    name: str
+    status: str
+    revision: int
+    nodes: tuple[TaskFlowNode, ...]
+    module_id: str
+
+
+@dataclass(slots=True, frozen=True)
 class ToolCallRequested(Payload):
     """The model asked for a tool call."""
 

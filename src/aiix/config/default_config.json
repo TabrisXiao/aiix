@@ -1,7 +1,16 @@
 {
   "core": {
     "stream_activity": false,
-    "modules": {},
+    "modules": {
+      "workflow": {
+        "enabled": false,
+        "settings": {
+          "default_advance_mode": "automatic",
+          "max_nodes": 100,
+          "max_audit_events": 500
+        }
+      }
+    },
     "agent": {
       "model": "gpt-4.1-mini",
       "agent_category": "",

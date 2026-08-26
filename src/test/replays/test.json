@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "kind": "mock_replay_session",
+  "test_name": "test",
+  "source": {
+    "session_id": "sess_b43b4eab0210",
+    "title": "Create health-check endpoint workflow graph",
+    "workspace": "C:\\Users\\Tabris\\project\\aiix"
+  },
+  "session": {
+    "title": "Replay: test",
+    "config": {
+      "enable_long_term_memory": false,
+      "enable_user_profile_memory": false,
+      "user_system_prompt": "",
+      "enable_session_memory": true,
+      "max_iterations": 8,
+      "agent_category": "task_execution_assistant",
+      "instruction_names": [
+        "core_identity",
+        "reasoning_loop",
+        "delegation_policy",
+        "task_execution_assistant"
+      ],
+      "model": "gpt-4.1-mini"
+    }
+  },
+  "runtime": {
+    "shell": {
+      "confirm_side_effecting": false,
+      "monitor_interval_seconds": 0.1,
+      "heartbeat_interval_seconds": 1.0,
+      "stale_after_seconds": 10.0,
+      "cancel_grace_seconds": 5.0,
+      "default_max_runtime_seconds": null,
+      "result_tail_bytes": 32768
+    },
+    "runtime": {
+      "max_active_runtimes": 256,
+      "max_active_runtimes_per_session": 32,
+      "max_child_runtimes_per_parent": 8,
+      "max_active_operations": 64,
+      "max_active_operations_per_session": 16,
+      "max_shell_execution_operations_per_session": 8,
+      "max_tool_operations": 4,
+      "max_provider_operations": 8,
+      "max_active_shell_jobs": 64,
+      "max_active_shell_jobs_per_session": 8,
+      "max_waiters": 64,
+      "admission_timeout_seconds": 0.0,
+      "max_instructions_per_runtime": 32,
+      "max_requests_per_runtime": 64,
+      "retention": {
+        "cleanup_interval_seconds": 300.0,
+        "terminal_record_max_age_days": 90.0,
+        "terminal_records_per_session": 1000,
+        "terminal_records_global": 10000,
+        "operation_artifact_max_age_days": 14.0,
+        "operation_artifact_max_bytes": 536870912,
+        "job_artifact_max_age_days": 30.0,
+        "job_artifact_max_bytes": 2147483648
+      }
+    },
+    "modules": {
+      "workflow": {
+        "enabled": true,
+        "settings": {
+          "default_advance_mode": "automatic",
+          "max_nodes": 100,
+          "max_audit_events": 500
+        }
+      }
+    }
+  },
+  "actions": [
+    {
+      "kind": "message",
+      "content": "Create a workflow graph for adding a health-check endpoint to the current repository. Do not start it yet.\nGoal: implement and verify a production-ready GET /health endpoint.\nUse review_each_node advancement and pause on failure.\nCreate these nodes:\n1. inspect: inspect the existing routing and testing conventions.\n2. implement: implement the endpoint; depends on inspect.\n3. test: add and run focused tests; depends on implement.\n4. verify: review the implementation and confirm all acceptance criteria; depends on test and is the terminal node.\nGive every node clear acceptance criteria. After creating the graph, report its workflow ID, revision, status, and dependency order.",
+      "source_info_id": "info_d37396fd3e99",
+      "created_at": "2026-08-25T20:48:53.937727Z",
+      "wait_for_main_responses": 2
+    }
+  ],
+  "actors": [
+    {
+      "actor_id": "main",
+      "selector": {
+        "role": "main"
+      },
+      "responses": [
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_46476d59b0b7",
+              "name": "workflow_create",
+              "arguments": {
+                "advance_mode": "review_each_node",
+                "failure_policy": "pause",
+                "title": "Add Health-Check Endpoint",
+                "goal": "Implement and verify a production-ready GET /health endpoint.",
+                "terminal_node_id": "verify",
+                "nodes": [
+                  {
+                    "node_id": "inspect",
+                    "title": "Inspect Existing Routing and Testing Conventions",
+                    "objective": "Inspect the current codebase for routing and testing conventions relevant to adding a GET /health endpoint.",
+                    "acceptance_criteria": [
+                      "Document existing routing patterns and frameworks used",
+                      "Identify testing frameworks and conventions",
+                      "Confirm where to place the new endpoint code and tests"
+                    ],
+                    "depends_on": [],
+                    "kind": "task",
+                    "rank": 1
+                  },
+                  {
+                    "node_id": "implement",
+                    "title": "Implement Health-Check Endpoint",
+                    "objective": "Implement the GET /health endpoint in the codebase following the inspected conventions.",
+                    "acceptance_criteria": [
+                      "Endpoint responds to GET /health",
+                      "Endpoint returns 200 status with health info in a standard format",
+                      "Code follows existing routing conventions"
+                    ],
+                    "depends_on": [
+                      "inspect"
+                    ],
+                    "kind": "task",
+                    "rank": 2
+                  },
+                  {
+                    "node_id": "test",
+                    "title": "Add and Run Focused Tests",
+                    "objective": "Add and run tests specifically for the GET /health endpoint.",
+                    "acceptance_criteria": [
+                      "Tests cover success cases for GET /health",
+                      "Tests cover potential error/failure cases if applicable",
+                      "Tests run without errors or failures using existing testing setup"
+                    ],
+                    "depends_on": [
+                      "implement"
+                    ],
+                    "kind": "task",
+                    "rank": 3
+                  },
+                  {
+                    "node_id": "verify",
+                    "title": "Review and Confirm Implementation",
+                    "objective": "Review the GET /health implementation and its tests, confirm all acceptance criteria for a production-ready endpoint.",
+                    "acceptance_criteria": [
+                      "Code review confirms adherence to conventions and quality standards",
+                      "Tests fully cover the endpoint's expected behavior",
+                      "Endpoint is production-ready and documented"
+                    ],
+                    "depends_on": [
+                      "test"
+                    ],
+                    "kind": "verification",
+                    "rank": 4
+                  }
+                ]
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "I have created the workflow graph for adding a health-check endpoint with the following details:\n\nWorkflow ID: wf_a884c3fe163a4f43b6bebb7b07a16e18\nRevision: 1\nStatus: draft\nDependency Order of Nodes: \n1. inspect (Inspect existing routing and testing conventions)\n2. implement (Implement the endpoint, depends on inspect)\n3. test (Add and run focused tests, depends on implement)\n4. verify (Review implementation and confirm all acceptance criteria, depends on test; terminal node)\n\nEach node has clear acceptance criteria for review. The workflow is set to advance with review_each_node and will pause on failure.\n\nLet me know if you want to start the workflow or need any changes before proceeding.",
+          "tool_calls": []
+        }
+      ]
+    }
+  ]
+}

@@ -78,6 +78,37 @@ RuntimeFactory = Callable[[ModuleRuntimeCreateContext], RuntimeModule]
 RuntimeCreatedHandler = Callable[[RuntimeObject], None]
 RuntimeResultHandler = Callable[[RuntimeObject, RuntimeInstruction, Any], None]
 RuntimeErrorHandler = Callable[[RuntimeObject, RuntimeInstruction, BaseException], None]
+TaskFlowListener = Callable[["ModuleTaskFlowSnapshot"], None]
+TaskFlowUnsubscribe = Callable[[], None]
+
+
+@dataclass(slots=True, frozen=True)
+class ModuleTaskFlowNode:
+    """One display-safe sequential task supplied by a feature module."""
+
+    node_id: str
+    name: str
+    status: str
+
+
+@dataclass(slots=True, frozen=True)
+class ModuleTaskFlowSnapshot:
+    """A complete task-flow snapshot suitable for frontend projection."""
+
+    session_id: str
+    flow_id: str
+    name: str
+    status: str
+    revision: int
+    nodes: tuple[ModuleTaskFlowNode, ...]
+
+
+@runtime_checkable
+class TaskFlowSource(Protocol):
+    """Publish complete task-flow snapshots whenever module state changes."""
+
+    def subscribe_task_flow(self, listener: TaskFlowListener) -> TaskFlowUnsubscribe:
+        """Subscribe a listener and return an idempotent removal callback."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -107,11 +138,18 @@ class RuntimeContribution:
     on_error: RuntimeErrorHandler | None = None
 
 
+@dataclass(slots=True, frozen=True)
+class TaskFlowContribution:
+    module_id: str
+    source: TaskFlowSource
+
+
 @dataclass(slots=True)
 class ModuleContributions:
     tools: list[ToolContribution] = field(default_factory=list)
     contexts: list[ContextContribution] = field(default_factory=list)
     runtimes: list[RuntimeContribution] = field(default_factory=list)
+    task_flows: list[TaskFlowContribution] = field(default_factory=list)
     units: list[Any] = field(default_factory=list)
 
 
@@ -201,6 +239,17 @@ class ModuleRegistrar:
         if unit in self.contributions.units:
             raise ValueError("The same module unit cannot be registered twice.")
         self.contributions.units.append(unit)
+
+    def add_task_flow_source(self, source: TaskFlowSource) -> None:
+        """Register a source of complete, display-safe sequential task snapshots."""
+
+        if not isinstance(source, TaskFlowSource):
+            raise TypeError(
+                "A task-flow source must implement subscribe_task_flow(listener)."
+            )
+        self.contributions.task_flows.append(
+            TaskFlowContribution(self.module_id, source)
+        )
 
 
 @runtime_checkable

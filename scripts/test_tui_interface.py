@@ -19,6 +19,8 @@ from textual.widgets import RichLog, Static
 from aiix.orchestration.event_contract import (
     AgentMessage,
     Source,
+    TaskFlowNode,
+    TaskFlowUpdated,
     build_workflow_package,
 )
 from aiix.orchestration.ports import InterfaceEndpoint
@@ -26,6 +28,9 @@ from aiix_tui import __version__
 from aiix_tui.app import (
     AIIX_THEME,
     HIDE_TERMINAL_CURSOR,
+    TASK_FLOW_DONE_STYLE,
+    TASK_FLOW_PENDING_STYLE,
+    TASK_FLOW_RUNNING_STYLE,
     THINKING_STYLE,
     AiixApp,
     ConfirmationScreen,
@@ -202,6 +207,118 @@ async def _run() -> None:
                 app._end_run()  # noqa: SLF001
                 app._clear_transcript()  # noqa: SLF001
 
+                create_request = {
+                    "signature": "sig_workflow_create_tui",
+                    "tool_name": "workflow_create",
+                    "arguments": {
+                        "title": "task",
+                        "nodes": [{"node_id": "task1", "title": "task1"}],
+                    },
+                }
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.tool.call_requested", "data": create_request}
+                )
+                requested_history = app._conversation_history()  # noqa: SLF001
+                assert "workflow create: task (running)" in requested_history
+                assert "node_id" not in requested_history
+                flow_payload = TaskFlowUpdated(
+                    flow_id="wf_tui_flow",
+                    name="task",
+                    status="running",
+                    revision=2,
+                    module_id="workflow",
+                    nodes=(
+                        TaskFlowNode("task1", "task1", "succeeded"),
+                        TaskFlowNode("task2", "task2", "running"),
+                        TaskFlowNode("task3", "task3", "running"),
+                        TaskFlowNode("task4", "task4", "pending"),
+                    ),
+                )
+                app._on_event(  # noqa: SLF001
+                    build_workflow_package(
+                        InterfaceEndpoint.PortDataType.TASK_FLOW_UPDATED,
+                        flow_payload,
+                        source=Source.ORCHESTRATOR,
+                        session_id=app._client.session_id,  # noqa: SLF001
+                        final=False,
+                    )
+                )
+                await pilot.pause()
+                assert "task flow:" not in app._conversation_history()  # noqa: SLF001
+                app._on_control_event(  # noqa: SLF001
+                    {
+                        "type": "signal.tool.completed",
+                        "data": {
+                            "signature": "sig_workflow_create_tui",
+                            "tool_name": "workflow_create",
+                        },
+                    }
+                )
+                flow_index = next(  # noqa: SLF001
+                    index
+                    for index, entry in enumerate(app._history_entries)
+                    if entry.startswith("task flow:")
+                )
+                assert app._history_entries[flow_index - 1] == (  # noqa: SLF001
+                    "run> created workflow: task  wf_tui_flow"
+                )
+                assert "workflow create finished" not in (  # noqa: SLF001
+                    app._conversation_history()
+                )
+                rendered_flow = app._transcript_entries[flow_index]  # noqa: SLF001
+                assert rendered_flow.plain == (
+                    "task flow:\n"
+                    "  Done        task1\n"
+                    "  Running...  task2\n"
+                    "  Running...  task3\n"
+                    "  Pending     task4"
+                )
+                flow_styles = [str(span.style).lower() for span in rendered_flow.spans]
+                assert TASK_FLOW_DONE_STYLE.lower() in flow_styles
+                assert TASK_FLOW_RUNNING_STYLE.lower() in flow_styles
+                assert TASK_FLOW_PENDING_STYLE.lower() in flow_styles
+                assert flow_styles.count("white") == 4
+
+                updated_flow = TaskFlowUpdated(
+                    flow_id="wf_tui_flow",
+                    name="task",
+                    status="running",
+                    revision=2,
+                    module_id="workflow",
+                    nodes=(
+                        TaskFlowNode("task1", "task1", "succeeded"),
+                        TaskFlowNode("task2", "task2", "succeeded"),
+                        TaskFlowNode("task3", "task3", "running"),
+                        TaskFlowNode("task4", "task4", "pending"),
+                    ),
+                )
+                app._on_event(  # noqa: SLF001
+                    build_workflow_package(
+                        InterfaceEndpoint.PortDataType.TASK_FLOW_UPDATED,
+                        updated_flow,
+                        source=Source.ORCHESTRATOR,
+                        session_id=app._client.session_id,  # noqa: SLF001
+                        final=False,
+                    )
+                )
+                updated_history = app._conversation_history()  # noqa: SLF001
+                assert updated_history.count("task flow:") == 1
+                assert app._history_entries[flow_index].count("Done") == 2  # noqa: SLF001
+
+                app._progress("processing transcript output", style="cyan")  # noqa: SLF001
+                app._assistant("Processing summary output.")  # noqa: SLF001
+                pinned_history = app._conversation_history()  # noqa: SLF001
+                assert pinned_history.endswith(  # noqa: SLF001
+                    app._history_entries[-1]
+                )
+                assert app._history_entries[-1].startswith("task flow:")  # noqa: SLF001
+                assert pinned_history.index("processing transcript output") < (
+                    pinned_history.rindex("task flow:")
+                )
+                assert pinned_history.index("Processing summary output.") < (
+                    pinned_history.rindex("task flow:")
+                )
+
                 await _submit(app, pilot, "/runtime.list")
                 # One: the session's agent (`D7`).
                 await _wait_for(app, pilot, "runtime> 1 runtime(s):")
@@ -209,6 +326,7 @@ async def _run() -> None:
                 # The tool runtime is the orchestrator's, not this session's
                 # (`D7`), so a session's runtime list does not carry it.
                 assert "[shell_execution]" not in _transcript(app)
+                assert app._history_entries[-1].startswith("task flow:")  # noqa: SLF001
                 app._clear_transcript()  # noqa: SLF001
 
                 app._assistant(  # noqa: SLF001
