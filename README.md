@@ -233,7 +233,9 @@ python scripts\test_subagent_context.py
 - `/core.list_tool_call` lists every implemented core tool, and
   `/core.tool_call.<tool_name> ...` executes any of those tools while persisting
   operational history outside the main transcript
-- codebase investigation and substantive coding work are delegated to a `coding_engineer` subagent; the major context keeps a compact task-name/agent-ID delegation record plus the critical steps and result while detailed subagent work remains isolated
+- substantive software-engineering and code-review work can be delegated by working
+  area; the main context keeps a compact task-name/agent-ID delegation record plus
+  the critical steps and result while detailed subagent work remains isolated
 - tool-call confirmation uses a backend-owned durable pause/resume broker;
   `ShellCommandPolicy` classifies read-only shell commands so they run directly,
   and `core.shell.confirm_side_effecting` opts side-effecting shell calls into

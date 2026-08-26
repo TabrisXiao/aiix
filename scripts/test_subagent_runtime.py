@@ -98,7 +98,7 @@ def main() -> int:
             _send(
                 bus,
                 InterfaceEndpoint.PortDataType.SESSION_CREATE,
-                SessionCreate(session_config={"agent_category": "general_assistant"}),
+                SessionCreate(session_config={"agent_area": "general"}),
             )
             created = _collect_until(inbox,
                 lambda event: event.data_type is InterfaceEndpoint.PortDataType.SESSION_STATUS,
@@ -163,7 +163,7 @@ def main() -> int:
             _send(
                 bus,
                 InterfaceEndpoint.PortDataType.SESSION_CREATE,
-                SessionCreate(session_config={"agent_category": "general_assistant"}),
+                SessionCreate(session_config={"agent_area": "general"}),
             )
             created = _collect_until(inbox,
                 lambda event: event.data_type is InterfaceEndpoint.PortDataType.SESSION_STATUS,

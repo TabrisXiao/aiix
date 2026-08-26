@@ -9,11 +9,10 @@ from pathlib import Path
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from aiix.config.agent_profiles import AgentProfileRegistry
+from aiix.config.agent_areas import AgentAreaRegistry
 from aiix.config.models import ModelCatalog
 from aiix.config.prompt_collection import PromptCollection
 from aiix.config.session_config import SessionConfigManager
-from aiix.config.subagent_profiles import SubagentProfileRegistry
 from aiix.modules.manager import ModuleManager
 from aiix.orchestration.session_service import SessionService
 from aiix.orchestration.turn_helpers import (
@@ -232,8 +231,7 @@ def build_application(
     storage = FilesystemStorageProvider(resolved_data_root)
     secret_store = InMemorySecretStore()
     prompt_collection = PromptCollection()
-    profile_registry = AgentProfileRegistry(prompt_collection=prompt_collection)
-    subagent_profile_registry = SubagentProfileRegistry(prompt_collection=prompt_collection)
+    area_registry = AgentAreaRegistry(prompt_collection=prompt_collection)
     bundled_core = default_core_config()
     resolved_shell_defaults = (
         shell_defaults
@@ -259,7 +257,7 @@ def build_application(
     )
     config_manager = SessionConfigManager(
         secret_store,
-        prompt_collection=prompt_collection,
+        area_registry=area_registry,
         agent_defaults=agent_defaults,
         model_catalog=model_catalog,
     )
@@ -358,7 +356,7 @@ def build_application(
         )
     triage_service = AgentTriageService(
         model_gateway=resolved_model_gateway,
-        profile_registry=profile_registry,
+        area_registry=area_registry,
         prompt_collection=prompt_collection,
     )
 
@@ -386,6 +384,7 @@ def build_application(
             tool_registry=subagent_tool_registry,
             context_engineer=AgenticContextEngineer(
                 prompt_collection=prompt_collection,
+                area_registry=area_registry,
                 memory_service=None,
                 module_manager=module_manager,
             ),
@@ -397,7 +396,7 @@ def build_application(
     subagent_service = SubagentService(
         runtime_factory=build_subagent_runtime,
         session_service=session_service,
-        profile_registry=subagent_profile_registry,
+        area_registry=area_registry,
         runtime_registry=runtime_registry,
     )
 
@@ -431,6 +430,7 @@ def build_application(
             tool_registry=main_tool_registry,
             context_engineer=AgenticContextEngineer(
                 prompt_collection=prompt_collection,
+                area_registry=area_registry,
                 memory_service=memory_service,
                 module_manager=module_manager,
             ),

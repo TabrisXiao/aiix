@@ -385,7 +385,8 @@ stored in session-level `command_tool_calls`, not in the agent transcript.
 ## 7. Delegation
 
 The main agent sees shell/job tools plus `start_subagent`; it does not see
-`apply_patch` or `yield_control`. The configured `coding_engineer` subagent sees
+`apply_patch` or `yield_control`. Subagents in the `software_engineering` and
+`code_review` areas see
 shell/job tools, the workspace-scoped structured `apply_patch`, and the lifecycle
 tool `yield_control`, but no delegation tool, which prevents recursive delegation.
 
@@ -393,7 +394,7 @@ tool `yield_control`, but no delegation tool, which prevents recursive delegatio
 
 1. The shell execution runtime asks its conduit to create a fresh `subagent` runtime.
 2. `SubagentService` creates a separate `AgentRecord` and transcript in the same
-   session, using a subagent profile and inherited model credentials.
+   session, using the selected subagent area and inherited model credentials.
 3. A `SubagentRuntimeModule.PortDataType.TASK` package starts the one-shot runtime,
    but it waits on a gate.
 4. The delegate tool returns an acknowledgement with `yield_after_append=True`.
@@ -499,12 +500,26 @@ The frontend owns creation of the integrated workspace `config.json`. It combine
 backend's bundled `core` defaults with interface sections. On workspace init the
 backend recursively layers only `config.json.core` over its bundled core defaults.
 
-Session configuration persists safe behavioral keys and the selected model. Adapter
-and credential-selector properties are derived from the current model catalog and
-are not duplicated in agent JSON. Prompt names resolve through `PromptCollection`.
-First-message triage selects a title and agent profile; failure falls back to
-heuristics. ACE resolves profile prompts and the optional user prompt into ordered
-instruction blocks.
+Session configuration persists safe behavioral keys, `agent_area`, and the selected
+model. Adapter and credential-selector properties are derived from the current model
+catalog and are not duplicated in agent JSON. `AgentAreaRegistry` is the canonical
+catalog for main-agent and subagent working areas; first-message triage selects a
+title and area, with a heuristic fallback.
+
+`PromptCollection` resolves safe nested Markdown assets under `config/prompts`.
+`AgenticContextEngineer` is the single prompt-producing boundary. For each inference
+it emits canonical instruction blocks in this order:
+
+1. the selected working-area prompt from `prompts/areas/`;
+2. the main-agent or subagent behavior guide from `prompts/behaviors/`;
+3. dynamic injection notes such as user instructions, memory, and module context;
+4. audience-specific tool-call instructions from `prompts/tools/`.
+
+The prompt assets define behavior and working direction without persona declarations.
+Tool names, descriptions, and JSON schemas remain structured `ToolDefinition` values
+and are not duplicated in Markdown. `CanonicalInferenceContext` preserves each
+instruction block's kind and source before provider adapters render the final system
+prompt.
 
 Configured model adapters are strict:
 

@@ -61,7 +61,7 @@ def main() -> int:
         session = crashed_app.session_service.create_session("recover runtimes")
         child = crashed_app.session_service.create_agent(
             session.session_id,
-            agent_type="coding_engineer",
+            agent_area="software_engineering",
             parent_runtime_id=session.main_runtime_id,
             task_name="unfinished delegated work",
         )

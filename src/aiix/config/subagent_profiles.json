@@ -1,9 +1,0 @@
-[
-  {
-    "subagent_type": "coding_engineer",
-    "description": "Handle codebase investigation and general coding work: explain code, solve programming problems, diagnose bugs, design changes, implement or refactor code, and run focused verification. Returns a compact engineering summary with references.",
-    "instruction_names": ["core_identity", "coding_engineer"],
-    "max_iterations": 20,
-    "summary_budget": 6000
-  }
-]

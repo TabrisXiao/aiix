@@ -205,7 +205,7 @@ from aiix.domain.inference import InstructionBlock
 
 
 def contribute_memory(request):
-    if request.origin.agent_type != "main":
+    if request.origin.parent_runtime_id is not None:
         return ()
     return (
         InstructionBlock(

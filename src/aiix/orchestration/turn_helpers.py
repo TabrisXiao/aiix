@@ -21,7 +21,7 @@ def _should_run_initial_triage(session) -> bool:
     """Return whether the orchestrator should classify the session before first run.
 
     Triage runs only once per session. The decision is made purely from the session's
-    stored config: if it already carries an agent category — set explicitly at
+    stored config: if it already carries an agent area — set explicitly at
     `SESSION_CREATE` or written by a prior triage — the session is already classified
     and triage is skipped. (There is no per-message config to consult, since
     `RUN_MESSAGE` carries only content.)
@@ -29,8 +29,8 @@ def _should_run_initial_triage(session) -> bool:
 
     session_config = _main_agent(session).config
     if isinstance(session_config, dict):
-        existing_category = session_config.get("agent_category")
-        if isinstance(existing_category, str) and existing_category.strip():
+        existing_area = session_config.get("agent_area")
+        if isinstance(existing_area, str) and existing_area.strip():
             return False
 
     return True
@@ -45,17 +45,11 @@ def _session_updated_payload(
 
     main_agent = _main_agent(session)
     config = main_agent.config if isinstance(main_agent.config, dict) else {}
-    category = config.get("agent_category")
-    names = config.get("instruction_names")
+    area = config.get("agent_area")
     return SessionUpdated(
         title=session.title,
         title_source=title_source,
-        agent_category=category if isinstance(category, str) and category else None,
-        instruction_names=(
-            tuple(item for item in names if isinstance(item, str))
-            if isinstance(names, list)
-            else ()
-        ),
+        agent_area=area if isinstance(area, str) and area else None,
         session_metadata=dict(session_metadata) if session_metadata else None,
         model=main_agent.model or None,
     )

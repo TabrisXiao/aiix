@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from aiix.config.agent_areas import (
+    MAIN_AGENT_AUDIENCE,
+    SUBAGENT_AUDIENCE,
+    AgentAreaRegistry,
+)
 from aiix.config.prompt_collection import PromptCollection
 from aiix.domain.inference import (
     CanonicalInferenceContext,
@@ -29,12 +34,14 @@ class AgenticContextEngineer:
     def __init__(
         self,
         prompt_collection: PromptCollection | None = None,
+        area_registry: AgentAreaRegistry | None = None,
         memory_service: SimpleMemoryService | None = None,
         module_manager: "ModuleManager | None" = None,
     ) -> None:
-        """Store the prompt collection used to resolve internal instructions."""
+        """Store prompt assets and dynamic context contributors."""
 
         self._prompt_collection = prompt_collection or PromptCollection()
+        self._area_registry = area_registry or AgentAreaRegistry(self._prompt_collection)
         self._memory_service = memory_service
         self._module_manager = module_manager
 
@@ -50,31 +57,55 @@ class AgenticContextEngineer:
     ) -> CanonicalInferenceContext:
         """Build the canonical context for one agent inference."""
 
-        instruction_names = session_config.get("instruction_names", [])
-        if not isinstance(instruction_names, list):
-            instruction_names = []
-        normalized_instruction_names = [
-            item.strip() for item in instruction_names if isinstance(item, str) and item.strip()
-        ]
+        audience = (
+            SUBAGENT_AUDIENCE
+            if origin.parent_runtime_id is not None
+            else MAIN_AGENT_AUDIENCE
+        )
+        raw_area = session_config.get("agent_area")
+        area_name = raw_area.strip() if isinstance(raw_area, str) else ""
+        area = (
+            self._area_registry.get_area(area_name, audience)
+            if area_name
+            else self._area_registry.get_default_area(audience)
+        )
+        audience_prompt = (
+            "main_agent" if audience == MAIN_AGENT_AUDIENCE else "subagent"
+        )
 
         user_system_prompt = session_config.get("user_system_prompt")
         if not isinstance(user_system_prompt, str):
             user_system_prompt = ""
 
-        instruction_blocks = [
+        instruction_blocks: list[InstructionBlock] = [
             InstructionBlock(
-                kind="internal_instruction",
-                source=f"prompt:{instruction_name}",
-                content=self._prompt_collection.load_prompt(instruction_name),
-            )
-            for instruction_name in normalized_instruction_names
+                kind="working_area",
+                source=f"prompt:{area.prompt_name}",
+                content=self._prompt_collection.load_prompt(area.prompt_name),
+            ),
+            InstructionBlock(
+                kind="behavior_guide",
+                source=f"prompt:behaviors/{audience_prompt}",
+                content=self._prompt_collection.load_prompt(
+                    f"behaviors/{audience_prompt}"
+                ),
+            ),
         ]
         if user_system_prompt.strip():
             instruction_blocks.append(
                 InstructionBlock(
-                    kind="user_instruction",
+                    kind="injection_note",
                     source="agent_config:user_system_prompt",
                     content=user_system_prompt.strip(),
+                )
+            )
+
+        if fallback_system_prompt and fallback_system_prompt.strip():
+            instruction_blocks.append(
+                InstructionBlock(
+                    kind="injection_note",
+                    source="runtime:fallback_system_prompt",
+                    content=fallback_system_prompt.strip(),
                 )
             )
 
@@ -86,7 +117,7 @@ class AgenticContextEngineer:
                 if session_memory_block:
                     instruction_blocks.append(
                         InstructionBlock(
-                            kind="session_memory",
+                            kind="injection_note",
                             source=f"session:{origin.session_id}",
                             content=session_memory_block,
                         )
@@ -99,7 +130,7 @@ class AgenticContextEngineer:
                 if user_profile_records:
                     instruction_blocks.append(
                         InstructionBlock(
-                            kind="user_memory",
+                            kind="injection_note",
                             source="user_profile",
                             content=(
                                 "User profile memory:\n"
@@ -115,7 +146,7 @@ class AgenticContextEngineer:
                 if long_term_records:
                     instruction_blocks.append(
                         InstructionBlock(
-                            kind="long_term_memory",
+                            kind="injection_note",
                             source="long_term_memory",
                             content=(
                                 "Long-term memory:\n"
@@ -130,23 +161,31 @@ class AgenticContextEngineer:
         if self._module_manager is not None:
             from aiix.modules.contracts import ModuleContextRequest
 
-            instruction_blocks.extend(
-                self._module_manager.contribute_context(
-                    ModuleContextRequest(
-                        origin=origin,
-                        target=target,
-                        messages=tuple(messages),
-                        session_config=dict(session_config),
-                    )
+            module_blocks = self._module_manager.contribute_context(
+                ModuleContextRequest(
+                    origin=origin,
+                    target=target,
+                    messages=tuple(messages),
+                    session_config=dict(session_config),
                 )
             )
+            instruction_blocks.extend(
+                InstructionBlock(
+                    kind="injection_note",
+                    source=block.source,
+                    content=block.content,
+                )
+                for block in module_blocks
+            )
 
-        if not instruction_blocks and fallback_system_prompt and fallback_system_prompt.strip():
+        if tools:
             instruction_blocks.append(
                 InstructionBlock(
-                    kind="internal_instruction",
-                    source="runtime:fallback_system_prompt",
-                    content=fallback_system_prompt.strip(),
+                    kind="tool_instructions",
+                    source=f"prompt:tools/{audience_prompt}",
+                    content=self._prompt_collection.load_prompt(
+                        f"tools/{audience_prompt}"
+                    ),
                 )
             )
 

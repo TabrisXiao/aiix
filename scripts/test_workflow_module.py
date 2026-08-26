@@ -239,7 +239,7 @@ def _test_serial_driver_and_context(root: Path) -> None:
         origin=InferenceOrigin(
             session_id="session_driver",
             runtime_id="runtime_agent",
-            agent_type="task_execution_assistant",
+            agent_area="local_operations",
             workspace=".",
         ),
         target=InferenceTarget(model="mock", adapter_type="mock", credential_name="mock"),

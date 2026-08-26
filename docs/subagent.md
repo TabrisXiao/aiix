@@ -56,14 +56,14 @@ The session is also bound when `TASK` is applied. The shared shell execution run
 has no session of its own, so neither parentage nor session ownership can be inferred
 from the creator.
 
-## 3. Tool and profile surfaces
+## 3. Tool and working-area surfaces
 
 The main and delegated agents intentionally advertise different tools:
 
 | Runtime | Advertised tools |
 | --- | --- |
 | Main agent | `start_subagent`, `shell_command`, and shell-job tools |
-| `coding_engineer` subagent | `apply_patch`, `shell_command`, shell-job tools, and `yield_control` |
+| `software_engineering` or `code_review` subagent | `apply_patch`, `shell_command`, shell-job tools, and `yield_control` |
 
 The main agent does not receive `apply_patch`. The subagent registry does not contain
 `start_subagent`, which is the recursion guard. The main agent and direct interface
@@ -71,16 +71,17 @@ tool surface do not expose `yield_control`; it is an execution lifecycle decisio
 agents execute their tools through the orchestrator-owned shared
 `ShellExecutionRuntime`; the subagent does not own a private shell runtime.
 
-`src/aiix/config/subagent_profiles.json` is the configured profile catalog used to build
-the `start_subagent` schema. A profile supplies:
+`src/aiix/config/agent_areas.json` is the canonical area catalog used to build the
+`start_subagent` schema. An area supplies:
 
-- a stable `subagent_type` and model-facing description;
-- its instruction prompt chain;
+- a stable area name and model-facing description;
+- its working-area prompt;
 - a maximum model-loop iteration count;
 - a maximum number of result characters returned to the parent.
 
-The current catalog contains `coding_engineer`. Its final-answer prompt requests
-`CRITICAL STEPS`, `RESULT`, `REFERENCES`, and `CONFIDENCE` sections.
+The catalog exposes `software_engineering` and `code_review` to subagents. The shared
+subagent behavior guide requests `CRITICAL STEPS`, `RESULT`, `REFERENCES`, and
+`CONFIDENCE` sections.
 
 ## 4. Addressed delegation lifecycle
 
@@ -128,14 +129,14 @@ succeeded.
 
 ### 4.1 Creation and task admission
 
-The delegate handler validates `subagent_type`, `task_name`, `task`, and the presence
+The delegate handler validates `area`, `task_name`, `task`, and the presence
 of a bound runtime conduit. `SubagentService.start()` then:
 
 1. asks the conduit to create a new runtime of kind `subagent`;
 2. sends that runtime a `TASK` package addressed by its returned runtime ID;
 3. returns a compact `ToolResult` acknowledgement if the inbox accepts the package.
 
-The acknowledgement contains the selected type, task name, child runtime ID, and
+The acknowledgement contains the selected area, task name, child runtime ID, and
 `status = "running"`. It is not the result of the delegated work.
 
 If the request is invalid, runtime admission fails, or the child inbox refuses the
@@ -172,7 +173,7 @@ subject to runtime and provider scheduler limits.
 Applying `TASK` performs the child-specific setup:
 
 1. reparent the runtime to the requesting main Agent Runtime and bind its session;
-2. resolve the requested profile;
+2. resolve the requested working area;
 3. create a nested `AgentRecord` whose key is the child runtime ID;
 4. create a subagent-specific frontend event sink correlated to the originating
    frontend request;
@@ -180,8 +181,9 @@ Applying `TASK` performs the child-specific setup:
 6. wait for `PROCEED`, then call the wrapped `AgentRuntime.run_message()`.
 
 The child inherits the parent model and uses the session workspace. Its credential
-selector is derived from that model through the current catalog. Its prompt chain,
-category, iteration limit, and tool surface come from the selected profile. The user
+selector is derived from that model through the current catalog. Its working-area
+prompt, iteration limit, and tool surface come from the selected area; its behavior
+and tool-call prompts come from the subagent audience recipe. The user
 system prompt is cleared, and session, user-profile, and long-term memory are
 disabled. Optional `context_hints` are appended to the delegated task's initial user
 message.
@@ -290,7 +292,7 @@ A successful compact report has this logical form:
 ```json
 {
   "runtime_id": "runtime_subagent_...",
-  "subagent_type": "coding_engineer",
+  "subagent_area": "software_engineering",
   "task_name": "inspect runtime routing",
   "result": "success",
   "content": "Compact result text",
@@ -434,7 +436,7 @@ next turn. Reconciliation metadata is also attached to the session and child age
 | Tool inversion, runtime factory, completion routing | `src/aiix/orchestration/orchestrator.py` |
 | Addressed ports and bound conduits | `src/aiix/orchestration/ports.py` |
 | Runtime lifecycle/cancellation/recovery index | `src/aiix/runtime/runtime_object.py`, `runtime_registry.py` |
-| Profiles and prompts | `src/aiix/config/subagent_profiles.py`, `subagent_profiles.json`, `prompts/coding_engineer.md` |
+| Areas and prompts | `src/aiix/config/agent_areas.py`, `agent_areas.json`, `config/prompts/areas/`, `config/prompts/behaviors/subagent.md`, `config/prompts/tools/subagent.md` |
 | Nested session persistence | `src/aiix/domain/models.py`, `src/aiix/orchestration/session_service.py` |
 | Frontend payloads and projection | `src/aiix/orchestration/event_contract.py`, `event_sink.py` |
 | Session replay | `src/aiix_interface/protocol.py` |

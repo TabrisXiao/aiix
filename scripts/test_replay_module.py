@@ -74,7 +74,7 @@ def main() -> int:
         },
         "session": {
             "title": "Replay: simple shell",
-            "config": {"model": "gpt-4.1-mini", "agent_category": "general_assistant"},
+            "config": {"model": "gpt-4.1-mini", "agent_area": "general"},
         },
         "runtime": {
             "shell": {"confirm_side_effecting": True},
@@ -216,7 +216,7 @@ def main() -> int:
         },
         "session": {
             "title": "Replay: workflow identifiers",
-            "config": {"model": "gpt-4.1-mini", "agent_category": "coding"},
+            "config": {"model": "gpt-4.1-mini", "agent_area": "software_engineering"},
         },
         "runtime": {
             "modules": {
@@ -346,7 +346,7 @@ def main() -> int:
         },
         "session": {
             "title": "Replay: subagent",
-            "config": {"model": "gpt-4.1-mini", "agent_category": "coding"},
+            "config": {"model": "gpt-4.1-mini", "agent_area": "software_engineering"},
         },
         "actions": [
             {
@@ -368,7 +368,7 @@ def main() -> int:
                                 "signature": "sig_replay_subagent",
                                 "name": "start_subagent",
                                 "arguments": {
-                                    "subagent_type": "coding_engineer",
+                                    "area": "software_engineering",
                                     "task_name": "recorded child",
                                     "task": "Return the recorded child result.",
                                 },
@@ -382,10 +382,10 @@ def main() -> int:
                 ],
             },
             {
-                "actor_id": "coding_engineer_1",
+                "actor_id": "software_engineering_1",
                 "selector": {
                     "role": "child",
-                    "agent_type": "coding_engineer",
+                    "agent_area": "software_engineering",
                     "initial_message": "Return the recorded child result.",
                     "task_name": "recorded child",
                 },

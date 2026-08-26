@@ -10,13 +10,7 @@
   "session": {
     "title": "Replay: job",
     "config": {
-      "agent_category": "task_execution_assistant",
-      "instruction_names": [
-        "core_identity",
-        "reasoning_loop",
-        "delegation_policy",
-        "task_execution_assistant"
-      ],
+      "agent_area": "local_operations",
       "enable_session_memory": true,
       "max_iterations": 8,
       "user_system_prompt": "",
@@ -83,7 +77,7 @@
               "signature": "sig_tool_8f7155160b8e",
               "name": "start_subagent",
               "arguments": {
-                "subagent_type": "coding_engineer",
+                "area": "software_engineering",
                 "task_name": "wait-20-seconds",
                 "task": "Run a job whose only purpose is to wait for 20 seconds, then report that the wait is complete. Do not inspect or modify the repository and do not perform any other work.",
                 "context_hints": "The user explicitly requested a subagent to run a 20-second waiting job."
@@ -99,10 +93,10 @@
       ]
     },
     {
-      "actor_id": "coding_engineer_1",
+      "actor_id": "software_engineering_1",
       "selector": {
         "role": "child",
-        "agent_type": "coding_engineer",
+        "agent_area": "software_engineering",
         "initial_message": "Run a job whose only purpose is to wait for 20 seconds, then report that the wait is complete. Do not inspect or modify the repository and do not perform any other work.\n\nContext hints:\nThe user explicitly requested a subagent to run a 20-second waiting job.",
         "task_name": "wait-20-seconds"
       },

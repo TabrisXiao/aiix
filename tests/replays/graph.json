@@ -10,17 +10,11 @@
   "session": {
     "title": "Replay: graph",
     "config": {
-      "instruction_names": [
-        "core_identity",
-        "reasoning_loop",
-        "delegation_policy",
-        "task_execution_assistant"
-      ],
       "enable_long_term_memory": false,
       "enable_user_profile_memory": false,
       "max_iterations": 8,
       "enable_session_memory": true,
-      "agent_category": "task_execution_assistant",
+      "agent_area": "local_operations",
       "user_system_prompt": "",
       "model": "gpt-4.1-mini"
     }

@@ -156,9 +156,9 @@ runtime record, worker, or operation artifact is published.
 | Runtime request/update semantics | `runtime/runtime_request.py` | agent instruction handling, shell/subagent result reporting, router |
 | Sessions/messages/recovery metadata | `orchestration/session_service.py` | `domain/models.py`, storage adapter, replay paths |
 | Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, shared shell execution |
-| Canonical context/memory | `runtime/agentic_context_engineering.py` | `domain/inference.py`, `memory.py`, prompts/profiles |
+| Canonical context/memory | `runtime/agentic_context_engineering.py` | `domain/inference.py`, `memory.py`, prompt assets/areas |
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
-| Delegation | `runtime/delegate_tool.py` | `subagent.py`, subagent profiles, isolation/lifecycle tests |
+| Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |
 | Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
 | Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
 | Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
@@ -207,9 +207,8 @@ manager recovery/cancellation/retention.
 - Feature-module framework and guide: `src/aiix/modules/`, `docs/modules.md`
 - Backend defaults: `src/aiix/config/default_config.json`
 - Interface defaults: `src/aiix_interface/default_config.json`
-- Main profiles/prompts: `src/aiix/config/agent_profiles.json`,
-  `src/aiix/config/prompts/`
-- Subagent profiles: `src/aiix/config/subagent_profiles.json`
+- Agent working areas: `src/aiix/config/agent_areas.json`
+- Area, behavior, tool, and internal prompts: `src/aiix/config/prompts/`
 - Workspace architecture reference: `docs/aiix.md`
 
 The default user workspace is `$AIIX_HOME` or `~/.aiix`. Repository `data/`, caches,

@@ -139,7 +139,7 @@ Inputs:
 
 - current user message
 - current session metadata
-- session category / agent profile
+- selected agent working area
 - recent conversation
 - current task state
 
@@ -284,7 +284,7 @@ On each important model call, `ACE` should follow this flow:
    - current goal
    - session preferences
    - related memory topics
-   - selected agent profile
+   - selected agent working area
 4. build a query for session memory and user memory from those hints
 5. retrieve candidate records
 6. rank and filter them against the active metadata
@@ -575,7 +575,7 @@ Recommended default:
 
 - current user request
 - current session metadata
-- agent category / selected profile
+- selected agent working area
 - recent conversation turns
 - current run state
 - tool results when relevant
@@ -751,10 +751,10 @@ Recommended logical fields:
   - short summary of the current session goal
 - `goal_confidence`
   - confidence that the goal is correct
-- `agent_profile`
-  - selected ACE/agent profile category for this session
-- `instruction_names`
-  - ordered internal instruction files currently active for this session
+- `agent_area`
+  - selected working direction for this session
+- `prompt_recipe`
+  - area, behavior, and tool-instruction assets resolved by ACE
 - `allowed_tool_sets`
   - allowed tool sets currently active for this session
 - `tool_set_state`
@@ -806,10 +806,10 @@ Recommended fields for the function payload:
   - proposed main goal
 - `goal_confidence`
   - confidence for the goal
-- `agent_profile`
-  - best-fit category from the candidate profile list
-- `instruction_names`
-  - ordered instruction chain to activate
+- `agent_area`
+  - best-fit name from the candidate working-area list
+- `prompt_recipe`
+  - area, behavior, and tool-instruction assets to activate
 - `allowed_tool_sets`
   - minimal tool sets needed for the session right now
 - `related_memory_topics`
@@ -843,8 +843,8 @@ Recommended payload shape:
   - optional revised goal
 - `goal_confidence`
   - optional revised confidence
-- `instruction_names`
-  - optional replacement or refined instruction chain
+- `agent_area`
+  - optional replacement working direction
 - `allowed_tool_sets`
   - optional revised minimal tool sets
 - `related_memory_topics`
@@ -1075,7 +1075,7 @@ Instead, ACE should project the most important fields into a compact context blo
 
 - current title
 - current goal and confidence
-- selected agent profile
+- selected agent working area
 - important session preferences
 - current allowed tool sets
 - related memory topics
@@ -1095,7 +1095,7 @@ Recommended first-turn ACE flow:
 2. run a first triage inference with the default ACE coordination tools available
 3. agent calls `create_session_metadata`
 4. backend validates and stores the metadata
-5. backend updates title, agent profile, instruction chain, and allowed tool sets
+5. backend updates title, agent area, prompt recipe, and allowed tool sets
 6. ACE rebuilds the model-facing context from the stored metadata
 7. backend replays the same initial user message as the first real task turn
 

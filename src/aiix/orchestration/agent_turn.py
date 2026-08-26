@@ -166,8 +166,7 @@ class AgentTurnExecutor:
             session_id=session_id,
             title=decision.session_title,
             triage_config={
-                "agent_category": decision.category,
-                "instruction_names": decision.instruction_names,
+                "agent_area": decision.area,
             },
         )
         sink.emit(

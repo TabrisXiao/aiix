@@ -59,8 +59,7 @@ def main() -> int:
                             "stream_activity": False,
                             "agent": {
                                 "model": "gpt-4.1-mini",
-                                "agent_category": "general_assistant",
-                                "instruction_names": ["core_identity", "reasoning_loop"],
+                                "agent_area": "general",
                                 "user_system_prompt": "",
                                 "enable_session_memory": True,
                                 "enable_user_profile_memory": False,

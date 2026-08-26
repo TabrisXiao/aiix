@@ -59,7 +59,7 @@ Picker controls:
 | `Escape` | cancel loading and start a new session |
 
 Loading reactivates the same backend session rather than copying it. The TUI
-restores its saved messages, title, agent category, model, usage metadata,
+restores its saved messages, title, agent area, model, usage metadata,
 configuration, and durable interrupted or failed run outcomes. It asks
 `InterfaceProtocol` to replay persisted inputs, structured responses, tool
 lifecycle events, and subagent lifecycle events through the same render paths
@@ -116,7 +116,7 @@ Successful `workflow_complete_node` request and completion lines are omitted bec
 the task-flow snapshot already reports the node result. Tool failures remain visible.
 
 The header keeps the `aiix` identity and package version visible while its center
-section updates with the session title and selected agent category. The history is
+section updates with the session title and selected agent area. The history is
 the flexible, scrolling region. The composer starts at one content line, wraps
 long input, and grows through four visible content lines; longer values scroll
 inside that four-line cap. Explicit newlines added with Shift+Enter participate in
@@ -288,7 +288,7 @@ The wrapper renders:
 - tool, subagent, and stream events as compact `run>` lines in the transcript;
 - runtime query/control results and opt-in lifecycle updates as aligned
   `runtime>` entries;
-- session title/category and usage metadata in header/status chrome;
+- session title/area and usage metadata in header/status chrome;
 - command and terminal results in the transcript;
 - direct `/core.tool_call.*` input as a `you>` line before its result;
 - errors and busy responses without taking over command parsing.

@@ -226,7 +226,7 @@ def main() -> int:
             assert job_tool_runtime.conduit.get_port(doomed_id).send(
                 build_package(
                     SubagentRuntimeModule.PortDataType.TASK,
-                    subagent_type="no_such_profile",
+                    subagent_area="no_such_area",
                     task_name="doomed",
                     task="this cannot run",
                     parent_session_id=job_session.session_id,

@@ -82,8 +82,7 @@ def _seed_session(
     sessions_dir = workspace / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     session_config = {
-        "agent_category": "general_assistant",
-        "instruction_names": ["core_identity", "reasoning_loop"],
+        "agent_area": "general",
         "user_system_prompt": "",
         "enable_session_memory": True,
         "enable_user_profile_memory": False,
@@ -480,12 +479,12 @@ async def _run() -> None:
                 )
                 assert job_started_history.count("Success") == 1
                 first_subagent = {
-                    "subagent_type": "coding_engineer",
+                    "subagent_area": "software_engineering",
                     "subagent_runtime_id": "runtime_subagent_first",
                     "task_name": "inspect runtime routing",
                 }
                 second_subagent = {
-                    "subagent_type": "coding_engineer",
+                    "subagent_area": "software_engineering",
                     "subagent_runtime_id": "runtime_subagent_second",
                     "task_name": "verify detached work",
                 }
@@ -493,7 +492,7 @@ async def _run() -> None:
                     "signature": "sig_start_subagent",
                     "tool_name": "start_subagent",
                     "arguments": {
-                        "subagent_type": "coding_engineer",
+                        "subagent_area": "software_engineering",
                         "task_name": "inspect runtime routing",
                         "task": "Inspect the runtime routing implementation.",
                     },
@@ -555,7 +554,7 @@ async def _run() -> None:
                     }
                 )
                 assert "subagent" not in str(status_widget.render())
-                assert "coding_engineer yielded: detached work handed to parent" in (
+                assert "software_engineering yielded: detached work handed to parent" in (
                     app._conversation_history()  # noqa: SLF001
                 )
                 job_done_history = app._conversation_history()  # noqa: SLF001
@@ -897,7 +896,7 @@ async def _run() -> None:
                         "source_runtime_id": "runtime_agent_main",
                         "tool_name": "start_subagent",
                         "arguments": {
-                            "subagent_type": "coding_engineer",
+                            "subagent_area": "software_engineering",
                             "task_name": "saved task",
                             "task": "inspect saved state",
                         },
@@ -916,7 +915,7 @@ async def _run() -> None:
                 ],
                 extra_agents={
                     "runtime_subagent_saved": {
-                        "profile": "coding_engineer",
+                        "area": "software_engineering",
                         "model": "gpt-4.1-mini",
                         "parent_runtime_id": "runtime_agent_main",
                         "task_name": "saved task",
@@ -1096,11 +1095,11 @@ async def _run() -> None:
                     await pilot.pause(0.05)
                 assert command_app._connected
                 assert command_app._client.session_id == "sess_command_only"
-                await _wait_for(command_app, pilot, "coding_engineer done")
+                await _wait_for(command_app, pilot, "software_engineering done")
                 replayed = command_app._conversation_history()  # noqa: SLF001
                 assert (
                     "you> /core.tool_call.start_subagent "
-                    '"coding_engineer" "saved task" "inspect saved state"'
+                    '"software_engineering" "saved task" "inspect saved state"'
                     in replayed
                 )
                 assert "run> started subagent for saved task" in replayed
@@ -1112,12 +1111,12 @@ async def _run() -> None:
                 assert replayed.count("Success") == 1
                 assert "Running ..." not in replayed
                 assert "run>   apply patch failed: saved failure" in replayed
-                assert "run> coding_engineer done" in replayed
+                assert "run> software_engineering done" in replayed
                 assert replayed.index("started subagent for saved task") < replayed.index(
                     "terminal> echo saved"
                 )
                 assert replayed.index("Success") < replayed.index(
-                    "coding_engineer done"
+                    "software_engineering done"
                 )
                 replay_log = command_app.query_one("#transcript", RichLog)
                 replay_lines = replay_log.lines

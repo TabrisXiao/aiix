@@ -261,8 +261,8 @@ class MockAgent(AiixUnit):
                 for actor_id, actor in self._actors.items()
                 if actor_id not in self._actor_bindings
                 and actor.get("selector", {}).get("role") == "child"
-                and actor.get("selector", {}).get("agent_type")
-                == context.origin.agent_type
+                and actor.get("selector", {}).get("agent_area")
+                == context.origin.agent_area
                 and actor.get("selector", {}).get("initial_message")
                 == initial_message
             ]
@@ -271,7 +271,7 @@ class MockAgent(AiixUnit):
                 "Mock replay could not bind runtime "
                 f"'{runtime_id}' to an unclaimed actor."
             )
-        # Two delegations may legitimately have the same profile and task text.
+        # Two delegations may legitimately have the same area and task text.
         # Actor scripts are produced in creation order, so the first unclaimed
         # matching script is the deterministic binding in that case.
         actor_id = candidates[0]

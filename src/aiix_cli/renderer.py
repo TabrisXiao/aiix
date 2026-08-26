@@ -405,10 +405,10 @@ class CliRenderer:
         InterfaceEndpoint.PortDataType.SHELL_JOB_STARTED: "signature",
         InterfaceEndpoint.PortDataType.SHELL_JOB_COMPLETED: "signature",
         InterfaceEndpoint.PortDataType.TOOL_EXEC: "tool_name",
-        InterfaceEndpoint.PortDataType.SUBAGENT_STARTED: "subagent_type",
-        InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED: "subagent_type",
-        InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED: "subagent_type",
-        InterfaceEndpoint.PortDataType.SUBAGENT_FAILED: "subagent_type",
+        InterfaceEndpoint.PortDataType.SUBAGENT_STARTED: "subagent_area",
+        InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED: "subagent_area",
+        InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED: "subagent_area",
+        InterfaceEndpoint.PortDataType.SUBAGENT_FAILED: "subagent_area",
     }
 
     def _trace_event(self, event: PortPackage) -> None:
@@ -634,32 +634,32 @@ class CliRenderer:
             return
 
         if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_STARTED:
-            subagent_type = str(getattr(payload, "subagent_type", "subagent"))
-            self._write_system_message(f"sys> delegating to {subagent_type} subagent...")
+            subagent_area = str(getattr(payload, "subagent_area", "subagent"))
+            self._write_system_message(f"sys> delegating to {subagent_area} subagent...")
             return
 
         if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED:
-            subagent_type = str(getattr(payload, "subagent_type", "subagent"))
-            self._write_system_message(f"sys> {subagent_type} subagent finished.")
+            subagent_area = str(getattr(payload, "subagent_area", "subagent"))
+            self._write_system_message(f"sys> {subagent_area} subagent finished.")
             return
 
         if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED:
-            subagent_type = str(getattr(payload, "subagent_type", "subagent"))
+            subagent_area = str(getattr(payload, "subagent_area", "subagent"))
             summary = str(
                 getattr(payload, "summary", "Subagent yielded to its parent.")
             )
             self._write_system_message(
-                f"sys> {subagent_type} subagent yielded: {summary}"
+                f"sys> {subagent_area} subagent yielded: {summary}"
             )
             return
 
         if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_FAILED:
-            subagent_type = str(getattr(payload, "subagent_type", "subagent"))
+            subagent_area = str(getattr(payload, "subagent_area", "subagent"))
             error_text = getattr(payload, "error", None)
             if isinstance(error_text, str) and error_text:
-                self._write_system_message(f"sys> {subagent_type} subagent failed: {error_text}")
+                self._write_system_message(f"sys> {subagent_area} subagent failed: {error_text}")
             else:
-                self._write_system_message(f"sys> {subagent_type} subagent failed.")
+                self._write_system_message(f"sys> {subagent_area} subagent failed.")
             return
 
     @staticmethod

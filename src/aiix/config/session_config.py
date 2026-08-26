@@ -7,19 +7,27 @@ from importlib import resources
 from typing import Any
 
 from aiix.config.models import ModelCatalog
-from aiix.config.prompt_collection import PromptCollection
+from aiix.config.agent_areas import AgentAreaRegistry
 from aiix.security.secret_store import SecretStore
 
 PERSISTED_CONFIG_KEYS = {
     "model",
     "credential_name",
-    "agent_category",
-    "instruction_names",
+    "agent_area",
     "user_system_prompt",
     "enable_session_memory",
     "enable_user_profile_memory",
     "enable_long_term_memory",
     "max_iterations",
+}
+
+LEGACY_AREA_NAMES = {
+    "general_assistant": "general",
+    "coding_assistant": "software_engineering",
+    "coding_engineer": "software_engineering",
+    "coding": "software_engineering",
+    "research_assistant": "research",
+    "task_execution_assistant": "local_operations",
 }
 
 
@@ -38,7 +46,7 @@ class SessionConfigManager:
     def __init__(
         self,
         secret_store: SecretStore,
-        prompt_collection: PromptCollection | None = None,
+        area_registry: AgentAreaRegistry | None = None,
         agent_defaults: dict[str, Any] | None = None,
         model_catalog: ModelCatalog | None = None,
     ) -> None:
@@ -51,7 +59,7 @@ class SessionConfigManager:
         """
 
         self._secret_store = secret_store
-        self._prompt_collection = prompt_collection or PromptCollection()
+        self._area_registry = area_registry or AgentAreaRegistry()
         self._agent_defaults = dict(agent_defaults) if agent_defaults else None
         self._model_catalog = model_catalog or self._load_bundled_model_catalog()
 
@@ -92,15 +100,25 @@ class SessionConfigManager:
         3. UI or caller override
         """
 
-        default_config = self.load_default_config()
+        default_config = self._normalize_legacy_config(self.load_default_config())
         merged: dict[str, Any] = dict(default_config)
         if base_config:
-            merged.update({key: value for key, value in base_config.items() if key in PERSISTED_CONFIG_KEYS})
+            normalized_base = self._normalize_legacy_config(base_config)
+            merged.update(
+                {key: value for key, value in normalized_base.items() if key in PERSISTED_CONFIG_KEYS}
+            )
 
         if override:
             if not isinstance(override, dict):
                 raise SessionConfigurationError("Session config override must be an object.")
-            merged.update({key: value for key, value in override.items() if key in PERSISTED_CONFIG_KEYS})
+            normalized_override = self._normalize_legacy_config(override)
+            merged.update(
+                {
+                    key: value
+                    for key, value in normalized_override.items()
+                    if key in PERSISTED_CONFIG_KEYS
+                }
+            )
 
         merged["model"] = str(merged.get("model", default_config["model"])).strip()
         if not merged["model"]:
@@ -112,24 +130,17 @@ class SessionConfigManager:
         merged["credential_name"] = model_backend.credential_name
         if override:
             self._apply_transient_secret_updates(merged, override)
-        agent_category = merged.get("agent_category", default_config.get("agent_category", ""))
-        if agent_category is None:
-            agent_category = ""
-        if not isinstance(agent_category, str):
-            raise SessionConfigurationError("Session config 'agent_category' must be a string.")
-        merged["agent_category"] = agent_category.strip()
-        instruction_names = merged.get("instruction_names", default_config["instruction_names"])
-        if not isinstance(instruction_names, list) or not all(
-            isinstance(item, str) and item.strip() for item in instruction_names
-        ):
-            raise SessionConfigurationError(
-                "Session config 'instruction_names' must be a list of non-empty strings."
-            )
-        for instruction_name in instruction_names:
-            self._prompt_collection.load_prompt(instruction_name)
-        merged["instruction_names"] = [item.strip() for item in instruction_names]
-        if override and "instruction_names" in override and "agent_category" not in override:
-            merged["agent_category"] = "custom"
+        agent_area = merged.get("agent_area", default_config.get("agent_area", ""))
+        if agent_area is None:
+            agent_area = ""
+        if not isinstance(agent_area, str):
+            raise SessionConfigurationError("Session config 'agent_area' must be a string.")
+        merged["agent_area"] = self.normalize_area_name(agent_area)
+        if merged["agent_area"]:
+            try:
+                self._area_registry.get_area(merged["agent_area"])
+            except ValueError as exc:
+                raise SessionConfigurationError(str(exc)) from exc
 
         user_system_prompt = merged.get("user_system_prompt", default_config.get("user_system_prompt", ""))
         if user_system_prompt is None:
@@ -169,6 +180,27 @@ class SessionConfigManager:
         merged["max_iterations"] = max_iterations
 
         return {key: merged[key] for key in PERSISTED_CONFIG_KEYS}
+
+    @staticmethod
+    def normalize_area_name(value: str) -> str:
+        """Normalize one persisted legacy specialization name."""
+
+        normalized = str(value).strip()
+        return LEGACY_AREA_NAMES.get(normalized, normalized)
+
+    @classmethod
+    def _normalize_legacy_config(cls, config: dict[str, Any]) -> dict[str, Any]:
+        """Translate old persisted config keys without retaining dual schemas."""
+
+        normalized = dict(config)
+        if "agent_area" not in normalized and "agent_category" in normalized:
+            normalized["agent_area"] = normalized["agent_category"]
+        normalized.pop("agent_category", None)
+        normalized.pop("instruction_names", None)
+        raw_area = normalized.get("agent_area")
+        if isinstance(raw_area, str):
+            normalized["agent_area"] = cls.normalize_area_name(raw_area)
+        return normalized
 
     def resolve_agent_properties(
         self,

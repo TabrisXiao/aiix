@@ -131,7 +131,7 @@ class InferenceOrigin:
 
     session_id: str
     runtime_id: str
-    agent_type: str
+    agent_area: str
     workspace: str
     parent_runtime_id: str | None = None
 
@@ -216,7 +216,7 @@ class CanonicalInferenceContext:
             "origin": {
                 "session_id": self.origin.session_id,
                 "runtime_id": self.origin.runtime_id,
-                "agent_type": self.origin.agent_type,
+                "agent_area": self.origin.agent_area,
                 "workspace": self.origin.workspace,
                 "parent_runtime_id": self.origin.parent_runtime_id,
             },

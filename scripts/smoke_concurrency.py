@@ -211,7 +211,7 @@ def main() -> int:
             _send(
                 bus,
                 InterfaceEndpoint.PortDataType.SESSION_CREATE,
-                SessionCreate(session_config={"agent_category": "general_assistant"}),
+                SessionCreate(session_config={"agent_area": "general"}),
             )
             assert collector.wait_for_type(
                 InterfaceEndpoint.PortDataType.SESSION_STATUS

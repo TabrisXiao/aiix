@@ -4,15 +4,15 @@ Rather than re-implementing the model/tool loop, a subagent reuses the normal
 `AgentRuntime`. This wrapper only does the subagent-specific work around that
 runtime:
 
-- resolve the requested subagent profile
-- turn the profile into an independently configured nested agent
+- resolve the requested subagent working area
+- turn the area into an independently configured nested agent
 - drive a dedicated (`shell_command` + `apply_patch`) `AgentRuntime` on that agent
 - parse the final assistant reply into a structured `SubagentResult`
 
 Because the runtime is reused, every major-agent capability (context assembly,
 the tool loop, lifecycle events, the tool policy, the injected environment brief)
 applies to subagents automatically. Subagent behavior is customized purely by the
-profile/config handed to the runtime, not by a separate execution path.
+area/config handed to the runtime, not by a separate execution path.
 
 Isolation of the major context still holds: each agent owns a separate transcript
 inside the shared session. Only the compact delegation record and parsed feedback
@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from aiix.orchestration.session_service import SessionService
-from aiix.config.subagent_profiles import SubagentProfile, SubagentProfileRegistry
+from aiix.config.agent_areas import SUBAGENT_AUDIENCE, AgentArea, AgentAreaRegistry
 from aiix.runtime.agent import (
     AgentRuntime,
     NullRuntimeEventSink,
@@ -50,7 +50,7 @@ _INHERITED_CONFIG_KEYS = ("model", "credential_name")
 class SubagentResult:
     """Capture the terminal result produced inside a subagent runtime."""
 
-    subagent_type: str
+    subagent_area: str
     success: bool
     result: str
     runtime_id: str | None = None
@@ -67,7 +67,7 @@ class SubagentResult:
 class SubagentStart:
     """Return the immediate outcome of starting one asynchronous subagent."""
 
-    subagent_type: str
+    subagent_area: str
     success: bool
     runtime_id: str | None = None
     status: str = "failed"
@@ -80,7 +80,7 @@ class SubagentStart:
 class SubagentService:
     """Run delegated subagents by reusing a dedicated `AgentRuntime`.
 
-    The service owns profile resolution, nested-agent creation, the
+    The service owns area resolution, nested-agent creation, the
     `signal.subagent.*` brackets, result parsing, and error handling. The actual
     inference loop belongs to the injected `subagent_runtime`.
     """
@@ -89,14 +89,14 @@ class SubagentService:
         self,
         runtime_factory: Callable[[], AgentRuntime],
         session_service: SessionService,
-        profile_registry: SubagentProfileRegistry,
+        area_registry: AgentAreaRegistry,
         runtime_registry: RuntimeRegistry,
     ) -> None:
         """Store the runtime and services used to run subagents."""
 
         self._runtime_factory = runtime_factory
         self._session_service = session_service
-        self._profile_registry = profile_registry
+        self._area_registry = area_registry
         self._runtime_registry = runtime_registry
         self._result_sink: BackgroundResultSink | None = None
         self._event_sink_factory: Callable[[str | None], RuntimeEventSink] | None = None
@@ -124,10 +124,10 @@ class SubagentService:
 
         self._event_sink_factory = factory
 
-    def available_types(self) -> list[SubagentProfile]:
-        """Return the configured subagent profiles for tool-schema generation."""
+    def available_areas(self) -> list[AgentArea]:
+        """Return configured subagent areas for tool-schema generation."""
 
-        return self._profile_registry.list_profiles()
+        return self._area_registry.list_areas(SUBAGENT_AUDIENCE)
 
     def create_subagent_runtime(
         self,
@@ -138,7 +138,7 @@ class SubagentService:
 
         This is what `create_runtime("subagent")` resolves to. The runtime is created
         before its task is known, which is possible because the engine is
-        task-independent: the profile, config and prompt all arrive in the package.
+        task-independent: the area, config and prompt all arrive in the package.
         """
 
         runtime_id = new_message_id("runtime_subagent")
@@ -203,7 +203,7 @@ class SubagentService:
     def _begin_task(self, runtime, spec: dict[str, object]) -> None:
         """Set up and start the one operation this subagent runtime exists to run.
 
-        Everything that can fail here — an unknown profile, agent creation, admission —
+        Everything that can fail here — an unknown area, agent creation, admission —
         fails *after* the runtime exists, so it is reported the way any other
         background failure is: as a completion carrying the error. A `send` returns
         admission, never an outcome, so there is no caller left holding a return value
@@ -214,7 +214,7 @@ class SubagentService:
         parent_session_id = str(spec.get("parent_session_id") or "")
         parent_tool_signature = str(spec.get("parent_tool_signature") or "")
         task_name = str(spec.get("task_name") or "")
-        subagent_type = str(spec.get("subagent_type") or "")
+        subagent_area = str(spec.get("subagent_area") or "")
         frontend_signature = spec.get("frontend_signature")
         frontend_signature = (
             str(frontend_signature)
@@ -234,7 +234,7 @@ class SubagentService:
                 "parent_signature": str(spec.get("parent_signature") or ""),
                 "parent_tool_signature": parent_tool_signature,
                 "subagent_runtime_id": runtime_id,
-                "subagent_type": subagent_type,
+                "subagent_area": subagent_area,
                 "task_name": task_name,
             }
             base.update(overrides)
@@ -250,10 +250,10 @@ class SubagentService:
             self._submit_completion(
                 parent_session_id,
                 runtime_id,
-                subagent_type,
+                subagent_area,
                 task_name,
                 SubagentResult(
-                    subagent_type=subagent_type,
+                    subagent_area=subagent_area,
                     success=False,
                     result="",
                     runtime_id=runtime_id,
@@ -281,7 +281,7 @@ class SubagentService:
         )
 
         try:
-            profile = self._profile_registry.get_profile(subagent_type)
+            area = self._area_registry.get_area(subagent_area, SUBAGENT_AUDIENCE)
         except Exception as exc:  # noqa: BLE001
             report_failure(str(exc))
             return
@@ -291,9 +291,9 @@ class SubagentService:
         try:
             agent = self._session_service.create_agent(
                 parent_session_id,
-                agent_type=profile.subagent_type,
+                agent_area=area.name,
                 agent_config=self._build_subagent_config(
-                    profile,
+                    area,
                     session_config if isinstance(session_config, dict) else None,
                 ),
                 parent_runtime_id=str(spec.get("source_runtime_id") or ""),
@@ -320,7 +320,7 @@ class SubagentService:
             self._start_gates.setdefault(runtime_id, threading.Event())
 
         task_spec = dict(spec)
-        task_spec["profile"] = profile
+        task_spec["area"] = area
         task_spec["runtime_id"] = runtime_id
         task_spec["sink"] = sink
 
@@ -349,7 +349,7 @@ class SubagentService:
             self._submit_completion(
                 parent_session_id,
                 runtime_id,
-                profile.subagent_type,
+                area.name,
                 task_name,
                 result,
                 parent_tool_signature,
@@ -359,7 +359,7 @@ class SubagentService:
             """Dispatch a transient failure without storing it in RuntimeRecord."""
 
             result = SubagentResult(
-                subagent_type=profile.subagent_type,
+                subagent_area=area.name,
                 success=False,
                 result="",
                 runtime_id=runtime_id,
@@ -373,7 +373,7 @@ class SubagentService:
             self._submit_completion(
                 parent_session_id,
                 runtime_id,
-                profile.subagent_type,
+                area.name,
                 task_name,
                 result,
                 parent_tool_signature,
@@ -430,7 +430,7 @@ class SubagentService:
         """Run and parse the isolated agent inside its one-shot wrapper."""
 
         assert isinstance(spec, dict)
-        profile = spec["profile"]
+        area = spec["area"]
         runtime_id = str(spec["runtime_id"])
         sink = spec["sink"]
         parent_session_id = str(spec.get("parent_session_id") or "")
@@ -477,9 +477,9 @@ class SubagentService:
                 runtime_id,
             )
             return SubagentResult(
-                subagent_type=profile.subagent_type,
+                subagent_area=area.name,
                 success=True,
-                result=summary[: profile.summary_budget],
+                result=summary[: int(area.summary_budget or 2000)],
                 runtime_id=runtime_id,
                 tool_calls=run_result.tool_call_count,
                 status="yielded",
@@ -491,9 +491,9 @@ class SubagentService:
             run_result.response_text
         )
         return SubagentResult(
-            subagent_type=profile.subagent_type,
+            subagent_area=area.name,
             success=True,
-            result=result[: profile.summary_budget],
+            result=result[: int(area.summary_budget or 2000)],
             runtime_id=runtime_id,
             critical_steps=critical_steps,
             references=references,
@@ -533,7 +533,7 @@ class SubagentService:
     def start(
         self,
         conduit: Any,
-        subagent_type: str,
+        subagent_area: str,
         task_name: str,
         task: str,
         context_hints: str | None,
@@ -549,7 +549,7 @@ class SubagentService:
         """Create one subagent runtime and send it its task.
 
         Two steps, as for shell jobs: the Orchestrator creates, and the work travels
-        as a package. Only the *request* is validated here — an unknown subagent type
+        as a package. Only the *request* is validated here — an unknown subagent area
         is a bad ask and is worth answering immediately. Everything after creation is
         the subagent's own to report, because `send` returns admission and never an
         outcome.
@@ -559,15 +559,15 @@ class SubagentService:
 
         if conduit is None:
             return SubagentStart(
-                subagent_type=subagent_type,
+                subagent_area=subagent_area,
                 success=False,
                 error="Delegation requires a port conduit.",
             )
         try:
-            profile = self._profile_registry.get_profile(subagent_type)
+            area = self._area_registry.get_area(subagent_area, SUBAGENT_AUDIENCE)
         except Exception as exc:  # noqa: BLE001
             return SubagentStart(
-                subagent_type=subagent_type,
+                subagent_area=subagent_area,
                 success=False,
                 error=str(exc),
             )
@@ -575,14 +575,14 @@ class SubagentService:
         runtime_id = conduit.create_runtime("subagent")
         if not runtime_id:
             return SubagentStart(
-                subagent_type=profile.subagent_type,
+                subagent_area=area.name,
                 success=False,
                 error="No subagent runtime could be created.",
             )
         outcome = conduit.get_port(runtime_id).send(
             build_package(
                 SubagentRuntimeModule.PortDataType.TASK,
-                subagent_type=profile.subagent_type,
+                subagent_area=area.name,
                 task_name=task_name,
                 task=task,
                 context_hints=context_hints,
@@ -600,13 +600,13 @@ class SubagentService:
         if outcome != PORT_ACCEPTED:
             self._runtime_registry.cancel_runtime(runtime_id, f"subagent {outcome}")
             return SubagentStart(
-                subagent_type=profile.subagent_type,
+                subagent_area=area.name,
                 success=False,
                 runtime_id=runtime_id,
                 error=f"Subagent task was not accepted: {outcome}",
             )
         return SubagentStart(
-            subagent_type=profile.subagent_type,
+            subagent_area=area.name,
             success=True,
             runtime_id=runtime_id,
             status="running",
@@ -617,7 +617,7 @@ class SubagentService:
         self,
         session_id: str,
         runtime_id: str,
-        subagent_type: str,
+        subagent_area: str,
         task_name: str,
         result: SubagentResult,
         parent_tool_signature: str,
@@ -639,7 +639,7 @@ class SubagentService:
             return
         payload: dict[str, object] = {
             "runtime_id": runtime_id,
-            "subagent_type": subagent_type,
+            "subagent_area": subagent_area,
             "task_name": task_name,
             "result": result.status if result.success else "failed",
             "content": result.result if result.success else (result.error or "Subagent failed."),
@@ -674,14 +674,14 @@ class SubagentService:
 
     def _build_subagent_config(
         self,
-        profile: SubagentProfile,
+        area: AgentArea,
         parent_config: dict[str, object] | None,
     ) -> dict[str, object]:
-        """Turn a subagent profile into an isolated agent config override.
+        """Turn a subagent area into an isolated agent config override.
 
         Provider/model/credential settings are inherited from the parent agent so
         the subagent uses the same model access. Everything else comes from the
-        profile, and memory layers are disabled so the subagent stays a pure,
+        area, and memory layers are disabled so the subagent stays a pure,
         stateless worker.
         """
 
@@ -692,13 +692,12 @@ class SubagentService:
             )
         config.update(
             {
-                "agent_category": profile.subagent_type,
-                "instruction_names": list(profile.instruction_names),
+                "agent_area": area.name,
                 "user_system_prompt": "",
                 "enable_session_memory": False,
                 "enable_user_profile_memory": False,
                 "enable_long_term_memory": False,
-                "max_iterations": profile.max_iterations,
+                "max_iterations": int(area.max_iterations or 12),
             }
         )
         return config

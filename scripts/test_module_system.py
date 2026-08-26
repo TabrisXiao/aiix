@@ -150,7 +150,7 @@ def _context_request() -> ModuleContextRequest:
         origin=InferenceOrigin(
             session_id="session_demo",
             runtime_id="runtime_demo",
-            agent_type="main",
+            agent_area="general",
             workspace=".",
         ),
         target=InferenceTarget(
@@ -287,7 +287,7 @@ requires-aiix = ">=0.1,<1"
                 target=request.target,
                 messages=list(request.messages),
                 tools=[],
-                session_config={"instruction_names": []},
+                session_config={"agent_area": "general"},
             )
             assert canonical.instructions[-1].content == "demo setting=configured"
             assert context.unit_statuses()["module.demo"]["status"] == "Good"

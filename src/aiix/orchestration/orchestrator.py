@@ -1710,7 +1710,9 @@ class Orchestrator(AiixUnit):
                 updated_at=session.updated_at,
                 main_runtime_id=session.main_runtime_id,
                 agents={
-                    runtime_id: agent.to_dict()
+                    runtime_id: agent.to_dict(
+                        is_main=runtime_id == session.main_runtime_id
+                    )
                     for runtime_id, agent in session.agents.items()
                 },
                 session_config=self._ctx.session_service.get_agent_config(

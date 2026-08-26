@@ -575,8 +575,8 @@ class InterfaceProtocol:
                         build_workflow_package(
                             InterfaceEndpoint.PortDataType.SUBAGENT_STARTED,
                             SubagentStarted(
-                                subagent_type=str(
-                                    raw_agent.get("profile") or "subagent"
+                                subagent_area=str(
+                                    raw_agent.get("area") or "subagent"
                                 ),
                                 subagent_runtime_id=resolved_runtime_id,
                                 parent_signature="",
@@ -770,14 +770,14 @@ class InterfaceProtocol:
             finished_at = str(
                 raw_agent.get("updated_at") or raw_agent.get("created_at") or ""
             )
-            subagent_type = str(raw_agent.get("profile") or "subagent")
+            subagent_area = str(raw_agent.get("area") or "subagent")
             parent_tool_signature = parent_tool_signatures.get(resolved_runtime_id, "")
             status = _agent_turn_status(raw_agent)
             if status == "yielded":
                 summary, handoff_job_signatures = _agent_yield_details(raw_agent)
                 data_type = InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED
                 payload = SubagentYielded(
-                    subagent_type=subagent_type,
+                    subagent_area=subagent_area,
                     subagent_runtime_id=resolved_runtime_id,
                     parent_signature="",
                     parent_tool_signature=parent_tool_signature,
@@ -790,7 +790,7 @@ class InterfaceProtocol:
             ):
                 data_type = InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED
                 payload = SubagentCompleted(
-                    subagent_type=subagent_type,
+                    subagent_area=subagent_area,
                     subagent_runtime_id=resolved_runtime_id,
                     parent_signature="",
                     parent_tool_signature=parent_tool_signature,
@@ -799,7 +799,7 @@ class InterfaceProtocol:
             else:
                 data_type = InterfaceEndpoint.PortDataType.SUBAGENT_FAILED
                 payload = SubagentFailed(
-                    subagent_type=subagent_type,
+                    subagent_area=subagent_area,
                     subagent_runtime_id=resolved_runtime_id,
                     parent_signature="",
                     parent_tool_signature=parent_tool_signature,

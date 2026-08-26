@@ -281,12 +281,11 @@ class SessionStatus(Payload):
 
 @dataclass(slots=True, frozen=True)
 class SessionUpdated(Payload):
-    """Backend-owned session metadata changed (title, profile, usage snapshot)."""
+    """Backend-owned session metadata changed (title, area, usage snapshot)."""
 
     title: str
     title_source: str = "backend"
-    agent_category: str | None = None
-    instruction_names: tuple[str, ...] = ()
+    agent_area: str | None = None
     session_metadata: dict[str, Any] | None = None
     model: str | None = None
 
@@ -410,7 +409,7 @@ class ShellJobCompleted(Payload):
 class SubagentStarted(Payload):
     """A delegated agent began inside the parent session."""
 
-    subagent_type: str
+    subagent_area: str
     subagent_runtime_id: str
     parent_signature: str
     parent_tool_signature: str
@@ -422,7 +421,7 @@ class SubagentStarted(Payload):
 class SubagentCompleted(Payload):
     """A delegated subagent run finished."""
 
-    subagent_type: str
+    subagent_area: str
     subagent_runtime_id: str
     parent_signature: str
     parent_tool_signature: str
@@ -435,7 +434,7 @@ class SubagentCompleted(Payload):
 class SubagentYielded(Payload):
     """A delegated subagent explicitly handed control back to its parent."""
 
-    subagent_type: str
+    subagent_area: str
     subagent_runtime_id: str
     parent_signature: str
     parent_tool_signature: str
@@ -448,7 +447,7 @@ class SubagentYielded(Payload):
 class SubagentFailed(Payload):
     """A delegated subagent run failed."""
 
-    subagent_type: str
+    subagent_area: str
     subagent_runtime_id: str
     parent_signature: str
     parent_tool_signature: str

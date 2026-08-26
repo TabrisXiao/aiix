@@ -151,7 +151,7 @@ class SubagentEventInfo:
     parent_session_id: str
     parent_signature: str
     parent_tool_signature: str
-    subagent_type: str
+    subagent_area: str
     subagent_runtime_id: str
     task_name: str | None = None
     task: str | None = None
@@ -573,7 +573,7 @@ class AgentRuntime(AiixUnit):
                     origin=InferenceOrigin(
                         session_id=session_id,
                         runtime_id=resolved_runtime_id,
-                        agent_type=active_agent.agent_type,
+                        agent_area=active_agent.agent_area,
                         workspace=active_agent.workspace,
                         parent_runtime_id=active_agent.parent_runtime_id,
                     ),

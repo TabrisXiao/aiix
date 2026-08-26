@@ -56,7 +56,7 @@ def _test_concurrent_agents_do_not_clobber_each_other() -> None:
         for index in range(writers - 1):
             agent = app.session_service.create_agent(
                 session_id,
-                agent_type="general_assistant",
+                agent_area="general",
                 agent_config=dict(session.agents[session.main_runtime_id].config),
                 parent_runtime_id=session.main_runtime_id,
                 task_name=f"writer {index}",
@@ -122,7 +122,7 @@ def main() -> int:
 
         inherited_workspace_agent = app.session_service.create_agent(
             session.session_id,
-            agent_type="coding_engineer",
+            agent_area="software_engineering",
             parent_runtime_id=main_agent.runtime_id,
             task_name="inherit workspace",
         )
@@ -130,14 +130,13 @@ def main() -> int:
 
         nested = app.session_service.create_agent(
             session.session_id,
-            agent_type="coding_engineer",
+            agent_area="software_engineering",
             parent_runtime_id=main_agent.runtime_id,
             task_name="verify schema",
             model="claude-sonnet-4-6",
             appended_message="Use the nested-agent constraints.",
             agent_config={
-                "agent_category": "coding_engineer",
-                "instruction_names": ["core_identity", "coding_engineer"],
+                "agent_area": "software_engineering",
                 "enable_session_memory": False,
             },
         )
@@ -193,15 +192,15 @@ def main() -> int:
         raw_nested = raw["agents"][nested.runtime_id]
         duplicated_agent_fields = {
             "runtime_id",
-            "agent_type",
+            "agent_area",
             "workspace",
             "adapter_type",
             "credential_name",
         }
         assert not (duplicated_agent_fields & raw_main.keys())
         assert not (duplicated_agent_fields & raw_nested.keys())
-        assert raw_nested["profile"] == "coding_engineer"
-        assert "profile" not in raw_main
+        assert raw_nested["area"] == "software_engineering"
+        assert "area" not in raw_main
         assert "appended_message" not in raw_main
         assert "parent_runtime_id" not in raw_main
         assert "task_name" not in raw_main
@@ -235,6 +234,21 @@ def main() -> int:
         stale_main["model"] = "gpt-5.6-luna"
         stale_main["adapter_type"] = "openai"
         stale_main["credential_name"] = "old_openai_key"
+        stale_main["config"].pop("agent_area", None)
+        stale_main["config"]["agent_category"] = "general_assistant"
+        stale_main["config"]["instruction_names"] = [
+            "core_identity",
+            "general_assistant",
+        ]
+        stale_nested = stale["agents"][nested.runtime_id]
+        stale_nested["profile"] = "coding_engineer"
+        stale_nested.pop("area", None)
+        stale_nested["config"].pop("agent_area", None)
+        stale_nested["config"]["agent_category"] = "coding_engineer"
+        stale_nested["config"]["instruction_names"] = [
+            "core_identity",
+            "coding_engineer",
+        ]
         session_path.write_text(json.dumps(stale, indent=2), encoding="utf-8")
 
         recovered_app = build_application(
@@ -247,10 +261,22 @@ def main() -> int:
         assert recovered_main.model == "gpt-5.6-luna"
         assert recovered_main.adapter_type == "openai_response"
         assert recovered_main.credential_name == "openai_api_key"
+        assert recovered_main.agent_area == "general"
+        assert recovered_main.config["agent_area"] == "general"
+        assert recovered.agents[nested.runtime_id].agent_area == "software_engineering"
         assert recovered.command_tool_calls[0].status == "interrupted"
         assert recovered.command_tool_calls[0].completed_at is not None
         assert recovered.command_tool_calls[0].result is not None
         assert recovered.command_tool_calls[0].result["success"] is False
+        recovered_app.session_service.touch_session(session.session_id)
+        migrated = json.loads(session_path.read_text(encoding="utf-8"))
+        migrated_main = migrated["agents"][session.main_runtime_id]
+        migrated_nested = migrated["agents"][nested.runtime_id]
+        assert migrated_main["config"]["agent_area"] == "general"
+        assert "agent_category" not in migrated_main["config"]
+        assert "instruction_names" not in migrated_main["config"]
+        assert migrated_nested["area"] == "software_engineering"
+        assert "profile" not in migrated_nested
         recovered_app.stop()
 
     _test_concurrent_agents_do_not_clobber_each_other()

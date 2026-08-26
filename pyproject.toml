@@ -35,6 +35,12 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-aiix = ["config/*.json", "config/prompts/*.md"]
+aiix = [
+  "config/*.json",
+  "config/prompts/areas/*.md",
+  "config/prompts/behaviors/*.md",
+  "config/prompts/internal/*.md",
+  "config/prompts/tools/*.md",
+]
 aiix_interface = ["*.json"]
 modules = ["*/module.py", "*/resources/*"]

@@ -155,7 +155,7 @@ def _test_canonical_schema_is_json_serializable() -> None:
         origin=InferenceOrigin(
             session_id="sess_serialization",
             runtime_id="agent_coding",
-            agent_type="coding_engineer",
+            agent_area="software_engineering",
             workspace="C:\\workspace",
         ),
         target=InferenceTarget(

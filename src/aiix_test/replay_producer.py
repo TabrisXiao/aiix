@@ -130,7 +130,7 @@ class ReplayProducer:
                 agent.runtime_id,
             ),
         )
-        type_counts: Counter[str] = Counter()
+        area_counts: Counter[str] = Counter()
         actors: list[dict[str, Any]] = []
         for agent in ordered_agents:
             confirmation_decisions = _recorded_confirmation_decisions(agent)
@@ -139,11 +139,11 @@ class ReplayProducer:
                 actor_id = "main"
                 selector = {"role": "main"}
             else:
-                type_counts[agent.agent_type] += 1
-                actor_id = f"{agent.agent_type}_{type_counts[agent.agent_type]}"
+                area_counts[agent.agent_area] += 1
+                actor_id = f"{agent.agent_area}_{area_counts[agent.agent_area]}"
                 selector = {
                     "role": "child",
-                    "agent_type": agent.agent_type,
+                    "agent_area": agent.agent_area,
                     "initial_message": _initial_user_message(agent),
                     "task_name": agent.task_name,
                 }

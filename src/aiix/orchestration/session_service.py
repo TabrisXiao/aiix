@@ -115,7 +115,7 @@ class SessionService:
         resolved_config = self._config_manager.resolve_config(session_config)
         main_agent = self._build_agent_record(
             runtime_id=main_runtime_id,
-            agent_type="main",
+            agent_area=str(resolved_config.get("agent_area") or ""),
             agent_config=resolved_config,
             parent_runtime_id=None,
             task_name=None,
@@ -152,7 +152,7 @@ class SessionService:
         self,
         session_id: str,
         *,
-        agent_type: str,
+        agent_area: str,
         agent_config: dict[str, object] | None = None,
         parent_runtime_id: str | None = None,
         task_name: str | None = None,
@@ -173,7 +173,7 @@ class SessionService:
         timestamp = utc_now_iso()
         agent = self._build_agent_record(
             runtime_id=runtime_id or f"runtime_agent_{uuid4().hex[:12]}",
-            agent_type=agent_type,
+            agent_area=agent_area,
             agent_config=resolved_config,
             parent_runtime_id=parent_runtime_id,
             task_name=task_name,
@@ -427,9 +427,8 @@ class SessionService:
     ) -> SessionRecord:
         """Apply triage-selected title and config fields to one session.
 
-        Triage chooses the working agent profile for a new session. Persisting
-        both the title and the category/instruction config here keeps the
-        session stable for later turns until a future explicit agent change.
+        Triage chooses the working area for a new session. Persisting the title
+        and area keeps the session stable until a future explicit area change.
         """
 
         session = self.get_session(session_id)
@@ -960,7 +959,7 @@ class SessionService:
         self,
         *,
         runtime_id: str,
-        agent_type: str,
+        agent_area: str,
         agent_config: dict[str, object],
         parent_runtime_id: str | None,
         task_name: str | None,
@@ -976,7 +975,7 @@ class SessionService:
         )
         return AgentRecord(
             runtime_id=runtime_id,
-            agent_type=agent_type,
+            agent_area=agent_area,
             workspace=str(properties["workspace"]),
             model=str(properties["model"]),
             adapter_type=str(properties["adapter_type"]),
@@ -1023,19 +1022,21 @@ class SessionService:
         for agent in session.agents.values():
             agent.workspace = session.workspace
             try:
-                properties = self._config_manager.resolve_agent_properties(
-                    {"model": agent.model},
-                    workspace=session.workspace,
-                    appended_message=agent.appended_message,
+                base_config = self._effective_agent_config(agent)
+                if not base_config.get("agent_area") and agent.agent_area:
+                    base_config["agent_area"] = (
+                        self._config_manager.normalize_area_name(agent.agent_area)
+                    )
+                resolved_config = self._config_manager.resolve_config(
+                    base_config=base_config,
                 )
+                self._apply_agent_config(agent, resolved_config)
             except ValueError:
                 # Keep the record inspectable. The normal configuration path will
                 # report the unknown model before a provider request is attempted.
                 agent.adapter_type = ""
                 agent.credential_name = ""
                 continue
-            agent.adapter_type = str(properties["adapter_type"])
-            agent.credential_name = str(properties["credential_name"])
         return session
 
     def _recover_pending_tool_interactions(self) -> None:
@@ -1101,6 +1102,9 @@ class SessionService:
             appended_message=agent.appended_message,
         )
         agent.config = self._behavior_config(agent_config)
+        resolved_area = agent_config.get("agent_area")
+        if isinstance(resolved_area, str) and resolved_area.strip():
+            agent.agent_area = resolved_area.strip()
         agent.workspace = str(properties["workspace"])
         agent.model = str(properties["model"])
         agent.adapter_type = str(properties["adapter_type"])

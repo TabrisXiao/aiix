@@ -20,14 +20,13 @@ def build_delegate_tool(
 ) -> tuple[ToolDefinition, object]:
     """Build the delegate tool definition and handler bound to one service.
 
-    The available subagent types and their descriptions are read from the service
-    so the model-facing schema stays in sync with the subagent registry.
+    Available working areas and descriptions come from the canonical area registry.
     """
 
-    profiles = subagent_service.available_types()
-    type_names = [profile.subagent_type for profile in profiles]
-    type_lines = "\n".join(
-        f"- {profile.subagent_type}: {profile.description}" for profile in profiles
+    areas = subagent_service.available_areas()
+    area_names = [area.name for area in areas]
+    area_lines = "\n".join(
+        f"- {area.name}: {area.description}" for area in areas
     )
     definition = ToolDefinition(
         name=DELEGATE_TOOL_NAME,
@@ -38,16 +37,16 @@ def build_delegate_tool(
             "returns its runtime ID and yields; completion later arrives as a new "
             "agent input that resumes inference. "
             "Provide a short task_name that can identify the work in later "
-            "context. Available subagent types:\n"
-            f"{type_lines}"
+            "context. Available subagent working areas:\n"
+            f"{area_lines}"
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "subagent_type": {
+                "area": {
                     "type": "string",
-                    "enum": type_names,
-                    "description": "Which subagent type should handle the task.",
+                    "enum": area_names,
+                    "description": "Working area the subagent should apply.",
                 },
                 "task_name": {
                     "type": "string",
@@ -62,7 +61,7 @@ def build_delegate_tool(
                     "description": "Optional background to focus the subagent.",
                 },
             },
-            "required": ["subagent_type", "task_name", "task"],
+            "required": ["area", "task_name", "task"],
         },
         # Delegation must not hold the shell execution runtime's exclusive lock:
         # the subagent may issue nested shell/apply_patch operations.
@@ -72,14 +71,14 @@ def build_delegate_tool(
     def handler(payload: dict[str, object], context: ToolExecutionContext) -> ToolResult:
         """Start a subagent and return its context-only acknowledgement."""
 
-        subagent_type = payload.get("subagent_type")
+        area = payload.get("area")
         task_name = payload.get("task_name")
         task = payload.get("task")
-        if not isinstance(subagent_type, str) or not subagent_type.strip():
+        if not isinstance(area, str) or not area.strip():
             return ToolResult(
                 tool_name=DELEGATE_TOOL_NAME,
                 success=False,
-                error="Missing required string field 'subagent_type'.",
+                error="Missing required string field 'area'.",
             )
         if not isinstance(task, str) or not task.strip():
             return ToolResult(
@@ -115,7 +114,7 @@ def build_delegate_tool(
 
         result = subagent_service.start(
             conduit=context.conduit,
-            subagent_type=subagent_type.strip(),
+            subagent_area=area.strip(),
             task_name=resolved_task_name,
             task=task,
             context_hints=context_hints,
@@ -134,7 +133,7 @@ def build_delegate_tool(
                 tool_name=DELEGATE_TOOL_NAME,
                 success=False,
                 output={
-                    "subagent_type": result.subagent_type,
+                    "subagent_area": result.subagent_area,
                     "task_name": resolved_task_name,
                 },
                 error=result.error or "Could not start subagent.",
@@ -164,7 +163,7 @@ def build_delegate_tool(
             tool_name=DELEGATE_TOOL_NAME,
             success=True,
             output={
-                "subagent_type": result.subagent_type,
+                "subagent_area": result.subagent_area,
                 "task_name": resolved_task_name,
                 "runtime_id": runtime_id,
                 "status": result.status,

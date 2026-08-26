@@ -680,7 +680,7 @@ class AiixApp(App[None], inherit_bindings=False):
         self._active_shell_jobs: set[str] = set()
         self._active_subagents: set[str] = set()
         self._session_title: str | None = None
-        self._agent_category: str | None = None
+        self._agent_area: str | None = None
         self._progress_indent = 0
         self._load_session = load_session
         self._session_choice_ready = threading.Event()
@@ -1358,7 +1358,7 @@ class AiixApp(App[None], inherit_bindings=False):
                 self._finish_workflow_create(data, succeeded=False)
             return
         if message_type == "signal.subagent.started":
-            subagent = str(data.get("subagent_type", "subagent"))
+            subagent = str(data.get("subagent_area", "subagent"))
             runtime_id = str(data.get("subagent_runtime_id") or "unknown")
             task_name = str(data.get("task_name") or "").strip()
             self._active_subagents.add(runtime_id)
@@ -1373,7 +1373,7 @@ class AiixApp(App[None], inherit_bindings=False):
             self._set_run_state(started_text)
             return
         if message_type == "signal.subagent.completed":
-            subagent = str(data.get("subagent_type", "subagent"))
+            subagent = str(data.get("subagent_area", "subagent"))
             runtime_id = str(data.get("subagent_runtime_id") or "unknown")
             self._active_subagents.discard(runtime_id)
             self._refresh_status()
@@ -1381,7 +1381,7 @@ class AiixApp(App[None], inherit_bindings=False):
             self._progress(f"{subagent} done", style="green")
             return
         if message_type == "signal.subagent.yielded":
-            subagent = str(data.get("subagent_type", "subagent"))
+            subagent = str(data.get("subagent_area", "subagent"))
             runtime_id = str(data.get("subagent_runtime_id") or "unknown")
             summary = str(data.get("summary") or "handed control to parent")
             self._active_subagents.discard(runtime_id)
@@ -1390,7 +1390,7 @@ class AiixApp(App[None], inherit_bindings=False):
             self._progress(f"{subagent} yielded: {summary}", style="#79C0FF")
             return
         if message_type == "signal.subagent.failed":
-            subagent = str(data.get("subagent_type", "subagent"))
+            subagent = str(data.get("subagent_area", "subagent"))
             runtime_id = str(data.get("subagent_runtime_id") or "unknown")
             self._active_subagents.discard(runtime_id)
             self._refresh_status()
@@ -1494,9 +1494,9 @@ class AiixApp(App[None], inherit_bindings=False):
         title = data.get("title")
         if isinstance(title, str) and title:
             self._session_title = title
-        category = data.get("agent_category")
-        if isinstance(category, str) and category:
-            self._agent_category = category
+        area = data.get("agent_area")
+        if isinstance(area, str) and area:
+            self._agent_area = area
         self._refresh_header()
 
         metadata = data.get("session_metadata")
@@ -1590,9 +1590,9 @@ class AiixApp(App[None], inherit_bindings=False):
         self._session_title = str(restored.get("title") or "") or None
         session_config = restored.get("session_config")
         if isinstance(session_config, dict):
-            category = session_config.get("agent_category")
-            self._agent_category = (
-                category if isinstance(category, str) and category else None
+            area = session_config.get("agent_area")
+            self._agent_area = (
+                area if isinstance(area, str) and area else None
             )
         metadata = restored.get("session_metadata")
         if isinstance(metadata, dict):
@@ -1677,8 +1677,8 @@ class AiixApp(App[None], inherit_bindings=False):
     def _refresh_header(self) -> None:
         """Show session context beside the brand while preserving version chrome."""
 
-        if self._session_title and self._agent_category:
-            context = f"{self._session_title} | [{self._agent_category}]"
+        if self._session_title and self._agent_area:
+            context = f"{self._session_title} | [{self._agent_area}]"
         elif self._session_title:
             context = self._session_title
         elif self._client.session_id:

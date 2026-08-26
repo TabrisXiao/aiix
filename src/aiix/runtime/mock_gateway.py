@@ -57,7 +57,7 @@ class MockModelGateway(AiixUnit):
         # them apart by the available tools and the system prompt.
         tool_names = {getattr(tool, "name", None) for tool in tools}
         is_major_with_delegate = "start_subagent" in tool_names
-        is_subagent = bool(system_prompt) and "coding engineer" in system_prompt.lower()
+        is_subagent = "apply_patch" in tool_names and "start_subagent" not in tool_names
 
         if is_subagent:
             return self._mock_subagent_turn(tool_messages)
@@ -204,7 +204,7 @@ class MockModelGateway(AiixUnit):
                         id="tool_delegate_1",
                         name="start_subagent",
                         arguments={
-                            "subagent_type": "coding_engineer",
+                            "area": "software_engineering",
                             "task_name": "inspect shell command policy",
                             "task": (
                                 "Find where the read-only shell-command policy is defined "

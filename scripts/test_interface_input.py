@@ -77,12 +77,11 @@ def main() -> int:
             # defaults to ./ctx.json.
             nested_agent = app.context.session_service.create_agent(
                 client.session_id,
-                agent_type="coding_engineer",
+                agent_area="software_engineering",
                 parent_runtime_id=main_runtime_id,
                 task_name="debug dump coverage",
                 agent_config={
-                    "agent_category": "coding_engineer",
-                    "instruction_names": ["core_identity", "coding_engineer"],
+                    "agent_area": "software_engineering",
                     "enable_session_memory": False,
                 },
             )
@@ -289,7 +288,7 @@ def main() -> int:
             assert failed_call.status["code"] == "TOOL_CALL_FAILED"
 
             delegated_call = protocol.handle_input(
-                "/core.tool_call.start_subagent coding_engineer "
+                "/core.tool_call.start_subagent software_engineering "
                 '"direct command subagent" '
                 '"Inspect direct command persistence."'
             )

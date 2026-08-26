@@ -94,7 +94,7 @@ def _canonical_context(
         origin=InferenceOrigin(
             session_id="sess_response_test",
             runtime_id="agent_main",
-            agent_type="main",
+            agent_area="general",
             workspace="C:/workspace",
         ),
         target=InferenceTarget(

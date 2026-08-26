@@ -872,15 +872,14 @@ Meaning:
 Current prototype use:
 
 - first-turn triage updates the session title
-- first-turn triage sets the session agent category and instruction chain
+- first-turn triage sets the session agent area
 - completed or failed turns may update agent-owned conversation status metadata
 
 Data:
 
 - `title`
 - `title_source`
-- optional `agent_category`
-- optional `instruction_names`
+- optional `agent_area`
 - optional `session_metadata`
 
 Current `session_metadata` content used by the prototype:
@@ -906,7 +905,7 @@ Frontend guidance:
 - treat this as the backend authority for the session name
 - replace any provisional title already shown for that `session_id`
 - do not create a new session entry when this event arrives; it is an update to the existing session
-- optionally show the selected agent category in frontend chrome or session details
+- optionally show the selected agent area in frontend chrome or session details
 - if `session_metadata.conversation_status` is present, treat it as the latest backend-owned conversation status snapshot for that session
 - the frontend may show token totals and estimated spend from this block
 - `total_estimated_cost_usd` is the cumulative estimate for this agent record based
@@ -922,8 +921,7 @@ Example:
   "data": {
     "title": "Check Python Version on Windows",
     "title_source": "triage",
-    "agent_category": "coding_assistant",
-    "instruction_names": ["core_identity", "reasoning_loop", "coding_assistant"],
+    "agent_area": "software_engineering",
     "session_metadata": {
       "conversation_status": {
         "provider": "openai",
@@ -1153,7 +1151,7 @@ runtime wrapper is removed.
 
 Data (started):
 
-- `subagent_type`
+- `subagent_area`
 - `subagent_runtime_id`
 - optional `task_name`
 - `parent_turn_signature`
@@ -1162,7 +1160,7 @@ Data (started):
 
 Data (completed):
 
-- `subagent_type`, `subagent_runtime_id`, `parent_turn_signature`,
+- `subagent_area`, `subagent_runtime_id`, `parent_turn_signature`,
   `parent_tool_signature`
 - `tool_calls`
 - `reference_count`
@@ -1170,7 +1168,7 @@ Data (completed):
 
 Data (failed):
 
-- `subagent_type`, `subagent_runtime_id`, `parent_turn_signature`,
+- `subagent_area`, `subagent_runtime_id`, `parent_turn_signature`,
   `parent_tool_signature`
 - `error`
 
@@ -1292,8 +1290,7 @@ Current safe fields the backend understands:
 - `model`
 - `credential_name` (resolved authoritatively from the selected model catalog
   entry)
-- `agent_category`
-- `instruction_names`
+- `agent_area`
 - `user_system_prompt`
 - `enable_session_memory`
 - `enable_user_profile_memory`
@@ -1307,9 +1304,10 @@ Notes:
 - it is used to seed the in-memory secret store
 - it is not meant to be persisted in storage
 - later requests may reuse a configured `secret_name`
-- `agent_category` is backend-owned for normal triage flows, but may be set to `custom` when explicit instruction names are provided directly
-- `instruction_names` selects backend-owned markdown instructions by name
-- `user_system_prompt` is optional user-provided prompt text layered after the backend instruction chain
+- `agent_area` is backend-owned for normal triage flows and selects a validated
+  working-area prompt from the canonical area registry
+- `user_system_prompt` is optional user-provided text injected after the area and
+  behavior guide and before tool-call instructions
 - `enable_session_memory` defaults to on and controls simple session-memory retrieval/write behavior
 - `enable_user_profile_memory` is scaffolded for now and defaults to off
 - `enable_long_term_memory` is scaffolded for now and defaults to off

@@ -247,7 +247,7 @@ class GatewayEventSink(RuntimeEventSink):
         self.emit(
             InterfaceEndpoint.PortDataType.SUBAGENT_STARTED,
             SubagentStarted(
-                subagent_type=info.subagent_type,
+                subagent_area=info.subagent_area,
                 subagent_runtime_id=info.subagent_runtime_id,
                 parent_signature=info.parent_signature,
                 parent_tool_signature=info.parent_tool_signature,
@@ -263,7 +263,7 @@ class GatewayEventSink(RuntimeEventSink):
         self.emit(
             InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED,
             SubagentCompleted(
-                subagent_type=info.subagent_type,
+                subagent_area=info.subagent_area,
                 subagent_runtime_id=info.subagent_runtime_id,
                 parent_signature=info.parent_signature,
                 parent_tool_signature=info.parent_tool_signature,
@@ -280,7 +280,7 @@ class GatewayEventSink(RuntimeEventSink):
         self.emit(
             InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED,
             SubagentYielded(
-                subagent_type=info.subagent_type,
+                subagent_area=info.subagent_area,
                 subagent_runtime_id=info.subagent_runtime_id,
                 parent_signature=info.parent_signature,
                 parent_tool_signature=info.parent_tool_signature,
@@ -297,7 +297,7 @@ class GatewayEventSink(RuntimeEventSink):
         self.emit(
             InterfaceEndpoint.PortDataType.SUBAGENT_FAILED,
             SubagentFailed(
-                subagent_type=info.subagent_type,
+                subagent_area=info.subagent_area,
                 subagent_runtime_id=info.subagent_runtime_id,
                 parent_signature=info.parent_signature,
                 parent_tool_signature=info.parent_tool_signature,

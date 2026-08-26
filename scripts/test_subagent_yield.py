@@ -102,7 +102,7 @@ class YieldGateway:
                     id="delegate_yield_test",
                     name="start_subagent",
                     arguments={
-                        "subagent_type": "coding_engineer",
+                        "area": "software_engineering",
                         "task_name": "yield a detached job",
                         "task": "Start the detached verification job, then yield it to me.",
                     },
@@ -180,7 +180,7 @@ class OwnedJobGateway:
                     id="delegate_owned_job",
                     name="start_subagent",
                     arguments={
-                        "subagent_type": "coding_engineer",
+                        "area": "software_engineering",
                         "task_name": "retain detached job",
                         "task": "Start the job, keep ownership, and report its result.",
                     },
@@ -236,7 +236,7 @@ def main() -> int:
             _submit(
                 bus,
                 InterfaceEndpoint.PortDataType.SESSION_CREATE,
-                SessionCreate(session_config={"agent_category": "general_assistant"}),
+                SessionCreate(session_config={"agent_area": "general"}),
             )
             created = _wait(
                 inbox,
@@ -332,7 +332,7 @@ def main() -> int:
             _submit(
                 bus,
                 InterfaceEndpoint.PortDataType.SESSION_CREATE,
-                SessionCreate(session_config={"agent_category": "general_assistant"}),
+                SessionCreate(session_config={"agent_area": "general"}),
             )
             created = _wait(
                 inbox,

@@ -90,7 +90,7 @@ def _create_orchestrated_session(app, bus, inbox):
         build_workflow_package(
             OrchestratorEndpoint.PortDataType.SESSION_CREATE,
             SessionCreate(
-                session_config={"agent_category": "general_assistant"}
+                session_config={"agent_area": "general"}
             ),
             source=Source.FRONTEND,
             signature=signature,
@@ -136,7 +136,7 @@ class RecordingModelGateway:
         role = "other"
         if "start_subagent" in tool_names:
             role = "major"
-        elif system_prompt and "coding engineer" in system_prompt.lower():
+        elif system_prompt and "CRITICAL STEPS:" in system_prompt:
             role = "subagent"
         self.calls.append(
             RecordedCall(
@@ -253,7 +253,7 @@ def main() -> int:
         session = _create_orchestrated_session(app, bus, inbox)
         print(f"session: {session.session_id}")
         main_agent = session.agents[session.main_runtime_id]
-        print(f"major instruction chain: {main_agent.config['instruction_names']}\n")
+        print(f"major working area: {main_agent.config['agent_area']}\n")
 
         response_text = _run_orchestrated_turn(
             bus,

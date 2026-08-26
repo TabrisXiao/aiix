@@ -152,7 +152,7 @@ def build_session_canonical_contexts(
                     origin=InferenceOrigin(
                         session_id=session.session_id,
                         runtime_id=agent.runtime_id,
-                        agent_type=agent.agent_type,
+                        agent_area=agent.agent_area,
                         workspace=agent.workspace,
                         parent_runtime_id=agent.parent_runtime_id,
                     ),

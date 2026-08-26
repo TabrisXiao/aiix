@@ -196,7 +196,7 @@ class AgentRecord:
     """
 
     runtime_id: str
-    agent_type: str
+    agent_area: str
     workspace: str
     model: str
     adapter_type: str
@@ -210,7 +210,7 @@ class AgentRecord:
     metadata: dict[str, Any] = field(default_factory=dict)
     messages: list["MessageRecord"] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, is_main: bool = False) -> dict[str, Any]:
         """Convert the record into its compact nested session representation."""
 
         payload: dict[str, Any] = {
@@ -221,8 +221,8 @@ class AgentRecord:
             "metadata": dict(self.metadata),
             "messages": [message.to_dict() for message in self.messages],
         }
-        if self.agent_type != "main":
-            payload["profile"] = self.agent_type
+        if not is_main:
+            payload["area"] = self.agent_area
         if self.appended_message is not None:
             payload["appended_message"] = self.appended_message
         if self.parent_runtime_id is not None:
@@ -242,19 +242,22 @@ class AgentRecord:
     ) -> "AgentRecord":
         """Build an unresolved in-memory agent from compact stored JSON data."""
 
-        raw_profile = payload.get("profile")
+        config = dict(payload.get("config", {}))
+        raw_area = payload.get("area", payload.get("profile"))
         if is_main:
-            if raw_profile is not None:
-                raise ValueError("The main agent cannot declare a child profile.")
-            agent_type = "main"
+            if raw_area is not None:
+                raise ValueError("The main agent cannot declare a child area.")
+            agent_area = str(
+                config.get("agent_area", config.get("agent_category", ""))
+            ).strip()
         else:
-            agent_type = str(raw_profile or "").strip()
-            if not agent_type:
-                raise ValueError("Every child agent must declare a profile.")
+            agent_area = str(raw_area or "").strip()
+            if not agent_area:
+                raise ValueError("Every child agent must declare an area.")
 
         return cls(
             runtime_id=runtime_id,
-            agent_type=agent_type,
+            agent_area=agent_area,
             workspace=workspace,
             model=str(payload["model"]),
             adapter_type="",
@@ -276,7 +279,7 @@ class AgentRecord:
                 if payload.get("task_name") is not None
                 else None
             ),
-            config=dict(payload.get("config", {})),
+            config=config,
             metadata=dict(payload.get("metadata", {})),
             messages=[
                 MessageRecord.from_dict(item)
@@ -320,7 +323,7 @@ class SessionRecord:
             "main_runtime_id": self.main_runtime_id,
             "runtime_ids": list(self.runtime_ids),
             "agents": {
-                runtime_id: agent.to_dict()
+                runtime_id: agent.to_dict(is_main=runtime_id == self.main_runtime_id)
                 for runtime_id, agent in self.agents.items()
             },
             "command_tool_calls": [
