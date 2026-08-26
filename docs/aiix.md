@@ -701,15 +701,14 @@ The implementation relies on these rules:
 | Persistence | `src/aiix/domain/models.py`, `src/aiix/storage/base.py`, `filesystem.py` |
 | Recovery/retention | `src/aiix/bootstrap.py`, `runtime_registry.py`, `runtime_retention.py` |
 | Shared frontend protocol | `src/aiix_interface/protocol.py`, `gateway_client.py`, `commands.py` |
-| Deterministic workflow replay | `src/aiix_test/mock_agent.py`, `replay_producer.py`, `replay_runner.py`; cases in `src/test/replays/` |
+| Deterministic workflow replay | `src/aiix_test/mock_agent.py`, `replay_producer.py`, `replay_runner.py`; cases in `tests/replays/` |
 | Frontends | `src/aiix_cli/`, `src/aiix_tui/` |
 
 ## 17. Deterministic local-workflow replay
 
 The test-support package is imported as `aiix_test`. Its executable package uses
 that name instead of `test` because Python already reserves `test` for its standard
-library suite; generated repository cases still live under the requested
-`src/test/replays/` folder.
+library suite; checked-in repository cases live under `tests/replays/`.
 
 `ReplayProducer` converts one durable session JSON file into a versioned
 `mock_replay_session` JSON script. The script deliberately separates:
@@ -752,7 +751,8 @@ redirect it to an isolated checkout or temporary directory. A successful run
 requires every scripted response to be consumed and every frontend request to close.
 
 From the TUI, `/debug.make_replay <test_name>` snapshots the active durable session
-to `src/test/replays/<test_name>.json`. The command is registered in the shared
+to `<AIIX_HOME>/replays/<test_name>.json`, normally
+`~/.aiix/replays/<test_name>.json`. The command is registered in the shared
 interface protocol and is consequently also available in the CLI. Test names are
 restricted to letters, numbers, dot, underscore, and hyphen. Set
 `AIIX_REPLAY_CASES_DIR` to redirect output for CI or disposable runs.

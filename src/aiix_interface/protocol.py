@@ -1111,11 +1111,15 @@ class InterfaceProtocol:
             raise InterfaceError("No active session exists.")
         session_path = self.config.sessions_dir / f"{self.session_id}.json"
         try:
-            from aiix_test.replay_producer import ReplayProducer
+            from aiix_test.replay_producer import (
+                ReplayProducer,
+                default_replay_directory,
+            )
 
             destination, artifact = ReplayProducer.produce(
                 session_path,
                 test_name,
+                destination_dir=default_replay_directory(self.config.workspace),
             )
             return {
                 "path": str(destination),

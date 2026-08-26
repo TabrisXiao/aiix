@@ -423,7 +423,7 @@ def main() -> int:
         previous_home = os.environ.get("AIIX_HOME")
         previous_cases = os.environ.get("AIIX_REPLAY_CASES_DIR")
         os.environ["AIIX_HOME"] = temp_dir
-        os.environ["AIIX_REPLAY_CASES_DIR"] = str(Path(temp_dir) / "cases")
+        os.environ.pop("AIIX_REPLAY_CASES_DIR", None)
         try:
             config = InterfaceConfig.load()
             app = InProcApp(config)
@@ -439,7 +439,7 @@ def main() -> int:
                 )
                 assert response.status["code"] == "REPLAY_CREATED"
                 destination = Path(response.data["path"])
-                assert destination == Path(temp_dir) / "cases" / "tui_case.json"
+                assert destination == Path(temp_dir) / "replays" / "tui_case.json"
                 produced = json.loads(destination.read_text(encoding="utf-8"))
                 assert produced["kind"] == "mock_replay_session"
                 assert produced["test_name"] == "tui_case"

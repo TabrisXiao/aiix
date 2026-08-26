@@ -46,7 +46,7 @@ aiix --load
 Run a generated workflow replay automatically in the TUI:
 
 ```powershell
-aiix --replay .\src\test\replays\<test_name>.json
+aiix --replay .\tests\replays\<test_name>.json
 ```
 
 Replay mode uses the scripted mock agent, needs no provider credential, and leaves

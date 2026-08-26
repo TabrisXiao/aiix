@@ -22,7 +22,7 @@ Top-level packages:
 - `src/modules/`: optional official feature modules. Each module uses the folder name
   as its ID and exports `module.py:create_module`; official modules have no manifest.
 - `src/aiix_test/`: deterministic mock-agent gateway, session-to-replay producer,
-  and replay runner. Generated replay cases live in `src/test/replays/`; the runtime
+  and replay runner. Checked-in replay cases live in `tests/replays/`; the runtime
   package avoids the name `test` because that is Python's standard-library suite.
   `aiix --replay <path>` runs a case automatically in an isolated, read-only TUI
   replay session.
@@ -166,7 +166,7 @@ runtime record, worker, or operation artifact is published.
 | Optional feature modules | `src/aiix/modules/`, `src/modules/` | `bootstrap.py`, tool/context registries, module runtime and installer tests |
 | CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
 | TUI | `aiix_tui/app.py` | `test_tui_interface.py` |
-| Deterministic workflow replay | `aiix_test/replay_producer.py`, `mock_agent.py` | `replay_runner.py`, `test_replay_module.py`, `src/test/replays/` |
+| Deterministic workflow replay | `aiix_test/replay_producer.py`, `mock_agent.py` | `replay_runner.py`, `test_replay_module.py`, `tests/replays/` |
 
 ## Cross-layer change checklists
 

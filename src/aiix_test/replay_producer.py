@@ -10,19 +10,25 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from aiix.domain.models import AgentRecord, SessionRecord
+from aiix_interface.config import REPLAYS_DIRNAME, default_workspace
 from aiix_test.mock_agent import REPLAY_SCHEMA_VERSION, load_replay
 
 REPLAY_CASES_ENV = "AIIX_REPLAY_CASES_DIR"
 _TEST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
-def default_replay_directory() -> Path:
-    """Return the writable case directory, overridable for isolated test runs."""
+def default_replay_directory(workspace: Path | str | None = None) -> Path:
+    """Return the workspace replay directory, overridable for isolated runs."""
 
     override = os.getenv(REPLAY_CASES_ENV)
     if override and override.strip():
         return Path(override).expanduser().resolve()
-    return Path(__file__).resolve().parents[1] / "test" / "replays"
+    workspace_root = (
+        Path(workspace).expanduser()
+        if workspace is not None
+        else default_workspace()
+    )
+    return (workspace_root / REPLAYS_DIRNAME).resolve()
 
 
 def _recorded_confirmation_decisions(agent: AgentRecord) -> dict[str, str]:

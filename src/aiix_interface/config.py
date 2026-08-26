@@ -11,10 +11,11 @@ instead. Settings resolve with a clear precedence (later wins):
 4. explicit overrides passed by the frontend (CLI flags, TUI options)
 
 The **workspace** is a per-user `.aiix` folder that holds `config.json`, a
-`sessions/` folder (backend session data, for restore), and a `temp/` folder. It
-lives at `~/.aiix` by default, or at `$AIIX_HOME` when set (tests point that at a
-temporary directory). The frontend prepares it before `GatewayClient` initializes
-the orchestration workspace.
+`sessions/` folder (backend session data, for restore), a `replays/` folder for
+generated deterministic cases, and a `temp/` folder. It lives at `~/.aiix` by
+default, or at `$AIIX_HOME` when set (tests point that at a temporary directory).
+The frontend prepares it before `GatewayClient` initializes the orchestration
+workspace.
 
 Unknown keys in the config file are ignored so the file stays forward-compatible.
 """
@@ -34,6 +35,7 @@ DEFAULT_WORKSPACE_DIR = ".aiix"
 CONFIG_FILENAME = "config.json"
 SESSIONS_DIRNAME = "sessions"
 TEMP_DIRNAME = "temp"
+REPLAYS_DIRNAME = "replays"
 
 # The frontend-owned defaults shipped with the package: the `cli` and `secrets`
 # sections. When preparing the workspace, the frontend combines these with the
@@ -126,7 +128,7 @@ def default_workspace() -> Path:
 class InterfaceConfig:
     """Hold the resolved settings the interface layer uses to run a session."""
 
-    # The per-user `.aiix` workspace (config.json, sessions/, temp/).
+    # The per-user `.aiix` workspace (config.json, sessions/, replays/, temp/).
     workspace: Path
 
     # Interface-layer behavior (the `cli` section of config.json).
@@ -229,6 +231,12 @@ class InterfaceConfig:
         """Return the workspace folder for temporary files."""
 
         return self.workspace / TEMP_DIRNAME
+
+    @property
+    def replays_dir(self) -> Path:
+        """Return the workspace folder for generated deterministic replays."""
+
+        return self.workspace / REPLAYS_DIRNAME
 
     def ensure_workspace(self, force: bool = False) -> dict[str, Any]:
         """Ensure the workspace exists and holds a `config.json` for the backend.

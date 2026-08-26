@@ -233,7 +233,7 @@
                           "recheck/",
                           "scripts/test_workflow_module.py",
                           "src/modules/workflow/",
-                          "src/test/replays/test.json",
+                          "tests/replays/test.json",
                           "wtest/"
                         ]
                       }
