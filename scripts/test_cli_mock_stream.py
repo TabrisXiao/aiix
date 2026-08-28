@@ -58,7 +58,7 @@ def main() -> int:
             capture_output=True,
             check=False,
         )
-        debug_session_files = list(debug_bundle.glob("sess_*.json"))
+        debug_session_files = list(debug_bundle.glob("session.json"))
         debug_has_config = (debug_bundle / "config.json").is_file()
         debug_chat = (
             (debug_bundle / "chat.txt").read_text(encoding="utf-8")
@@ -67,7 +67,7 @@ def main() -> int:
         )
         effective_shell_arguments = None
         conversation_statuses: list[dict[str, object]] = []
-        for session_path in (Path(temp_dir) / "sessions").glob("sess_*.json"):
+        for session_path in (Path(temp_dir) / "sessions").glob("*/session.json"):
             session_payload = json.loads(session_path.read_text(encoding="utf-8"))
             for agent in session_payload.get("agents", {}).values():
                 status = agent.get("metadata", {}).get("conversation_status")

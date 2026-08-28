@@ -35,6 +35,13 @@ class ShellExecutionPayload:
     request: Any
 
 
+@dataclass(slots=True, frozen=True)
+class InternetAccessPayload:
+    """Describe one signed operation handled by the internet access runtime."""
+
+    request: Any
+
+
 class AgentRuntimeModule:
     """Own one session agent engine inside its `RuntimeObject`."""
 
@@ -130,6 +137,34 @@ class ShellExecutionRuntime:
         """Detach monitoring while leaving durable detached supervisors alive."""
 
         self.shell_jobs.stop(reason)
+
+
+class InternetAccessRuntime:
+    """Execute bounded parallel internet operations in a dedicated runtime."""
+
+    class PortDataType(str, Enum):
+        TOOL_EXEC = "internet_access.tool.exec"
+        UPDATE = "internet_access.update"
+
+    def __init__(
+        self,
+        execute: Callable[[RuntimeOperationContext, InternetAccessPayload], Any],
+    ) -> None:
+        self._execute = execute
+
+    def run(
+        self,
+        context: RuntimeOperationContext,
+        payload: InternetAccessPayload,
+    ) -> Any:
+        return self._execute(context, payload)
+
+    def cancel(self, context: RuntimeOperationContext, reason: str) -> None:
+        _ = reason
+        context.cancellation.cancel()
+
+    def close(self, reason: str) -> None:
+        _ = reason
 
 
 class SubagentRuntimeModule:

@@ -14,6 +14,7 @@ DEFAULT_SECRET_NAME = "openai_api_key"
 SECRET_ENVIRONMENT_VARIABLES = {
     "openai_api_key": "OPENAI_API_KEY",
     "claude_api_key": "ANTHROPIC_API_KEY",
+    "brave_search_api_key": "BRAVE_SEARCH_API_KEY",
 }
 
 

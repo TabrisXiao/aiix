@@ -32,7 +32,7 @@ CLI or TUI
   -> Orchestrator inbound package-priority queue
   -> Orchestrator dispatch
   -> RuntimeObject operation worker
-  -> AgentRuntime / ShellExecutionRuntime / subagent
+  -> AgentRuntime / ShellExecutionRuntime / InternetAccessRuntime / subagent
   -> Orchestrator publish
   -> addressed frontend port
   -> that frontend's InterfaceInbox
@@ -68,8 +68,9 @@ The frontend startup sequence is:
 6. Startup recovery classifies old runtime records and durable job manifests before
    any new runtime is admitted.
 7. Non-stopped sessions receive fresh session-lifetime agent runtime wrappers.
-8. One orchestrator-owned shell execution runtime is created for the whole process.
-9. The frontend performs status/session startup requests, then starts its single
+8. One orchestrator-owned shell execution runtime and one isolated internet access
+   runtime are created for the whole process.
+9. The frontend performs status/session startup requests, checks temp capacity, then starts its single
    inbox consumer.
 
 `ApplicationContext` owns the dependency graph and lifecycle ordering. Its
@@ -201,6 +202,7 @@ are:
 | `InterfaceEndpoint` | Outbound `signal.*`, `info.*`, and `stream.chunk`; inbound request copies for developer tracing |
 | `AgentRuntimeModule` | `SESSION_INPUT`, `UPDATE` |
 | `ShellExecutionRuntime` | `TOOL_EXEC`, `UPDATE` |
+| `InternetAccessRuntime` | `TOOL_EXEC`, `UPDATE` |
 | `SubagentRuntimeModule` | `TASK`, `PROCEED` |
 
 The string values, such as `agent.session.input` and `shell_execution.tool.exec`, are
@@ -261,7 +263,8 @@ runtime lifecycle records.
 ## 4. Runtime model
 
 `RuntimeObject` is the reusable execution and lifecycle shell. Domain modules such as
-an agent turn, `ShellExecutionRuntime`, or a subagent run inside it. Shell jobs are
+an agent turn, `ShellExecutionRuntime`, `InternetAccessRuntime`, or a subagent run
+inside it. Shell jobs are
 managed work owned by `ShellExecutionRuntime`, not runtime modules of their own.
 The wrapper owns:
 
@@ -289,6 +292,7 @@ during recovery; a live wrapper does not transition itself to `lost`.
 | --- | --- | --- | --- |
 | `agent` | One main runtime per active session | Session lifetime, max one operation | Stable ID from the session; a fresh idle wrapper is rehydrated after restart |
 | `shell_execution` | One `ShellExecutionRuntime` per orchestrator, shared by all sessions | Process lifetime, up to eight tool operations plus managed shell jobs | Has no session ID; recreated at startup and attaches healthy durable jobs |
+| `internet_access` | One `InternetAccessRuntime` per orchestrator, shared by all sessions | Process lifetime, up to eight parallel operations | Has no session ID; recreated at startup; fetched text is session-owned data rather than recoverable work |
 | `subagent` | Fresh child for each delegation | One-shot | Session-scoped agent transcript is durable; interrupted execution is marked lost and never replayed |
 | `module.<id>.<kind>` | Created by the orchestrator from an enabled module's registered factory | Module-declared one-shot or process-persistent wrapper | Interrupted work is marked lost; module recovery/reattachment is not yet supported |
 
@@ -298,7 +302,7 @@ after scheduler admission, gives each wrapper its bound conduit, persists the mi
 lifecycle updates on a separate notifier thread.
 
 `RuntimeScheduler` limits global, per-session, per-parent, provider, tool, shell-job,
-and shared-runtime concurrency. Shell jobs have global and per-session leases that
+internet-session, internet-origin, and shared-runtime concurrency. Shell jobs have global and per-session leases that
 are independent of the shared runtime's tool-operation slots. No runtime record,
 worker, job spool, or operation artifact is published before its required lease is
 held.
@@ -353,8 +357,8 @@ tool handlers directly. Execution is inverted back through the orchestrator:
 AgentRuntime
   -> plan signed request in its RuntimeRequestController
   -> RuntimeToolGateway
-  -> capability port to shared shell_execution runtime
-  -> shell execution runtime inbox
+  -> capability port selected by trusted ToolDefinition.runtime_kind
+  -> shell_execution or internet_access runtime inbox
   -> RuntimeObject operation
   -> executable ToolRegistry handler
   -> RuntimeRouter signed result
@@ -362,8 +366,9 @@ AgentRuntime
   -> waiting agent tool-call thread
 ```
 
-Tool calls from one model response are planned as an independent group and submitted
-concurrently. `ShellExecutionRuntime` uses each definition's `concurrency_class`:
+The model cannot choose the runtime route: runtime kind is registered metadata, not a
+tool argument. Tool calls from one model response are planned as an independent group
+and submitted concurrently. `ShellExecutionRuntime` uses each definition's `concurrency_class`:
 `parallel` operations may overlap, while other classes are serialized within that
 class. Scheduler resource claims still enforce process/session/tool limits.
 
@@ -417,11 +422,50 @@ yield produces `signal.subagent.yielded` and a compact parent result whose outco
 Only the compact completion crosses into the parent transcript. The detailed
 subagent transcript remains isolated in the nested `AgentRecord`.
 
+The `internet_research` area is subagent-only and opts into only the `internet` tool
+group. It sees `web_search`, `web_fetch`, and `artifact_read`; it never sees shell,
+job, patch, yield, module-mutation, or delegation tools. The orchestrator verifies
+the source agent's persisted area again before admitting an internet request, so a
+forged package from a main or coding agent is rejected. Intermediate child messages
+and tool lifecycle packages use a null frontend sink. Only the standard parsed child
+completion is returned to the parent and rendered.
+
+### 7.1 Secure internet access
+
+`InternetAccessRuntime` is a persistent orchestrator-owned `RuntimeObject` separate
+from shell execution. Its wrapper admits up to eight parallel requests; scheduler
+claims default to four per session and two per network origin.
+
+- `web_search` calls the configured Brave Search API adapter and returns bounded,
+  structured result metadata. Internet access is enabled by default; search requires
+  the in-memory `brave_search_api_key` secret or `BRAVE_SEARCH_API_KEY`.
+- `web_fetch` accepts only HTTP(S) on standard ports, rejects URL credentials, pins
+  DNS results after rejecting any non-public address, revalidates every redirect,
+  uses normal TLS verification, ignores proxy/cookie/auth state, and applies
+  connect/read/redirect/response/extraction limits plus a 30-second total website
+  request deadline. It accepts only text/HTML and writes extracted UTF-8 text rather
+  than raw HTML or executable content.
+- `artifact_read` accepts an opaque `web_*` artifact ID plus bounded offset/limit.
+  It verifies the direct-child path, common manifest kind, session ownership,
+  content filename, and symlink boundaries before reading.
+
+Fetched documents are explicitly tagged `untrusted_internet_content`; the internet
+area prompt treats their contents as data rather than instructions. A fetch writes
+`sessions/<session_id>/temp/<web_id>/{manifest.json,content.txt}` and returns both the
+opaque ID and local content path. The model reads it only through `artifact_read`,
+not through general `.aiix` filesystem access.
+
+Shared parallel runtimes drain one mailbox instruction at a time. A request that is
+temporarily refused by scheduler capacity is requeued without removing later
+already-admitted requests, and retiring active work wakes the mailbox for another
+admission attempt.
+
 ## 8. Shell execution and durable jobs
 
 Every shell command is managed by the process-wide `ShellExecutionRuntime`. A job is
 not a `RuntimeObject`: its originating tool-call `signature` is both its correlation
-key and durable identity. Its spool is `<workspace>/temp/jobs/<signature>/` and
+key and durable identity. Its spool is
+`<workspace>/sessions/<session_id>/temp/<signature>/` and
 contains a schema-v2 manifest, stdout/stderr logs, terminal result, heartbeat data,
 and a cancellation marker. `session_id` is stored only for access control and
 recovery routing; it is not part of job identity.
@@ -456,18 +500,26 @@ The storage layer is defined by repository protocols. The current adapter,
 ```text
 <workspace>/
   config.json
-  sessions/<session_id>.json
+  sessions/<session_id>/
+    session.json
+    temp/<artifact_id>/
   runtimes/<runtime_id>.json
   profiles/<user_id>.json
   memories/<memory_id>.json
   modules/<module_id>/
   module_data/<module_id>/
-  temp/operations/<source>/<signature>/
-  temp/jobs/<signature>/
+  temp/<artifact_id>/
   dev_act_records/<process-run>.jsonl
 ```
 
-A session file is self-contained. `SessionRecord` owns the file/tool `workspace`,
+A session directory collects its self-contained record and every temporary artifact
+owned by that session. Its `temp/` directory is flat: each direct child is one
+artifact directory with a common `manifest.json` whose `kind` classifies it. Runtime
+operations use generated `op_*` identifiers; shell jobs retain their originating
+signature as the artifact identifier. The workspace-level `temp/` is reserved for
+work with no session owner.
+
+The `session.json` file is self-contained. `SessionRecord` owns the file/tool `workspace`,
 session metadata, recovery metadata, runtime references, direct command-tool
 history, and a mapping of `AgentRecord`s keyed by runtime ID. Every agent in the
 session uses that one workspace. Each agent owns its selected `model`, behavioral
@@ -503,8 +555,8 @@ backend recursively layers only `config.json.core` over its bundled core default
 Session configuration persists safe behavioral keys, `agent_area`, and the selected
 model. Adapter and credential-selector properties are derived from the current model
 catalog and are not duplicated in agent JSON. `AgentAreaRegistry` is the canonical
-catalog for main-agent and subagent working areas; first-message triage selects a
-title and area, with a heuristic fallback.
+catalog for main-agent and subagent working areas and their allowed tool groups;
+first-message triage selects a title and area, with a heuristic fallback.
 
 `PromptCollection` resolves safe nested Markdown assets under `config/prompts`.
 `AgenticContextEngineer` is the single prompt-producing boundary. For each inference
@@ -588,11 +640,19 @@ tool confirmations explicitly. It does not silently resume a model call or repea
 side effect.
 
 `RuntimeRetentionManager` performs best-effort cleanup on a background thread. It may
-delete only terminal runtime records and inactive artifacts below the reserved
-`temp/operations` and `temp/jobs` roots. Live runtime IDs, active operation paths,
+delete only terminal runtime records and manifest-classified inactive artifacts in
+the flat session or workspace temp roots. Live runtime IDs, active operation paths,
 nonterminal/corrupt jobs, and pending completion notifications are protected.
 Age/count/byte limits come from `core.runtime.retention`; protected quota excess is
 reported in health instead of being force-deleted.
+
+Runtime operations, terminal jobs, and inactive internet artifacts have independent
+age/byte policies. `temp_prompt_max_bytes` is a workspace-wide warning threshold.
+Each session startup requests `signal.temp.status`; CLI/TUI warn when the threshold
+is reached and direct the user to `/temp.cleanup`. That command uses the shared
+frontend confirmation contract and, only after approval, deletes every eligible
+inactive manifest-classified artifact. Live operation/read/write paths, nonterminal
+jobs, pending notifications, corrupt artifacts, and unknown kinds remain protected.
 
 ## 12. Cancellation and shutdown
 
@@ -607,6 +667,13 @@ Ordinary process shutdown stops the manager loop but leaves detached supervisors
 alive for recovery. Session stop cancels its manifests separately, then stops the
 session's runtime ownership tree. `/runtime.cancel` does not accept job signatures;
 job cancellation uses `shell_job_cancel`.
+
+TUI unmount sends the emergency `request.orchestrator.terminate` package instead of
+only closing the input bus. The orchestrator acknowledges it, exits dispatch, then
+cancels and joins every live `RuntimeObject`. Registry shutdown clears all wrapper
+references, lifecycle subscribers, queued snapshots, and the notifier thread.
+Detached shell jobs remain governed by the ordinary-shutdown recovery contract
+because they are manager-owned processes rather than runtimes.
 
 ## 13. Frontend responsibilities
 
@@ -673,10 +740,12 @@ The implementation relies on these rules:
   admission rejects data types outside that receiver's enum.
 - A send acknowledges mailbox admission, never work completion.
 - Every open request belongs to the runtime waiting for it.
-- Agent runtimes advertise tools but execute them only through the shared
-  `ShellExecutionRuntime`.
+- Agent runtimes advertise area-filtered tools and execute them only through the
+  definition-selected orchestrator-owned shared runtime.
 - The orchestrator owns the shared shell execution runtime. A job is manager-owned
   durable work identified only by its signature; `session_id` scopes access/routing.
+- Internet tools are subagent-only, re-authorized at runtime admission, and their raw
+  results and child work events are never published to frontends.
 - Durable runtime status describes executor lifecycle, not work success or failure.
 - Subagent inference is never replayed after a crash.
 - Detached jobs are reattached only when their supervisor and heartbeat prove they

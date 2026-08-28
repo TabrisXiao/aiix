@@ -93,7 +93,7 @@ def main() -> int:
             record,
             module,
             storage.runtimes,
-            storage.layout.temp_dir,
+            storage.layout.temp_artifact_root,
         )
         results: list[object] = []
         errors: list[BaseException] = []
@@ -207,6 +207,18 @@ def main() -> int:
         cancel_waiter.join(timeout=2.0)
         assert cancelled_wait and "cancelled-response" in cancelled_wait[0]
         controller.forget(("cancelled-response",))
+
+        runtime.queue_instruction(RuntimeInstruction("sig_first", "first"))
+        runtime.queue_instruction(RuntimeInstruction("sig_second", "second"))
+        runtime.queue_instruction(RuntimeInstruction("sig_third", "third"))
+        assert [
+            item.payload for item in runtime.drain_instructions(max_items=1)
+        ] == ["first"]
+        assert runtime.check_status().pending_instructions == 2
+        assert [item.payload for item in runtime.drain_instructions()] == [
+            "second",
+            "third",
+        ]
 
         runtime.queue_instruction(RuntimeInstruction("sig_instruction", "more context"))
         assert runtime.check_status().pending_instructions == 1

@@ -134,7 +134,9 @@ def _kill_supervisor(job_dir: Path) -> None:
     """Terminate a job's supervisor tree so its temp directory can be removed."""
 
     try:
-        manifest = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+        manifest = json.loads(
+            (job_dir / "manifest.json").read_text(encoding="utf-8")
+        )
         pid = int(manifest.get("supervisor_pid") or 0)
     except (OSError, ValueError, TypeError):
         return
@@ -189,7 +191,7 @@ def _test_job_finished_while_down_is_delivered_not_lost() -> int:
 
         # What the supervisor writes when the command ends. aiix is down, so nobody
         # reads it until the next startup.
-        job_dir = root / "temp" / "jobs" / signature
+        job_dir = root / "sessions" / session.session_id / "temp" / signature
         finished_at = "2026-01-01T00:00:00+00:00"
         (job_dir / "result.json").write_text(
             json.dumps(
@@ -224,7 +226,7 @@ def _test_job_finished_while_down_is_delivered_not_lost() -> int:
 
             # And the obligation to report is written down, so the agent is told.
             manifest = json.loads(
-                (job_dir / "job.json").read_text(encoding="utf-8")
+                (job_dir / "manifest.json").read_text(encoding="utf-8")
             )
             assert manifest["status"] == "succeeded", manifest["status"]
             notification = manifest.get("notification")
@@ -492,7 +494,10 @@ def main() -> int:
 
         # Required manifest reads retry a transient decode/sharing window rather
         # than reporting that an existing durable job disappeared.
-        manifest_path = app.shell_execution.jobs_root / signature / "job.json"
+        manifest_path = (
+            recovered_app.shell_execution.store.job_dir(signature)
+            / "manifest.json"
+        )
         manifest_path.write_text("{", encoding="utf-8")
 
         def restore_manifest() -> None:

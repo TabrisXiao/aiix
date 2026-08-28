@@ -149,7 +149,9 @@ def _seed_session(
         "recovery_payload": {},
     }
     payload["agents"].update(extra_agents or {})
-    (sessions_dir / f"{session_id}.json").write_text(
+    session_dir = sessions_dir / session_id
+    session_dir.mkdir(parents=False, exist_ok=True)
+    (session_dir / "session.json").write_text(
         json.dumps(payload, indent=2),
         encoding="utf-8",
     )
@@ -164,6 +166,7 @@ async def _run() -> None:
             os.environ["AIIX_HOME"] = workspace
             os.environ["AIIX_MODEL_BACKEND"] = "mock"
             app = AiixApp()
+            runtime_registry = None
             async with app.run_test() as pilot:
                 assert app.theme == "aiix"
                 assert app.get_css_variables()["panel"] == AIIX_THEME.panel
@@ -184,6 +187,8 @@ async def _run() -> None:
                         break
                     await pilot.pause(0.05)
                 assert app._connected, _transcript(app)
+                assert app._orchestrator.context is not None  # noqa: SLF001
+                runtime_registry = app._orchestrator.context.runtime_registry  # noqa: SLF001
                 assert _transcript(app) == ""
                 status_widget = app.query_one("#status", Static)
                 assert "ready" not in str(status_widget.render()).lower()
@@ -778,6 +783,12 @@ async def _run() -> None:
                 await _wait_for(app, pilot, "Your Python version is")
                 assert "run> stdout:" not in _transcript(app)
 
+            assert app._orchestrator_thread is not None  # noqa: SLF001
+            assert not app._orchestrator_thread.is_alive()  # noqa: SLF001
+            assert runtime_registry is not None
+            assert runtime_registry.protected_runtime_ids() == set()
+            assert runtime_registry._notifier is None  # noqa: SLF001
+
         with tempfile.TemporaryDirectory() as interrupt_workspace:
             os.environ["AIIX_HOME"] = interrupt_workspace
             os.environ["AIIX_MODEL_BACKEND"] = "mock"
@@ -804,6 +815,34 @@ async def _run() -> None:
                     "run interrupted",
                     timeout=10.0,
                 )
+
+        with tempfile.TemporaryDirectory() as termination_workspace:
+            os.environ["AIIX_HOME"] = termination_workspace
+            os.environ["AIIX_MODEL_BACKEND"] = "mock"
+            os.environ["AIIX_MOCK_STREAM_COMMAND"] = (
+                f'"{sys.executable}" -c "import time; time.sleep(20)"'
+            )
+            termination_app = AiixApp()
+            termination_registry = None
+            async with termination_app.run_test() as pilot:
+                for _ in range(100):
+                    if termination_app._connected:
+                        break
+                    await pilot.pause(0.05)
+                assert termination_app._connected, _transcript(termination_app)
+                assert termination_app._orchestrator.context is not None  # noqa: SLF001
+                termination_registry = (  # noqa: SLF001
+                    termination_app._orchestrator.context.runtime_registry
+                )
+                await _submit(termination_app, pilot, "run mock stream tool")
+                await _wait_for(termination_app, pilot, "terminal>")
+                assert termination_app._client.has_active_work()  # noqa: SLF001
+
+            assert termination_app._orchestrator_thread is not None  # noqa: SLF001
+            assert not termination_app._orchestrator_thread.is_alive()  # noqa: SLF001
+            assert termination_registry is not None
+            assert termination_registry.protected_runtime_ids() == set()
+            assert termination_registry._notifier is None  # noqa: SLF001
 
         with tempfile.TemporaryDirectory() as load_workspace_text:
             load_workspace = Path(load_workspace_text)
@@ -865,7 +904,12 @@ async def _run() -> None:
                 await _wait_for(load_app, pilot, "Mock reply: continued after load")
 
             saved = json.loads(
-                (load_workspace / "sessions" / "sess_older.json").read_text(
+                (
+                    load_workspace
+                    / "sessions"
+                    / "sess_older"
+                    / "session.json"
+                ).read_text(
                     encoding="utf-8"
                 )
             )

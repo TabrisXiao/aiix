@@ -31,9 +31,8 @@ def build_delegate_tool(
     definition = ToolDefinition(
         name=DELEGATE_TOOL_NAME,
         description=(
-            "Start codebase investigation or a general coding task in a "
-            "specialized subagent. The "
-            "subagent. It runs asynchronously in an isolated context. This call "
+            "Start a specialized coding or quarantined internet-research subagent. "
+            "It runs asynchronously in an isolated context. This call "
             "returns its runtime ID and yields; completion later arrives as a new "
             "agent input that resumes inference. "
             "Provide a short task_name that can identify the work in later "
@@ -66,6 +65,7 @@ def build_delegate_tool(
         # Delegation must not hold the shell execution runtime's exclusive lock:
         # the subagent may issue nested shell/apply_patch operations.
         concurrency_class="coordination",
+        tool_group="local",
     )
 
     def handler(payload: dict[str, object], context: ToolExecutionContext) -> ToolResult:

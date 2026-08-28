@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from aiix.domain.protocol import utc_now_iso
 
@@ -33,7 +33,8 @@ class ShellJobStore:
 
     def __init__(
         self,
-        temp_root: Path,
+        artifact_root_for_session: Callable[[str | None], Path],
+        iter_artifact_roots: Callable[[], Iterable[Path]],
         *,
         heartbeat_interval_seconds: float = 1.0,
         stale_after_seconds: float = 10.0,
@@ -41,8 +42,9 @@ class ShellJobStore:
     ) -> None:
         """Create the spool root and configure durable liveness checks."""
 
-        self.jobs_root = (temp_root / "jobs").resolve()
-        self.jobs_root.mkdir(parents=True, exist_ok=True)
+        self._artifact_root_for_session = artifact_root_for_session
+        self._iter_artifact_roots = iter_artifact_roots
+        self._job_paths: dict[str, Path] = {}
         self.heartbeat_interval_seconds = max(0.25, heartbeat_interval_seconds)
         # Never call a job stale before it has had a chance to beat twice. A tighter
         # window would declare healthy supervisors lost on a slow machine.
@@ -55,33 +57,68 @@ class ShellJobStore:
 
     # -- Layout -----------------------------------------------------------------
 
-    def job_dir(self, signature: str) -> Path:
+    def job_dir(self, signature: str, session_id: str | None = None) -> Path:
         """Return one job directory, refusing unsafe signatures."""
 
         if not _SIGNATURE.fullmatch(signature):
             raise ShellJobError("Invalid shell job signature.")
-        path = (self.jobs_root / signature).resolve()
-        if path.parent != self.jobs_root:
+        if session_id:
+            root = self._artifact_root_for_session(session_id).resolve()
+            root.mkdir(parents=True, exist_ok=True)
+            path = (root / signature).resolve()
+            if path.parent != root:
+                raise ShellJobError("Shell job path escapes the session temp root.")
+            self._job_paths[signature] = path
+            return path
+        known = self._job_paths.get(signature)
+        if known is not None:
+            return known
+        for manifest_path in self.iter_manifest_paths():
+            if manifest_path.parent.name == signature:
+                self._job_paths[signature] = manifest_path.parent.resolve()
+                return self._job_paths[signature]
+        raise ShellJobError(f"Shell job manifest was not found: {signature}")
+
+    def _is_direct_artifact(self, path: Path) -> bool:
+        """Return whether a path is directly beneath a registered temp root."""
+
+        resolved = path.resolve()
+        return any(
+            resolved.parent == root.resolve()
+            for root in self._iter_artifact_roots()
+        )
+
+    def register_job(self, signature: str, session_id: str) -> Path:
+        """Bind a new signature to its session-owned flat temp directory."""
+
+        path = self.job_dir(signature, session_id)
+        if not self._is_direct_artifact(path):
             raise ShellJobError("Shell job path escapes the jobs root.")
         return path
 
     def iter_manifest_paths(self) -> Iterator[Path]:
         """Yield every stored manifest path in stable order."""
 
-        return iter(sorted(self.jobs_root.glob("*/job.json")))
+        paths: list[Path] = []
+        for root in self._iter_artifact_roots():
+            resolved = root.resolve()
+            if not resolved.exists():
+                continue
+            paths.extend(resolved.glob("*/manifest.json"))
+        return iter(sorted(paths))
 
     # -- Manifests --------------------------------------------------------------
 
     def load_manifest(self, signature: str) -> dict[str, Any]:
         """Return one validated manifest by signature."""
 
-        return self.read_manifest_path(self.job_dir(signature) / "job.json")
+        return self.read_manifest_path(self.job_dir(signature) / "manifest.json")
 
     def read_manifest_path(self, path: Path) -> dict[str, Any]:
         """Return one validated manifest, refusing anything outside the spool."""
 
         resolved = path.resolve()
-        if resolved.parent.parent != self.jobs_root:
+        if not self._is_direct_artifact(resolved.parent):
             raise ShellJobError("Shell job path escapes the jobs root.")
         payload = self.read_json_required(resolved)
         if int(payload.get("schema_version", 0)) != SHELL_JOB_SCHEMA_VERSION:
@@ -89,6 +126,9 @@ class ShellJobStore:
         signature = str(payload.get("signature", ""))
         if not _SIGNATURE.fullmatch(signature) or resolved.parent.name != signature:
             raise ShellJobError("Invalid shell job signature identity.")
+        if str(payload.get("kind")) != "shell_job":
+            raise ShellJobError("Artifact is not a shell job.")
+        self._job_paths[signature] = resolved.parent
         if str(payload.get("status")) not in {
             "queued",
             "starting",
@@ -103,7 +143,7 @@ class ShellJobStore:
         """Persist one manifest to its own job directory."""
 
         self.write_json(
-            self.job_dir(str(manifest["signature"])) / "job.json",
+            self.job_dir(str(manifest["signature"])) / "manifest.json",
             manifest,
         )
 
@@ -147,7 +187,7 @@ class ShellJobStore:
         )
         self.persist_completion_notification(manifest)
         job_dir = self.job_dir(signature)
-        self.write_json(job_dir / "job.json", manifest)
+        self.write_json(job_dir / "manifest.json", manifest)
         self.write_json(
             job_dir / "result.json",
             {
@@ -203,7 +243,7 @@ class ShellJobStore:
 
         with self._notification_lock:
             try:
-                path = self.job_dir(signature) / "job.json"
+                path = self.job_dir(signature) / "manifest.json"
                 current = self.read_manifest_path(path)
             except ShellJobError:
                 return

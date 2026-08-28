@@ -127,7 +127,7 @@ def _command_invocation(job_dir: Path, command: str) -> tuple[str | list[str], b
 
 
 def run(job_dir: Path) -> int:
-    manifest_path = job_dir / "job.json"
+    manifest_path = job_dir / "manifest.json"
     result_path = job_dir / "result.json"
     stdout_path = job_dir / "stdout.log"
     stderr_path = job_dir / "stderr.log"

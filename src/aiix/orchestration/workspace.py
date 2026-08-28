@@ -10,8 +10,11 @@ owns at runtime inside the given path::
 
     <workspace>/
       config.json   # written by the frontend before init; the backend only reads it
-      temp/         # temp files / scratch scripts
-      sessions/     # one self-contained file per session (agents and context)
+      temp/         # artifacts not owned by a session
+      sessions/
+        <session_id>/
+          session.json  # one self-contained session record
+          temp/         # flat artifact directories owned by this session
       profiles/     # cross-session user profile records
       memories/     # cross-session memory records
 
@@ -72,13 +75,13 @@ class Workspace:
 
     @property
     def temp_dir(self) -> Path:
-        """Return the scratch folder for temp files and scripts."""
+        """Return the reserved root for artifacts not owned by a session."""
 
         return self.root / TEMP_DIRNAME
 
     @property
     def sessions_dir(self) -> Path:
-        """Return the folder holding one self-contained file per session."""
+        """Return the folder holding one self-contained directory per session."""
 
         return self.root / SESSIONS_DIRNAME
 

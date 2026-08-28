@@ -79,6 +79,7 @@ def _test_package_shape() -> None:
         {},
     )
     assert read_package("not a package") == (None, {})
+    assert OrchestratorEndpoint.PortDataType.ORCHESTRATOR_TERMINATE.is_emergency
     try:
         build_package("agent.session.input", content="hi")  # type: ignore[arg-type]
     except TypeError:

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 from uuid import uuid4
 
+from aiix.config.agent_areas import AgentAreaRegistry
 from aiix.domain.inference import (
     CanonicalMessage,
     CanonicalToolCall,
@@ -281,6 +282,7 @@ class AgentRuntime(AiixUnit):
         tool_call_policy: ToolCallPolicy | None = None,
         system_prompt: str | None = None,
         max_iterations: int = 8,
+        area_registry: AgentAreaRegistry | None = None,
     ) -> None:
         """Store the runtime dependencies needed for one loop execution.
 
@@ -300,12 +302,20 @@ class AgentRuntime(AiixUnit):
         self._tool_call_policy = tool_call_policy or AllowAllToolCallPolicy()
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
+        self._area_registry = area_registry or AgentAreaRegistry()
         self.start()
 
-    def list_tool_definitions(self) -> list[ToolDefinition]:
+    def list_tool_definitions(
+        self,
+        agent_area: str | None = None,
+    ) -> list[ToolDefinition]:
         """Return the exact tool surface advertised by this runtime."""
 
-        return self._tool_registry.list_definitions()
+        definitions = self._tool_registry.list_definitions()
+        if not agent_area:
+            return definitions
+        groups = self._area_registry.get_area(agent_area).tool_groups
+        return [item for item in definitions if item.tool_group in groups]
 
     def run_message(
         self,
@@ -583,7 +593,7 @@ class AgentRuntime(AiixUnit):
                         credential_name=active_agent.credential_name,
                     ),
                     messages=conversation,
-                    tools=self._tool_registry.list_definitions(),
+                    tools=self.list_tool_definitions(active_agent.agent_area),
                     session_config=session_config,
                     fallback_system_prompt=self._system_prompt,
                 )
@@ -753,6 +763,7 @@ class AgentRuntime(AiixUnit):
                                 source_runtime_id=runtime_id,
                                 conduit=conduit,
                                 request_graph=request_graph,
+                                agent_area=active_agent.agent_area,
                             )
                             for tool_call in ready_calls.values()
                         }
@@ -1095,6 +1106,7 @@ class AgentRuntime(AiixUnit):
         source_runtime_id: str | None = None,
         conduit: Any = None,
         request_graph: RuntimeRequestController | None = None,
+        agent_area: str = "",
     ) -> ToolResult:
         """Request execution of one tool through the gateway and normalize failures.
 
@@ -1107,6 +1119,30 @@ class AgentRuntime(AiixUnit):
         tool_name = tool_call.name
         payload = tool_call.arguments
         tool_definition = self._tool_registry.get_definition(tool_name)
+        allowed_names = {
+            definition.name for definition in self.list_tool_definitions(agent_area)
+        }
+        if tool_definition is None or tool_name not in allowed_names:
+            request = ToolCallRequest(
+                turn_signature=turn_signature,
+                session_id=session_id,
+                runtime_id=runtime_id,
+                signature=tool_call.id,
+                tool_name=tool_name,
+                arguments=payload,
+                stream_id=f"stream_{tool_call.id}",
+            )
+            failure = ToolResult(
+                tool_name=tool_name,
+                success=False,
+                error=(
+                    f"Tool '{tool_name}' is unavailable in agent area "
+                    f"'{agent_area}'."
+                ),
+            )
+            event_sink.on_tool_call_requested(request)
+            event_sink.on_tool_failed(request, failure)
+            return failure
         policy_decision = self._tool_call_policy.evaluate(
             tool_name=tool_name,
             arguments=payload,
@@ -1175,6 +1211,7 @@ class AgentRuntime(AiixUnit):
             stream_id=request.stream_id,
             frontend_signature=frontend_signature,
             source_runtime_id=source_runtime_id,
+            runtime_kind=tool_definition.runtime_kind,
         )
         try:
             tool_result = self._tool_gateway.execute(

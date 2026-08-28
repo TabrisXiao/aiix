@@ -88,6 +88,7 @@ def main() -> int:
     assert [area.name for area in areas.list_areas(SUBAGENT_AUDIENCE)] == [
         "software_engineering",
         "code_review",
+        "internet_research",
     ]
 
     engineer = AgenticContextEngineer(

@@ -28,6 +28,14 @@ from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.anthropic_gateway import AnthropicModelGateway
 from aiix.runtime.delegate_tool import build_delegate_tool
 from aiix.runtime.memory import SimpleMemoryService
+from aiix.runtime.internet_access import (
+    ARTIFACT_READ_DEFINITION,
+    WEB_FETCH_DEFINITION,
+    WEB_SEARCH_DEFINITION,
+    InternetAccessPolicy,
+    InternetAccessService,
+    build_internet_tool_registry,
+)
 from aiix.runtime.mock_gateway import MockModelGateway
 from aiix.runtime.model_gateway import (
     ModelGateway,
@@ -79,6 +87,8 @@ class ApplicationContext:
     runtime_scheduler: RuntimeScheduler
     runtime_retention: RuntimeRetentionManager
     shell_execution: ShellJobManager
+    internet_access: InternetAccessService
+    internet_tool_registry: ToolRegistry
     module_manager: ModuleManager
     # How one agent turn runs. None in a composition with no outbound route, which is
     # what a read-only diagnostic build is: it can read state but cannot run a turn.
@@ -152,6 +162,7 @@ class ApplicationContext:
                 f"{retention.deleted_runtime_records} record(s), "
                 f"{retention.deleted_operation_artifacts} operation artifact(s), "
                 f"{retention.deleted_job_artifacts} job artifact(s) removed; "
+                f"{retention.deleted_internet_artifacts} internet artifact(s) removed; "
                 f"{retention.quota_shortfall_bytes} quota byte(s) protected/unresolved."
             ),
         }
@@ -166,6 +177,7 @@ class ApplicationContext:
         for registry in self.agent_tool_registries:
             registry.stop()
         self.exec_tool_registry.stop()
+        self.internet_tool_registry.stop()
         stop_gateway = getattr(self.model_gateway, "stop", None)
         if callable(stop_gateway):
             stop_gateway()
@@ -182,6 +194,7 @@ class ApplicationContext:
             start_gateway()
         self.module_manager.start()
         self.exec_tool_registry.start()
+        self.internet_tool_registry.start()
         for registry in self.agent_tool_registries:
             registry.start()
         self.runtime_retention.start()
@@ -195,6 +208,7 @@ def build_application(
     agent_defaults: dict | None = None,
     model_defaults: dict | None = None,
     shell_defaults: dict | None = None,
+    internet_defaults: dict | None = None,
     runtime_defaults: dict | None = None,
     modules_config: dict | None = None,
     official_modules_root: Path | None = None,
@@ -247,6 +261,14 @@ def build_application(
     )
     if not isinstance(resolved_runtime_defaults, dict):
         resolved_runtime_defaults = {}
+    resolved_internet_defaults = (
+        internet_defaults
+        if isinstance(internet_defaults, dict)
+        else bundled_core.get("internet", {})
+    )
+    if not isinstance(resolved_internet_defaults, dict):
+        resolved_internet_defaults = {}
+    internet_policy = InternetAccessPolicy.from_dict(resolved_internet_defaults)
     resolved_model_defaults = (
         model_defaults
         if model_defaults is not None
@@ -267,12 +289,17 @@ def build_application(
         workspace=str(resolved_data_root),
     )
     memory_service = SimpleMemoryService(storage=storage)
-    runtime_scheduler = RuntimeScheduler(
-        RuntimeSchedulerLimits.from_dict(resolved_runtime_defaults)
+    scheduler_values = dict(resolved_runtime_defaults)
+    scheduler_values["max_internet_operations_per_session"] = (
+        internet_policy.max_parallel_requests_per_session
     )
+    scheduler_values["max_internet_operations_per_origin"] = (
+        internet_policy.max_parallel_requests_per_origin
+    )
+    runtime_scheduler = RuntimeScheduler(RuntimeSchedulerLimits.from_dict(scheduler_values))
     runtime_registry = RuntimeRegistry(
         storage.runtimes,
-        storage.layout.temp_dir,
+        storage.layout.temp_artifact_root,
         scheduler=runtime_scheduler,
         conduit_factory=conduit_factory,
     )
@@ -286,7 +313,8 @@ def build_application(
     )
     module_manager.load_enabled()
     shell_execution = ShellJobManager(
-        storage.layout.temp_dir,
+        storage.layout.temp_artifact_root,
+        storage.layout.iter_temp_artifact_roots,
         runtime_registry,
         monitor_interval_seconds=_positive_float(
             resolved_shell_defaults.get("monitor_interval_seconds"),
@@ -312,10 +340,17 @@ def build_application(
             5.0,
         ),
     )
+    internet_access = InternetAccessService(
+        storage.layout.temp_artifact_root,
+        secret_store,
+        internet_policy,
+        runtime_registry.artifact_guard,
+    )
+    internet_tool_registry = build_internet_tool_registry(internet_access)
     retention_values = resolved_runtime_defaults.get("retention", {})
     runtime_retention = RuntimeRetentionManager(
         storage.runtimes,
-        storage.layout.temp_dir,
+        storage.layout.iter_temp_artifact_roots,
         RuntimeRetentionPolicy.from_dict(
             retention_values if isinstance(retention_values, dict) else None
         ),
@@ -375,6 +410,12 @@ def build_application(
         include_yield_control=True,
         shell_execution=shell_execution
     )
+    for definition, handler in (
+        (WEB_SEARCH_DEFINITION, internet_access.web_search),
+        (WEB_FETCH_DEFINITION, internet_access.web_fetch),
+        (ARTIFACT_READ_DEFINITION, internet_access.artifact_read),
+    ):
+        subagent_tool_registry.register(definition, handler)
     def build_subagent_runtime() -> AgentRuntime:
         """Create an engine owned by one one-shot Subagent Runtime."""
 
@@ -391,6 +432,7 @@ def build_application(
             memory_service=None,
             tool_call_policy=shell_policy,
             tool_gateway=tool_gateway,
+            area_registry=area_registry,
         )
 
     subagent_service = SubagentService(
@@ -437,6 +479,7 @@ def build_application(
             memory_service=memory_service,
             tool_call_policy=shell_policy,
             tool_gateway=tool_gateway,
+            area_registry=area_registry,
         )
 
     # Turn execution belongs to the context, not the Orchestrator: an
@@ -483,6 +526,8 @@ def build_application(
         runtime_scheduler=runtime_scheduler,
         runtime_retention=runtime_retention,
         shell_execution=shell_execution,
+        internet_access=internet_access,
+        internet_tool_registry=internet_tool_registry,
         module_manager=module_manager,
     )
 
@@ -547,6 +592,7 @@ def build_orchestrator(
         agent_defaults = core_config.get("agent")
         model_defaults = core_config.get("models")
         shell_defaults = core_config.get("shell")
+        internet_defaults = core_config.get("internet")
         runtime_defaults = core_config.get("runtime")
         modules_config = core_config.get("modules")
         if modules_config is not None and not isinstance(modules_config, dict):
@@ -558,6 +604,9 @@ def build_orchestrator(
             agent_defaults=agent_defaults if isinstance(agent_defaults, dict) else None,
             model_defaults=model_defaults if isinstance(model_defaults, dict) else None,
             shell_defaults=shell_defaults if isinstance(shell_defaults, dict) else None,
+            internet_defaults=(
+                internet_defaults if isinstance(internet_defaults, dict) else None
+            ),
             runtime_defaults=(
                 runtime_defaults if isinstance(runtime_defaults, dict) else None
             ),

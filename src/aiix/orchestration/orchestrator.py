@@ -29,6 +29,7 @@ import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import urlsplit
 
 from aiix.config.session_config import SessionConfigurationError
 from aiix.domain.models import (
@@ -67,6 +68,8 @@ from aiix.orchestration.event_contract import (
     Source,
     ToolExec,
     ToolConfirm,
+    TempCleanupRequest,
+    TempStorageStatus,
     WorkspaceStatus,
     build_workflow_package,
 )
@@ -100,6 +103,8 @@ from aiix.orchestration.workspace import (
 from aiix.runtime.runtime_modules import (
     AgentRuntimeModule,
     AgentTurnPayload,
+    InternetAccessPayload,
+    InternetAccessRuntime,
     ShellExecutionRuntime,
     ShellExecutionPayload,
     SubagentRuntimeModule,
@@ -166,7 +171,7 @@ def _describe(value: Any) -> Any:
 
 
 class RuntimeToolGateway:
-    """Route signed tool requests to a shell execution runtime through a port.
+    """Route signed tool requests to their definition-owned runtime through a port.
 
     The runtime calls `execute`; this gateway sends a
     `ShellExecutionRuntime.PortDataType.TOOL_EXEC` package to the shared runtime the
@@ -205,8 +210,15 @@ class RuntimeToolGateway:
         if source_runtime is None:
             raise RuntimeError(f"Requesting runtime is unavailable: {source_runtime_id}")
         signature = exec_request.signature
+        runtime_kind = exec_request.runtime_kind
+        if runtime_kind == "shell_execution":
+            data_type = ShellExecutionRuntime.PortDataType.TOOL_EXEC
+        elif runtime_kind == "internet_access":
+            data_type = InternetAccessRuntime.PortDataType.TOOL_EXEC
+        else:
+            raise RuntimeError(f"Unsupported tool runtime kind: {runtime_kind}")
         request = build_package(
-            ShellExecutionRuntime.PortDataType.TOOL_EXEC,
+            data_type,
             payload=ToolExec(
                 signature=signature,
                 tool_name=exec_request.tool_name,
@@ -231,9 +243,9 @@ class RuntimeToolGateway:
                 raise RuntimeError(
                     f"Runtime holds no port conduit and cannot route: {source_runtime_id}"
                 )
-            port = conduit.get_any_port("shell_execution")
+            port = conduit.get_any_port(runtime_kind)
             if port is None:
-                raise RuntimeError("No shell execution runtime is available.")
+                raise RuntimeError(f"No {runtime_kind} runtime is available.")
             # Remember who this went to: a later change to the same request has to
             # reach the same runtime, and reports never carry a routing identifier.
             source_runtime.requests.mark_dispatched(signature, port.target_id)
@@ -271,6 +283,7 @@ class Orchestrator(AiixUnit):
         self._bus = bus
         self._ctx: ApplicationContext | None = None
         self._exec_tools: ToolRegistry | None = None
+        self._internet_tools: ToolRegistry | None = None
         self._workspace: Workspace | None = None
         self._activity_recorder: "ActivityRecorder | None" = None
         self.io = OrchestratorIO(
@@ -285,6 +298,7 @@ class Orchestrator(AiixUnit):
         self._interfaces: dict[str, InterfaceEndpoint] = {}
         # The orchestrator's single tool runtime, shared by every session (`D7`).
         self._tool_runtime_id: str | None = None
+        self._internet_runtime_id: str | None = None
         # Which interface each open request came in on, so its answers go back there
         # rather than to everyone. Entries are added when a request arrives through a
         # port and dropped when it closes or its interface detaches -- both, because a
@@ -556,6 +570,9 @@ class Orchestrator(AiixUnit):
         if package.data_type is InboundDataType.STATUS_CHECK:
             self._handle_status_check(package)
             return
+        if package.data_type is InboundDataType.ORCHESTRATOR_TERMINATE:
+            self._handle_orchestrator_terminate(package)
+            return
         if self._ctx is None:
             self._reject(
                 package,
@@ -580,6 +597,8 @@ class Orchestrator(AiixUnit):
             InboundDataType.RUNTIME_CANCEL: self._handle_runtime_cancel,
             InboundDataType.RUNTIME_INSTRUCTION: self._handle_runtime_instruction,
             InboundDataType.RUNTIME_SUBSCRIBE: self._handle_runtime_subscribe,
+            InboundDataType.TEMP_STATUS_REQUEST: self._handle_temp_status,
+            InboundDataType.TEMP_CLEANUP: self._handle_temp_cleanup,
         }
         handler = handlers.get(package.data_type)
         if handler is None:
@@ -590,6 +609,22 @@ class Orchestrator(AiixUnit):
             )
             return
         handler(package)
+
+    def _handle_orchestrator_terminate(self, request: PortPackage) -> None:
+        """Acknowledge frontend shutdown, then end dispatch and all runtimes."""
+
+        self._reply(
+            request,
+            FrontendDataType.ACCEPTED,
+            Accepted(
+                request_type=request.data_type.value,
+                summary="Orchestrator termination accepted.",
+                status="terminating",
+            ),
+            final=True,
+        )
+        self._stop_requested = True
+        self._bus.close_input()
 
     # -- Emit helpers -----------------------------------------------------------
 
@@ -959,6 +994,11 @@ class Orchestrator(AiixUnit):
                 return self._ensure_tool_runtime()
             except Exception:  # noqa: BLE001
                 return None
+        if runtime_kind == "internet_access":
+            try:
+                return self._ensure_internet_runtime()
+            except Exception:  # noqa: BLE001
+                return None
         session_id = source.record.session_id
         if not session_id:
             return None
@@ -1149,6 +1189,7 @@ class Orchestrator(AiixUnit):
         self._ctx = context
         self._start_activity_recorder(workspace)
         self._exec_tools = context.exec_tool_registry
+        self._internet_tools = context.internet_tool_registry
         self._runtime_registry = context.runtime_registry
         self._runtime_router = RuntimeRouter(context.runtime_registry)
         context.subagent_service.set_result_sink(self._submit_background_result)
@@ -1207,12 +1248,14 @@ class Orchestrator(AiixUnit):
             # After recovery, so reconciliation sees the record list it expects, and
             # before any session can ask for a tool: one per orchestrator (`D7`).
             self._ensure_tool_runtime()
+            self._ensure_internet_runtime()
             context.shell_execution.set_result_sink(self._submit_background_result)
         except Exception as exc:  # noqa: BLE001
             context.stop()
             self._workspace = None
             self._ctx = None
             self._exec_tools = None
+            self._internet_tools = None
             self._runtime_registry = None
             self._runtime_router = None
             if self._runtime_subscription_remove is not None:
@@ -1271,6 +1314,52 @@ class Orchestrator(AiixUnit):
             request,
             FrontendDataType.BACKEND_STATUS,
             BackendStatus(status=readiness, message=own_status.message, units=units),
+        )
+
+    def _handle_temp_status(self, request: PortPackage) -> None:
+        """Report temp usage so the frontend can ask before broad cleanup."""
+
+        snapshot = self._ctx.runtime_retention.temp_status()
+        self._accept(request, "Temp storage status ready.")
+        self._reply(
+            request,
+            FrontendDataType.TEMP_STORAGE_STATUS,
+            TempStorageStatus(
+                total_bytes=snapshot.total_bytes,
+                reclaimable_bytes=snapshot.reclaimable_bytes,
+                limit_bytes=snapshot.limit_bytes,
+                cleanup_confirmation_required=(
+                    snapshot.cleanup_confirmation_required
+                ),
+            ),
+        )
+
+    def _handle_temp_cleanup(self, request: PortPackage) -> None:
+        """Delete only eligible inactive artifacts after frontend confirmation."""
+
+        payload = request.payload
+        if not isinstance(payload, TempCleanupRequest) or not payload.confirmed:
+            self._reject(
+                request,
+                "Temp cleanup requires explicit user confirmation.",
+                code="CONFIRMATION_REQUIRED",
+            )
+            return
+        snapshot = self._ctx.runtime_retention.cleanup_confirmed()
+        self._accept(request, "Temp cleanup completed.")
+        self._reply(
+            request,
+            FrontendDataType.TEMP_STORAGE_STATUS,
+            TempStorageStatus(
+                total_bytes=snapshot.total_bytes,
+                reclaimable_bytes=snapshot.reclaimable_bytes,
+                limit_bytes=snapshot.limit_bytes,
+                cleanup_confirmation_required=(
+                    snapshot.cleanup_confirmation_required
+                ),
+                reclaimed_bytes=snapshot.reclaimed_bytes,
+                deleted_artifacts=snapshot.deleted_artifacts,
+            ),
         )
 
     # -- Frontend runtime controls ---------------------------------------------
@@ -2015,6 +2104,61 @@ class Orchestrator(AiixUnit):
             self._tool_runtime_id = runtime.runtime_id
         return runtime
 
+    def _ensure_internet_runtime(self) -> RuntimeObject:
+        """Return the orchestrator-owned shared parallel internet runtime."""
+
+        if self._runtime_registry is None or self._ctx is None:
+            raise RuntimeError("The runtime registry is not initialized.")
+        with self._lock:
+            runtime_id = self._internet_runtime_id
+        if runtime_id is not None:
+            existing = self._runtime_registry.get(runtime_id)
+            if existing is not None:
+                return existing
+        module = InternetAccessRuntime(self._execute_internet_runtime_operation)
+        runtime = self._runtime_registry.create(
+            runtime_kind="internet_access",
+            session_id=None,
+            module=module,
+            max_operations=self._ctx.internet_access.policy.max_parallel_requests,
+        )
+        runtime.set_inbox_pending_handler(self._drain_internet_inbox)
+        with self._lock:
+            self._internet_runtime_id = runtime.runtime_id
+        return runtime
+
+    def _drain_internet_inbox(self, runtime_id: str) -> None:
+        """Start queued internet operations while the shared runtime has capacity."""
+
+        if self._runtime_registry is None:
+            return
+        runtime = self._runtime_registry.get(runtime_id)
+        if runtime is None:
+            return
+        while instructions := runtime.drain_instructions(max_items=1):
+            instruction = instructions[0]
+            data_type, data = read_package(instruction.payload)
+            if data_type is InternetAccessRuntime.PortDataType.UPDATE:
+                self._apply_tool_update(runtime, data)
+                continue
+            if (
+                data_type is not None
+                and data_type is not InternetAccessRuntime.PortDataType.TOOL_EXEC
+            ):
+                raise NotImplementedError(
+                    "Internet access runtime has no handler for port data type "
+                    f"'{data_type.value}'."
+                )
+            request = instruction.payload
+            if not isinstance(request, PortPackage):
+                continue
+            if not self._handle_internet_exec(request):
+                try:
+                    runtime.queue_instruction(instruction, notify=False)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+
     def _drain_tool_inbox(self, runtime_id: str) -> None:
         """Start operations for tool packages queued on a shell execution runtime.
 
@@ -2030,7 +2174,8 @@ class Orchestrator(AiixUnit):
         runtime = self._runtime_registry.get(runtime_id)
         if runtime is None:
             return
-        for instruction in runtime.drain_instructions():
+        while instructions := runtime.drain_instructions(max_items=1):
+            instruction = instructions[0]
             data_type, data = read_package(instruction.payload)
             if data_type is ShellExecutionRuntime.PortDataType.UPDATE:
                 # An answer to something this runtime asked. Applying it to its own
@@ -2563,6 +2708,110 @@ class Orchestrator(AiixUnit):
                 pass
         return True
 
+    def _handle_internet_exec(self, request: PortPackage) -> bool:
+        """Admit one internet tool call only for the quarantined research area."""
+
+        payload = request.payload
+        if not isinstance(payload, ToolExec) or not request.session_id:
+            return True
+        if not payload.source_runtime_id or not payload.signature:
+            return True
+        try:
+            source_agent = self._ctx.session_service.get_agent(
+                request.session_id,
+                payload.source_runtime_id,
+            )
+        except Exception:  # noqa: BLE001
+            source_agent = None
+        if source_agent is None or source_agent.agent_area != "internet_research":
+            self._deliver_runtime_response(
+                self._ensure_internet_runtime().runtime_id,
+                payload.source_runtime_id,
+                request.session_id,
+                payload.signature,
+                ToolResult(
+                    tool_name=payload.tool_name or "internet_tool",
+                    success=False,
+                    error=(
+                        "Internet tools are restricted to the internet_research "
+                        "subagent area."
+                    ),
+                ),
+            )
+            return True
+        internet_runtime = self._ensure_internet_runtime()
+        key = RuntimeOperationKey(
+            source_runtime_id=payload.source_runtime_id,
+            signature=payload.signature,
+        )
+        claims = [
+            RuntimeResourceClaim("internet_session", request.session_id),
+        ]
+        origin = self._internet_origin(payload)
+        if origin is not None:
+            claims.append(RuntimeResourceClaim("internet_origin", origin))
+        started = internet_runtime.start_operation(
+            key,
+            InternetAccessPayload(request=request),
+            on_result=lambda result: self._deliver_runtime_response(
+                internet_runtime.runtime_id,
+                payload.source_runtime_id,
+                request.session_id or "",
+                payload.signature,
+                result,
+            ),
+            on_error=lambda exc: self._deliver_runtime_response(
+                internet_runtime.runtime_id,
+                payload.source_runtime_id,
+                request.session_id or "",
+                payload.signature,
+                ToolResult(
+                    tool_name=payload.tool_name or "internet_tool",
+                    success=False,
+                    error=str(exc),
+                ),
+            ),
+            thread_name=f"aiix-internet-{payload.tool_name}",
+            resource_claims=tuple(claims),
+            session_id=request.session_id,
+        )
+        if not started:
+            if started.retryable:
+                return False
+            self._deliver_runtime_response(
+                internet_runtime.runtime_id,
+                payload.source_runtime_id,
+                request.session_id,
+                payload.signature,
+                ToolResult(
+                    tool_name=payload.tool_name or "internet_tool",
+                    success=False,
+                    error=started.message,
+                ),
+            )
+            return True
+        source_runtime = self._runtime_registry.get(payload.source_runtime_id)
+        if source_runtime is not None:
+            try:
+                source_runtime.requests.mark_accepted(payload.signature)
+            except (KeyError, RuntimeError):
+                pass
+        return True
+
+    @staticmethod
+    def _internet_origin(payload: ToolExec) -> str | None:
+        if payload.tool_name == "web_search":
+            return "api.search.brave.com"
+        if payload.tool_name != "web_fetch":
+            return None
+        raw_url = payload.arguments.get("url")
+        if not isinstance(raw_url, str):
+            return "invalid"
+        try:
+            return str(urlsplit(raw_url).hostname or "invalid").lower()
+        except ValueError:
+            return "invalid"
+
     def _deliver_runtime_response(
         self,
         delivering_runtime_id: str,
@@ -2685,6 +2934,53 @@ class Orchestrator(AiixUnit):
         except Exception as exc:  # noqa: BLE001
             return ToolResult(
                 tool_name=payload.tool_name or "tool",
+                success=False,
+                error=str(exc),
+            )
+
+    def _execute_internet_runtime_operation(
+        self,
+        runtime_context: RuntimeOperationContext,
+        operation: InternetAccessPayload,
+    ) -> ToolResult:
+        """Execute one quarantined operation without an outbound event sink."""
+
+        request = operation.request
+        payload = request.payload
+        if not isinstance(payload, ToolExec):
+            return ToolResult(
+                tool_name="internet_tool",
+                success=False,
+                error="Invalid internet tool request.",
+            )
+        if self._internet_tools is None or not self._ctx.internet_access.policy.enabled:
+            return ToolResult(
+                tool_name=payload.tool_name or "internet_tool",
+                success=False,
+                error="Internet access is disabled by workspace policy.",
+            )
+        context = ToolExecutionContext(
+            signature=payload.signature,
+            stream_id=payload.stream_id,
+            session_id=request.session_id or "",
+            turn_signature=str(request.data.get("turn_signature") or ""),
+            workspace=payload.workspace or None,
+            cancellation=runtime_context.cancellation,
+            frontend_signature=None,
+            runtime_id=runtime_context.runtime_id,
+            source_runtime_id=runtime_context.key.source_runtime_id,
+            conduit=runtime_context.conduit,
+            requests=runtime_context.requests,
+        )
+        try:
+            return self._internet_tools.call(
+                payload.tool_name,
+                payload.arguments,
+                context,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult(
+                tool_name=payload.tool_name or "internet_tool",
                 success=False,
                 error=str(exc),
             )

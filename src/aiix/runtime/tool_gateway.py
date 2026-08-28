@@ -28,6 +28,8 @@ class ToolExecRequest:
     # The originating frontend signature, threaded so the orchestrator can
     # correlate stream frames and nested (subagent) events back to the run.
     frontend_signature: str | None = None
+    # Trusted routing metadata copied from the registered ToolDefinition.
+    runtime_kind: str = "shell_execution"
 
 
 class ToolGateway(Protocol):

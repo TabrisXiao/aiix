@@ -82,7 +82,7 @@ def main() -> int:
         )
         registry = RuntimeRegistry(
             storage.runtimes,
-            storage.layout.temp_dir,
+            storage.layout.temp_artifact_root,
             scheduler=scheduler,
         )
 
@@ -118,7 +118,7 @@ def main() -> int:
         else:
             raise AssertionError("A saturated runtime registry admitted a child.")
         assert storage.runtimes.load("runtime_rejected") is None
-        assert not (storage.layout.temp_dir / "operations" / "runtime_rejected").exists()
+        assert not storage.layout.session_temp_dir("sess_limits").exists()
 
         child.request_cancel("release runtime capacity")
         assert scheduler.snapshot().active_runtimes == 1
@@ -143,7 +143,7 @@ def main() -> int:
         )
         waiting_registry = RuntimeRegistry(
             storage.runtimes,
-            storage.layout.temp_dir,
+            storage.layout.temp_artifact_root,
             scheduler=waiting_scheduler,
         )
         held_runtime = waiting_registry.create(
@@ -245,10 +245,8 @@ def main() -> int:
         assert not rejected
         assert rejected.code == "global_operation_limit"
         rejected_artifact = (
-            storage.layout.temp_dir
-            / "operations"
-            / first.runtime_id
-            / "frontend_rejected"
+            storage.layout.session_temp_dir("sess_limits")
+            / "op_frontend_rejected"
         )
         assert not rejected_artifact.exists()
 

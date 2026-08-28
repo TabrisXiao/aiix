@@ -326,6 +326,13 @@ def build_default_registry() -> CommandRegistry:
         "Resolve a paused tool call: /tool.confirm <signature> <approve|reject>.",
     )
     registry.register("runtime", _cmd_runtime, "Show runtime-control subcommands.")
+    registry.register("temp", _cmd_temp, "Show temp-storage subcommands.")
+    registry.register("temp.status", _cmd_temp_status, "Show temp usage and cleanup capacity.")
+    registry.register(
+        "temp.cleanup",
+        _cmd_temp_cleanup,
+        "Delete eligible inactive temp artifacts after confirmation.",
+    )
     registry.register("runtime.list", _cmd_runtime_list, "List session runtimes.")
     registry.register(
         "runtime.status",
@@ -500,6 +507,86 @@ def _cmd_runtime(ctx: CommandContext) -> InterfaceResponse:
                 for command in subcommands
             ],
         },
+    )
+
+
+def _cmd_temp(ctx: CommandContext) -> InterfaceResponse:
+    """Show the temp-storage command family."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "/temp does not accept arguments. Use one of its subcommands.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    subcommands = ctx.protocol.list_subcommands("temp")
+    return command_response(
+        ctx.raw_input,
+        "Temp commands:\n" + "\n".join(
+            f"  /{command.name} - {command.summary}" for command in subcommands
+        ),
+        data={
+            "parent": "temp",
+            "subcommands": [
+                {"name": command.name, "summary": command.summary}
+                for command in subcommands
+            ],
+        },
+    )
+
+
+def _cmd_temp_status(ctx: CommandContext) -> InterfaceResponse:
+    """Request temp usage without blocking the frontend output consumer."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "Usage: /temp.status.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    signature = ctx.protocol.temp_status()
+    return command_response(
+        ctx.raw_input,
+        "Temp storage status requested.",
+        code="TEMP_REQUESTED",
+        data={"signature": signature, "action": "status"},
+    )
+
+
+def _cmd_temp_cleanup(ctx: CommandContext) -> InterfaceResponse:
+    """Ask before deleting all safely eligible inactive temp artifacts."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "Usage: /temp.cleanup.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+
+    def confirmed() -> InterfaceResponse:
+        signature = ctx.protocol.cleanup_temp()
+        return command_response(
+            ctx.raw_input,
+            "Temp cleanup requested.",
+            code="TEMP_CLEANUP_REQUESTED",
+            data={
+                "signature": signature,
+                "action": "temp cleanup",
+                "confirmed": True,
+            },
+        )
+
+    return ctx.protocol.request_confirmation(
+        raw_input=ctx.raw_input,
+        prompt=(
+            "Delete every inactive temp artifact that is safe to reclaim? "
+            "Live work, pending notifications, and invalid artifacts are protected."
+        ),
+        action="temp cleanup",
+        on_confirm=confirmed,
     )
 
 

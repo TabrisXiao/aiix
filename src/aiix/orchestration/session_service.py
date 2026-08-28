@@ -654,6 +654,12 @@ class SessionService:
 
         entries_by_session: dict[str, list[object]] = {}
         for entry in report.entries:
+            # Process-shared runtimes, such as shell execution and internet access,
+            # deliberately have no owning session. Their reconciled lifecycle record
+            # remains queryable through the runtime repository, but there is no
+            # session JSON in which to project the same metadata.
+            if entry.session_id is None:
+                continue
             entries_by_session.setdefault(entry.session_id, []).append(entry)
 
         for session_id, entries in entries_by_session.items():

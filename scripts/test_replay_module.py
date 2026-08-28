@@ -177,7 +177,9 @@ def main() -> int:
         assert requested.data["payload"].signature == "sig_replay_shell"
         assert requested.data["payload"].requires_confirmation is True
 
-        session_path = replay_root / "sessions" / f"{result.session_id}.json"
+        session_path = (
+            replay_root / "sessions" / result.session_id / "session.json"
+        )
         generated = ReplayProducer.from_session_file(
             session_path,
             "generated_from_replay",
@@ -413,7 +415,11 @@ def main() -> int:
         assert InterfaceEndpoint.PortDataType.SUBAGENT_STARTED in event_types
         assert InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED in event_types
         generated = ReplayProducer.from_session_file(
-            root / "replay_workspace" / "sessions" / f"{result.session_id}.json",
+            root
+            / "replay_workspace"
+            / "sessions"
+            / result.session_id
+            / "session.json",
             "generated_subagent_replay",
         )
         assert len(generated["actors"]) == 2

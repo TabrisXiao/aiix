@@ -1012,19 +1012,23 @@ class AiixApp(App[None], inherit_bindings=False):
             self.call_from_thread(self._error, f"tool confirmation failed: {exc}")
 
     def on_unmount(self) -> None:
-        """Stop the shared session and wake the orchestrator/output workers."""
+        """Tell the orchestrator to terminate all runtimes before TUI teardown."""
 
+        was_connected = self._connected
         self._connected = False
         self._stop_output.set()
         self._session_choice_ready.set()
-        if self._client.has_active_work():
-            self._client.interrupt_run()
-        self._client.stop_session()
         if self._replay is not None:
             self._replay.mock_agent.stop()
-        self._bus.close_input()
+        if was_connected:
+            try:
+                self._client.terminate_orchestrator()
+            except Exception:  # noqa: BLE001 - shutdown must retain a local fallback
+                self._bus.close_input()
+        else:
+            self._bus.close_input()
         if self._orchestrator_thread is not None:
-            self._orchestrator_thread.join(timeout=2)
+            self._orchestrator_thread.join(timeout=10)
         if self._replay_workspace is not None:
             self._replay_workspace.cleanup()
 
@@ -1346,6 +1350,22 @@ class AiixApp(App[None], inherit_bindings=False):
             return_code = data.get("return_code")
             suffix = f" (exit {return_code})" if return_code is not None else ""
             self._progress(f"{label} finished{suffix}", style="green")
+            return
+        if message_type == "signal.temp.status":
+            total = int(data.get("total_bytes") or 0)
+            reclaimable = int(data.get("reclaimable_bytes") or 0)
+            reclaimed = int(data.get("reclaimed_bytes") or 0)
+            deleted = int(data.get("deleted_artifacts") or 0)
+            if reclaimed or deleted:
+                self._system(
+                    f"temp: deleted {deleted} artifact(s), reclaimed {reclaimed} "
+                    f"byte(s); {total} byte(s) remain"
+                )
+            elif bool(data.get("cleanup_confirmation_required")):
+                self._system(
+                    f"temp limit reached: {total} byte(s), {reclaimable} safely "
+                    "reclaimable; run /temp.cleanup to review deletion"
+                )
             return
         if message_type == "signal.tool.failed":
             label, _ = self._describe_tool(data)

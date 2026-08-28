@@ -14,6 +14,10 @@
     "claude_api_key": {
       "type": "PAT",
       "use_credential_store": true
+    },
+    "brave_search_api_key": {
+      "type": "PAT",
+      "use_credential_store": true
     }
   }
 }

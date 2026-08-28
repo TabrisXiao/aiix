@@ -32,6 +32,7 @@ class InProcApp:
         config: InterfaceConfig,
         secret_store: Any | None = None,
         model_backend: str = "mock",
+        model_gateway: Any | None = None,
     ) -> None:
         """Wire the orchestrator, shared IO, and client from one config."""
 
@@ -39,7 +40,10 @@ class InProcApp:
         config.ensure_workspace()
         self.config = config
         self.bus = EventBus()
-        self.orchestrator, _ = build_orchestrator(bus=self.bus)
+        self.orchestrator, _ = build_orchestrator(
+            model_gateway=model_gateway,
+            bus=self.bus,
+        )
         self.client = GatewayClient(
             config,
             self.bus,

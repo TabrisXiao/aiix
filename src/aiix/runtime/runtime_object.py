@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import re
 import threading
 from collections import deque
@@ -159,7 +160,7 @@ class RuntimeObject:
         record: RuntimeRecord,
         module: RuntimeModule,
         repository: RuntimeRepository,
-        temp_root: Path,
+        artifact_root_for_session: Callable[[str | None], Path],
         *,
         max_operations: int = 1,
         max_instructions: int = 32,
@@ -185,7 +186,7 @@ class RuntimeObject:
         # Every operation gets it; nothing else routes on this runtime's behalf.
         self.conduit = conduit
         self._repository = repository
-        self._temp_root = temp_root
+        self._artifact_root_for_session = artifact_root_for_session
         self._max_operations = max_operations
         self._max_instructions = max_instructions
         self._persistent = persistent
@@ -240,7 +241,10 @@ class RuntimeObject:
         """Return operation directories that retention must not remove."""
 
         with self._lock:
-            return tuple(self._artifact_dir(key) for key in self._operations)
+            return tuple(
+                operation.context.artifact_dir
+                for operation in self._operations.values()
+            )
 
     def start_operation(
         self,
@@ -284,10 +288,13 @@ class RuntimeObject:
                     retryable=True,
                 )
 
+        operation_session_id = (
+            session_id if session_id is not None else self.record.session_id
+        )
         lease: RuntimeLease | None = None
         if self._scheduler is not None:
             admission, lease = self._scheduler.acquire_operation(
-                session_id if session_id is not None else self.record.session_id,
+                operation_session_id,
                 resource_claims,
                 timeout=admission_timeout,
             )
@@ -306,6 +313,7 @@ class RuntimeObject:
                 before_start=before_start,
                 lease=lease,
                 admission=admission,
+                operation_session_id=operation_session_id,
             )
         except BaseException:
             if lease is not None:
@@ -323,6 +331,7 @@ class RuntimeObject:
         before_start: Callable[[], None] | None,
         lease: RuntimeLease | None,
         admission: RuntimeAdmission,
+        operation_session_id: str | None,
     ) -> RuntimeAdmission:
         """Publish and start an operation whose scheduler lease is held."""
 
@@ -350,10 +359,23 @@ class RuntimeObject:
                     retryable=True,
                 )
             cancellation = CancellationToken()
-            artifact_dir = self._artifact_dir(key)
+            artifact_dir = self._artifact_dir(key, operation_session_id)
             self._artifact_guard.activate(artifact_dir)
             try:
                 artifact_dir.mkdir(parents=True, exist_ok=True)
+                self._write_artifact_manifest(
+                    artifact_dir,
+                    {
+                        "schema_version": 1,
+                        "kind": "runtime_operation",
+                        "artifact_id": artifact_dir.name,
+                        "session_id": operation_session_id,
+                        "runtime_id": self.record.runtime_id,
+                        "source_runtime_id": key.source_runtime_id,
+                        "signature": key.signature,
+                        "status": "active",
+                    },
+                )
                 context = RuntimeOperationContext(
                     runtime_id=self.record.runtime_id,
                     key=key,
@@ -370,6 +392,7 @@ class RuntimeObject:
                     daemon=True,
                 )
             except BaseException:
+                self._finish_artifact(artifact_dir)
                 self._artifact_guard.deactivate(artifact_dir)
                 raise
             self._operations[key] = _RuntimeOperation(
@@ -384,6 +407,7 @@ class RuntimeObject:
                     before_start()
                 except Exception:
                     self._operations.pop(key, None)
+                    self._finish_artifact(artifact_dir)
                     self._artifact_guard.deactivate(artifact_dir)
                     self._transition_locked("idle")
                     raise
@@ -391,6 +415,7 @@ class RuntimeObject:
                 worker.start()
             except BaseException:
                 self._operations.pop(key, None)
+                self._finish_artifact(artifact_dir)
                 self._artifact_guard.deactivate(artifact_dir)
                 self._transition_locked("idle")
                 raise
@@ -462,12 +487,27 @@ class RuntimeObject:
             # merely reporting queued work; the inbox stays queued for the next turn.
             pass
 
-    def drain_instructions(self) -> tuple[RuntimeInstruction, ...]:
-        """Drain queued instructions in arrival order."""
+    def drain_instructions(
+        self,
+        max_items: int | None = None,
+    ) -> tuple[RuntimeInstruction, ...]:
+        """Drain up to ``max_items`` queued instructions in arrival order.
+
+        A bounded drain lets capacity-managed runtimes take one admitted package at
+        a time. If starting that package is temporarily refused, later packages stay
+        in the mailbox instead of being removed before they can be preserved.
+        """
+
+        if max_items is not None and max_items < 1:
+            raise ValueError("max_items must be at least 1.")
 
         with self._lock:
-            instructions = tuple(self._instructions)
-            self._instructions.clear()
+            count = (
+                len(self._instructions)
+                if max_items is None
+                else min(max_items, len(self._instructions))
+            )
+            instructions = tuple(self._instructions.popleft() for _ in range(count))
             if instructions:
                 self._touch_locked()
             return instructions
@@ -591,6 +631,7 @@ class RuntimeObject:
             except Exception:  # noqa: BLE001
                 pass
         finally:
+            self._finish_artifact(context.artifact_dir)
             try:
                 os.utime(context.artifact_dir, None)
             except OSError:
@@ -729,15 +770,55 @@ class RuntimeObject:
             # Observability must never be able to fail runtime execution.
             pass
 
-    def _artifact_dir(self, key: RuntimeOperationKey) -> Path:
-        """Return an isolated `.aiix/temp` directory for one operation."""
+    def _artifact_dir(
+        self,
+        key: RuntimeOperationKey,
+        session_id: str | None,
+    ) -> Path:
+        """Return one flat, session-owned temporary operation directory."""
 
-        return (
-            self._temp_root
-            / "operations"
-            / _safe_path_component(key.source_runtime_id)
-            / _safe_path_component(key.signature)
+        root = self._artifact_root_for_session(session_id).resolve()
+        artifact_id = "op_{}_{}".format(
+            _safe_path_component(key.source_runtime_id),
+            _safe_path_component(key.signature),
         )
+        path = (root / artifact_id).resolve()
+        if path.parent != root:
+            raise ValueError("Runtime operation artifact escapes its temp root.")
+        return path
+
+    @staticmethod
+    def _write_artifact_manifest(path: Path, payload: dict[str, object]) -> None:
+        """Atomically publish one common temporary-artifact manifest."""
+
+        from aiix.domain.protocol import utc_now_iso
+
+        manifest = dict(payload)
+        timestamp = utc_now_iso()
+        manifest.setdefault("created_at", timestamp)
+        manifest["updated_at"] = timestamp
+        target = path / "manifest.json"
+        temporary = path / f".manifest.{os.getpid()}.{threading.get_ident()}.tmp"
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(manifest, handle, ensure_ascii=True, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+
+    @classmethod
+    def _finish_artifact(cls, path: Path) -> None:
+        """Mark an operation artifact inactive without encoding work outcome."""
+
+        manifest_path = path / "manifest.json"
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return
+            payload["status"] = "inactive"
+            cls._write_artifact_manifest(path, payload)
+        except (OSError, json.JSONDecodeError):
+            return
 
 
 def _safe_path_component(value: str) -> str:

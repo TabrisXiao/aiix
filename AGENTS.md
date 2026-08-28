@@ -50,7 +50,7 @@ CLI/TUI
   -> inbound EventBus (emergency before ordinary input)
   -> Orchestrator
   -> RuntimeObject operation
-  -> AgentRuntime / ShellExecutionRuntime / subagent
+  -> AgentRuntime / ShellExecutionRuntime / InternetAccessRuntime / subagent
   -> Orchestrator package publisher
   -> addressed frontend port
   -> that frontend's InterfaceInbox
@@ -82,6 +82,7 @@ Important communication distinctions:
 | --- | --- | --- |
 | `agent` | One per active session | Persistent session host; one operation at a time |
 | `shell_execution` | One `ShellExecutionRuntime` per orchestrator, shared by all sessions | Persistent tool host and manager for every shell job |
+| `internet_access` | One `InternetAccessRuntime` per orchestrator, shared by all sessions | Persistent, parallel, security-bounded internet host |
 | `subagent` | Fresh child per delegation | One-shot; never replayed after a crash |
 
 Shell jobs are not runtimes. `ShellJobManager` inside `ShellExecutionRuntime` owns
@@ -103,12 +104,18 @@ runtime record, worker, or operation artifact is published.
 - Frontends and runtimes communicate only through addressed `PortPackage` objects;
   do not add a parallel envelope or direct cross-runtime object calls.
 - A port send reports mailbox admission, not work completion.
+- Capacity-managed shared runtimes drain one mailbox item at a time; retryable
+  scheduler refusal must not discard later admitted packages.
 - Each runtime owns the transient request graph for work it is waiting on. Do not add
   a global waiter registry.
 - A runtime status describes executor lifecycle. Work success/failure travels in a
   final signed response.
-- Agent runtimes advertise tool definitions but execute tools only through the
-  orchestrator-owned shared `ShellExecutionRuntime`.
+- TUI exit sends `request.orchestrator.terminate`; shutdown cancels and joins every
+  runtime wrapper and releases registry notifier/subscriber state.
+- Agent runtimes advertise area-filtered tool definitions and execute tools only
+  through the definition-selected orchestrator-owned shared runtime.
+- Only the subagent-only `internet_research` area has `web_search`, `web_fetch`, and
+  `artifact_read`; it has no shell, patch, delegation, or module-mutation tools.
 - Shell start/status/wait/read/cancel are tool operations inside that same runtime;
   do not create a job runtime, job port, self-addressed package, or runtime record.
 - Frontends render `signal.tool.completed` as shell success only for foreground
@@ -139,9 +146,9 @@ runtime record, worker, or operation artifact is published.
 - Startup recovery runs before runtime admission. Stable agent hosts are recreated,
   healthy detached jobs are reattached, and unfinished subagents are marked lost
   without replay.
-- Retention may delete only terminal records and verified inactive artifacts under
-  `temp/operations` or `temp/jobs`. Live work and pending completion notifications
-  are protected.
+- Retention may delete only terminal records and manifest-classified inactive
+  artifacts in flat session or workspace temp roots. Live work and pending
+  completion notifications are protected.
 - Refactors use hard cutovers. Update in-repository callers and tests together, then
   remove the superseded route/schema/name.
 
@@ -160,6 +167,7 @@ runtime record, worker, or operation artifact is published.
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |
 | Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
+| Internet access | `runtime/internet_access.py` | runtime modules, tool routing, agent areas, retention, privacy/security tests |
 | Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
 | Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |

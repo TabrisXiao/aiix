@@ -555,6 +555,23 @@ class CliRenderer:
                 )
             return
 
+        if event.data_type is InterfaceEndpoint.PortDataType.TEMP_STORAGE_STATUS:
+            total = int(getattr(payload, "total_bytes", 0) or 0)
+            reclaimable = int(getattr(payload, "reclaimable_bytes", 0) or 0)
+            reclaimed = int(getattr(payload, "reclaimed_bytes", 0) or 0)
+            deleted = int(getattr(payload, "deleted_artifacts", 0) or 0)
+            if reclaimed or deleted:
+                self._write_system_message(
+                    f"temp> deleted {deleted} artifact(s), reclaimed {reclaimed} byte(s); "
+                    f"{total} byte(s) remain."
+                )
+            elif bool(getattr(payload, "cleanup_confirmation_required", False)):
+                self._write_system_message(
+                    f"temp> limit reached: {total} byte(s), {reclaimable} safely "
+                    "reclaimable. Run /temp.cleanup to review deletion."
+                )
+            return
+
         if event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_STATUS:
             state = getattr(payload, "runtime", None)
             if state is not None:

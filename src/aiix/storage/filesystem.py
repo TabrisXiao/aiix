@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Iterator, TypeVar
 
 from aiix.domain.models import MemoryRecord, RuntimeRecord, SessionRecord, UserProfile
 from aiix.storage.base import (
@@ -19,6 +20,8 @@ from aiix.storage.base import (
 from aiix.unit import AiixUnit
 
 RecordType = TypeVar("RecordType")
+
+_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
 
 
 class FilesystemLayout:
@@ -38,6 +41,9 @@ class FilesystemLayout:
         self.profiles_dir = root / "profiles"
         self.memories_dir = root / "memories"
         self.runtimes_dir = root / "runtimes"
+        # Reserved only for work that belongs to no session. Session-owned
+        # artifacts live beside their session record under
+        # ``sessions/<session_id>/temp``.
         self.temp_dir = root / "temp"
         self.dev_act_records_dir = root / "dev_act_records"
         self.module_data_dir = root / "module_data"
@@ -122,7 +128,50 @@ class FilesystemLayout:
     def session_path(self, session_id: str) -> Path:
         """Return the storage path for one session record."""
 
-        return self.sessions_dir / f"{session_id}.json"
+        return self.session_dir(session_id) / "session.json"
+
+    def session_dir(self, session_id: str) -> Path:
+        """Return one validated session-owned directory."""
+
+        if not _SESSION_ID.fullmatch(session_id):
+            raise ValueError("Invalid session ID.")
+        path = (self.sessions_dir / session_id).resolve()
+        if path.parent != self.sessions_dir.resolve():
+            raise ValueError("Session path escapes the session store.")
+        return path
+
+    def session_temp_dir(self, session_id: str) -> Path:
+        """Return the flat temporary-artifact root owned by one session."""
+
+        return self.session_dir(session_id) / "temp"
+
+    def temp_artifact_root(self, session_id: str | None) -> Path:
+        """Return the flat artifact root for session-owned or system work."""
+
+        return self.session_temp_dir(session_id) if session_id else self.temp_dir
+
+    def iter_temp_artifact_roots(self) -> Iterator[Path]:
+        """Yield the global and every current session's flat temp root."""
+
+        yield self.temp_dir
+        if not self.sessions_dir.exists():
+            return
+        for session_dir in sorted(self.sessions_dir.iterdir()):
+            if session_dir.is_dir() and not session_dir.is_symlink():
+                yield session_dir / "temp"
+
+    def list_session_paths(self) -> list[Path]:
+        """Return current-layout session records in a stable order."""
+
+        if not self.sessions_dir.exists():
+            return []
+        return sorted(
+            path / "session.json"
+            for path in self.sessions_dir.iterdir()
+            if path.is_dir()
+            and not path.is_symlink()
+            and (path / "session.json").is_file()
+        )
 
     def profile_path(self, user_id: str) -> Path:
         """Return the storage path for one user profile."""
@@ -157,7 +206,12 @@ class FilesystemSessionRepository(SessionRepository):
     def save(self, session: SessionRecord) -> None:
         """Write one session record to disk."""
 
-        self._layout.write_json(self._layout.session_path(session.session_id), session.to_dict())
+        session_dir = self._layout.session_dir(session.session_id)
+        session_dir.mkdir(parents=False, exist_ok=True)
+        self._layout.write_json(
+            self._layout.session_path(session.session_id),
+            session.to_dict(),
+        )
 
     def load(self, session_id: str) -> SessionRecord | None:
         """Load one current-schema session, ignoring unsupported files."""
@@ -174,7 +228,7 @@ class FilesystemSessionRepository(SessionRepository):
         """Return all stored sessions ordered by update time."""
 
         sessions: list[SessionRecord] = []
-        for path in self._layout.list_json_files(self._layout.sessions_dir):
+        for path in self._layout.list_session_paths():
             payload = self._layout.read_json(path)
             if payload is None:
                 continue

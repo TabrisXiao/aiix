@@ -75,6 +75,10 @@ frontends can rely on:
   plane** (§7.2.2) and is serviced ahead of any queued input while the run is still
   executing. The active run unwinds cooperatively — and any live shell subprocess
   is killed — ending with `signal.run.status` = `interrupted`.
+- **Frontend termination closes runtime ownership.** TUI teardown sends the
+  emergency `request.orchestrator.terminate` package; its final acknowledgement is
+  emitted before dispatch exits and every live runtime wrapper is cancelled, joined,
+  and released.
 - **Independent requests run in parallel.** Requests that do not target the busy
   session's run — `request.backend.status_check`, `request.secret.*`,
   `request.session.create`, and stopping a *different* session — are answered
@@ -612,12 +616,13 @@ Status:
 - internal orchestration↔runtime contract, **not** part of the external
   frontend-facing surface
 
-The agent runtime does not execute side-effecting tools itself. When the model
-calls a tool, it sends a signed `ShellExecutionRuntime.PortDataType.TOOL_EXEC`
-`PortPackage` through its addressed capability port and waits for the result. The
-orchestrator routes the package to the process-wide `ShellExecutionRuntime`. That
-runtime owns and supervises the transient operation worker, streams stdout/stderr,
-and returns the result under the same signature.
+The agent runtime does not execute tools itself. When the model calls a tool, it
+sends a signed receiver-owned `TOOL_EXEC` `PortPackage` through its addressed
+capability port and waits for the result. Trusted `ToolDefinition.runtime_kind`
+metadata selects the process-wide `ShellExecutionRuntime` or isolated
+`InternetAccessRuntime`; the model cannot select that route through arguments. The
+target runtime owns and supervises the transient operation worker and returns the
+result under the same signature.
 
 A frontend never produces this message. It normally does not consume it either,
 although a development trace may echo the request onto the output plane when
@@ -639,7 +644,7 @@ signed calls to `shell_job_status`, `shell_job_wait`, `shell_job_read`, or
 `shell_job_cancel` operate on that signature through the same shared runtime. Jobs
 have no runtime ID, runtime record, or per-job port. Their `session_id` is ownership
 and recovery-routing metadata, not identity. Full output is retained under the
-workspace `temp/jobs/<signature>` spool until the configured terminal-artifact
+session-local `sessions/<session_id>/temp/<signature>` spool until the configured terminal-artifact
 retention policy prunes it; tool results contain concise status projections,
 bounded nonempty tails, or explicitly paged content. Internal manifests are not
 copied into model context.

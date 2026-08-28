@@ -29,17 +29,25 @@ def _resolve_session_reference(
     reference: str,
     workspace_override: Path | None,
 ) -> tuple[Path, str]:
-    """Resolve a session id or ``sessions/<id>[.json]`` path."""
+    """Resolve a session id, session directory, or nested ``session.json`` path."""
 
     candidate = Path(reference).expanduser()
-    looks_like_session_path = candidate.parent.name.lower() == "sessions"
-    if candidate.suffix.lower() == ".json" or looks_like_session_path:
+    is_session_file = (
+        candidate.name.lower() == "session.json"
+        and candidate.parent.parent.name.lower() == "sessions"
+    )
+    is_session_dir = candidate.parent.name.lower() == "sessions"
+    if is_session_file or is_session_dir:
         workspace = (
             workspace_override.expanduser().resolve()
             if workspace_override is not None
-            else candidate.parent.parent.resolve()
+            else (
+                candidate.parents[2].resolve()
+                if is_session_file
+                else candidate.parent.parent.resolve()
+            )
         )
-        session_id = candidate.stem if candidate.suffix else candidate.name
+        session_id = candidate.parent.name if is_session_file else candidate.name
         return workspace, session_id
 
     workspace = (
@@ -85,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
             args.session,
             args.workspace,
         )
-        session_file = workspace / "sessions" / f"{session_id}.json"
+        session_file = workspace / "sessions" / session_id / "session.json"
         if not session_file.is_file():
             raise ValueError(f"Session file not found: {session_file}")
         output = build_session_inference_context(

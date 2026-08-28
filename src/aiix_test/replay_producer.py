@@ -95,7 +95,7 @@ class ReplayProducer:
         if not isinstance(raw, dict):
             raise ValueError("Session file root must be a JSON object.")
         runtime_config: dict[str, Any] = {}
-        config_path = path.parent.parent / "config.json"
+        config_path = path.parents[2] / "config.json"
         if config_path.exists():
             with config_path.open("r", encoding="utf-8") as handle:
                 raw_config = json.load(handle)

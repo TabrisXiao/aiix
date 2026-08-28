@@ -53,7 +53,7 @@ class RuntimeRegistry:
     def __init__(
         self,
         repository: RuntimeRepository,
-        temp_root: Path,
+        artifact_root_for_session: Callable[[str | None], Path],
         scheduler: RuntimeScheduler | None = None,
         conduit_factory: Callable[[str], Any] | None = None,
     ) -> None:
@@ -66,7 +66,7 @@ class RuntimeRegistry:
 
         self._repository = repository
         self._conduit_factory = conduit_factory
-        self._temp_root = temp_root
+        self._artifact_root_for_session = artifact_root_for_session
         self.scheduler = scheduler or RuntimeScheduler()
         self.artifact_guard = RuntimeArtifactGuard()
         self._lock = threading.RLock()
@@ -75,6 +75,7 @@ class RuntimeRegistry:
         self._subscribers: list[Callable[[RuntimeSnapshot], None]] = []
         self._updates: queue.Queue[RuntimeSnapshot | None] = queue.Queue()
         self._notifier: threading.Thread | None = None
+        self._closed = False
         self._startup_reconciliation = RuntimeReconciliationReport(
             reconciled_at=utc_now_iso(),
             entries=(),
@@ -205,6 +206,8 @@ class RuntimeRegistry:
 
         resolved_id = runtime_id or new_message_id(f"runtime_{runtime_kind}")
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Runtime registry is shut down.")
             existing = self._objects.get(resolved_id)
             if existing is not None:
                 return existing
@@ -251,7 +254,7 @@ class RuntimeRegistry:
                 record=record,
                 module=module,
                 repository=self._repository,
-                temp_root=self._temp_root,
+                artifact_root_for_session=self._artifact_root_for_session,
                 max_operations=max_operations,
                 max_instructions=(
                     max_instructions
@@ -409,6 +412,8 @@ class RuntimeRegistry:
         """Observe live lifecycle snapshots until the returned remover is called."""
 
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Runtime registry is shut down.")
             self._subscribers.append(callback)
 
         def remove() -> None:
@@ -433,13 +438,18 @@ class RuntimeRegistry:
         observer code.
         """
 
-        self._ensure_notifier()
-        self._updates.put(snapshot)
+        with self._lock:
+            if self._closed:
+                return
+            self._ensure_notifier()
+            self._updates.put(snapshot)
 
     def _ensure_notifier(self) -> None:
         """Start the single notifier thread on first use."""
 
         with self._lock:
+            if self._closed:
+                return
             if self._notifier is not None and self._notifier.is_alive():
                 return
             self._notifier = threading.Thread(
@@ -506,17 +516,43 @@ class RuntimeRegistry:
         return True
 
     def stop_all(self, reason: str = "orchestrator stopped") -> None:
-        """Stop and remove every owned runtime wrapper."""
+        """Stop every runtime and release the registry's in-memory ownership."""
 
         with self._lock:
+            self._closed = True
             runtimes = tuple(self._objects.values())
         for runtime in runtimes:
             runtime.request_cancel(reason)
         for runtime in runtimes:
             runtime.wait(timeout=5.0)
         with self._lock:
-            for runtime in runtimes:
-                self.remove_terminal(runtime.runtime_id)
+            # Shutdown is terminal for this registry. Every wrapper has received
+            # cancellation and had a bounded join opportunity; retain its durable
+            # lifecycle record, but never retain the live Python object graph.
+            self._objects.clear()
+            self._creating.clear()
+        self._stop_notifier()
+
+    def _stop_notifier(self) -> None:
+        """Stop lifecycle delivery and release callbacks and queued snapshots."""
+
+        with self._lock:
+            notifier = self._notifier
+            self._notifier = None
+            self._subscribers.clear()
+        if notifier is not None and notifier.is_alive():
+            self._updates.put(None)
+            if notifier is not threading.current_thread():
+                notifier.join(timeout=5.0)
+            if notifier.is_alive():
+                # The sentinel must remain queued if a subscriber callback is still
+                # unwinding; consuming it here would strand the notifier forever.
+                return
+        while True:
+            try:
+                self._updates.get_nowait()
+            except queue.Empty:
+                break
 
     def remove_terminal(self, runtime_id: str) -> bool:
         """Remove a terminal live wrapper while retaining its stored record."""

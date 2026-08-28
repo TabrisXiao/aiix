@@ -56,7 +56,8 @@ class ShellJobManager:
 
     def __init__(
         self,
-        temp_root: Path,
+        artifact_root_for_session: Callable[[str | None], Path],
+        iter_artifact_roots: Callable[[], Any],
         runtime_registry: "RuntimeRegistry",
         *,
         monitor_interval_seconds: float = 0.1,
@@ -67,7 +68,8 @@ class ShellJobManager:
         cancel_grace_seconds: float = 5.0,
     ) -> None:
         self.store = ShellJobStore(
-            temp_root,
+            artifact_root_for_session,
+            iter_artifact_roots,
             heartbeat_interval_seconds=heartbeat_interval_seconds,
             stale_after_seconds=stale_after_seconds,
             result_tail_bytes=result_tail_bytes,
@@ -85,10 +87,6 @@ class ShellJobManager:
         self._result_sink: BackgroundResultSink | None = None
         self._queued_notifications: set[str] = set()
         self._reported_starts: set[str] = set()
-
-    @property
-    def jobs_root(self) -> Path:
-        return self.store.jobs_root
 
     @property
     def heartbeat_interval_seconds(self) -> float:
@@ -144,8 +142,8 @@ class ShellJobManager:
     def _read_manifest_path(self, path: Path) -> dict[str, Any]:
         return self.store.read_manifest_path(path)
 
-    def _job_dir(self, signature: str) -> Path:
-        return self.store.job_dir(signature)
+    def _job_dir(self, signature: str, session_id: str | None = None) -> Path:
+        return self.store.job_dir(signature, session_id)
 
     def _require_session_job(
         self, signature: str, session_id: str
@@ -215,7 +213,7 @@ class ShellJobManager:
         )
         if not admission or lease is None:
             return
-        path = self._job_dir(signature)
+        path = self._job_dir(signature, session_id)
         self.runtime_registry.artifact_guard.activate(path)
         with self._condition:
             self._managed.add(signature)
@@ -231,7 +229,7 @@ class ShellJobManager:
         )
         if not admission or lease is None:
             raise ShellJobError(admission.message)
-        path = self._job_dir(signature)
+        path = self._job_dir(signature, session_id)
         self.runtime_registry.artifact_guard.activate(path)
         with self._condition:
             self._managed.add(signature)
@@ -475,7 +473,7 @@ class ShellJobManager:
         turn_signature: str | None,
         max_runtime_seconds: float | None,
     ) -> tuple[dict[str, Any], bool]:
-        path = self._job_dir(signature)
+        path = self.store.register_job(signature, session_id)
         if path.exists():
             existing = self.load_manifest(signature)
             if str(existing["session_id"]) != session_id:
@@ -493,6 +491,8 @@ class ShellJobManager:
         timestamp = utc_now_iso()
         manifest: dict[str, Any] = {
             "schema_version": SHELL_JOB_SCHEMA_VERSION,
+            "kind": "shell_job",
+            "artifact_id": signature,
             "signature": signature,
             "session_id": session_id,
             "source_runtime_id": source_runtime_id,

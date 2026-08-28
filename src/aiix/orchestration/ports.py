@@ -181,6 +181,7 @@ class InterfaceEndpoint:
 
         # Inbound request copies are accepted only for developer activity tracing.
         WORKSPACE_INIT = "request.workspace.init"
+        ORCHESTRATOR_TERMINATE = "request.orchestrator.terminate"
         STATUS_CHECK = "request.backend.status_check"
         SESSION_CREATE = "request.session.create"
         SESSION_LIST = "request.session.list"
@@ -197,6 +198,8 @@ class InterfaceEndpoint:
         RUNTIME_CANCEL = "request.runtime.cancel"
         RUNTIME_INSTRUCTION = "request.runtime.instruction"
         RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
+        TEMP_STATUS_REQUEST = "request.temp.status"
+        TEMP_CLEANUP = "request.temp.cleanup"
         TOOL_EXEC = "request.tool.exec"
 
         ACCEPTED = "signal.accepted"
@@ -222,6 +225,7 @@ class InterfaceEndpoint:
         RUNTIME_CONTROL = "signal.runtime.control"
         RUNTIME_SUBSCRIPTION = "signal.runtime.subscription"
         RUNTIME_UPDATED = "signal.runtime.updated"
+        TEMP_STORAGE_STATUS = "signal.temp.status"
         TASK_FLOW_UPDATED = "signal.task_flow.updated"
 
         SESSION_CATALOG = "info.session.catalog"
@@ -251,6 +255,7 @@ class InterfaceEndpoint:
                 "RUNTIME_CATALOG",
                 "RUNTIME_STATUS",
                 "RUNTIME_SUBSCRIPTION",
+                "TEMP_STORAGE_STATUS",
             }
 
     __slots__ = ("_interface_id", "_deliver")
@@ -313,6 +318,7 @@ class OrchestratorEndpoint(InterfaceEndpoint):
         """Workflow request packages the orchestrator endpoint accepts."""
 
         WORKSPACE_INIT = "request.workspace.init"
+        ORCHESTRATOR_TERMINATE = "request.orchestrator.terminate"
         STATUS_CHECK = "request.backend.status_check"
         SESSION_CREATE = "request.session.create"
         SESSION_LIST = "request.session.list"
@@ -329,12 +335,18 @@ class OrchestratorEndpoint(InterfaceEndpoint):
         RUNTIME_CANCEL = "request.runtime.cancel"
         RUNTIME_INSTRUCTION = "request.runtime.instruction"
         RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
+        TEMP_STATUS_REQUEST = "request.temp.status"
+        TEMP_CLEANUP = "request.temp.cleanup"
 
         @property
         def is_emergency(self) -> bool:
             """Return whether this request belongs on the emergency queue."""
 
-            return self in {self.RUN_STOP, self.RUNTIME_CANCEL}
+            return self in {
+                self.ORCHESTRATOR_TERMINATE,
+                self.RUN_STOP,
+                self.RUNTIME_CANCEL,
+            }
 
     __slots__ = ()
 
@@ -568,7 +580,8 @@ class OrchestratorIO:
         It cannot be reached by guessing: a runtime id is `uuid4().hex[:12]`, and a
         session's transcript only ever names that session's own runtimes. The only way
         to hold another session's id is to read it off disk — and anything that can read
-        `runtimes/*.json` can read `sessions/*.json`, which is the transcript itself.
+        `runtimes/*.json` can read `sessions/*/session.json`, which is the transcript
+        itself.
         A filter here withholds an address from someone already holding the data the
         address leads to.
 

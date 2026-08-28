@@ -29,6 +29,22 @@
       "default_max_runtime_seconds": null,
       "result_tail_bytes": 32768
     },
+    "internet": {
+      "enabled": true,
+      "search_provider": "brave",
+      "search_credential_name": "brave_search_api_key",
+      "max_parallel_requests": 8,
+      "max_parallel_requests_per_session": 4,
+      "max_parallel_requests_per_origin": 2,
+      "connect_timeout_seconds": 5.0,
+      "read_timeout_seconds": 10.0,
+      "request_timeout_seconds": 30.0,
+      "max_redirects": 5,
+      "max_response_bytes": 2097152,
+      "max_extracted_bytes": 1048576,
+      "artifact_read_max_bytes": 65536,
+      "search_result_limit": 10
+    },
     "runtime": {
       "max_active_runtimes": 256,
       "max_active_runtimes_per_session": 32,
@@ -36,6 +52,8 @@
       "max_active_operations": 64,
       "max_active_operations_per_session": 16,
       "max_shell_execution_operations_per_session": 8,
+      "max_internet_operations_per_session": 4,
+      "max_internet_operations_per_origin": 2,
       "max_tool_operations": 4,
       "max_provider_operations": 8,
       "max_active_shell_jobs": 64,
@@ -52,7 +70,10 @@
         "operation_artifact_max_age_days": 14.0,
         "operation_artifact_max_bytes": 536870912,
         "job_artifact_max_age_days": 30.0,
-        "job_artifact_max_bytes": 2147483648
+        "job_artifact_max_bytes": 2147483648,
+        "internet_artifact_max_age_days": 14.0,
+        "internet_artifact_max_bytes": 1073741824,
+        "temp_prompt_max_bytes": 4294967296
       }
     },
     "models": {

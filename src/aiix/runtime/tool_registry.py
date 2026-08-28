@@ -23,6 +23,11 @@ class ToolDefinition:
     # interface commands. Direct calls always originate as the session's main agent,
     # so exposing a subagent-only lifecycle control there would be misleading.
     direct_callable: bool = True
+    # Working areas opt into groups, so a quarantined area can receive a deliberately
+    # tiny capability surface even when its AgentRuntime shares a definition catalog.
+    tool_group: str = "local"
+    # Execution is routed by this trusted definition, never by model arguments.
+    runtime_kind: str = "shell_execution"
 
 
 @dataclass(slots=True)

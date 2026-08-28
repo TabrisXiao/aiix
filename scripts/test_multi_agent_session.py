@@ -179,7 +179,7 @@ def main() -> int:
             arguments={"command": "echo recover me"},
         )
 
-        session_path = root / "sessions" / f"{session.session_id}.json"
+        session_path = root / "sessions" / session.session_id / "session.json"
         raw = json.loads(session_path.read_text(encoding="utf-8"))
         assert raw["schema_version"] == 10
         assert raw["workspace"] == str(project_workspace)

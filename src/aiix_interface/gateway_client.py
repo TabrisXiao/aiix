@@ -48,6 +48,7 @@ from aiix.orchestration.event_contract import (
     SecretSet,
     SecretStatusRequest,
     ToolConfirm,
+    TempCleanupRequest,
     SessionCreate,
     SessionConfigUpdate,
     SessionResume,
@@ -388,6 +389,9 @@ class GatewayClient:
         if not isinstance(session_id, str) or not session_id:
             raise InterfaceError("Orchestrator did not return a session_id for session creation.")
         self._session_id = session_id
+        # Non-blocking: the single frontend consumer will render a warning when the
+        # configured limit is reached, and cleanup remains an explicit confirmation.
+        self.temp_status()
         return session_id
 
     def list_sessions(self) -> list[dict[str, Any]]:
@@ -533,6 +537,33 @@ class GatewayClient:
         """Request the active session's durable/live runtime catalog."""
 
         return self._submit_runtime_request(InboundDataType.RUNTIME_LIST, Empty())
+
+    def temp_status(self) -> str:
+        """Request workspace temp usage without blocking the renderer."""
+
+        return self._submit_runtime_request(
+            InboundDataType.TEMP_STATUS_REQUEST,
+            Empty(),
+        )
+
+    def terminate_orchestrator(self) -> str:
+        """Ask the in-process orchestrator to terminate every runtime and stop."""
+
+        package = self._build_package(
+            InboundDataType.ORCHESTRATOR_TERMINATE,
+            Empty(),
+            session_id=self._session_id,
+        )
+        self._send(package)
+        return str(package.signature)
+
+    def cleanup_temp(self) -> str:
+        """Request confirmed deletion of eligible inactive temp artifacts."""
+
+        return self._submit_runtime_request(
+            InboundDataType.TEMP_CLEANUP,
+            TempCleanupRequest(confirmed=True),
+        )
 
     def runtime_status(self, runtime_id: str) -> str:
         """Request one runtime's immediate or durable lifecycle state."""

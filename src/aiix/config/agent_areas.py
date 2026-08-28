@@ -21,6 +21,7 @@ class AgentArea:
     description: str
     prompt_name: str
     audiences: frozenset[str]
+    tool_groups: frozenset[str]
     max_iterations: int | None = None
     summary_budget: int | None = None
 
@@ -53,6 +54,7 @@ class AgentAreaRegistry:
             description = str(item.get("description", "")).strip()
             prompt_name = str(item.get("prompt_name", "")).strip()
             raw_audiences = item.get("audiences", [])
+            raw_tool_groups = item.get("tool_groups", ["local"])
             if not name:
                 raise AgentAreaRegistryError("Agent area name must not be empty.")
             if name in seen:
@@ -68,6 +70,17 @@ class AgentAreaRegistry:
             if not isinstance(raw_audiences, list) or not raw_audiences:
                 raise AgentAreaRegistryError(
                     f"Agent area '{name}' must provide at least one audience."
+                )
+            if not isinstance(raw_tool_groups, list) or not raw_tool_groups:
+                raise AgentAreaRegistryError(
+                    f"Agent area '{name}' must provide at least one tool group."
+                )
+            tool_groups = frozenset(
+                str(value).strip() for value in raw_tool_groups
+            )
+            if "" in tool_groups:
+                raise AgentAreaRegistryError(
+                    f"Agent area '{name}' has an empty tool group."
                 )
             audiences = frozenset(str(value).strip() for value in raw_audiences)
             if not audiences <= _SUPPORTED_AUDIENCES or "" in audiences:
@@ -91,6 +104,7 @@ class AgentAreaRegistry:
                     description=description,
                     prompt_name=prompt_name,
                     audiences=audiences,
+                    tool_groups=tool_groups,
                     max_iterations=max_iterations,
                     summary_budget=summary_budget,
                 )

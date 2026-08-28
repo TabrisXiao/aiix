@@ -18,6 +18,8 @@ class RuntimeSchedulerLimits:
     max_active_operations: int = 64
     max_active_operations_per_session: int = 16
     max_shell_execution_operations_per_session: int = 8
+    max_internet_operations_per_session: int = 4
+    max_internet_operations_per_origin: int = 2
     max_tool_operations: int = 4
     max_provider_operations: int = 8
     max_active_shell_jobs: int = 64
@@ -62,6 +64,12 @@ class RuntimeSchedulerLimits:
             ),
             max_shell_execution_operations_per_session=positive_int(
                 "max_shell_execution_operations_per_session"
+            ),
+            max_internet_operations_per_session=positive_int(
+                "max_internet_operations_per_session"
+            ),
+            max_internet_operations_per_origin=positive_int(
+                "max_internet_operations_per_origin"
             ),
             max_tool_operations=positive_int("max_tool_operations"),
             max_provider_operations=positive_int("max_provider_operations"),
@@ -432,6 +440,10 @@ class RuntimeScheduler:
     def _resource_limit(self, claim: RuntimeResourceClaim) -> int | None:
         if claim.category == "shell_execution":
             return self.limits.max_shell_execution_operations_per_session
+        if claim.category == "internet_session":
+            return self.limits.max_internet_operations_per_session
+        if claim.category == "internet_origin":
+            return self.limits.max_internet_operations_per_origin
         if claim.category == "tool":
             return self.limits.max_tool_operations
         if claim.category == "provider":

@@ -207,6 +207,25 @@ class RuntimeSubscribeRequest(Payload):
 
 
 @dataclass(slots=True, frozen=True)
+class TempCleanupRequest(Payload):
+    """Request deletion of every eligible inactive temp artifact."""
+
+    confirmed: bool = False
+
+
+@dataclass(slots=True, frozen=True)
+class TempStorageStatus(Payload):
+    """Report bounded temp usage without exposing artifact contents."""
+
+    total_bytes: int
+    reclaimable_bytes: int
+    limit_bytes: int | None
+    cleanup_confirmation_required: bool
+    reclaimed_bytes: int = 0
+    deleted_artifacts: int = 0
+
+
+@dataclass(slots=True, frozen=True)
 class ToolExec(Payload):
     """The runtime asking the orchestrator to execute one tool (inversion).
 

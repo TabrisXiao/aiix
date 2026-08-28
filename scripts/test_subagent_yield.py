@@ -279,7 +279,10 @@ def main() -> int:
             context = orchestrator.context
             assert context is not None
             session = context.session_service.get_session(session_id)
-            handoff_path = context.shell_execution.jobs_root / job_signature / "handoff.json"
+            handoff_path = (
+                context.shell_execution.store.job_dir(job_signature)
+                / "handoff.json"
+            )
             handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
             assert handoff["target_runtime_id"] == session.main_runtime_id
 

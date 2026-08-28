@@ -31,7 +31,7 @@ from aiix.runtime.tool_gateway import DisabledToolGateway  # noqa: E402
 def _record(
     runtime_id: str,
     runtime_kind: str,
-    session_id: str,
+    session_id: str | None,
     status: str,
     *,
     parent_runtime_id: str | None = None,
@@ -100,6 +100,15 @@ def main() -> int:
                 "running",
             )
         )
+        shared_internet_runtime_id = "runtime_internet_access_crashed"
+        crashed_app.storage.runtimes.save(
+            _record(
+                shared_internet_runtime_id,
+                "internet_access",
+                None,
+                "running",
+            )
+        )
 
         # No live RuntimeObject owns these records, which simulates an unclean
         # process exit without needing to leave test threads behind.
@@ -122,22 +131,26 @@ def main() -> int:
         assert context is not None
         report = context.runtime_registry.startup_reconciliation
         entries = {entry.runtime_id: entry for entry in report.entries}
-        # No tool runtimes here: one per orchestrator, created after reconciliation
-        # and owned by no session (`D7`), so nothing of that kind is ever orphaned by
-        # a session crash.
         assert set(entries) == {
             session.main_runtime_id,
             child.runtime_id,
             stopped.main_runtime_id,
+            shared_internet_runtime_id,
         }
         assert entries[session.main_runtime_id].previous_status == "running"
         assert entries[session.main_runtime_id].action == "reset_host"
         assert entries[child.runtime_id].action == "mark_lost"
+        assert entries[shared_internet_runtime_id].session_id is None
+        assert entries[shared_internet_runtime_id].action == "mark_lost"
 
         main_runtime = context.runtime_registry.get(session.main_runtime_id)
         assert main_runtime is not None and main_runtime.check_status().status == "idle"
         assert context.runtime_registry.get(child.runtime_id) is None
         assert context.runtime_registry.snapshot(child.runtime_id).status == "lost"
+        assert (
+            context.runtime_registry.snapshot(shared_internet_runtime_id).status
+            == "lost"
+        )
 
         # Background work that did not survive the restart reports a final `lost`
         # outcome into its parent's transcript, so the agent stops waiting on work

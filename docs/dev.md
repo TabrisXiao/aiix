@@ -33,23 +33,33 @@ These decisions are currently in scope for the prototype unless later updated.
   instructions, and transient operations; the orchestrator owns/indexes all
   runtime objects. Its typed `RuntimeRouter` validates session-scoped status,
   cancel, instruction, and signed-result messages.
+- TUI shutdown sends `request.orchestrator.terminate`; orchestrator teardown cancels
+  and joins all runtimes and stops the registry notifier before frontend exit.
 - Frontend runtime control: shared `/runtime.*` commands use typed gateway events
   for list/status/cancel/Agent Runtime instruction and opt-in lifecycle watching.
 - Runtime recovery: workspace initialization marks orphaned nonterminal
   in-process records `lost`, records session/agent recovery metadata, and
   recreates stable hosts for non-stopped sessions before accepting work.
 - Durable shell jobs: foreground and detached modes are managed by the process-wide
-  `ShellExecutionRuntime` and use a signature-keyed `temp/jobs` spool. Detached jobs
+  `ShellExecutionRuntime` and use a signature-keyed directory in the owning
+  session's flat `temp/` area. Detached jobs
   survive ordinary shutdown and support status, wait, bounded log read, cancel, and
   startup reattachment without per-job runtime records.
+- Internet access: one orchestrator-owned `InternetAccessRuntime` serves bounded
+  parallel `web_search`, `web_fetch`, and `artifact_read` operations. Only the
+  subagent-only `internet_research` area advertises them; raw child work is private.
+  Website requests have a 30-second total deadline, and retryable scheduler refusal
+  leaves every later admitted mailbox item queued.
 - Runtime retention: terminal records use age/per-session/global limits, while
   inactive operation and terminal job artifacts use age/byte quotas. Active or
   diagnostically corrupt artifacts are protected and quota shortfalls are visible
   in backend health.
-- Tool operation rule: signed operations execute in the persistent
-  `ShellExecutionRuntime` and are exclusive by default. Normal tool calls and shell
-  jobs do not get their own runtime records. The shell tool explicitly opts into
-  parallel execution for independent signed groups.
+  Workspace temp capacity is checked at session startup, and broad inactive-artifact
+  cleanup requires explicit confirmation through `/temp.cleanup`.
+- Tool operation rule: signed operations execute in the persistent runtime selected
+  by trusted tool-definition metadata. Local tools use `ShellExecutionRuntime` and
+  are exclusive by default; internet tools use the parallel `InternetAccessRuntime`.
+  Normal tool calls and shell jobs do not get their own runtime records.
 - Delegation rule: each delegated agent runs in a one-shot child `RuntimeObject`.
   Its transcript remains in a nested `AgentRecord`; its minimal runtime lifecycle
   remains queryable after the live wrapper is removed.

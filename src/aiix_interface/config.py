@@ -61,6 +61,10 @@ _FALLBACK_CONFIG_TEXT = """{
     "claude_api_key": {
       "type": "PAT",
       "use_credential_store": true
+    },
+    "brave_search_api_key": {
+      "type": "PAT",
+      "use_credential_store": true
     }
   }
 }
@@ -73,6 +77,7 @@ CREDENTIAL_SERVICE = "aiix"
 CREDENTIAL_ENVIRONMENT_VARIABLES = {
     "openai_api_key": "OPENAI_API_KEY",
     "claude_api_key": "ANTHROPIC_API_KEY",
+    "brave_search_api_key": "BRAVE_SEARCH_API_KEY",
 }
 
 

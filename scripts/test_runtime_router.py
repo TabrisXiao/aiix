@@ -105,7 +105,10 @@ def _wait_until(predicate, timeout: float = 3.0) -> bool:
 def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         storage = FilesystemStorageProvider(Path(temp_dir))
-        registry = RuntimeRegistry(storage.runtimes, storage.layout.temp_dir)
+        registry = RuntimeRegistry(
+            storage.runtimes,
+            storage.layout.temp_artifact_root,
+        )
         instruction_module = InstructionModule()
         agent = registry.create(
             runtime_kind="agent",

@@ -179,7 +179,7 @@ def main() -> int:
                 name: Path(path)
                 for name, path in explicit_bundle.data["files"].items()
             }
-            assert explicit_files["session"].name == f"{client.session_id}.json"
+            assert explicit_files["session"].name == "session.json"
             assert explicit_files["config"].name == "config.json"
             assert explicit_files["history"].name == "chat.txt"
             assert json.loads(explicit_files["session"].read_text(encoding="utf-8"))[
@@ -199,7 +199,7 @@ def main() -> int:
             default_bundle_path = Path(temp_dir) / client.session_id
             assert default_bundle.status["code"] == "DEBUG_DUMPED"
             assert Path(default_bundle.data["path"]) == default_bundle_path
-            assert (default_bundle_path / f"{client.session_id}.json").is_file()
+            assert (default_bundle_path / "session.json").is_file()
             assert (default_bundle_path / "config.json").is_file()
             assert (default_bundle_path / "chat.txt").is_file()
             assert (
@@ -449,6 +449,28 @@ def main() -> int:
             assert any(command.name == "echo" for command in protocol.list_commands())
             print("shared command registry: ok")
 
+            temp_help = protocol.handle_input("/temp")
+            assert {
+                item["name"] for item in temp_help.data["subcommands"]
+            } == {"temp.status", "temp.cleanup"}
+            temp_status = protocol.handle_input("/temp.status")
+            assert temp_status.status["code"] == "TEMP_REQUESTED"
+            temp_cleanup = protocol.handle_input("/temp.cleanup")
+            assert temp_cleanup.directive == "confirm"
+            temp_confirmation = temp_cleanup.data["confirmation"]
+            cancelled_temp = protocol.resolve_confirmation(
+                temp_confirmation["id"],
+                False,
+            )
+            assert cancelled_temp.status["code"] == "CANCELLED"
+            confirmed_temp = protocol.handle_input("/temp.cleanup")
+            accepted_temp = protocol.resolve_confirmation(
+                confirmed_temp.data["confirmation"]["id"],
+                True,
+            )
+            assert accepted_temp.status["code"] == "TEMP_CLEANUP_REQUESTED"
+            print("temp status + confirmed cleanup contract: ok")
+
             # Dotted commands share a hierarchical registry. Secret mutations
             # return confirmation continuations without exposing values.
             secret_help = protocol.handle_input("/secret")
@@ -461,6 +483,7 @@ def main() -> int:
             assert [item["name"] for item in secret_list.data["secrets"]] == [
                 "openai_api_key",
                 "claude_api_key",
+                "brave_search_api_key",
             ]
             assert protocol.handle_input("/secret.clear").status["code"] == "INVALID_ARGUMENT"
             assert (
@@ -577,8 +600,12 @@ def main() -> int:
             assert config_data.get("secrets") == frontend_defaults["secrets"], "secrets not injected"
             secrets = config_data["secrets"]
             assert isinstance(secrets, dict), "secrets must be keyed by credential name"
-            assert set(secrets) == {"openai_api_key", "claude_api_key"}
-            assert set(config.secrets) == {"openai_api_key", "claude_api_key"}
+            assert set(secrets) == {
+                "openai_api_key",
+                "claude_api_key",
+                "brave_search_api_key",
+            }
+            assert set(config.secrets) == set(secrets)
             assert all("name" not in settings for settings in secrets.values())
 
             # /reinit resets an edited config.json to the factory default (core + cli + secrets).

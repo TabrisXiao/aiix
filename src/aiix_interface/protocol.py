@@ -892,6 +892,16 @@ class InterfaceProtocol:
 
         return self._client.list_runtimes()
 
+    def temp_status(self) -> str:
+        """Request current workspace temp usage."""
+
+        return self._client.temp_status()
+
+    def cleanup_temp(self) -> str:
+        """Request user-confirmed cleanup of eligible inactive artifacts."""
+
+        return self._client.cleanup_temp()
+
     def runtime_status(self, runtime_id: str) -> str:
         """Request one live or durable runtime status."""
 
@@ -1066,7 +1076,9 @@ class InterfaceProtocol:
                 "Conversation history dumping is unavailable for this frontend."
             )
 
-        session_path = self.config.sessions_dir / f"{self.session_id}.json"
+        session_path = (
+            self.config.sessions_dir / self.session_id / "session.json"
+        )
         config_path = self.config.config_path
         try:
             session_bytes = session_path.read_bytes()
@@ -1109,7 +1121,9 @@ class InterfaceProtocol:
 
         if not self.session_id:
             raise InterfaceError("No active session exists.")
-        session_path = self.config.sessions_dir / f"{self.session_id}.json"
+        session_path = (
+            self.config.sessions_dir / self.session_id / "session.json"
+        )
         try:
             from aiix_test.replay_producer import (
                 ReplayProducer,

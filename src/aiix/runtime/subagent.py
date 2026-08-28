@@ -449,13 +449,20 @@ class SubagentService:
             raise RuntimeError(
                 "Subagent was cancelled before its parent context committed."
             )
+        # Internet content stays inside the quarantined child transcript. The parent
+        # and frontend receive only the child's parsed terminal synthesis/brackets.
+        engine_sink = (
+            NullRuntimeEventSink()
+            if area.name == "internet_research"
+            else sink
+        )
         run_result = engine.run_message(
             session_id=parent_session_id,
             user_message=self._compose_task(
                 str(spec.get("task") or ""),
                 spec.get("context_hints") if isinstance(spec.get("context_hints"), str) else None,
             ),
-            event_sink=sink,
+            event_sink=engine_sink,
             cancellation=runtime_context.cancellation,
             frontend_signature=(
                 str(frontend_signature)
