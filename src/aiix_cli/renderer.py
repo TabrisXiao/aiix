@@ -17,6 +17,7 @@ from typing import Any, TextIO
 
 from aiix.orchestration.event_contract import SessionCreate, Source
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
+from aiix_interface.interaction import confirmation_interaction
 
 ORANGE = "\x1b[38;5;214m"
 GRAY = "\x1b[90m"
@@ -237,6 +238,8 @@ class CliRenderer:
         if self._raw:
             self._write_json(response)
             return
+        if response.get("directive") == "interact":
+            return
 
         kind = response.get("kind")
         if kind == "conversation":
@@ -323,10 +326,25 @@ class CliRenderer:
         ):
             signature = str(getattr(payload, "signature", ""))
             tool_name = str(getattr(payload, "tool_name", "tool"))
+            prompt = (
+                "Approve the shell command?"
+                if tool_name == "shell_command"
+                else f"Approve {tool_name}?"
+            )
+            interaction = confirmation_interaction(
+                signature,
+                prompt,
+                include_other=True,
+                candidates=(
+                    tuple(getattr(payload, "confirmation_options", ()))
+                    or ("approve", "reject")
+                ),
+            )
             self._write_system_message(
                 "sys> "
-                f"{tool_name} is waiting for approval. "
-                f"Use /tool.confirm {signature} approve or /tool.confirm {signature} reject."
+                + interaction.prompt
+                + "\n"
+                + "\n".join(interaction.numbered_lines())
             )
 
         if event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED:

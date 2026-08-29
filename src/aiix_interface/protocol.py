@@ -9,7 +9,7 @@
 
 The protocol contains no presentation code. CLI and TUI frontends feed it text,
 render the returned/emitted `InterfaceResponse`, and honor optional directives
-such as `quit`, `clear`, or `confirm`.
+such as `quit`, `clear`, or `interact`.
 """
 
 from __future__ import annotations
@@ -56,6 +56,7 @@ from aiix_interface.commands import (
 )
 from aiix_interface.config import InterfaceConfig
 from aiix_interface.gateway_client import GatewayClient, InterfaceError
+from aiix_interface.interaction import confirmation_interaction
 
 
 class InputKind(str, Enum):
@@ -881,11 +882,11 @@ class InterfaceProtocol:
         self,
         signature: str,
         decision: str,
-        message: str | None = None,
+        rejection_reason: str | None = None,
     ) -> str:
-        """Forward a backend tool-confirmation decision."""
+        """Forward a backend tool decision and its optional rejection reason."""
 
-        return self._client.confirm_tool(signature, decision, message)
+        return self._client.confirm_tool(signature, decision, rejection_reason)
 
     def list_runtimes(self) -> str:
         """Request the active session's runtime catalog."""
@@ -969,21 +970,21 @@ class InterfaceProtocol:
             raw_input=raw_input,
             on_confirm=on_confirm,
         )
-        confirmation = dict(details or {})
-        confirmation.update(
-            {
-                "id": confirmation_id,
-                "action": action,
-                "prompt": prompt,
-                "default": "no",
-            }
+        interaction = dict(details or {})
+        interaction.update(
+            confirmation_interaction(
+                confirmation_id,
+                prompt,
+                include_other=False,
+            ).to_dict()
         )
+        interaction["action"] = action
         return command_response(
             raw_input,
             prompt,
             code="CONFIRMATION_REQUIRED",
-            data={"confirmation": confirmation},
-            directive="confirm",
+            data={"interaction": interaction},
+            directive="interact",
         )
 
     def resolve_confirmation(

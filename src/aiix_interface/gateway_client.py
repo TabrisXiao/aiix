@@ -519,15 +519,19 @@ class GatewayClient:
         self,
         signature: str,
         decision: str,
-        message: str | None = None,
+        rejection_reason: str | None = None,
     ) -> str:
-        """Resolve one backend tool-confirmation request without blocking."""
+        """Resolve a tool request, optionally carrying a separate reject reason."""
 
         if not self._session_id:
             raise InterfaceError("No active session exists.")
         package = self._build_package(
             InboundDataType.TOOL_CONFIRM,
-            ToolConfirm(signature=signature, decision=decision, message=message),
+            ToolConfirm(
+                signature=signature,
+                decision=decision,
+                rejection_reason=rejection_reason,
+            ),
             session_id=self._session_id,
         )
         self._send(package)

@@ -167,11 +167,11 @@ class SecretStatusRequest(Payload):
 
 @dataclass(slots=True, frozen=True)
 class ToolConfirm(Payload):
-    """Answer a confirmation-required tool call."""
+    """Answer a confirmation-required tool call with an optional reject reason."""
 
     signature: str
     decision: str
-    message: str | None = None
+    rejection_reason: str | None = None
 
 
 @dataclass(slots=True, frozen=True)

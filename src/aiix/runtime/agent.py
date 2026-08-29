@@ -73,7 +73,7 @@ class ToolApprovalDecision:
     """Represent one UI-side decision for a confirmation-required tool call."""
 
     approved: bool
-    message: str | None = None
+    rejection_reason: str | None = None
 
 
 class RuntimeEventSink(Protocol):
@@ -801,6 +801,7 @@ class AgentRuntime(AiixUnit):
                         )
                     )
 
+                rejection_reason_messages: list[CanonicalMessage] = []
                 for tool_call, tool_result in zip(
                     normalized_tool_calls,
                     tool_results,
@@ -831,6 +832,36 @@ class AgentRuntime(AiixUnit):
                             "name": tool_message.name,
                             "info_id": tool_message.sys.info_id,
                             "parent_id": tool_message.sys.parent_id,
+                        }
+                    )
+                    rejection_reason = tool_result.conversation_user_message
+                    if rejection_reason:
+                        rejection_reason_messages.append(
+                            CanonicalMessage(
+                                sys=InformationMetadata(
+                                    info_id=f"info_{uuid4().hex[:12]}",
+                                    parent_id=tool_call.id,
+                                ),
+                                role="user",
+                                origin="user_rejection",
+                                kind="message",
+                                content=rejection_reason,
+                            )
+                        )
+
+                # Provider tool protocols require every tool result to directly
+                # follow the assistant's tool calls. User rejection reasons are
+                # therefore appended only after the complete result group.
+                for rejection_message in rejection_reason_messages:
+                    conversation.append(rejection_message)
+                    persisted_tool_turn.append(
+                        {
+                            "role": rejection_message.role,
+                            "content": rejection_message.content,
+                            "origin": rejection_message.origin,
+                            "kind": rejection_message.kind,
+                            "info_id": rejection_message.sys.info_id,
+                            "parent_id": rejection_message.sys.parent_id,
                         }
                     )
 
@@ -1068,8 +1099,8 @@ class AgentRuntime(AiixUnit):
         )
         try:
             decision = request_graph.await_response(confirm_signature)
-        except RuntimeError as exc:
-            decision = ToolApprovalDecision(approved=False, message=str(exc))
+        except RuntimeError:
+            decision = ToolApprovalDecision(approved=False)
         finally:
             remove_cancel()
             request_graph.forget((confirm_signature,))
@@ -1080,15 +1111,12 @@ class AgentRuntime(AiixUnit):
                 "running",
             )
         if not isinstance(decision, ToolApprovalDecision):
-            decision = ToolApprovalDecision(
-                approved=False,
-                message="Tool confirmation ended without a decision.",
-            )
+            decision = ToolApprovalDecision(approved=False)
         self._session_service.clear_pending_tool_interaction(
             request.session_id,
             request.signature,
             outcome="approved" if decision.approved else "rejected",
-            message=decision.message,
+            message=decision.rejection_reason,
         )
         return decision
 
@@ -1195,7 +1223,8 @@ class AgentRuntime(AiixUnit):
                 rejected_result = ToolResult(
                     tool_name=tool_name,
                     success=False,
-                    error=decision.message or "Tool execution was not approved.",
+                    error="User rejected the tool call request.",
+                    conversation_user_message=decision.rejection_reason,
                 )
                 event_sink.on_tool_failed(request, rejected_result)
                 return rejected_result

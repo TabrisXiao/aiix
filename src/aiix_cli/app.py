@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
+from collections import deque
 
 from aiix.bootstrap import build_orchestrator
 from aiix.orchestration.ports import PortPackage
@@ -22,6 +23,8 @@ from aiix_interface import (
     InterfaceInbox,
     InterfaceProtocol,
     InterfaceResponse,
+    UserInteraction,
+    confirmation_interaction,
 )
 
 from aiix_cli.renderer import CliRenderer
@@ -50,6 +53,8 @@ def _printer_loop(
     inbox: InterfaceInbox,
     renderer: CliRenderer,
     stop_event: threading.Event,
+    interactions: deque[UserInteraction],
+    interactions_lock: threading.Lock,
 ) -> None:
     """Drain this frontend's inbox and render each item on one dedicated thread.
 
@@ -61,9 +66,48 @@ def _printer_loop(
     while not stop_event.is_set():
         item = inbox.poll(timeout=0.15)
         if item is not None:
+            _capture_tool_interaction(item, interactions, interactions_lock)
             _render_output_item(protocol, renderer, item)
     for item in inbox.drain():
+        _capture_tool_interaction(item, interactions, interactions_lock)
         _render_output_item(protocol, renderer, item)
+
+
+def _capture_tool_interaction(
+    item: object,
+    interactions: deque[UserInteraction],
+    interactions_lock: threading.Lock,
+) -> None:
+    """Queue one asynchronous backend interaction for numeric CLI input."""
+
+    if not isinstance(item, PortPackage):
+        return
+    from aiix.orchestration.ports import InterfaceEndpoint
+
+    if item.data_type is not InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED:
+        return
+    payload = item.payload
+    if not bool(getattr(payload, "requires_confirmation", False)):
+        return
+    signature = str(getattr(payload, "signature", "")).strip()
+    tool_name = str(getattr(payload, "tool_name", "tool"))
+    candidates = tuple(getattr(payload, "confirmation_options", ())) or (
+        "approve",
+        "reject",
+    )
+    prompt = (
+        "Approve the shell command?"
+        if tool_name == "shell_command"
+        else f"Approve {tool_name}?"
+    )
+    interaction = confirmation_interaction(
+        signature,
+        prompt,
+        include_other=True,
+        candidates=candidates,
+    )
+    with interactions_lock:
+        interactions.append(interaction)
 
 
 def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int:
@@ -219,6 +263,8 @@ def _serve(
     loop_thread.start()
 
     stop_event = threading.Event()
+    interactions: deque[UserInteraction] = deque()
+    interactions_lock = threading.Lock()
     printer: threading.Thread | None = None
     try:
         # Hand over an inbox before anything else: replies arrive on this frontend's
@@ -240,7 +286,14 @@ def _serve(
         # the two never both drain the inbox.
         printer = threading.Thread(
             target=_printer_loop,
-            args=(protocol, client.inbox, renderer, stop_event),
+            args=(
+                protocol,
+                client.inbox,
+                renderer,
+                stop_event,
+                interactions,
+                interactions_lock,
+            ),
             name="aiixc-printer",
             daemon=True,
         )
@@ -262,14 +315,29 @@ def _serve(
             if not line.strip():
                 continue
 
+            record_user_input = getattr(renderer, "record_user_input", None)
+            handled, end_of_input = _resolve_queued_tool_interaction(
+                line,
+                protocol,
+                read_line,
+                interactions,
+                interactions_lock,
+                record_user_input=(
+                    record_user_input if callable(record_user_input) else None
+                ),
+            )
+            if end_of_input:
+                break
+            if handled:
+                continue
+
             # Classify + act; the result is queued on the inbox (rendered by the
             # printer). Only the directive is handled here.
-            record_user_input = getattr(renderer, "record_user_input", None)
             if callable(record_user_input):
                 record_user_input(line)
             response = protocol.handle_input(line)
-            if response.directive == "confirm":
-                response, end_of_input = _resolve_cli_confirmation(
+            if response.directive == "interact":
+                response, end_of_input = _resolve_cli_interaction(
                     protocol,
                     response,
                     read_line,
@@ -296,33 +364,74 @@ def _serve(
             _render_output_item(protocol, renderer, item)
 
 
-def _resolve_cli_confirmation(
+def _resolve_cli_interaction(
     protocol: InterfaceProtocol,
     response: InterfaceResponse,
     read_line,
 ) -> tuple[InterfaceResponse, bool]:
-    """Prompt for a protocol continuation and return its resolved response.
+    """Render numbered choices for a protocol continuation and resolve it.
 
     The protocol contract carries only safe display metadata. Any sensitive value
     remains inside the protocol's pending callback and is never returned to the
     CLI.
     """
 
-    confirmation = response.data.get("confirmation")
-    if not isinstance(confirmation, dict):
-        return protocol.resolve_confirmation("", False), False
-    confirmation_id = confirmation.get("id")
-    if not isinstance(confirmation_id, str) or not confirmation_id:
-        return protocol.resolve_confirmation("", False), False
-    prompt = str(confirmation.get("prompt") or "Confirm this action?")
     try:
-        answer = read_line(f"{prompt} [y/N] ")
-    except EOFError:
-        return protocol.resolve_confirmation(confirmation_id, False), True
-    except KeyboardInterrupt:
-        return protocol.resolve_confirmation(confirmation_id, False), False
-    accepted = answer.strip().lower() in {"y", "yes"}
-    return protocol.resolve_confirmation(confirmation_id, accepted), False
+        interaction = UserInteraction.from_dict(response.data.get("interaction"))
+    except ValueError:
+        return protocol.resolve_confirmation("", False), False
+    presentation = "\n".join((interaction.prompt, *interaction.numbered_lines()))
+    while True:
+        try:
+            answer = read_line(f"{presentation}\nSelect an option: ")
+        except EOFError:
+            return protocol.resolve_confirmation(interaction.interaction_id, False), True
+        except KeyboardInterrupt:
+            return protocol.resolve_confirmation(interaction.interaction_id, False), False
+        option = interaction.option_for_number(answer) or interaction.option_for_value(answer)
+        if option is not None:
+            break
+    accepted = option is not None and option.value == "approve"
+    return protocol.resolve_confirmation(interaction.interaction_id, accepted), False
+
+
+def _resolve_queued_tool_interaction(
+    line: str,
+    protocol: InterfaceProtocol,
+    read_line,
+    interactions: deque[UserInteraction],
+    interactions_lock: threading.Lock,
+    record_user_input=None,
+) -> tuple[bool, bool]:
+    """Treat a number as the answer to the oldest asynchronous tool request."""
+
+    with interactions_lock:
+        interaction = interactions[0] if interactions else None
+    if interaction is None:
+        return False, False
+    option = interaction.option_for_number(line)
+    if option is None:
+        return line.strip().isdecimal(), False
+
+    direction: str | None = None
+    end_of_input = False
+    if option.requires_direction:
+        while not direction and not end_of_input:
+            try:
+                direction = read_line(f"{interaction.direction_prompt}\n>> ").strip()
+            except EOFError:
+                end_of_input = True
+            except KeyboardInterrupt:
+                direction = None
+                break
+        if direction and callable(record_user_input):
+            record_user_input(direction)
+    decision = "approve" if option.value == "approve" else "reject"
+    protocol.confirm_tool(interaction.interaction_id, decision, direction or None)
+    with interactions_lock:
+        if interactions and interactions[0] == interaction:
+            interactions.popleft()
+    return True, end_of_input
 
 
 def _report_api_key_warning(client: GatewayClient) -> None:

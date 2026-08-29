@@ -43,7 +43,7 @@ class InterfaceResponse:
     - `status`: `{ok, code, detail}` — machine-readable outcome
     - `message`: `{role, text}` — the human-facing content to display
     - `data`: kind-specific structured payload (signatures, command output, …)
-    - `directive`: an optional frontend action (`quit`, `clear`, `confirm`)
+    - `directive`: an optional frontend action (`quit`, `clear`, `interact`)
     """
 
     kind: str
@@ -466,13 +466,17 @@ def _cmd_tool_confirm(ctx: CommandContext) -> InterfaceResponse:
     if len(parts) < 2 or parts[1].lower() not in {"approve", "reject"}:
         return error_response(
             ctx.raw_input,
-            "Usage: /tool.confirm <signature> <approve|reject> [message].",
+            "Usage: /tool.confirm <signature> <approve|reject> [reason].",
             code="INVALID_ARGUMENT",
             kind="internal_command",
         )
     signature, decision = parts[0], parts[1].lower()
-    message = parts[2].strip() if len(parts) == 3 and parts[2].strip() else None
-    lifecycle_signature = ctx.protocol.confirm_tool(signature, decision, message)
+    rejection_reason = parts[2].strip() if len(parts) == 3 and parts[2].strip() else None
+    lifecycle_signature = ctx.protocol.confirm_tool(
+        signature,
+        decision,
+        rejection_reason,
+    )
     return command_response(
         ctx.raw_input,
         f"Tool confirmation {decision} submitted for {signature}.",

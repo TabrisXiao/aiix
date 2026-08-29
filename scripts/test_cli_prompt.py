@@ -96,7 +96,7 @@ def main() -> int:
         with create_pipe_input() as pipe_input:
             pipe_input.send_text(
                 "/secret.set openai_api_key new-cli-sensitive\n"
-                "yes\n"
+                "1\n"
                 "run mock stream tool\n"
             )
 

@@ -33,12 +33,12 @@ class ReplayRunner:
         self.replay = load_replay(replay)
         self.mock_agent = MockAgent(self.replay)
         self.mock_agent.enable_checkpoints()
-        self._confirmation_decisions = self._read_confirmation_decisions()
+        self._confirmation_modes = self._read_confirmation_modes()
 
-    def _read_confirmation_decisions(self) -> dict[str, str]:
-        """Index recorded frontend confirmation decisions by tool signature."""
+    def _read_confirmation_modes(self) -> dict[str, str]:
+        """Index recorded or manual confirmation modes by tool signature."""
 
-        decisions: dict[str, str] = {}
+        modes: dict[str, str] = {}
         for actor in self.replay.get("actors", []):
             if not isinstance(actor, dict):
                 continue
@@ -49,10 +49,21 @@ class ReplayRunner:
                     if not isinstance(call, dict):
                         continue
                     signature = str(call.get("signature") or "")
-                    decision = str(call.get("confirmation") or "approve")
-                    if signature and decision in {"approve", "reject"}:
-                        decisions[signature] = decision
-        return decisions
+                    mode = str(call.get("confirmation") or "approve")
+                    if signature and mode in {"approve", "reject", "manual"}:
+                        modes[signature] = mode
+        return modes
+
+    @property
+    def has_manual_confirmations(self) -> bool:
+        """Report whether this replay intentionally pauses for frontend input."""
+
+        return "manual" in self._confirmation_modes.values()
+
+    def requires_manual_confirmation(self, signature: str) -> bool:
+        """Report whether one tool request must be answered by the replay user."""
+
+        return self._confirmation_modes.get(signature) == "manual"
 
     @property
     def actions(self) -> tuple[dict[str, Any], ...]:
@@ -158,6 +169,12 @@ class ReplayRunner:
         agent_workspace: Path | str | None = None,
         timeout: float = 30.0,
     ) -> ReplayResult:
+        """Run one fully automatic replay without a visual frontend."""
+
+        if self.has_manual_confirmations:
+            raise ValueError(
+                "Manual-confirmation replays require the interactive TUI replay path."
+            )
         replay_workspace = Path(workspace).expanduser().resolve()
         working_workspace = (
             Path(agent_workspace).expanduser().resolve()
@@ -285,9 +302,11 @@ class ReplayRunner:
         if not bool(getattr(payload, "requires_confirmation", False)):
             return False
         signature = str(getattr(payload, "signature", ""))
+        if self.requires_manual_confirmation(signature):
+            return False
         client.confirm_tool(
             signature,
-            self._confirmation_decisions.get(signature, "approve"),
+            self._confirmation_modes.get(signature, "approve"),
         )
         return True
 

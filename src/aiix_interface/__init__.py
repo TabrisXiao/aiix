@@ -30,6 +30,11 @@ from aiix_interface.commands import (
 from aiix_interface.config import InterfaceConfig
 from aiix_interface.gateway_client import GatewayClient, InterfaceError
 from aiix_interface.inbox import InterfaceInbox, RenderNotice
+from aiix_interface.interaction import (
+    InteractionOption,
+    UserInteraction,
+    confirmation_interaction,
+)
 from aiix_interface.protocol import (
     InputKind,
     InterfaceInputParser,
@@ -58,6 +63,9 @@ __all__ = [
     "InterfaceInputParser",
     "ParsedInput",
     "InputKind",
+    "InteractionOption",
+    "UserInteraction",
+    "confirmation_interaction",
     "InterfaceResponse",
     "CommandContext",
     "InternalCommand",

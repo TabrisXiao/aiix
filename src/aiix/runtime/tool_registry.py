@@ -85,6 +85,7 @@ class ToolResult:
     output: dict[str, object] = field(default_factory=dict)
     error: str | None = None
     agent_payload: dict[str, object] | None = field(default=None, repr=False)
+    conversation_user_message: str | None = field(default=None, repr=False)
     yield_after_append: bool = field(default=False, repr=False)
     after_append: Callable[[], None] | None = field(default=None, repr=False)
 

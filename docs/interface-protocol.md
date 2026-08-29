@@ -34,7 +34,7 @@ This document describes the current in-process implementation:
 | [`aiix_interface/secrets.py`](../src/aiix_interface/secrets.py) | OS credential-vault adapters |
 | [`aiix_cli/app.py`](../src/aiix_cli/app.py) | CLI wrapper: lifecycle, input, and directive handling |
 | [`aiix_cli/renderer.py`](../src/aiix_cli/renderer.py) | CLI presentation only |
-| [`aiix_tui/app.py`](../src/aiix_tui/app.py) | Textual wrapper: lifecycle, widgets, modal directives, and typed-event rendering |
+| [`aiix_tui/app.py`](../src/aiix_tui/app.py) | Textual wrapper: lifecycle, widgets, inline interactions, and typed-event rendering |
 
 ```mermaid
 flowchart LR
@@ -171,7 +171,7 @@ Every result serializes (`.to_dict()` / `.to_json()`) to the same section layout
   "status":  { "ok": true, "code": "OK", "detail": "optional" },
   "message": { "role": "system|assistant|error|output|user", "text": "to display" },
   "data":    { "…": "kind-specific (request_id, command, stdout, stderr, …)" },
-  "directive": "quit | clear | confirm | null"
+  "directive": "quit | clear | interact | null"
 }
 ```
 
@@ -179,7 +179,7 @@ Every result serializes (`.to_dict()` / `.to_json()`) to the same section layout
   `UNKNOWN_COMMAND`, `COMMAND_FAILED`, `TERMINAL_ERROR`, `TERMINAL_TIMEOUT`, …)
 - `message` — the human-facing content; a dumb renderer can just print `text`
 - `data` — structured extras (e.g. a terminal command's `return_code`)
-- `directive` — an optional frontend action (`quit`, `clear`, `confirm`) that the
+- `directive` — an optional frontend action (`quit`, `clear`, `interact`) that the
   protocol cannot perform itself; the frontend honors it
 
 ### Internal commands
@@ -266,16 +266,21 @@ replaced.
 ### Confirmation continuation contract
 
 A command that needs user approval returns an ordinary `InterfaceResponse` with
-`status.code: "CONFIRMATION_REQUIRED"`, `directive: "confirm"`, and:
+`status.code: "CONFIRMATION_REQUIRED"`, `directive: "interact"`, and:
 
 ```json
 {
-  "confirmation": {
+  "interaction": {
     "id": "confirm_...",
     "action": "secret.set",
     "item_name": "claude_api_key",
     "prompt": "Secret 'claude_api_key' already has a value. Overwrite it?",
-    "default": "no"
+    "options": [
+      {"value": "approve", "label": "approve", "requires_direction": false},
+      {"value": "reject", "label": "deny", "requires_direction": false}
+    ],
+    "default": "reject",
+    "direction_prompt": "Your direction:"
   }
 }
 ```
@@ -284,14 +289,14 @@ The protocol retains the deferred callback in memory. Raw secret values never
 appear in this response, its `input`, logs, or renderer queue. A frontend displays
 the prompt and calls `resolve_confirmation(id, accepted)`. The method consumes the
 continuation, executes it only when accepted, and emits the final
-`InterfaceResponse`. The CLI uses a `[y/N]` prompt; the reference TUI uses a
-default-no modal over the same contract.
+`InterfaceResponse`. The CLI and reference TUI render the same numbered,
+default-deny options over the shared `UserInteraction` contract.
 
 #### Why the confirmation has an ID
 
 An ID is not required for a permanently synchronous CLI that can guarantee
 exactly one pending question. The shared protocol does not impose that
-restriction: a TUI may leave a modal open while other output arrives, plugins may
+restriction: a TUI may leave an interaction open while other output arrives, plugins may
 request independent confirmations, and a future transport bridge may deliver a
 decision later.
 
@@ -311,14 +316,14 @@ reference TUI and any third-party frontend that adopts this module.
 
 #### Wrapper obligations when adopting `InterfaceProtocol`
 
-When `directive == "confirm"`, a wrapper using this module must:
+When `directive == "interact"`, a wrapper using this module must:
 
-1. Read `data.confirmation`; do not infer approval requirements from message text.
-2. Present `prompt` with the provided safe default (`"no"` today).
+1. Read `data.interaction`; do not infer approval requirements from message text.
+2. Present the ordered options and the provided safe default (`"reject"` today).
 3. Call `resolve_confirmation(id, accepted)` exactly once.
 4. Process the final response/directive. Render it either from the output queue or
    directly, never through both paths.
-5. Reject safely if the directive or confirmation data is unsupported or malformed.
+5. Reject safely if the directive or interaction data is unsupported or malformed.
 
 The frontend must not resend the original command after approval—that would parse
 and schedule a second operation. It resolves the retained continuation instead.
@@ -327,25 +332,32 @@ The confirmation ID must also not be sent as backend
 tool confirmation are separate flows.
 
 When `signal.tool.call_requested` has `requires_confirmation: true`, the backend
-has already persisted a pending interaction. The TUI presents its default-no
-modal and calls `GatewayClient.confirm_tool(signature, "approve"|"reject")`.
-The plain CLI prints the signature and accepts
-`/tool.confirm <signature> <approve|reject> [message]`. The first valid reply
-wins; stale or unknown replies render a correlated backend error.
+has already persisted a pending interaction. Both frontends build the shared
+`UserInteraction` options `approve`, `deny`, and `others`. The TUI replaces its
+composer with an inline numbered picker; Up/Down plus Enter or a number selects an
+option. Selecting `others` opens a direction composer. The CLI renders the same
+numbered options. Both ultimately call
+`GatewayClient.confirm_tool(signature, "approve"|"reject", rejection_reason)`.
+The direct CLI command remains available as
+`/tool.confirm <signature> <approve|reject> [reason]`.
+
+`others` is a rejection, not a failed result containing the user's text. The
+persisted tool result has the generic error `User rejected the tool call request.`
+and the optional direction is appended as a separate user-role conversation
+message with `origin=user_rejection`. The first valid reply wins; stale or unknown
+replies render a correlated backend error.
 
 Minimal frontend handling:
 
 ```python
 response = protocol.handle_input(user_text)
 
-if response.directive == "confirm":
-    confirmation = response.data["confirmation"]
-    accepted = ui.confirm(
-        confirmation["prompt"],
-        default=confirmation["default"] == "yes",
-    )
+if response.directive == "interact":
+    interaction = UserInteraction.from_dict(response.data["interaction"])
+    option = ui.choose(interaction)
+    accepted = option.value == "approve"
     response = protocol.resolve_confirmation(
-        confirmation["id"],
+        interaction.interaction_id,
         accepted,
     )
 
@@ -562,7 +574,7 @@ tests.
   - **Piped / non-tty / `--raw`** (`_run_batch`): a plain sequential `readline`
     loop; no line editor.
   - Both share `_serve`: read a line → `protocol.handle_input(line)` → honor the
-    response `directive` (`quit` ends, `clear` clears, `confirm` opens a `[y/N]`
+    response `directive` (`quit` ends, `clear` clears, `interact` opens a numbered
     continuation prompt). Processing is **serial**
     (one line at a time); backend message dispatch is non-blocking so the prompt
     returns at once and the run streams above it. `Escape` interrupts an active
@@ -587,7 +599,7 @@ The repository TUI keeps its own Textual widgets but constructs the same
 `GatewayClient(config, bus)` + `InterfaceProtocol(client)` pair. Its Composer
 calls `handle_input`, and one worker drains the bus output plane into transcript,
 activity, status, and inspector widgets. It honors `quit` and `clear` directives
-directly and renders `confirm` as a default-no modal before calling
+directly and renders `interact` as a default-deny inline picker before calling
 `resolve_confirmation(id, accepted)`.
 
 This gives the TUI the shared dotted command language, model-selection state,
@@ -614,12 +626,12 @@ lifecycle and rendering behavior.
   parsing, dotted registration, typed-event dispatch, secret commands,
   confirmation acceptance/rejection, and response redaction.
 - [`scripts/test_cli_prompt.py`](../scripts/test_cli_prompt.py) drives the real CLI
-  prompt path and verifies the `[y/N]` continuation without renderer leakage.
+  prompt path and verifies the numbered continuation without renderer leakage.
 - [`scripts/test_model_selection.py`](../scripts/test_model_selection.py) covers
   the protocol-owned two-step `/model` input state.
 - [`scripts/test_tui_interface.py`](../scripts/test_tui_interface.py) runs the
   Textual app headlessly and covers shared commands, terminal execution,
-  confirmation modal resolution, chat rendering, and shutdown.
+  inline interaction resolution, chat rendering, and shutdown.
 - [`scripts/test_tool_confirmation.py`](../scripts/test_tool_confirmation.py)
   covers backend pause/resume, approve, reject, stale replies, and cancellation.
 - [smoke-test.md](smoke-test.md) lists the commands for focused and full runs.

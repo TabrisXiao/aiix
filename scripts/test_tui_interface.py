@@ -33,10 +33,11 @@ from aiix_tui.app import (
     TASK_FLOW_RUNNING_STYLE,
     THINKING_STYLE,
     AiixApp,
-    ConfirmationScreen,
+    InteractionOptionList,
     SessionOptionList,
     SessionPickerScreen,
 )
+from aiix_interface import confirmation_interaction
 
 
 def _transcript(app: AiixApp) -> str:
@@ -768,12 +769,53 @@ async def _run() -> None:
 
                 await _submit(app, pilot, "/secret.clear openai_api_key")
                 for _ in range(100):
-                    if isinstance(app.screen, ConfirmationScreen):
+                    if app._active_interaction is not None:  # noqa: SLF001
                         break
                     await pilot.pause(0.05)
-                assert isinstance(app.screen, ConfirmationScreen)
-                await pilot.press("enter")  # "No" is focused by default.
+                assert app._active_interaction is not None  # noqa: SLF001
+                options = app.query_one(
+                    "#interaction-options",
+                    InteractionOptionList,
+                )
+                assert options.highlighted == 1  # deny is the safe default
+                assert str(options.get_option_at_index(0).prompt) == "   1. approve"
+                assert str(options.get_option_at_index(1).prompt) == "-> 2. deny"
+                await pilot.press("up")
+                assert str(options.get_option_at_index(0).prompt) == "-> 1. approve"
+                await pilot.press("down")
+                await pilot.press("2")  # direct numeric selection
                 await _wait_for(app, pilot, "Cancelled: secret.clear.")
+
+                resolved_directions: list[tuple[str, str, str | None]] = []
+                app._resolve_tool_confirmation = (  # type: ignore[method-assign]  # noqa: SLF001
+                    lambda signature, decision, message=None: resolved_directions.append(
+                        (signature, decision, message)
+                    )
+                )
+                app._queue_interaction(  # noqa: SLF001
+                    confirmation_interaction(
+                        "sig_direction_test",
+                        "Approve the shell command?",
+                        include_other=True,
+                    ),
+                    "tool",
+                )
+                await pilot.pause()
+                await pilot.press("3")
+                assert app._awaiting_interaction_direction  # noqa: SLF001
+                assert "Your direction:" in str(
+                    app.query_one("#composer-question", Static).render()
+                )
+                composer.replace_text("Use a read-only command instead")
+                composer.focus()
+                await pilot.press("enter")
+                assert resolved_directions == [
+                    (
+                        "sig_direction_test",
+                        "reject",
+                        "Use a read-only command instead",
+                    )
+                ]
 
                 await _submit(app, pilot, "hello from tui")
                 await _wait_for(app, pilot, "Mock reply: hello from tui")

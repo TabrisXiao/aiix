@@ -17,6 +17,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from aiix.bootstrap import build_orchestrator  # noqa: E402
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage  # noqa: E402
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
+from aiix_test.replay_producer import ReplayProducer  # noqa: E402
 from aiix_interface import EventBus, GatewayClient, InterfaceConfig  # noqa: E402
 from aiix_interface.secrets import InMemorySecretStore  # noqa: E402
 
@@ -219,7 +220,12 @@ def main() -> int:
                     and event.signature == reject_turn
                 ),
             )
-            reject_id = client.confirm_tool(reject_requested.payload.signature, "reject")
+            rejection_reason = "Use a read-only alternative instead."
+            reject_id = client.confirm_tool(
+                reject_requested.payload.signature,
+                "reject",
+                rejection_reason,
+            )
             _next(
                 client.inbox,
                 lambda event: event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED and event.signature == reject_id,
@@ -231,11 +237,38 @@ def main() -> int:
                     and event.signature == reject_turn
                 ),
             )
-            assert (
-                orchestrator.context.session_service.get_session(reject_session_id)
-                .recovery_payload["last_tool_interaction"]["status"]
-                == "rejected"
+            rejected_session = orchestrator.context.session_service.get_session(
+                reject_session_id
             )
+            last_interaction = rejected_session.recovery_payload[
+                "last_tool_interaction"
+            ]
+            assert last_interaction["status"] == "rejected"
+            assert last_interaction["message"] == rejection_reason
+            rejected_messages = rejected_session.agents[
+                rejected_session.main_runtime_id
+            ].messages
+            tool_result_index = next(
+                index
+                for index, message in enumerate(rejected_messages)
+                if message.kind == "tool_result"
+                and message.sys.parent_id == reject_requested.payload.signature
+            )
+            tool_result = json.loads(rejected_messages[tool_result_index].content)
+            assert tool_result["error"] == "User rejected the tool call request."
+            rejection_message = rejected_messages[tool_result_index + 1]
+            assert rejection_message.role == "user"
+            assert rejection_message.origin == "user_rejection"
+            assert rejection_message.content == rejection_reason
+            assert rejection_message.sys.parent_id == reject_requested.payload.signature
+
+            replay = ReplayProducer.from_session(
+                rejected_session,
+                "rejected_tool_reason",
+            )
+            assert [action["content"] for action in replay["actions"]] == [
+                "run mock stream tool"
+            ]
 
             interrupt_session_id = client.create_session(workspace=str(workspace))
             interrupted_turn = client.send_message("run mock stream tool")

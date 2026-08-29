@@ -382,6 +382,16 @@ request controller, with durable pending-interaction metadata in the session. A
 frontend `request.tool.confirm` resolves that request. Cancellation or the loss of all
 frontends rejects a wait so a worker cannot remain parked forever.
 
+Frontend presentation uses the shared `UserInteraction` contract: a prompt, ordered
+stable option values with display labels, a safe default, and an optional option that
+requests free-form direction. Tool confirmations present `approve`, `deny`, and
+`others`. `others` opens a direction editor and resolves the tool request as rejected.
+The tool result carries only the generic rejection status; the entered direction is
+appended after the complete tool-result group as a separate user-role conversation
+message with `origin=user_rejection`, so the agent can revise its approach without
+the frontend inventing another backend route. Replay production does not mistake
+that mid-turn reason for a new frontend action.
+
 The interface also exposes direct core tool commands. These call orchestrator service
 methods synchronously, but the tool itself still goes through the main agent's
 conduit, shell execution runtime, request controller, and executable registry. The result is
@@ -684,14 +694,24 @@ because they are manager-owned processes rather than runtimes.
 - `!…` executes a frontend terminal command;
 - `/core.tool_call.*` invokes a backend tool without an agent turn.
 
-It also owns frontend confirmation continuations, session replay projection, runtime
-watch filtering, model/secret commands, and debug dumps. The CLI and TUI only supply
-interaction and rendering behavior.
+It also owns frontend confirmation continuations, the frontend-neutral numbered
+interaction contract, session replay projection, runtime watch filtering,
+model/secret commands, and debug dumps. The CLI and TUI only supply interaction and
+rendering behavior. Command confirmations use the same option contract as backend
+tool confirmations.
 
 Both frontends use one consumer for their inbox. Backend workers, stream readers, and
 local interface actions enqueue; only the consumer renders. Startup blocking calls
 temporarily drain the inbox before that consumer is started, preventing competing
 readers.
+
+The TUI temporarily replaces its composer with an inline question and numbered
+option list. Up/Down moves an explicit arrow, Enter selects, and a number selects the
+corresponding option directly. Selecting an option that requires direction restores
+the composer under a `Your direction:` label. The CLI renders the same numbered
+choices; entering a number resolves the oldest pending tool interaction, and `others`
+prompts for one additional line. Multiple asynchronous requests are queued and shown
+one at a time.
 
 The TUI inserts one keyed gray `thinking...` transcript entry when a chat turn
 starts; the first main-agent content replaces that entry instead of adding a second
@@ -847,7 +867,11 @@ an isolated temporary AIIX data workspace configured with the recorded shell pol
 and scheduler limits, and executes tools in the source agent workspace named by the
 artifact. The TUI's existing connection worker remains the sole inbox consumer: it
 renders each mimicked input and ordinary workflow package while applying recorded
-tool-confirmation decisions before the renderer would open a modal. `--replay` and
+tool-confirmation decisions before the renderer would open the inline picker. A
+hand-authored call with `confirmation: manual` is the deliberate exception: the TUI
+leaves the confirmation pending, opens the ordinary inline picker, and waits for the
+user before continuing the scripted responses. Non-visual `ReplayRunner.run()`
+rejects these manual cases instead of waiting for input that cannot arrive. `--replay` and
 `--load` are mutually exclusive. After all actor queues and frontend requests close,
 the completed transcript remains open read-only with `Replay finished. Press Q to
 exit.` in the composer. `Q` exits only in that completed replay state, and the
@@ -870,7 +894,7 @@ The most architecture-relevant checks are:
 - recovery: `scripts/test_runtime_recovery.py`,
   `scripts/test_runtime_recovery_metadata.py`;
 - tool inversion and confirmations: `scripts/test_core_tool_arguments.py`,
-  `scripts/test_tool_confirmation.py`;
+  `scripts/test_tool_confirmation.py`, `scripts/test_user_interaction.py`;
 - subagent isolation/lifecycle: `scripts/test_subagent_context.py`,
   `scripts/test_subagent_runtime.py`, `scripts/test_subagent_yield.py`,
   `scripts/test_multi_agent_session.py`;
@@ -879,7 +903,8 @@ The most architecture-relevant checks are:
 - model adapters: `scripts/test_openai_gateways.py`,
   `scripts/test_anthropic_gateway.py`, `scripts/test_model_selection.py`;
 - frontend behavior: `scripts/test_cli_mock_stream.py`,
-  `scripts/test_cli_interrupt.py`, `scripts/test_tui_interface.py`;
+  `scripts/test_cli_interrupt.py`, `scripts/test_tui_interface.py`,
+  `scripts/test_replay_user_interaction.py`;
 - replay production and real orchestrator consumption:
   `scripts/test_replay_module.py`;
 - feature module discovery, contributions, runtimes, and installation:

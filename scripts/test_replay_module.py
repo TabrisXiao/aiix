@@ -29,7 +29,12 @@ async def _exercise_tui_replay(replay_path: Path) -> None:
     async with app.run_test() as pilot:
         for _ in range(240):
             history = app._conversation_history()  # noqa: SLF001
-            if "replay completed" in history:
+            composer = app.query_one("#composer")
+            if (
+                "replay completed" in history
+                and composer.disabled
+                and composer.placeholder == "Replay finished. Press Q to exit."
+            ):
                 break
             await pilot.pause(0.05)
         history = app._conversation_history()  # noqa: SLF001

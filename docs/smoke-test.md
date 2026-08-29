@@ -29,8 +29,9 @@ The frontend confirmation UI is exercised separately:
 python scripts/test_cli_prompt.py
 ```
 
-It drives a real `PromptSession`, approves a secret overwrite through the CLI
-`[y/N]` prompt, and verifies that the value never reaches the renderer contract.
+It drives a real `PromptSession`, approves a secret overwrite through the CLI's
+numbered interaction, and verifies that the value never reaches the renderer
+contract.
 
 The TUI wrapper has a headless integration check:
 

@@ -358,7 +358,7 @@ Completed notes:
 - replaced frontend-specific parsing with the shared `InterfaceProtocol`
 - added hierarchical `/parent.subcommand` registration and lookup
 - added `/secret.*` commands with opaque confirmation continuations
-- wired CLI `[y/N]` handling through `resolve_confirmation(id, accepted)`
+- wired CLI numbered interactions through `resolve_confirmation(id, accepted)`
 - kept raw secret values out of `InterfaceResponse` and renderer payloads
 
 ### Task 10: Add tool-call events, approval flow, and framed stream transport
@@ -485,8 +485,8 @@ Notes:
 
 - keep the normal chat path simple
 - avoid adding heavy persistence just for tracing
-- `/runtime.*` controls are shared, the CLI prints `/tool.confirm` guidance, and
-  the TUI uses its default-no modal
+- `/runtime.*` controls are shared, and CLI/TUI use the same numbered,
+  default-deny interaction contract
 
 ## 6. Progress Notes
 
@@ -514,7 +514,7 @@ Notes:
   wrapper design consumes the same toolkit contract, while third-party frontends
   may use it or integrate directly with the backend `EventContract`
 - interactive backend tool confirmation now has durable pending state,
-  cancellation, stale/unknown reply errors, CLI commands, and a TUI modal
+  cancellation, stale/unknown reply errors, CLI commands, and a TUI inline picker
 - recovery metadata records active-turn and confirmation milestones and
   reconciles abandoned work as interrupted without replaying model calls
 - detached job completions are delivered once at an agent safe checkpoint

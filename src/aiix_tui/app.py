@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,7 @@ from textual.screen import ModalScreen
 from textual.selection import Selection
 from textual.strip import Strip
 from textual.theme import Theme
-from textual.widgets import Button, Label, OptionList, RichLog, Static, TextArea
+from textual.widgets import Label, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
 from aiix.bootstrap import build_orchestrator
@@ -47,7 +48,10 @@ from aiix_interface import (
     InterfaceConfig,
     InterfaceProtocol,
     InterfaceResponse,
+    InteractionOption,
     RenderNotice,
+    UserInteraction,
+    confirmation_interaction,
 )
 
 # Two ESC presses within this many seconds clear the input box.
@@ -370,6 +374,80 @@ class SessionOptionList(OptionList, inherit_bindings=False):
     ]
 
 
+class InteractionOptionList(OptionList, inherit_bindings=False):
+    """Inline numbered choices with an arrow marking the current selection."""
+
+    BINDINGS = [
+        ("up", "cursor_up", "Previous"),
+        ("down", "cursor_down", "Next"),
+        ("enter", "select", "Choose"),
+        ("escape", "select_default", "Cancel"),
+    ]
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Create an initially empty picker populated for each request."""
+
+        super().__init__(markup=False, compact=True, **kwargs)
+        self._interaction: UserInteraction | None = None
+
+    def show_interaction(self, interaction: UserInteraction) -> None:
+        """Replace the picker contents and highlight its safe default."""
+
+        self._interaction = interaction
+        default_index = next(
+            (
+                index
+                for index, option in enumerate(interaction.options)
+                if option.value == interaction.default
+            ),
+            0,
+        )
+        self.set_options(
+            Option("", id=option.value) for option in interaction.options
+        )
+        self.highlighted = default_index
+        self.refresh_markers()
+
+    def refresh_markers(self) -> None:
+        """Keep the visible arrow synchronized with the highlighted option."""
+
+        if self._interaction is None:
+            return
+        highlighted = self.highlighted if self.highlighted is not None else 0
+        for index, line in enumerate(self._interaction.numbered_lines(highlighted)):
+            self.replace_option_prompt_at_index(index, line)
+
+    def on_key(self, event: events.Key) -> None:
+        """Select options directly with their one-based number keys."""
+
+        if self._interaction is None or not event.key.isdecimal():
+            return
+        option = self._interaction.option_for_number(event.key)
+        if option is None:
+            return
+        self.highlighted = self._interaction.options.index(option)
+        self.action_select()
+        event.stop()
+        event.prevent_default()
+
+    def action_select_default(self) -> None:
+        """Choose the safe declared default when Escape is pressed."""
+
+        if self._interaction is None:
+            return
+        default = self._interaction.default
+        index = next(
+            (
+                index
+                for index, option in enumerate(self._interaction.options)
+                if option.value == default
+            ),
+            0,
+        )
+        self.highlighted = index
+        self.action_select()
+
+
 class SessionPickerScreen(ModalScreen[str | None], inherit_bindings=False):
     """Choose one durable session before the normal TUI becomes interactive."""
 
@@ -453,66 +531,12 @@ class SessionPickerScreen(ModalScreen[str | None], inherit_bindings=False):
         return f" - {title}  :  {updated}"
 
 
-class ConfirmationScreen(ModalScreen[bool]):
-    """Ask the user to approve one protocol continuation."""
+@dataclass(slots=True)
+class _PendingTuiInteraction:
+    """Bind a presentation-neutral request to its frontend resolution route."""
 
-    CSS = """
-    ConfirmationScreen {
-        align: center middle;
-    }
-    #confirmation-dialog {
-        width: 72;
-        height: auto;
-        padding: 1 2;
-        border: round $accent;
-        background: $surface;
-    }
-    #confirmation-prompt {
-        width: 1fr;
-        height: auto;
-        margin-bottom: 1;
-    }
-    #confirmation-buttons {
-        width: 1fr;
-        height: auto;
-        align-horizontal: right;
-    }
-    #confirmation-buttons Button {
-        margin-left: 1;
-    }
-    """
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
-
-    def __init__(self, prompt: str) -> None:
-        """Store the safe, display-only prompt supplied by the protocol."""
-
-        super().__init__()
-        self._prompt = prompt
-
-    def compose(self) -> ComposeResult:
-        """Render the prompt with an explicit safe default."""
-
-        with Container(id="confirmation-dialog"):
-            yield Label(self._prompt, id="confirmation-prompt")
-            with Horizontal(id="confirmation-buttons"):
-                yield Button("No", id="confirmation-no")
-                yield Button("Yes", variant="primary", id="confirmation-yes")
-
-    def on_mount(self) -> None:
-        """Focus the default, non-destructive answer."""
-
-        self.query_one("#confirmation-no", Button).focus()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Return the selected answer to the TUI wrapper."""
-
-        self.dismiss(event.button.id == "confirmation-yes")
-
-    def action_cancel(self) -> None:
-        """Treat Escape as a negative answer."""
-
-        self.dismiss(False)
+    interaction: UserInteraction
+    source: str
 
 
 class AiixApp(App[None], inherit_bindings=False):
@@ -565,6 +589,36 @@ class AiixApp(App[None], inherit_bindings=False):
         padding: 0 1;
         border: round $accent;
         color: $text-muted;
+        display: none;
+    }
+    #interaction-panel {
+        width: 1fr;
+        height: auto;
+        min-height: 5;
+        padding: 0 2;
+        border-top: solid $panel;
+        border-bottom: solid $panel;
+        background: $surface;
+        display: none;
+    }
+    #interaction-question {
+        width: 1fr;
+        height: auto;
+        color: $text;
+        text-style: bold;
+    }
+    #interaction-options {
+        width: 1fr;
+        height: 3;
+        border: none;
+        background: transparent;
+    }
+    #composer-question {
+        width: 1fr;
+        height: 1;
+        padding: 0 2;
+        color: $text;
+        background: $surface;
         display: none;
     }
     #composer-row {
@@ -679,6 +733,12 @@ class AiixApp(App[None], inherit_bindings=False):
         self._conv_status: dict[str, Any] | None = None
         self._active_shell_jobs: set[str] = set()
         self._active_subagents: set[str] = set()
+        self._interaction_queue: deque[_PendingTuiInteraction] = deque()
+        self._active_interaction: _PendingTuiInteraction | None = None
+        self._awaiting_interaction_direction = False
+        self._composer_draft = ""
+        self._composer_placeholder = ""
+        self._composer_was_disabled = False
         self._session_title: str | None = None
         self._agent_area: str | None = None
         self._progress_indent = 0
@@ -697,6 +757,10 @@ class AiixApp(App[None], inherit_bindings=False):
             yield Static(f"v{__version__}", id="app-version")
         yield SelectableRichLog(id="transcript", wrap=True, markup=False)
         yield SelectableRichLog(id="inspector", wrap=True, markup=False)
+        with Container(id="interaction-panel"):
+            yield Static("", id="interaction-question")
+            yield InteractionOptionList(id="interaction-options")
+        yield Static("", id="composer-question")
         with Horizontal(id="composer-row"):
             yield Static(">", id="composer-prompt")
             yield Composer(
@@ -766,6 +830,10 @@ class AiixApp(App[None], inherit_bindings=False):
         content = event.value.strip()
         if not content:
             return
+        if self._awaiting_interaction_direction:
+            event.composer.replace_text("")
+            self._resolve_interaction_direction(content)
+            return
         event.composer.remember(content)
         event.composer.replace_text("")
 
@@ -814,6 +882,142 @@ class AiixApp(App[None], inherit_bindings=False):
 
         self._selected_session_id = session_id
         self._session_choice_ready.set()
+
+    def on_option_list_option_highlighted(
+        self,
+        event: OptionList.OptionHighlighted,
+    ) -> None:
+        """Move the inline arrow whenever the interaction highlight changes."""
+
+        if isinstance(event.option_list, InteractionOptionList):
+            event.option_list.refresh_markers()
+
+    def on_option_list_option_selected(
+        self,
+        event: OptionList.OptionSelected,
+    ) -> None:
+        """Resolve one inline choice or switch the composer to direction input."""
+
+        if not isinstance(event.option_list, InteractionOptionList):
+            return
+        pending = self._active_interaction
+        if pending is None or event.option.id is None:
+            return
+        option = pending.interaction.option_for_value(str(event.option.id))
+        if option is None:
+            return
+        if option.requires_direction:
+            self._begin_interaction_direction()
+        else:
+            self._complete_interaction(option)
+
+    def _queue_interaction(self, interaction: UserInteraction, source: str) -> None:
+        """Serialize user requests so only one owns the input panel at a time."""
+
+        self._interaction_queue.append(_PendingTuiInteraction(interaction, source))
+        if self._active_interaction is None:
+            self._show_next_interaction()
+
+    def _show_next_interaction(self) -> None:
+        """Replace the normal composer with the next queued option picker."""
+
+        if not self._interaction_queue:
+            return
+        self._active_interaction = self._interaction_queue.popleft()
+        interaction = self._active_interaction.interaction
+        composer = self.query_one("#composer", Composer)
+        self._composer_draft = composer.text
+        self._composer_placeholder = str(composer.placeholder or "")
+        self._composer_was_disabled = composer.disabled
+        composer.replace_text("")
+        self.query_one("#composer-row", Horizontal).styles.display = "none"
+        self.query_one("#composer-question", Static).styles.display = "none"
+        panel = self.query_one("#interaction-panel", Container)
+        panel.styles.display = "block"
+        self.query_one("#interaction-question", Static).update(interaction.prompt)
+        options = self.query_one("#interaction-options", InteractionOptionList)
+        options.styles.height = len(interaction.options)
+        options.show_interaction(interaction)
+        options.focus()
+        self.query_one("#assistant-hint", Static).update(
+            "Up/Down choose  Enter select  Number select  Esc deny"
+        )
+
+    def _begin_interaction_direction(self) -> None:
+        """Change the input region from choices to free-form direction entry."""
+
+        pending = self._active_interaction
+        if pending is None:
+            return
+        self._awaiting_interaction_direction = True
+        self.query_one("#interaction-panel", Container).styles.display = "none"
+        question = self.query_one("#composer-question", Static)
+        question.update(pending.interaction.direction_prompt)
+        question.styles.display = "block"
+        self.query_one("#composer-row", Horizontal).styles.display = "block"
+        composer = self.query_one("#composer", Composer)
+        composer.disabled = False
+        composer.placeholder = "Type your direction and press Enter"
+        composer.focus()
+        self.query_one("#assistant-hint", Static).update("Enter submit direction")
+
+    def _resolve_interaction_direction(self, direction: str) -> None:
+        """Submit free-form direction through the active option's normal route."""
+
+        pending = self._active_interaction
+        if pending is None:
+            return
+        option = next(
+            (
+                candidate
+                for candidate in pending.interaction.options
+                if candidate.requires_direction
+            ),
+            None,
+        )
+        if option is not None:
+            self._complete_interaction(option, direction)
+
+    def _complete_interaction(
+        self,
+        option: InteractionOption,
+        direction: str | None = None,
+    ) -> None:
+        """Restore the composer and dispatch the selected answer."""
+
+        pending = self._active_interaction
+        if pending is None:
+            return
+        self._active_interaction = None
+        self._awaiting_interaction_direction = False
+        self.query_one("#interaction-panel", Container).styles.display = "none"
+        self.query_one("#composer-question", Static).styles.display = "none"
+        self.query_one("#composer-row", Horizontal).styles.display = "block"
+        composer = self.query_one("#composer", Composer)
+        composer.placeholder = self._composer_placeholder
+        composer.replace_text(self._composer_draft)
+        composer.disabled = self._composer_was_disabled
+        if not composer.disabled:
+            composer.focus()
+
+        if pending.source == "protocol":
+            self._resolve_confirmation(
+                pending.interaction.interaction_id,
+                option.value == "approve",
+            )
+        else:
+            if direction:
+                self._user(direction)
+            decision = "approve" if option.value == "approve" else "reject"
+            self._resolve_tool_confirmation(
+                pending.interaction.interaction_id,
+                decision,
+                direction,
+            )
+        if self._interaction_queue:
+            self._show_next_interaction()
+        else:
+            self._refresh_assistant_hint(composer.text)
 
     def interrupt_from_escape(self) -> bool:
         """Interrupt active work for Composer and report whether Escape was used."""
@@ -892,7 +1096,10 @@ class AiixApp(App[None], inherit_bindings=False):
         """Feed the replay script while remaining this frontend's only inbox reader."""
 
         assert self._replay is not None
-        deadline = time.monotonic() + max(30.0, self._config.drain_timeout)
+        deadline = time.monotonic() + max(
+            300.0 if self._replay.has_manual_confirmations else 30.0,
+            self._config.drain_timeout,
+        )
         for action in self._replay.actions:
             self.call_from_thread(self._render_replay_input, action)
             target = self._replay.submit_action(self._client, action)
@@ -947,7 +1154,11 @@ class AiixApp(App[None], inherit_bindings=False):
         raise TimeoutError(f"Timed out waiting for replay {description}.")
 
     def _consume_replay_output(self, item: PortPackage | RenderNotice) -> None:
-        """Apply recorded confirmations before the ordinary TUI output path."""
+        """Apply automatic confirmations before the ordinary TUI output path.
+
+        A replay call marked ``manual`` deliberately remains pending; its ordinary
+        output path opens the same inline interaction picker as a live run.
+        """
 
         if isinstance(item, PortPackage) and self._replay is not None:
             self._replay.apply_recorded_confirmation(self._client, item)
@@ -1000,14 +1211,16 @@ class AiixApp(App[None], inherit_bindings=False):
         self.call_from_thread(self._handle_directive, response)
 
     @work(thread=True, group="tool-confirmation")
-    def _resolve_tool_confirmation(self, signature: str, accepted: bool) -> None:
-        """Send a modal tool decision through the backend event contract."""
+    def _resolve_tool_confirmation(
+        self,
+        signature: str,
+        decision: str,
+        rejection_reason: str | None = None,
+    ) -> None:
+        """Send an inline tool decision through the backend event contract."""
 
         try:
-            self._client.confirm_tool(
-                signature,
-                "approve" if accepted else "reject",
-            )
+            self._client.confirm_tool(signature, decision, rejection_reason)
         except Exception as exc:  # noqa: BLE001
             self.call_from_thread(self._error, f"tool confirmation failed: {exc}")
 
@@ -1127,7 +1340,7 @@ class AiixApp(App[None], inherit_bindings=False):
 
         if response.get("kind") == "conversation":
             return
-        if response.get("directive") == "confirm":
+        if response.get("directive") == "interact":
             return
         if response.get("kind") == "terminal_command":
             data = response.get("data")
@@ -1170,25 +1383,16 @@ class AiixApp(App[None], inherit_bindings=False):
         if response.directive == "clear":
             self._clear_interface()
             return
-        if response.directive != "confirm":
+        if response.directive != "interact":
             return
 
-        confirmation = response.data.get("confirmation")
-        if not isinstance(confirmation, dict):
+        raw_interaction = response.data.get("interaction")
+        try:
+            interaction = UserInteraction.from_dict(raw_interaction)
+        except ValueError:
             self._resolve_confirmation("", False)
             return
-        confirmation_id = confirmation.get("id")
-        if not isinstance(confirmation_id, str) or not confirmation_id:
-            self._resolve_confirmation("", False)
-            return
-        prompt = str(confirmation.get("prompt") or "Confirm this action?")
-        self.push_screen(
-            ConfirmationScreen(prompt),
-            lambda accepted: self._resolve_confirmation(
-                confirmation_id,
-                bool(accepted),
-            ),
-        )
+        self._queue_interaction(interaction, "protocol")
 
     def _on_control_event(self, message: dict[str, Any]) -> None:
         """Route a non-terminal contract event to status or main history."""
@@ -1288,15 +1492,28 @@ class AiixApp(App[None], inherit_bindings=False):
                 self._progress(f"{description} ({state})", style="yellow" if requires_confirmation else "cyan")
             if requires_confirmation:
                 signature = str(data.get("signature") or "")
-                if self._replay is None:
-                    prompt = f"Allow {description or label}?"
+                manual_replay_confirmation = (
+                    self._replay is not None
+                    and self._replay.requires_manual_confirmation(signature)
+                )
+                if self._replay is None or manual_replay_confirmation:
                     self._set_run_state(f"waiting to approve {label}...")
-                    self.push_screen(
-                        ConfirmationScreen(prompt),
-                        lambda accepted: self._resolve_tool_confirmation(
+                    prompt = (
+                        "Approve the shell command?"
+                        if tool_name == "shell_command"
+                        else f"Approve {description or label}?"
+                    )
+                    self._queue_interaction(
+                        confirmation_interaction(
                             signature,
-                            bool(accepted),
+                            prompt,
+                            include_other=True,
+                            candidates=(
+                                tuple(data.get("confirmation_options") or ())
+                                or ("approve", "reject")
+                            ),
                         ),
+                        "tool",
                     )
                 else:
                     self._set_run_state(f"running {label}...")

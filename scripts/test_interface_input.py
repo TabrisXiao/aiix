@@ -456,8 +456,12 @@ def main() -> int:
             temp_status = protocol.handle_input("/temp.status")
             assert temp_status.status["code"] == "TEMP_REQUESTED"
             temp_cleanup = protocol.handle_input("/temp.cleanup")
-            assert temp_cleanup.directive == "confirm"
-            temp_confirmation = temp_cleanup.data["confirmation"]
+            assert temp_cleanup.directive == "interact"
+            temp_confirmation = temp_cleanup.data["interaction"]
+            assert [option["label"] for option in temp_confirmation["options"]] == [
+                "approve",
+                "deny",
+            ]
             cancelled_temp = protocol.resolve_confirmation(
                 temp_confirmation["id"],
                 False,
@@ -465,7 +469,7 @@ def main() -> int:
             assert cancelled_temp.status["code"] == "CANCELLED"
             confirmed_temp = protocol.handle_input("/temp.cleanup")
             accepted_temp = protocol.resolve_confirmation(
-                confirmed_temp.data["confirmation"]["id"],
+                confirmed_temp.data["interaction"]["id"],
                 True,
             )
             assert accepted_temp.status["code"] == "TEMP_CLEANUP_REQUESTED"
@@ -507,10 +511,10 @@ def main() -> int:
             overwrite = protocol.handle_input(
                 f"/secret.set claude_api_key {second_value}"
             )
-            assert overwrite.directive == "confirm"
+            assert overwrite.directive == "interact"
             assert overwrite.status["code"] == "CONFIRMATION_REQUIRED"
             assert second_value not in overwrite.to_json()
-            confirmation = overwrite.data["confirmation"]
+            confirmation = overwrite.data["interaction"]
             assert confirmation["action"] == "secret.set"
             cancelled = protocol.resolve_confirmation(confirmation["id"], False)
             assert cancelled.status["code"] == "CANCELLED"
@@ -519,7 +523,7 @@ def main() -> int:
             overwrite = protocol.handle_input(
                 f"/secret.set claude_api_key {second_value}"
             )
-            confirmation_id = overwrite.data["confirmation"]["id"]
+            confirmation_id = overwrite.data["interaction"]["id"]
             accepted = protocol.resolve_confirmation(confirmation_id, True)
             assert accepted.status["ok"] is True
             assert accepted.data["confirmed"] is True
@@ -527,9 +531,9 @@ def main() -> int:
             assert second_value not in accepted.to_json()
 
             clear = protocol.handle_input("/secret.clear claude_api_key")
-            assert clear.directive == "confirm"
+            assert clear.directive == "interact"
             cleared = protocol.resolve_confirmation(
-                clear.data["confirmation"]["id"],
+                clear.data["interaction"]["id"],
                 True,
             )
             assert cleared.status["ok"] is True

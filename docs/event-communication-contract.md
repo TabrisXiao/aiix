@@ -107,7 +107,7 @@ act:
 
 - `quit` — leave the frontend loop
 - `clear` — clear frontend presentation
-- `confirm` — present `data.confirmation`, then call
+- `interact` — present the numbered options in `data.interaction`, then call
   `resolve_confirmation(id, accepted)`
 
 The confirmation ID is an opaque, one-time handle for the exact deferred local

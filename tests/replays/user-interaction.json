@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "kind": "mock_replay_session",
+  "test_name": "user-interaction",
+  "source": {
+    "session_id": "sess_user_interaction_source",
+    "title": "Manual user interaction picker",
+    "workspace": "."
+  },
+  "session": {
+    "title": "Replay: user interaction picker",
+    "config": {
+      "agent_area": "local_operations",
+      "enable_session_memory": false,
+      "max_iterations": 4,
+      "user_system_prompt": "",
+      "enable_long_term_memory": false,
+      "enable_user_profile_memory": false,
+      "model": "gpt-5.6-luna"
+    }
+  },
+  "runtime": {
+    "shell": {
+      "confirm_side_effecting": true
+    }
+  },
+  "actions": [
+    {
+      "kind": "message",
+      "content": "Request a harmless shell command so I can test the user interaction picker.",
+      "source_info_id": "info_user_interaction_request",
+      "created_at": "2026-08-29T00:00:00Z",
+      "wait_for_main_responses": 2
+    }
+  ],
+  "actors": [
+    {
+      "actor_id": "main",
+      "selector": {
+        "role": "main"
+      },
+      "responses": [
+        {
+          "message": "I will request the harmless command now.",
+          "tool_calls": [
+            {
+              "signature": "sig_manual_user_interaction",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "powershell -NoProfile -Command \"Write-Output USER_INTERACTION_REPLAY\""
+              },
+              "confirmation": "manual"
+            }
+          ]
+        },
+        {
+          "message": "The manual interaction was resolved and the replay continued.",
+          "tool_calls": []
+        }
+      ]
+    }
+  ]
+}

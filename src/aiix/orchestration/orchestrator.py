@@ -2019,7 +2019,13 @@ class Orchestrator(AiixUnit):
             confirm_signature,
             ToolApprovalDecision(
                 approved=decision == "approve",
-                message=request.payload.message,
+                rejection_reason=(
+                    request.payload.rejection_reason.strip()
+                    if decision == "reject"
+                    and isinstance(request.payload.rejection_reason, str)
+                    and request.payload.rejection_reason.strip()
+                    else None
+                ),
             ),
             final=True,
             success=True,
@@ -3057,7 +3063,10 @@ def _active_signature(runtime: RuntimeObject) -> str | None:
 def _is_visible_chat_message(message) -> bool:
     """Return whether a persisted model message belongs in frontend chat history."""
 
-    return (message.role == "user" and message.origin == "user") or (
+    return (
+        message.role == "user"
+        and message.origin in {"user", "user_rejection"}
+    ) or (
         message.role == "agent"
         and message.origin == "agent"
         and not message.tool_calls

@@ -9,8 +9,8 @@ confirmation continuations.
 
 The TUI is a wrapper around the reusable interface module:
 
-- `AiixApp` owns widgets, keyboard input, modal presentation, directives, and
-  rendering.
+- `AiixApp` owns widgets, keyboard input, session-modal and inline-interaction
+  presentation, directives, and rendering.
 - `InterfaceProtocol` owns input parsing, dotted commands, terminal execution,
   model-selection input state, and deferred command confirmations.
 - `GatewayClient` owns typed request construction, correlation, frontend-side
@@ -258,16 +258,17 @@ An `InterfaceResponse.directive` is an explicit request for frontend behavior:
 
 - `quit`: close the app;
 - `clear`: clear the transcript and internal diagnostic buffer;
-- `confirm`: open a default-no confirmation modal.
+- `interact`: replace the composer with a numbered, default-deny interaction.
 
-The modal reads only safe display metadata from `data.confirmation`. It returns
-the opaque confirmation ID and a boolean to
+The inline picker reads only safe display metadata from `data.interaction`. It
+returns the opaque interaction ID and a boolean to
 `InterfaceProtocol.resolve_confirmation(id, accepted)`. The protocol retains the
 deferred callback, so a `/secret.set` value never enters Textual widget state,
 the event inspector, or the render response.
 
-Malformed confirmation metadata is rejected through the same resolution API.
-Escape and the focused **No** button both reject the operation.
+Malformed interaction metadata is rejected through the same resolution API.
+Escape selects the declared safe default. Up/Down and Enter move and select the
+arrow; a number selects the corresponding option directly.
 
 Frontend-local command confirmation is separate from backend tool confirmation.
 Its ID must never be sent as a `request.tool.confirm` signature.
@@ -314,7 +315,7 @@ Escape presses clear the composer.
 ```text
 src/aiix_tui/
   __init__.py
-  app.py          # Textual wrapper, confirmation modal, renderer, entry point
+  app.py          # Textual wrapper, inline interactions, renderer, entry point
 ```
 
 The obsolete private framed-stdio client was removed when the TUI adopted the
@@ -340,7 +341,7 @@ It starts the real Textual app against the mock model backend and checks:
 - local `!` command output;
 - multiline input, wrapped height capping, and submitted-input history;
 - idle double-Escape clearing and active-run Escape interruption;
-- the default-no `/secret.clear` modal and continuation result;
+- the default-no `/secret.clear` inline picker and continuation result;
 - a conversation turn rendered from `info.run.response`;
 - clean app/orchestrator shutdown.
 
