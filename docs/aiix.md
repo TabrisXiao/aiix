@@ -348,6 +348,44 @@ An idle runtime with queued updates starts a drain-only turn. Status-only update
 persisted without causing another model inference; updates marked as inference-worthy
 resume reasoning.
 
+### Topic-mode turns
+
+A session names one `agent.engine`, fixed at creation. `normal_engine` is the flat
+thread described above. `topic_context_engine` selects a different *engine* for the
+same `agent` runtime kind — `TopicAgentRuntime`, hosted by the same
+`AgentRuntimeModule` wrapper — which partitions the main transcript into topics and
+shows the model only the active one. Each engine's tuning lives under `core.engine`,
+keyed by the same identifier the session names.
+
+A topic-mode turn adds three things around the inherited loop:
+
+1. **Stage 1** classifies the new user text once, at the top of the turn, before the
+   input is persisted: CONTINUE, PIVOT, RETURN, or ROLLBACK. It is one structured
+   inference through `ModelGateway.complete_for_session` with
+   `prompts/internal/topic_router`, on the same pattern as first-turn triage. Skips
+   are policy decisions that spend nothing: non-user origins are continuations by
+   definition, and a single-topic session ignores short messages.
+2. **The transition** is applied through `TopicService` before the save, so the
+   message joins the topic stage 1 just chose. PIVOT and RETURN also fold the
+   outgoing topic, which costs one summarizer call.
+3. **The frame** is recomposed on every loop iteration: the active topic's thread
+   replaces the full transcript, and `topic_index` / `topic_results` /
+   `topic_guidance` blocks are handed to `AgenticContextEngineer`, which remains the
+   single prompt-producing boundary.
+
+Transitions may occur only at a turn top or at a *committed* tool boundary, so every
+topic's thread is always a valid provider conversation. `topic_close` and
+`topic_return` therefore stage their transition in the tool result; the engine
+applies it after `save_messages` and rebuilds the thread, which leaves the closing
+tool call and its result complete inside the folded topic.
+
+Classification and summarization failures degrade to CONTINUE and a stale summary.
+The topic layer may never fail a turn that plain `AgentRuntime` would complete.
+
+Mid-turn drained input is not classified: it extends the active topic. A genuine
+pivot in an interjection is picked up by the next turn's classifier — one turn late,
+never lost.
+
 ## 6. Tool execution and confirmation
 
 An `AgentRuntime` advertises definitions from its `ToolRegistry`, but it never invokes
@@ -556,6 +594,41 @@ in one batch to prevent recovery from seeing half a provider turn.
 signature, timestamps, and lifecycle status only. It does not store operation
 responses, thread state, request graphs, or agent transcripts.
 
+### Topic state
+
+A session running `topic_context_engine` carries one extra section, `topics`, and
+sessions running the `normal_engine` default do not have it at all. It holds the topic
+nodes, their directed edges, and a bounded decision log for the **main transcript
+only**; child agents never carry topic segments, and the graph never spans sessions.
+
+A topic owns no messages. It owns ordered, non-overlapping **segments** — views over
+the flat, append-only transcript that already exists. Folding, unfolding, rollback
+salvage, and subdivision are metadata operations: no message is ever rewritten,
+re-parented, or deleted, which is what makes rollback cheap and leaves replay and
+recovery semantics intact. Exactly one topic is ACTIVE, and only its final segment is
+open — `last_info_id: null` meaning "through the current end of the transcript".
+
+Membership is assigned by the single writer that already owns message persistence.
+`SessionService._save_messages_locked` fills in the active topic's open segment as it
+appends, atomically with the append, so a main-transcript message can never exist
+unassigned except across a crash window. `TopicService.repair_on_hydrate` closes that
+window with three idempotent rules: reactivate when a crash left no ACTIVE topic,
+keep an empty open segment, and absorb uncovered messages into the active topic.
+
+Topic mutations are read-modify-writes of the same self-contained record, so they run
+under the same `SessionService` lock as every other session write, through one
+primitive: `mutate_topic_state`. That primitive re-validates the graph before saving,
+because a session whose stored JSON no longer parses is not merely wrong — the
+repository skips unsupported files, so an invalid write would erase the session from
+every listing.
+
+`TopicService` composes those primitives and owns everything above them: transitions,
+rollback salvage, oversize subdivision, repair, edge weighting, reference scoring, and
+the curation sweep. It calls no model. Summaries and partitions are produced by
+`aiix.runtime.topic_classifier` and handed in already parsed, which is what keeps the
+durable layer deterministic and lets `topics.decisions` replay a recorded session's
+transitions without re-running inference.
+
 ## 10. Configuration, prompts, models, and secrets
 
 The frontend owns creation of the integrated workspace `config.json`. It combines the
@@ -567,6 +640,18 @@ model. Adapter and credential-selector properties are derived from the current m
 catalog and are not duplicated in agent JSON. `AgentAreaRegistry` is the canonical
 catalog for main-agent and subagent working areas and their allowed tool groups;
 first-message triage selects a title and area, with a heuristic fallback.
+
+`agent_area` is triage output rather than a user preference, so `core.agent` carries
+no default for it: an unclassified session resolves to an empty area and triage runs.
+Setting it explicitly at session creation still pins the area and skips triage.
+
+`instruction_prompt` is a **path**, not prose. A relative path resolves against the
+agent's workspace and an absolute one is used as given; the file's content is read at
+context-assembly time and appended to the system prompt as an `injection_note` block
+whose `source` names the file. A missing, unreadable, or oversized file contributes no
+block rather than failing the turn — user-supplied instructions must never be able to
+break a session — and the absence is visible in a canonical context dump, since every
+block carries provenance.
 
 `PromptCollection` resolves safe nested Markdown assets under `config/prompts`.
 `AgenticContextEngineer` is the single prompt-producing boundary. For each inference
@@ -781,6 +866,21 @@ The implementation relies on these rules:
   serialized across agents.
 - Retention never deletes a live/protected runtime or artifact.
 
+Topic-mode sessions add:
+
+- Exactly one ACTIVE topic per session; only its final segment is open.
+- Segments are ordered, non-overlapping views. A message's membership can change
+  (rollback salvage); the message itself never does.
+- Transitions occur only at turn tops or committed tool boundaries, so every topic
+  thread is a valid provider conversation.
+- Classification and summarization failures degrade to CONTINUE or a stale summary.
+  The topic layer never fails a turn plain `AgentRuntime` would complete.
+- Every transition is recorded in the decision log before the turn ends.
+- Folding is lossless: archival removes index visibility, never content.
+- An oversized topic is subdivided at whole-turn boundaries into a parent that keeps
+  its identity, summary, and edges, plus subtopic children. It is never truncated or
+  compacted.
+
 ## 16. Code map
 
 | Concern | Primary implementation |
@@ -796,6 +896,8 @@ The implementation relies on these rules:
 | Admission and request graph | `src/aiix/runtime/runtime_scheduler.py`, `runtime_request.py` |
 | Runtime control/results | `src/aiix/runtime/runtime_router.py` |
 | Agent loop | `src/aiix/runtime/agent.py` |
+| Topic context frame | `src/aiix/domain/topics.py`, `src/aiix/orchestration/topic_service.py` |
+| Topic engine and stages | `src/aiix/runtime/topic_agent.py`, `topic_classifier.py`, `topic_context.py`, `topic_tools.py`, `topic_replay.py` |
 | Canonical context | `src/aiix/runtime/agentic_context_engineering.py`, `src/aiix/domain/inference.py` |
 | Model routing | `src/aiix/runtime/model_gateway.py`, `anthropic_gateway.py` |
 | Tools | `src/aiix/runtime/tool_registry.py`, `tool_gateway.py`, `tool_policy.py` |
@@ -824,6 +926,11 @@ library suite; checked-in repository cases live under `tests/replays/`.
   agent. Every response preserves its exact message plus the names, arguments, and
   signatures of its tool calls;
 - `session`: the behavior configuration used to create the isolated replay session;
+- `topics`: for a topic-mode recording, the topic graph and its decision log. Because
+  every stage-1 outcome was persisted when it happened, replay reads the transitions
+  back instead of re-running classification, and `MockAgent.complete_for_session`
+  answers the `internal/topic_*` stages from that section alone. An internal call the
+  recording does not cover is refused rather than answered with a fabricated payload;
 - `runtime`: shell policy, scheduler settings, and module activation/settings copied
   from the `config.json` adjacent to a canonical session file;
 - `source`: diagnostic identity and the original agent workspace.
@@ -911,4 +1018,16 @@ The most architecture-relevant checks are:
   `scripts/test_module_system.py`;
 - official workflow graph, persistence, context, tools, and serial driver:
   `scripts/test_workflow_module.py`;
+- topic frame at rest, membership, transitions, and crash-window repair:
+  `scripts/test_topic_state.py`;
+- topic engine selection, classification, thread filtering, and frame blocks:
+  `scripts/test_topic_runtime.py`;
+- topic tools, the mid-turn frame rebuild, and use-attribution:
+  `scripts/test_topic_tools.py`;
+- oversize subdivision triggers, partitions, recursion, and partition replay:
+  `scripts/test_topic_subdivide.py`;
+- the worked example end to end (pivot, return with results, correction rollback):
+  `scripts/test_topic_rollback.py`;
+- curation sweep, candidate-memory promotion, and topic replay determinism:
+  `scripts/test_topic_curation.py`;
 - concurrency smoke pass: `scripts/smoke_concurrency.py`.

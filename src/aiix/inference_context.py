@@ -20,6 +20,15 @@ from aiix.orchestration.workspace import Workspace, load_core_config
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.tool_gateway import DisabledToolGateway
 
+# The dump reconstructs each agent's advertised surface from the shared execution
+# registry, so it must subtract what a child agent never receives. Topic tools are
+# main-transcript-only: a subagent is already an isolated context whose compact
+# completion is the only thing that crosses back, so topic structure inside one
+# would describe nothing.
+_SUBAGENT_EXCLUDED_TOOLS = frozenset(
+    {"start_subagent", "topic_expand", "topic_close", "topic_return"}
+)
+
 
 def _canonical_message(message: Any) -> CanonicalMessage:
     """Convert one persisted message into canonical inference form."""
@@ -145,7 +154,7 @@ def build_session_canonical_contexts(
                 tools = [
                     tool
                     for tool in all_tool_definitions
-                    if tool.name != "start_subagent"
+                    if tool.name not in _SUBAGENT_EXCLUDED_TOOLS
                 ]
             contexts.append(
                 context_engineer.prepare_context(

@@ -181,7 +181,7 @@ def main() -> int:
 
         session_path = root / "sessions" / session.session_id / "session.json"
         raw = json.loads(session_path.read_text(encoding="utf-8"))
-        assert raw["schema_version"] == 10
+        assert raw["schema_version"] == 11
         assert raw["workspace"] == str(project_workspace)
         assert "agents" in raw and raw["main_runtime_id"] == main_agent.runtime_id
         assert raw["command_tool_calls"][0]["command_call_id"] == (

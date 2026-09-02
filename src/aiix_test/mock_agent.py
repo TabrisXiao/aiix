@@ -11,6 +11,7 @@ from typing import Any, Mapping
 
 from aiix.domain.inference import CanonicalInferenceContext
 from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall
+from aiix.runtime.topic_replay import TopicReplayScript
 from aiix.unit import AiixUnit
 
 REPLAY_SCHEMA_VERSION = 1
@@ -73,6 +74,7 @@ class MockAgent(AiixUnit):
         self._checkpoint = threading.Condition(self._lock)
         self._response_limits: dict[str, int] | None = None
         self._checkpoint_stopped = False
+        self._topic_script = TopicReplayScript(self.replay.get("topics"))
         self.start()
 
     def enable_checkpoints(self) -> None:
@@ -128,6 +130,36 @@ class MockAgent(AiixUnit):
                 )
             )
         return ModelResponse(content=message, tool_calls=calls)
+
+    def complete_for_session(
+        self,
+        session_config: Mapping[str, Any],
+        messages: list[Any],
+        tools: list[Any],
+        system_prompt: str | None = None,
+    ) -> ModelResponse:
+        """Serve one internal stage-1/fold call from the recorded topic graph.
+
+        The agent loop never reaches this method; only the internal topic stages
+        do. Answering them from `topics.decisions` is what keeps a topic-mode
+        replay deterministic without a per-turn script (§11.6). Anything else that
+        arrives here is a stage this replay did not record, and it is refused
+        rather than answered with a fabricated payload.
+        """
+
+        _ = (session_config, tools)
+        stage = self._topic_script.stage_for(system_prompt)
+        if stage is None or not self._topic_script.enabled:
+            raise ValueError(
+                "The replay gateway has no recorded answer for this internal call."
+            )
+        user_prompt = ""
+        for message in messages:
+            content = getattr(message, "content", None)
+            if isinstance(content, str):
+                user_prompt = content
+        with self._lock:
+            return ModelResponse(content=self._topic_script.respond(stage, user_prompt))
 
     def complete_context(self, context: CanonicalInferenceContext) -> ModelResponse:
         """Return the next response for the runtime bound to this context."""

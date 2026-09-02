@@ -7,8 +7,9 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from aiix.domain.inference import InformationMetadata
+from aiix.domain.topics import TopicState, validate_segment_coverage
 
-SESSION_SCHEMA_VERSION = 10
+SESSION_SCHEMA_VERSION = 11
 
 # Session-lifetime hosts: exactly one per session. Asking for one by kind returns the
 # session's own, creating it if the session has none yet.
@@ -306,6 +307,10 @@ class SessionRecord:
     runtime_ids: list[str] = field(default_factory=list)
     agents: dict[str, AgentRecord] = field(default_factory=dict)
     command_tool_calls: list[CommandToolCallRecord] = field(default_factory=list)
+    # Present only for sessions running the topic context engine. Topic structure is
+    # the *internal* shape of the main conversation, so it is absent for the linear
+    # default and never spans sessions.
+    topics: TopicState | None = None
     session_metadata: dict[str, Any] = field(default_factory=dict)
     recovery_payload: dict[str, Any] = field(default_factory=dict)
     schema_version: int = SESSION_SCHEMA_VERSION
@@ -329,6 +334,7 @@ class SessionRecord:
             "command_tool_calls": [
                 command_call.to_dict() for command_call in self.command_tool_calls
             ],
+            **({"topics": self.topics.to_dict()} if self.topics is not None else {}),
             "session_metadata": dict(self.session_metadata),
             "recovery_payload": dict(self.recovery_payload),
         }
@@ -420,6 +426,18 @@ class SessionRecord:
             for spawned_runtime_id in call.spawned_runtime_ids
         ):
             raise ValueError("Command tool calls reference missing spawned runtimes.")
+        raw_topics = payload.get("topics")
+        if raw_topics is not None and not isinstance(raw_topics, dict):
+            raise ValueError("Session topics must be an object or absent.")
+        topics = TopicState.from_dict(raw_topics) if isinstance(raw_topics, dict) else None
+        if topics is not None:
+            # Segments are views over the *main* transcript only; child agents never
+            # carry them. Referential integrity is checked here (fail-fast, like the
+            # agent/parent checks above); anything repairable is left to hydrate.
+            validate_segment_coverage(
+                topics,
+                [message.sys.info_id for message in agents[main_runtime_id].messages],
+            )
         raw_runtime_ids = payload.get("runtime_ids", []) or []
         if not isinstance(raw_runtime_ids, list):
             raise ValueError("Session runtime_ids must be an array.")
@@ -445,6 +463,7 @@ class SessionRecord:
             runtime_ids=runtime_ids,
             agents=agents,
             command_tool_calls=command_tool_calls,
+            topics=topics,
             session_metadata=dict(payload.get("session_metadata", {})),
             recovery_payload=dict(payload.get("recovery_payload", {})),
             schema_version=SESSION_SCHEMA_VERSION,

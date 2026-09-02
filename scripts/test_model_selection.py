@@ -60,7 +60,7 @@ def main() -> int:
                             "agent": {
                                 "model": "gpt-4.1-mini",
                                 "agent_area": "general",
-                                "user_system_prompt": "",
+                                "instruction_prompt": "",
                                 "enable_session_memory": True,
                                 "enable_user_profile_memory": False,
                                 "enable_long_term_memory": False,

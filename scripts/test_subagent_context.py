@@ -343,8 +343,13 @@ def main() -> int:
             "shell_job_status",
             "shell_job_wait",
         }
+        # Topic tools reach the main agent only. A subagent is already an isolated
+        # context whose compact completion is the only thing that crosses back, so
+        # topic structure inside one would describe nothing.
+        topic_tools = {"topic_expand", "topic_close", "topic_return"}
         if any(
-            set(call.tool_names) != {"start_subagent", "shell_command", *job_tools}
+            set(call.tool_names)
+            != {"start_subagent", "shell_command", *job_tools, *topic_tools}
             for call in major_calls
         ):
             failures.append("major agent received the wrong tool surface")

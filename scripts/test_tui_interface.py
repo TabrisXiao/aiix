@@ -84,7 +84,7 @@ def _seed_session(
     sessions_dir.mkdir(parents=True, exist_ok=True)
     session_config = {
         "agent_area": "general",
-        "user_system_prompt": "",
+        "instruction_prompt": "",
         "enable_session_memory": True,
         "enable_user_profile_memory": False,
         "enable_long_term_memory": False,
@@ -120,7 +120,7 @@ def _seed_session(
             }
         )
     payload = {
-        "schema_version": 10,
+        "schema_version": 11,
         "session_id": session_id,
         "title": title,
         "status": "idle",

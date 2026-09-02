@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aiix.config.agent_areas import (
@@ -21,6 +22,14 @@ from aiix.domain.inference import (
 )
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.tool_registry import ToolDefinition
+
+# A prompt file large enough to crowd out the conversation is a mistake, not a
+# preference. The bound matches the one internet artifact reads already use.
+_INSTRUCTION_PROMPT_MAX_BYTES = 65536
+
+if TYPE_CHECKING:
+    from aiix.modules.manager import ModuleManager
+    from aiix.runtime.topic_context import TopicContextFrame
 
 
 class AgenticContextEngineer:
@@ -45,6 +54,39 @@ class AgenticContextEngineer:
         self._memory_service = memory_service
         self._module_manager = module_manager
 
+    @staticmethod
+    def _load_instruction_prompt(
+        raw_path: Any,
+        *,
+        workspace: str,
+    ) -> tuple[str, str] | None:
+        """Read the user's instruction-prompt file, or return `None`.
+
+        The config stores a path rather than prose so the instruction can be edited
+        in a real file instead of a JSON string. A relative path resolves against the
+        agent's workspace; an absolute one is used as given.
+
+        A missing or unreadable file yields no block rather than an error: an
+        instruction the user added must never be able to fail a turn. The omission is
+        still visible — every block carries provenance, so `/debug.context.dump`
+        shows the absence directly.
+        """
+
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None
+        candidate = Path(raw_path.strip()).expanduser()
+        if not candidate.is_absolute() and workspace:
+            candidate = Path(workspace) / candidate
+        try:
+            if candidate.stat().st_size > _INSTRUCTION_PROMPT_MAX_BYTES:
+                return None
+            content = candidate.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if not content:
+            return None
+        return str(candidate), content
+
     def prepare_context(
         self,
         origin: InferenceOrigin,
@@ -54,8 +96,15 @@ class AgenticContextEngineer:
         session_config: dict[str, Any],
         options: InferenceOptions | None = None,
         fallback_system_prompt: str | None = None,
+        frame: "TopicContextFrame | None" = None,
     ) -> CanonicalInferenceContext:
-        """Build the canonical context for one agent inference."""
+        """Build the canonical context for one agent inference.
+
+        `frame` is the topic context frame for a session running
+        the topic context engine. It contributes ordered instruction blocks only;
+        the *messages* it selects are resolved by the engine, so this stays the
+        single prompt-producing boundary either way.
+        """
 
         audience = (
             SUBAGENT_AUDIENCE
@@ -73,9 +122,6 @@ class AgenticContextEngineer:
             "main_agent" if audience == MAIN_AGENT_AUDIENCE else "subagent"
         )
 
-        user_system_prompt = session_config.get("user_system_prompt")
-        if not isinstance(user_system_prompt, str):
-            user_system_prompt = ""
 
         instruction_blocks: list[InstructionBlock] = [
             InstructionBlock(
@@ -91,12 +137,17 @@ class AgenticContextEngineer:
                 ),
             ),
         ]
-        if user_system_prompt.strip():
+        instruction_file = self._load_instruction_prompt(
+            session_config.get("instruction_prompt"),
+            workspace=origin.workspace,
+        )
+        if instruction_file is not None:
+            source_path, content = instruction_file
             instruction_blocks.append(
                 InstructionBlock(
                     kind="injection_note",
-                    source="agent_config:user_system_prompt",
-                    content=user_system_prompt.strip(),
+                    source=f"file:{source_path}",
+                    content=content,
                 )
             )
 
@@ -108,6 +159,11 @@ class AgenticContextEngineer:
                     content=fallback_system_prompt.strip(),
                 )
             )
+
+        # The topic frame sits between the user's own injections and memory: it
+        # describes the shape of the conversation the messages below arrive from.
+        if frame is not None:
+            instruction_blocks.extend(frame.blocks)
 
         if self._memory_service is not None:
             if bool(session_config.get("enable_session_memory", True)):

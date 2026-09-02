@@ -2058,7 +2058,7 @@ class Orchestrator(AiixUnit):
                 session_id=session_id,
                 runtime_id=main_runtime_id,
                 module=AgentRuntimeModule(
-                    self._ctx.main_agent_runtime_factory(),
+                    self._ctx.main_agent_runtime_factory(session),
                     self._turn_executor(),
                 ),
                 max_operations=1,

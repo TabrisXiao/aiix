@@ -137,6 +137,14 @@ runtime record, worker, or operation artifact is published.
   loaded. Runtime records contain only lifecycle identity and status.
 - Each session is one self-contained JSON file. Hold the `SessionService` lock across
   every session read-modify-write.
+- A session names one `agent.engine`, fixed at creation. `topic_context_engine`
+  selects the `TopicAgentRuntime` *engine* for the same `agent` runtime kind; it
+  never adds a runtime kind, a port data type, or a parallel route. Per-engine
+  settings live under `core.engine.<engine name>`, never in the session record. Topics own ordered views over
+  the existing transcript, never the messages; exactly one is ACTIVE and holds the
+  only open segment; transitions happen at turn tops or committed tool boundaries;
+  and a classifier or summarizer failure degrades to CONTINUE rather than failing a
+  turn plain `AgentRuntime` would complete.
 - Persistence goes through repository protocols. Keep filesystem-specific behavior
   in the filesystem adapter or shell spool.
 - Provider-neutral runtime code uses `CanonicalInferenceContext`; provider-specific
@@ -217,6 +225,8 @@ manager recovery/cancellation/retention.
 - Interface defaults: `src/aiix_interface/default_config.json`
 - Agent working areas: `src/aiix/config/agent_areas.json`
 - Area, behavior, tool, and internal prompts: `src/aiix/config/prompts/`
+- Topic frame records and engine settings: `src/aiix/domain/topics.py`,
+  `src/aiix/config/topic_context.py` (reads `core.engine.topic_context_engine`)
 - Workspace architecture reference: `docs/aiix.md`
 
 The default user workspace is `$AIIX_HOME` or `~/.aiix`. Repository `data/`, caches,
@@ -259,6 +269,9 @@ Focused architecture checks:
   `test_tui_interface.py`
 - mock-agent workflow replay: `test_replay_module.py`
 - optional feature modules: `test_module_system.py`
+- topic context frame: `test_topic_state.py`, `test_topic_runtime.py`,
+  `test_topic_tools.py`, `test_topic_subdivide.py`, `test_topic_rollback.py`,
+  `test_topic_curation.py`
 
 The full regression pass is:
 

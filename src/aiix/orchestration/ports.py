@@ -227,6 +227,7 @@ class InterfaceEndpoint:
         RUNTIME_UPDATED = "signal.runtime.updated"
         TEMP_STORAGE_STATUS = "signal.temp.status"
         TASK_FLOW_UPDATED = "signal.task_flow.updated"
+        TOPIC_UPDATED = "signal.topic.updated"
 
         SESSION_CATALOG = "info.session.catalog"
         SESSION_RESUMED = "info.session.resumed"

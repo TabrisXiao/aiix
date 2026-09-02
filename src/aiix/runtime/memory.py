@@ -79,6 +79,38 @@ class SimpleMemoryService(AiixUnit):
         self._storage.memories.save(memory)
         return memory
 
+    def promote_candidate_memory(
+        self,
+        session_id: str,
+        content: str,
+        scope: str = "session",
+    ) -> MemoryRecord | None:
+        """Persist one *validated* candidate memory extracted when a topic folded.
+
+        This is the deliberate channel, distinct from
+        `capture_session_memory_from_user_message`: the summarizer marks candidates
+        and never decides, so nothing reaches storage until a promotion step like
+        this one accepts it. The durability heuristics that guard the automatic
+        path are deliberately not applied — the content was already judged durable
+        by whoever promoted it — but de-duplication still is.
+        """
+
+        normalized_content = self._normalize_memory_text(content)
+        if not normalized_content:
+            return None
+        existing_records = self._storage.memories.list_by_session(session_id)
+        if self._is_duplicate_session_memory(normalized_content, existing_records):
+            return None
+        memory = MemoryRecord(
+            memory_id=f"mem_{uuid4().hex[:12]}",
+            scope=scope,
+            session_id=session_id,
+            content=normalized_content,
+            updated_at=utc_now_iso(),
+        )
+        self._storage.memories.save(memory)
+        return memory
+
     def build_session_memory_block(self, session_id: str, limit: int = 5) -> str:
         """Format recent session memory into one compact ACE context block."""
 

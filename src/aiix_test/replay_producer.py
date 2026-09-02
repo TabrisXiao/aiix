@@ -177,6 +177,14 @@ class ReplayProducer:
                 "title": f"Replay: {name}",
                 "config": session_config,
             },
+            # A topic-mode recording replays its own transitions rather than
+            # re-running classification: `session_config` already carries
+            # `engine`, and this is the decision log that reproduces it.
+            **(
+                {"topics": session.topics.to_dict()}
+                if session.topics is not None
+                else {}
+            ),
             "runtime": dict(runtime_config or {}),
             "actions": actions,
             "actors": actors,

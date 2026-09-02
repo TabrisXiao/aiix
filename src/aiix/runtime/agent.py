@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
 
 from aiix.config.agent_areas import AgentAreaRegistry
@@ -37,6 +37,9 @@ from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
 from aiix.runtime.tool_registry import ToolDefinition, ToolRegistry, ToolResult
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
 from aiix.unit import AiixUnit
+
+if TYPE_CHECKING:
+    from aiix.runtime.topic_context import TopicContextFrame
 
 
 @dataclass(slots=True)
@@ -372,36 +375,17 @@ class AgentRuntime(AiixUnit):
         # A turn may start with no message of its own: a runtime woken because its
         # inbox holds queued work has nothing to append, and drains that work at the
         # loop's first safe checkpoint instead.
-        user_record: MessageRecord | None = None
-        if user_message:
-            if input_info_id:
-                user_record, _ = self._session_service.save_message_once(
-                    session_id,
-                    resolved_runtime_id,
-                    info_id=input_info_id,
-                    role=input_role,
-                    origin=input_origin,
-                    content=user_message,
-                )
-            else:
-                user_record = self._session_service.save_message(
-                    session_id=session_id,
-                    runtime_id=resolved_runtime_id,
-                    role=input_role,
-                    origin=input_origin,
-                    content=user_message,
-                )
-        if (
-            user_message
-            and input_role == "user"
-            and input_origin == "user"
-            and self._memory_service is not None
-            and bool(session_config.get("enable_session_memory", True))
-        ):
-            self._memory_service.capture_session_memory_from_user_message(
-                session_id=session_id,
-                content=user_message,
-            )
+        user_record = self._ingest_input(
+            session_id=session_id,
+            runtime_id=resolved_runtime_id,
+            user_message=user_message,
+            input_role=input_role,
+            input_origin=input_origin,
+            input_info_id=input_info_id,
+            session_config=session_config,
+            turn_signature=turn_signature,
+            cancellation=cancellation,
+        )
         active_event_sink.on_run_status(
             session_id, resolved_runtime_id, turn_signature, "running"
         )
@@ -580,6 +564,11 @@ class AgentRuntime(AiixUnit):
                 self._raise_if_cancelled(cancellation)
                 apply_pending_instructions()
                 canonical_context = self._context_engineer.prepare_context(
+                    frame=self._frame_for_iteration(
+                        session_id=session_id,
+                        runtime_id=resolved_runtime_id,
+                        turn_signature=turn_signature,
+                    ),
                     origin=InferenceOrigin(
                         session_id=session_id,
                         runtime_id=resolved_runtime_id,
@@ -870,6 +859,17 @@ class AgentRuntime(AiixUnit):
                     messages=persisted_tool_turn,
                     runtime_id=resolved_runtime_id,
                 )
+                # A tool may have moved the frame the loop is reasoning inside. The
+                # batch is committed first, so rebuilding here mirrors the existing
+                # stale-response rule: context is recomputed when reality changed
+                # under the loop.
+                rebuilt = self._after_tool_batch(
+                    session_id=session_id,
+                    runtime_id=resolved_runtime_id,
+                    tool_results=tool_results,
+                )
+                if rebuilt is not None:
+                    conversation = rebuilt
                 yielding = any(result.yield_after_append for result in tool_results)
                 if yielding:
                     # A background runtime may have reported while this tool turn was
@@ -965,6 +965,83 @@ class AgentRuntime(AiixUnit):
 
         if cancellation is not None and cancellation.is_cancelled():
             raise RunCancelled()
+
+    def _ingest_input(
+        self,
+        *,
+        session_id: str,
+        runtime_id: str,
+        user_message: str | None,
+        input_role: str,
+        input_origin: str,
+        input_info_id: str | None,
+        session_config: dict[str, object],
+        turn_signature: str,
+        cancellation: CancellationToken | None,
+    ) -> MessageRecord | None:
+        """Persist this turn's input and capture session memory from it.
+
+        This is a seam, not merely a helper: a topic-mode engine classifies the
+        input *before* it is persisted, so it can move the frame the message will
+        join. The linear engine keeps today's behavior exactly.
+        """
+
+        _ = (turn_signature, cancellation)
+        user_record: MessageRecord | None = None
+        if user_message:
+            if input_info_id:
+                user_record, _ = self._session_service.save_message_once(
+                    session_id,
+                    runtime_id,
+                    info_id=input_info_id,
+                    role=input_role,
+                    origin=input_origin,
+                    content=user_message,
+                )
+            else:
+                user_record = self._session_service.save_message(
+                    session_id=session_id,
+                    runtime_id=runtime_id,
+                    role=input_role,
+                    origin=input_origin,
+                    content=user_message,
+                )
+        if (
+            user_message
+            and input_role == "user"
+            and input_origin == "user"
+            and self._memory_service is not None
+            and bool(session_config.get("enable_session_memory", True))
+        ):
+            self._memory_service.capture_session_memory_from_user_message(
+                session_id=session_id,
+                content=user_message,
+            )
+        return user_record
+
+    def _frame_for_iteration(
+        self,
+        *,
+        session_id: str,
+        runtime_id: str,
+        turn_signature: str,
+    ) -> "TopicContextFrame | None":
+        """Return the topic frame for this iteration; linear sessions have none."""
+
+        _ = (session_id, runtime_id, turn_signature)
+        return None
+
+    def _after_tool_batch(
+        self,
+        *,
+        session_id: str,
+        runtime_id: str,
+        tool_results: list[ToolResult],
+    ) -> list[CanonicalMessage] | None:
+        """Return a rebuilt conversation when a committed tool batch moved the frame."""
+
+        _ = (session_id, runtime_id, tool_results)
+        return None
 
     def _build_conversation(
         self,

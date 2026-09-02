@@ -8,7 +8,7 @@ share three small functions.
 
 from __future__ import annotations
 
-from aiix.orchestration.event_contract import SessionUpdated
+from aiix.orchestration.event_contract import SessionUpdated, TopicUpdated
 
 
 def _main_agent(session):
@@ -52,4 +52,36 @@ def _session_updated_payload(
         agent_area=area if isinstance(area, str) and area else None,
         session_metadata=dict(session_metadata) if session_metadata else None,
         model=main_agent.model or None,
+    )
+
+
+def _topic_updated_payload(session) -> TopicUpdated | None:
+    """Project one session's topic frame, or `None` when it runs linear.
+
+    Like `_session_updated_payload`, this lives here because both the Orchestrator
+    and the agent turn executor need it and neither owns it.
+    """
+
+    state = getattr(session, "topics", None)
+    if state is None:
+        return None
+    active = state.active_node()
+    if active is None:
+        return None
+    folded = [node for node in state.nodes.values() if node.status == "folded"]
+    folded.sort(
+        key=lambda node: (node.stats.weighted_reference_score, node.updated_at),
+        reverse=True,
+    )
+    last_action = state.decisions[-1].action if state.decisions else ""
+    return TopicUpdated(
+        active_topic_id=active.topic_id,
+        title=active.title,
+        completion=active.completion,
+        folded_count=len(folded),
+        archived_count=sum(
+            1 for node in state.nodes.values() if node.status == "archived"
+        ),
+        last_action=last_action,
+        folded_titles=tuple(node.title for node in folded[:4]),
     )

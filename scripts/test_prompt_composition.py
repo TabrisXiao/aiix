@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
 from aiix.config.agent_areas import (
     MAIN_AGENT_AUDIENCE,
     SUBAGENT_AUDIENCE,
@@ -97,6 +100,12 @@ def main() -> int:
         memory_service=_Memory(),
         module_manager=_Modules(),
     )
+
+    # `instruction_prompt` is a path: its file is read and appended to the system
+    # prompt, and the block records the file it came from.
+    instruction_dir = Path(tempfile.mkdtemp())
+    instruction_file = instruction_dir / "house_rules.md"
+    instruction_file.write_text("User regulation.", encoding="utf-8")
     main_context = engineer.prepare_context(
         origin=InferenceOrigin(
             session_id="sess_prompt",
@@ -109,7 +118,7 @@ def main() -> int:
         tools=[_tool()],
         session_config={
             "agent_area": "code_review",
-            "user_system_prompt": "User regulation.",
+            "instruction_prompt": str(instruction_file),
             "enable_session_memory": True,
         },
     )
@@ -124,7 +133,7 @@ def main() -> int:
     assert [block.source for block in main_context.instructions] == [
         "prompt:areas/code_review",
         "prompt:behaviors/main_agent",
-        "agent_config:user_system_prompt",
+        f"file:{instruction_file}",
         "session:sess_prompt",
         "module:demo",
         "prompt:tools/main_agent",

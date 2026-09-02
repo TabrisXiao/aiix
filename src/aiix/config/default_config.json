@@ -12,13 +12,49 @@
       }
     },
     "agent": {
+      "engine": "normal_engine",
       "model": "gpt-4.1-mini",
-      "agent_area": "",
-      "user_system_prompt": "",
+      "instruction_prompt": "",
       "enable_session_memory": true,
       "enable_user_profile_memory": false,
       "enable_long_term_memory": false,
       "max_iterations": 8
+    },
+    "engine": {
+      "normal_engine": {},
+      "topic_context_engine": {
+        "classifier_model": null,
+        "summarizer_model": null,
+        "confidence_floor": 0.55,
+        "rollback_horizon": 3,
+        "index_max_entries": 24,
+        "abstract_max_chars": 240,
+        "topic_summary_budget": 2400,
+        "classifier_tail_messages": 6,
+        "results_window_turns": 6,
+        "subdivide_threshold_chars": 120000,
+        "subdivide_input_budget_chars": 60000,
+        "subdivide_max_children": 6,
+        "expand_thread_budget_chars": 24000,
+        "edge_weights": {
+          "explicit": 0.5,
+          "functional": 0.3,
+          "lexical": 0.2
+        },
+        "edge_decay": 0.95,
+        "edge_min_strength": 0.1,
+        "score_decay": 0.97,
+        "prune": {
+          "min_score": 0.2,
+          "min_age_hours": 72,
+          "min_edge": 0.25,
+          "keep_min_topics": 8
+        },
+        "log_limits": {
+          "decisions": 50,
+          "usage_per_node": 20
+        }
+      }
     },
     "shell": {
       "confirm_side_effecting": false,

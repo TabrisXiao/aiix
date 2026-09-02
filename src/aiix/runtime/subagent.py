@@ -700,7 +700,7 @@ class SubagentService:
         config.update(
             {
                 "agent_area": area.name,
-                "user_system_prompt": "",
+                "instruction_prompt": "",
                 "enable_session_memory": False,
                 "enable_user_profile_memory": False,
                 "enable_long_term_memory": False,

@@ -365,6 +365,25 @@ class TaskFlowUpdated(Payload):
 
 
 @dataclass(slots=True, frozen=True)
+class TopicUpdated(Payload):
+    """A snapshot of one session's topic frame, for live frontend replacement.
+
+    Sent only for sessions running the topic context engine. It is a projection of
+    durable state, not a claim about a transition: a frontend that misses one
+    snapshot is corrected by the next, and a frontend that ignores the type
+    entirely loses nothing but a breadcrumb.
+    """
+
+    active_topic_id: str
+    title: str
+    completion: str
+    folded_count: int
+    archived_count: int
+    last_action: str = ""
+    folded_titles: tuple[str, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
 class ToolCallRequested(Payload):
     """The model asked for a tool call."""
 

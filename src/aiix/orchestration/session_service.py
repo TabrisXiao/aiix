@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import threading
 from functools import wraps
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
-from aiix.config.session_config import SessionConfigManager
+from aiix.config.session_config import NORMAL_ENGINE, SessionConfigManager
 from aiix.domain.models import (
     AgentRecord,
     CommandToolCallRecord,
@@ -16,6 +16,11 @@ from aiix.domain.models import (
 )
 from aiix.domain.inference import InformationMetadata
 from aiix.domain.protocol import utc_now_iso
+from aiix.domain.topics import (
+    TopicSegment,
+    TopicState,
+    validate_segment_coverage as validate_topic_state,
+)
 from aiix.runtime.runtime_environment import (
     collect_runtime_environment_info,
     format_runtime_environment_heads_up,
@@ -841,6 +846,83 @@ class SessionService:
             )
             return records[0], True
 
+    # -- Topic state -----------------------------------------------------------
+
+    @staticmethod
+    def session_agent_engine(session: SessionRecord) -> str:
+        """Return which engine runs one session's turns."""
+
+        main_agent = session.agents.get(session.main_runtime_id)
+        raw_engine = (main_agent.config or {}).get("engine") if main_agent else None
+        engine = str(raw_engine).strip() if isinstance(raw_engine, str) else ""
+        return engine or NORMAL_ENGINE
+
+    def get_agent_engine(self, session_id: str) -> str:
+        """Return the stored engine name for one session."""
+
+        return self.session_agent_engine(self.get_session(session_id))
+
+    def get_topic_state(self, session_id: str) -> TopicState | None:
+        """Return a read snapshot of one session's topic graph."""
+
+        return self.get_session(session_id).topics
+
+    @_serialised
+    def mutate_topic_state(
+        self,
+        session_id: str,
+        mutator: "Callable[[TopicState, SessionRecord], None]",
+    ) -> TopicState:
+        """Read-modify-write one session's topic graph under the session lock.
+
+        Topic mutations are read-modify-writes of the same self-contained session
+        record every other writer shares, so they must run under the same lock. This
+        is the *only* primitive that changes the graph; `TopicService` composes it
+        and never holds a lock of its own.
+        """
+
+        session = self.get_session(session_id)
+        if session.topics is None:
+            session.topics = TopicState()
+        mutator(session.topics, session)
+        # Re-validate before the write. A session whose stored JSON no longer parses
+        # is not merely wrong, it is *invisible*: the repository skips unsupported
+        # files, so an invalid topic mutation would silently erase the session from
+        # every listing. Failing the mutation instead keeps the last good record.
+        validate_topic_state(
+            TopicState.from_dict(session.topics.to_dict()),
+            [
+                message.sys.info_id
+                for message in session.agents[session.main_runtime_id].messages
+            ],
+        )
+        session.updated_at = utc_now_iso()
+        self._storage.sessions.save(session)
+        return session.topics
+
+    @staticmethod
+    def _topic_open_segment(session: SessionRecord) -> TopicSegment | None:
+        """Return the segment new main-transcript messages join, if any.
+
+        This is the linchpin of `D2`: membership is assigned by the single writer
+        that already owns message persistence, atomically with the append, so a
+        message can never exist unassigned except across a crash window.
+        """
+
+        if session.topics is None:
+            return None
+        active = session.topics.active_node()
+        if active is None:
+            return None
+        segment = active.open_segment
+        if segment is None:
+            # `T1` says the active node always owns an open segment. If a crash left
+            # it without one, opening it here is the same repair hydrate would do,
+            # applied at the moment it actually matters.
+            segment = TopicSegment()
+            active.segments.append(segment)
+        return segment
+
     def _save_messages_locked(
         self,
         session_id: str,
@@ -914,6 +996,12 @@ class SessionService:
             records.append(record)
             resolved_agent.messages.append(record)
             known_info_ids.update(new_info_ids)
+            if resolved_runtime_id == session.main_runtime_id:
+                open_segment = self._topic_open_segment(session)
+                if open_segment is not None and open_segment.is_empty:
+                    # An open segment already resolves through the end of the
+                    # transcript, so only its *first* message has to be recorded.
+                    open_segment.first_info_id = record.sys.info_id
 
         session.updated_at = utc_now_iso()
         self._storage.sessions.save(session)

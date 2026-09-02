@@ -43,6 +43,7 @@ class AgentTurnExecutor:
         should_run_initial_triage: Callable[[Any], bool] | None = None,
         session_updated_payload: Callable[..., Any] | None = None,
         main_agent: Callable[[Any], Any] | None = None,
+        topic_service: Any | None = None,
     ) -> None:
         """Store the services and outbound route one turn needs."""
 
@@ -54,6 +55,7 @@ class AgentTurnExecutor:
         self._should_run_initial_triage = should_run_initial_triage or (lambda _s: False)
         self._session_updated_payload = session_updated_payload
         self._main_agent = main_agent
+        self._topic_service = topic_service
 
     # -- Outbound ---------------------------------------------------------------
 
@@ -169,6 +171,21 @@ class AgentTurnExecutor:
                 "agent_area": decision.area,
             },
         )
+        # Triage and topic classification are complementary, not redundant: triage
+        # names the session and picks the area, and in topic mode it additionally
+        # seeds node #1 covering the transcript so far. The stage-1 skip rule keeps
+        # turn one to a single inference.
+        if (
+            self._topic_service is not None
+            and self._session_service.session_agent_engine(session)
+            == "topic_context_engine"
+        ):
+            self._topic_service.ensure_seeded(
+                session_id,
+                title=decision.session_title,
+                abstract=content.strip()[:240],
+                origin="triage",
+            )
         sink.emit(
             InterfaceEndpoint.PortDataType.SESSION_UPDATED,
             self._session_updated_payload(

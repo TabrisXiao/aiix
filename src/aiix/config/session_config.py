@@ -14,12 +14,21 @@ PERSISTED_CONFIG_KEYS = {
     "model",
     "credential_name",
     "agent_area",
-    "user_system_prompt",
+    "instruction_prompt",
     "enable_session_memory",
     "enable_user_profile_memory",
     "enable_long_term_memory",
     "max_iterations",
+    "engine",
 }
+
+# Which engine runs a session's turns. The runtime *kind* stays `agent` either way;
+# this selects the engine class the `AgentRuntimeModule` wrapper hosts. Each name is
+# also the key of that engine's settings section under `core.engine`. The engine is
+# fixed at session creation and changing it is a deliberate, explicit action.
+NORMAL_ENGINE = "normal_engine"
+TOPIC_CONTEXT_ENGINE = "topic_context_engine"
+AGENT_ENGINES = frozenset({NORMAL_ENGINE, TOPIC_CONTEXT_ENGINE})
 
 LEGACY_AREA_NAMES = {
     "general_assistant": "general",
@@ -130,6 +139,10 @@ class SessionConfigManager:
         merged["credential_name"] = model_backend.credential_name
         if override:
             self._apply_transient_secret_updates(merged, override)
+        # Triage owns this: it is written by `apply_triage_result` once the first
+        # message is classified, and read back to know the session already is. There
+        # is deliberately no workspace default for it, so an unclassified session
+        # resolves to "" and triage runs.
         agent_area = merged.get("agent_area", default_config.get("agent_area", ""))
         if agent_area is None:
             agent_area = ""
@@ -142,12 +155,19 @@ class SessionConfigManager:
             except ValueError as exc:
                 raise SessionConfigurationError(str(exc)) from exc
 
-        user_system_prompt = merged.get("user_system_prompt", default_config.get("user_system_prompt", ""))
-        if user_system_prompt is None:
-            user_system_prompt = ""
-        if not isinstance(user_system_prompt, str):
-            raise SessionConfigurationError("Session config 'user_system_prompt' must be a string.")
-        merged["user_system_prompt"] = user_system_prompt
+        # A *path*, not prose. It is stored verbatim and resolved when the context is
+        # built, because a relative path is resolved against the agent's workspace,
+        # which this layer does not know. An empty value means "no extra instruction".
+        instruction_prompt = merged.get(
+            "instruction_prompt", default_config.get("instruction_prompt", "")
+        )
+        if instruction_prompt is None:
+            instruction_prompt = ""
+        if not isinstance(instruction_prompt, str):
+            raise SessionConfigurationError(
+                "Session config 'instruction_prompt' must be a path string."
+            )
+        merged["instruction_prompt"] = instruction_prompt.strip()
 
         merged["enable_session_memory"] = self._coerce_boolean_config(
             name="enable_session_memory",
@@ -171,6 +191,8 @@ class SessionConfigManager:
             ),
         )
 
+        merged["engine"] = self._resolve_engine(merged, default_config)
+
         try:
             max_iterations = int(merged.get("max_iterations", default_config["max_iterations"]))
         except (TypeError, ValueError) as exc:
@@ -180,6 +202,33 @@ class SessionConfigManager:
         merged["max_iterations"] = max_iterations
 
         return {key: merged[key] for key in PERSISTED_CONFIG_KEYS}
+
+    @staticmethod
+    def _resolve_engine(
+        merged: dict[str, Any],
+        default_config: dict[str, Any],
+    ) -> str:
+        """Resolve which engine runs this session's turns.
+
+        `core.agent.engine` is the workspace default and an explicit value from the
+        caller or from a session that already stored one wins over it. There is no
+        separate opt-in flag: naming the engine *is* the choice.
+        """
+
+        raw_engine = merged.get("engine", default_config.get("engine"))
+        if raw_engine is None or (isinstance(raw_engine, str) and not raw_engine.strip()):
+            return NORMAL_ENGINE
+        if not isinstance(raw_engine, str):
+            raise SessionConfigurationError(
+                "Session config 'engine' must be a string."
+            )
+        engine = raw_engine.strip()
+        if engine not in AGENT_ENGINES:
+            raise SessionConfigurationError(
+                "Session config 'engine' must be one of: "
+                + ", ".join(sorted(AGENT_ENGINES))
+            )
+        return engine
 
     @staticmethod
     def normalize_area_name(value: str) -> str:

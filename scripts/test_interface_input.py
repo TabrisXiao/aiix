@@ -117,6 +117,9 @@ def main() -> int:
                 "shell_job_read",
                 "shell_job_status",
                 "shell_job_wait",
+                "topic_close",
+                "topic_expand",
+                "topic_return",
             }
             assert {
                 tool["name"]
@@ -222,6 +225,9 @@ def main() -> int:
                 "shell_job_status",
                 "shell_job_wait",
                 "start_subagent",
+                "topic_close",
+                "topic_expand",
+                "topic_return",
             ]
             assert listed_tools.data["tools"][1]["positional_arguments"] == [
                 {"name": "command", "required": True, "type": "string"},

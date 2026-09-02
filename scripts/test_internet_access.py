@@ -387,7 +387,9 @@ def main() -> int:
             tool_gateway=DisabledToolGateway(),
         )
         try:
-            main_engine = app.main_agent_runtime_factory()
+            main_engine = app.main_agent_runtime_factory(
+                app.session_service.create_session(title="Tool surface")
+            )
             subagent_engine = app.subagent_service._runtime_factory()  # noqa: SLF001
             assert "web_search" not in {
                 item.name for item in main_engine.list_tool_definitions("general")

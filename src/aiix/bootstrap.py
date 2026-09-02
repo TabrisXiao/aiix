@@ -12,9 +12,15 @@ from typing import TYPE_CHECKING, Any, Callable
 from aiix.config.agent_areas import AgentAreaRegistry
 from aiix.config.models import ModelCatalog
 from aiix.config.prompt_collection import PromptCollection
-from aiix.config.session_config import SessionConfigManager
+from aiix.config.session_config import (
+    TOPIC_CONTEXT_ENGINE,
+    SessionConfigManager,
+)
+from aiix.config.topic_context import TopicContextSettings
 from aiix.modules.manager import ModuleManager
+from aiix.domain.models import SessionRecord
 from aiix.orchestration.session_service import SessionService
+from aiix.orchestration.topic_service import TopicService
 from aiix.orchestration.turn_helpers import (
     _main_agent,
     _session_updated_payload,
@@ -44,6 +50,14 @@ from aiix.runtime.model_gateway import (
     RoutingModelGateway,
 )
 from aiix.runtime.subagent import SubagentService
+from aiix.runtime.topic_agent import TopicAgentRuntime
+from aiix.runtime.topic_classifier import (
+    TopicClassifier,
+    TopicSubdivider,
+    TopicSummarizer,
+)
+from aiix.runtime.topic_context import TopicContextComposer
+from aiix.runtime.topic_tools import build_topic_tools
 from aiix.runtime.tool_gateway import ToolGateway
 from aiix.runtime.tool_policy import ShellCommandPolicy
 from aiix.runtime.tool_registry import ToolRegistry
@@ -77,7 +91,10 @@ class ApplicationContext:
     triage_service: AgentTriageService
     memory_service: SimpleMemoryService
     subagent_service: SubagentService
-    main_agent_runtime_factory: Callable[[], AgentRuntime]
+    topic_service: TopicService
+    # Widened from `Callable[[], AgentRuntime]` so the engine can be selected per
+    # session: the runtime *kind* stays `agent`, only the engine class differs.
+    main_agent_runtime_factory: Callable[[SessionRecord], AgentRuntime]
     agent_tool_registries: tuple[ToolRegistry, ...]
     # The registry the orchestrator executes tools from (shell + delegate). The
     # major runtime advertises these same definitions to its model; execution is
@@ -206,6 +223,7 @@ def build_application(
     *,
     tool_gateway: "ToolGateway",
     agent_defaults: dict | None = None,
+    engine_defaults: dict | None = None,
     model_defaults: dict | None = None,
     shell_defaults: dict | None = None,
     internet_defaults: dict | None = None,
@@ -289,6 +307,17 @@ def build_application(
         workspace=str(resolved_data_root),
     )
     memory_service = SimpleMemoryService(storage=storage)
+    resolved_engine_defaults = (
+        engine_defaults
+        if isinstance(engine_defaults, dict)
+        else bundled_core.get("engine", {})
+    )
+    if not isinstance(resolved_engine_defaults, dict):
+        resolved_engine_defaults = {}
+    topic_settings = TopicContextSettings.from_dict(
+        resolved_engine_defaults.get(TOPIC_CONTEXT_ENGINE)
+    )
+    topic_service = TopicService(session_service, topic_settings)
     scheduler_values = dict(resolved_runtime_defaults)
     scheduler_values["max_internet_operations_per_session"] = (
         internet_policy.max_parallel_requests_per_session
@@ -456,6 +485,9 @@ def build_application(
         shell_execution=shell_execution,
     )
     main_tool_registry.register(delegate_definition, delegate_handler)
+    for definition, handler in build_topic_tools(topic_service):
+        main_tool_registry.register(definition, handler)
+        exec_tool_registry.register(definition, handler)
     module_manager.install_tool_contributions(
         main=main_tool_registry,
         subagent=subagent_tool_registry,
@@ -463,24 +495,45 @@ def build_application(
     )
     module_manager.start()
 
-    def build_main_agent_runtime() -> AgentRuntime:
-        """Create an engine owned by one session-lifetime Agent Runtime."""
+    def build_main_agent_runtime(session: SessionRecord) -> AgentRuntime:
+        """Create the engine owned by one session-lifetime Agent Runtime.
 
-        return AgentRuntime(
-            session_service=session_service,
-            model_gateway=resolved_model_gateway,
-            tool_registry=main_tool_registry,
-            context_engineer=AgenticContextEngineer(
+        The runtime *kind* is `agent` either way; this only picks which engine
+        class the wrapper hosts, which is the one thing topic mode changes.
+        """
+
+        shared = {
+            "session_service": session_service,
+            "model_gateway": resolved_model_gateway,
+            "tool_registry": main_tool_registry,
+            "context_engineer": AgenticContextEngineer(
                 prompt_collection=prompt_collection,
                 area_registry=area_registry,
                 memory_service=memory_service,
                 module_manager=module_manager,
             ),
-            memory_service=memory_service,
-            tool_call_policy=shell_policy,
-            tool_gateway=tool_gateway,
-            area_registry=area_registry,
-        )
+            "memory_service": memory_service,
+            "tool_call_policy": shell_policy,
+            "tool_gateway": tool_gateway,
+            "area_registry": area_registry,
+        }
+        if SessionService.session_agent_engine(session) == TOPIC_CONTEXT_ENGINE:
+            return TopicAgentRuntime(
+                topic_service=topic_service,
+                classifier=TopicClassifier(
+                    resolved_model_gateway, topic_settings, prompt_collection
+                ),
+                summarizer=TopicSummarizer(
+                    resolved_model_gateway, topic_settings, prompt_collection
+                ),
+                subdivider=TopicSubdivider(
+                    resolved_model_gateway, topic_settings, prompt_collection
+                ),
+                composer=TopicContextComposer(topic_service, topic_settings),
+                settings=topic_settings,
+                **shared,
+            )
+        return AgentRuntime(**shared)
 
     # Turn execution belongs to the context, not the Orchestrator: an
     # `AgentRuntimeModule` is built with it, so whoever creates agent runtimes needs
@@ -507,6 +560,7 @@ def build_application(
             should_run_initial_triage=_should_run_initial_triage,
             session_updated_payload=_session_updated_payload,
             main_agent=_main_agent,
+            topic_service=topic_service,
         )
 
     return ApplicationContext(
@@ -519,6 +573,7 @@ def build_application(
         triage_service=triage_service,
         memory_service=memory_service,
         subagent_service=subagent_service,
+        topic_service=topic_service,
         main_agent_runtime_factory=build_main_agent_runtime,
         agent_tool_registries=(main_tool_registry, subagent_tool_registry),
         exec_tool_registry=exec_tool_registry,
@@ -590,6 +645,7 @@ def build_orchestrator(
         """Build the services bound to one workspace and its `core` config."""
 
         agent_defaults = core_config.get("agent")
+        engine_defaults = core_config.get("engine")
         model_defaults = core_config.get("models")
         shell_defaults = core_config.get("shell")
         internet_defaults = core_config.get("internet")
@@ -602,6 +658,9 @@ def build_orchestrator(
             model_gateway=model_gateway,
             tool_gateway=tool_gateway,
             agent_defaults=agent_defaults if isinstance(agent_defaults, dict) else None,
+            engine_defaults=(
+                engine_defaults if isinstance(engine_defaults, dict) else None
+            ),
             model_defaults=model_defaults if isinstance(model_defaults, dict) else None,
             shell_defaults=shell_defaults if isinstance(shell_defaults, dict) else None,
             internet_defaults=(
