@@ -556,6 +556,45 @@ def main() -> int:
             assert all(command.name != "api" for command in protocol.list_commands())
             removed_api = protocol.handle_input("/api should-not-be-accepted")
             assert removed_api.status["code"] == "UNKNOWN_COMMAND"
+
+            # /help answers "what kinds of command exist": one line per first-level
+            # name, never a dotted leaf.
+            help_text = help_response.message["text"]
+            listed = [
+                line.strip().split(" ", 1)[0]
+                for line in help_text.splitlines()
+                if line.startswith("  /")
+            ]
+            assert "/agent" in listed and "/core" in listed and "/debug" in listed
+            assert not [name for name in listed if "." in name], listed
+            assert "/agent.dump_context" not in help_text
+
+            # A family expands only when asked, and reaches every depth below it.
+            agent_help = protocol.handle_input("/agent --help")
+            assert agent_help.status["ok"] is True
+            assert agent_help.data["parent"] == "agent"
+            agent_names = {item["name"] for item in agent_help.data["commands"]}
+            assert agent_names == {"agent.dump_context", "agent.dump_model_context"}
+            debug_names = {
+                item["name"]
+                for item in protocol.handle_input("/debug --help").data["commands"]
+            }
+            assert "debug.context.dump" in debug_names
+
+            # A family that owns a command of its own expands the same way.
+            runtime_names = {
+                item["name"]
+                for item in protocol.handle_input("/runtime --help").data["commands"]
+            }
+            assert {"runtime", "runtime.list", "runtime.status"} <= runtime_names
+
+            # A bare family name lists it too, matching /runtime and /temp.
+            assert protocol.handle_input("/agent").data["parent"] == "agent"
+            # An unknown name stays unknown, with or without the flag.
+            assert (
+                protocol.handle_input("/nope --help").status["code"]
+                == "UNKNOWN_COMMAND"
+            )
             print("internal /help: ok")
 
             # 2. Unknown internal command -> error.

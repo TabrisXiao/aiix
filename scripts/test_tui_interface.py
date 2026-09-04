@@ -717,7 +717,9 @@ async def _run() -> None:
                 assert composer.text == ""
 
                 await _submit(app, pilot, "/help")
-                await _wait_for(app, pilot, "/secret.list")
+                # /help lists first-level families only; the leaves under one are
+                # reached with `<family> --help`.
+                await _wait_for(app, pilot, "/secret --help")
                 await pilot.press("up")
                 assert composer.text == "/help"
                 await pilot.press("up")

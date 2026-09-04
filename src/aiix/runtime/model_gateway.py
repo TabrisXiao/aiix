@@ -71,6 +71,52 @@ def project_message_content(content: str, *, origin: str, kind: str) -> str:
     return f"[origin: {origin}]\n{content}"
 
 
+def build_provider_request_payload(
+    context: CanonicalInferenceContext,
+    secret_store: "SecretStore",
+) -> dict[str, Any]:
+    """Return the request body the provider adapter would send for one context.
+
+    This is the *provider-facing* projection: the canonical context translated by
+    the same `build_request_payload` the live path uses, so an inspection tool sees
+    the actual API shape rather than a reconstruction of it. No client is created
+    and no request is made, so it needs no credential.
+
+    The adapter is chosen by `context.target.adapter_type`, exactly as
+    `RoutingModelGateway` chooses it, which keeps this honest for a workspace whose
+    composed gateway is a mock: what matters is the model the session selected, not
+    what happens to be answering calls right now.
+    """
+
+    # Imported here rather than at module scope: `anthropic_gateway` imports this
+    # module, so a top-level import would close the cycle.
+    from aiix.runtime.anthropic_gateway import AnthropicModelGateway
+
+    adapter_type = context.target.adapter_type.strip().lower()
+    builders = {
+        "openai_chat_completion": OpenAIChatCompletionModelGateway,
+        "openai_response": OpenAIResponseModelGateway,
+        "anthropic": AnthropicModelGateway,
+    }
+    builder = builders.get(adapter_type)
+    if builder is None:
+        raise ModelConfigurationError(
+            f"Model '{context.target.model}' uses unsupported adapter_type "
+            f"'{adapter_type}'."
+        )
+    adapter = builder(secret_store=secret_store)
+    messages, tools, system_prompt = canonical_gateway_inputs(context)
+    try:
+        return adapter.build_request_payload(
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+            model=context.target.model,
+        )
+    finally:
+        adapter.stop()
+
+
 def canonical_gateway_inputs(
     context: CanonicalInferenceContext,
 ) -> tuple[list[ModelMessage], list[ToolDefinition], str]:

@@ -653,6 +653,22 @@ block rather than failing the turn — user-supplied instructions must never be 
 break a session — and the absence is visible in a canonical context dump, since every
 block carries provenance.
 
+Two agent-runtime debugging commands project that assembly onto disk.
+`/agent.dump_context <path>` writes each agent's canonical context, and for a
+session running the topic context engine the main agent's entry is the *active
+topic's* thread plus its frame blocks — converted to canonical form exactly as the
+engine would assemble it, not the flat transcript behind it. The per-turn
+`topic_guidance` block replays the most recent recorded turn, since guidance is
+written per turn rather than stored.
+
+`/agent.dump_model_context <path>` goes one step further and writes the provider
+request body each context translates into, using the same `build_request_payload`
+the live path uses. The adapter follows the model the session selected, so the file
+shows the real API shape — an OpenAI `messages` array with the system prompt as its
+first entry, or an Anthropic payload carrying `system` beside the messages. Nothing
+is sent and no credential is read, so both commands work offline and against a mock
+backend.
+
 `PromptCollection` resolves safe nested Markdown assets under `config/prompts`.
 `AgenticContextEngineer` is the single prompt-producing boundary. For each inference
 it emits canonical instruction blocks in this order:
@@ -1030,4 +1046,6 @@ The most architecture-relevant checks are:
   `scripts/test_topic_rollback.py`;
 - curation sweep, candidate-memory promotion, and topic replay determinism:
   `scripts/test_topic_curation.py`;
+- agent-runtime context dumps, canonical and provider-facing:
+  `scripts/test_agent_context_dump.py`;
 - concurrency smoke pass: `scripts/smoke_concurrency.py`.

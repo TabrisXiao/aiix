@@ -269,6 +269,7 @@ Focused architecture checks:
   `test_tui_interface.py`
 - mock-agent workflow replay: `test_replay_module.py`
 - optional feature modules: `test_module_system.py`
+- agent context dumps: `test_agent_context_dump.py`
 - topic context frame: `test_topic_state.py`, `test_topic_runtime.py`,
   `test_topic_tools.py`, `test_topic_subdivide.py`, `test_topic_rollback.py`,
   `test_topic_curation.py`

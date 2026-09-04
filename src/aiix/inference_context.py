@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from aiix.bootstrap import build_application
+from aiix.bootstrap import ApplicationContext, build_application
+from aiix.config.agent_areas import AgentAreaRegistryError, select_area_tools
 from aiix.config.prompt_collection import PromptCollection
 from aiix.domain.inference import (
     CanonicalInferenceContext,
@@ -16,18 +17,47 @@ from aiix.domain.inference import (
     InferenceOrigin,
     InferenceTarget,
 )
+from aiix.config.session_config import TOPIC_CONTEXT_ENGINE
+from aiix.orchestration.session_service import SessionService
 from aiix.orchestration.workspace import Workspace, load_core_config
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
+from aiix.runtime.model_gateway import build_provider_request_payload
 from aiix.runtime.tool_gateway import DisabledToolGateway
+from aiix.security.secret_store import InMemorySecretStore
+from aiix.runtime.topic_context import TopicContextComposer
 
-# The dump reconstructs each agent's advertised surface from the shared execution
-# registry, so it must subtract what a child agent never receives. Topic tools are
-# main-transcript-only: a subagent is already an isolated context whose compact
-# completion is the only thing that crosses back, so topic structure inside one
-# would describe nothing.
-_SUBAGENT_EXCLUDED_TOOLS = frozenset(
-    {"start_subagent", "topic_expand", "topic_close", "topic_return"}
-)
+
+def _advertised_tools(
+    application: ApplicationContext,
+    session: Any,
+    agent: Any,
+) -> list[Any]:
+    """Rebuild the tool surface one agent's model was actually shown.
+
+    Two things decide it, and the dump has to reproduce both or it reports a
+    roster that never existed. First the audience picks the registry: a subagent
+    carries the internet tools and `apply_patch` but no delegation, and only the
+    main agent's registry holds the topic tools. Then the agent's working area
+    narrows that registry to its own tool groups, exactly as the live runtime
+    does in `AgentRuntime.list_tool_definitions`.
+    """
+
+    registry = (
+        application.main_tool_registry
+        if agent.runtime_id == session.main_runtime_id
+        else application.subagent_tool_registry
+    )
+    definitions = registry.list_definitions()
+    if not agent.agent_area:
+        return definitions
+    try:
+        area = application.area_registry.get_area(agent.agent_area)
+    except AgentAreaRegistryError:
+        # A transcript can outlive the area catalog that produced it. Report the
+        # unnarrowed registry rather than failing the dump; a diagnostic that
+        # refuses to open is worse than one that over-reports.
+        return definitions
+    return select_area_tools(definitions, area)
 
 
 def _canonical_message(message: Any) -> CanonicalMessage:
@@ -122,15 +152,36 @@ def build_session_canonical_contexts(
     )
     try:
         session = application.session_service.get_session(normalized_session_id)
+        composer = (
+            TopicContextComposer(application.topic_service)
+            if SessionService.session_agent_engine(session) == TOPIC_CONTEXT_ENGINE
+            else None
+        )
         context_engineer = AgenticContextEngineer(
             prompt_collection=PromptCollection(),
             memory_service=application.memory_service,
             module_manager=application.module_manager,
         )
-        all_tool_definitions = application.exec_tool_registry.list_definitions()
         contexts: list[CanonicalInferenceContext] = []
         for agent in session.agents.values():
-            messages = [_canonical_message(message) for message in agent.messages]
+            frame = None
+            source_messages = agent.messages
+            if composer is not None and agent.runtime_id == session.main_runtime_id:
+                # Reproduce what the engine would assemble: the active topic's
+                # thread, not the flat transcript. The guidance block is written per
+                # turn, so the dump replays the most recent turn's signature to show
+                # the narration the last inference actually carried.
+                source_messages = composer.thread(session)
+                last_turn = next(
+                    (
+                        decision.turn_signature
+                        for decision in reversed(session.topics.decisions)
+                        if decision.turn_signature
+                    ),
+                    None,
+                )
+                frame = composer.compose(session, turn_signature=last_turn)
+            messages = [_canonical_message(message) for message in source_messages]
             if agent.appended_message:
                 messages.append(
                     CanonicalMessage(
@@ -143,19 +194,7 @@ def build_session_canonical_contexts(
                         content=agent.appended_message,
                     )
                 )
-            tools = all_tool_definitions
-            if agent.runtime_id == session.main_runtime_id:
-                tools = [
-                    tool
-                    for tool in all_tool_definitions
-                    if tool.name not in {"apply_patch", "yield_control"}
-                ]
-            else:
-                tools = [
-                    tool
-                    for tool in all_tool_definitions
-                    if tool.name not in _SUBAGENT_EXCLUDED_TOOLS
-                ]
+            tools = _advertised_tools(application, session, agent)
             contexts.append(
                 context_engineer.prepare_context(
                     origin=InferenceOrigin(
@@ -173,6 +212,7 @@ def build_session_canonical_contexts(
                     messages=messages,
                     tools=tools,
                     session_config=agent.config,
+                    frame=frame,
                 )
             )
         return contexts
@@ -199,7 +239,56 @@ def dump_session_inference_context(
 ) -> Path:
     """Write only canonical contexts for all agents as formatted JSON."""
 
-    payload = build_session_inference_context(workspace, session_id)
+    return _write_json(
+        destination, build_session_inference_context(workspace, session_id)
+    )
+
+
+def build_session_model_payloads(
+    workspace: Path,
+    session_id: str,
+) -> list[dict[str, Any]]:
+    """Return the provider request body each agent's next inference would send.
+
+    This is one step past the canonical dump: every context is translated by the
+    adapter its own model selects, so the result is the JSON the API would receive
+    rather than the provider-neutral record behind it. Nothing is sent, and a model
+    whose adapter cannot be resolved reports that instead of failing the dump.
+    """
+
+    secret_store = InMemorySecretStore()
+    payloads: list[dict[str, Any]] = []
+    for context in build_session_canonical_contexts(workspace, session_id):
+        entry: dict[str, Any] = {
+            "session_id": context.origin.session_id,
+            "runtime_id": context.origin.runtime_id,
+            "agent_area": context.origin.agent_area,
+            "model": context.target.model,
+            "adapter_type": context.target.adapter_type,
+        }
+        try:
+            entry["request"] = build_provider_request_payload(context, secret_store)
+        except Exception as error:  # noqa: BLE001 - report, never fail the dump
+            entry["error"] = str(error)
+        payloads.append(entry)
+    return payloads
+
+
+def dump_session_model_context(
+    workspace: Path,
+    session_id: str,
+    destination: Path,
+) -> Path:
+    """Write the provider-facing request payloads for all agents as JSON."""
+
+    return _write_json(
+        destination, build_session_model_payloads(workspace, session_id)
+    )
+
+
+def _write_json(destination: Path, payload: Any) -> Path:
+    """Write one formatted JSON dump, creating parent directories as needed."""
+
     resolved_destination = destination.expanduser().resolve()
     resolved_destination.parent.mkdir(parents=True, exist_ok=True)
     resolved_destination.write_text(

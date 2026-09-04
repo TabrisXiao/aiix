@@ -288,6 +288,34 @@ class CommandRegistry:
 
         return [self._commands[name] for name in sorted(self._commands)]
 
+    def first_segments(self) -> list[str]:
+        """Return each distinct first path segment in stable order.
+
+        This is what `/help` lists: the command *families* a user chooses between,
+        rather than every leaf under all of them. A family may or may not have a
+        command registered at its own name -- `runtime` does, `core` does not.
+        """
+
+        return sorted({name.split(".", 1)[0] for name in self._commands})
+
+    def descendants(self, parent: str) -> list[InternalCommand]:
+        """Return every command at or below one dotted prefix, in name order.
+
+        Unlike `children`, this reaches the whole family at any depth, which is what
+        `<name> --help` shows.
+        """
+
+        try:
+            normalized = self._normalize_name(parent)
+        except ValueError:
+            return []
+        prefix = normalized + "."
+        return [
+            self._commands[name]
+            for name in sorted(self._commands)
+            if name == normalized or name.startswith(prefix)
+        ]
+
     def children(self, parent: str) -> list[InternalCommand]:
         """Return the direct subcommands registered below one parent command."""
 
@@ -383,6 +411,16 @@ def build_default_registry() -> CommandRegistry:
         "Dump the canonical internal context: /debug.context.dump [file_path].",
     )
     registry.register(
+        "agent.dump_context",
+        _cmd_agent_dump_context,
+        "Dump each agent's canonical context: /agent.dump_context <path>.",
+    )
+    registry.register(
+        "agent.dump_model_context",
+        _cmd_agent_dump_model_context,
+        "Dump the provider request payloads: /agent.dump_model_context <path>.",
+    )
+    registry.register(
         "debug.history.dump",
         _cmd_debug_history_dump,
         "Dump the conversation panel: /debug.history.dump [file_path].",
@@ -406,16 +444,48 @@ def build_default_registry() -> CommandRegistry:
 
 
 def _cmd_help(ctx: CommandContext) -> InterfaceResponse:
-    """List the available internal commands and the terminal-command hint."""
+    """List the first-level command families and the terminal-command hint.
 
-    commands = ctx.protocol.list_commands()
+    A flat list of every leaf grew past the point of being readable, so `/help`
+    answers "what kinds of command exist" and `<family> --help` answers "what is in
+    this one". An undotted command that owns no family -- `/status`, `/model` -- is
+    shown as itself, since there is nothing to expand into.
+    """
+
+    entries: list[dict[str, object]] = []
+    for segment in ctx.protocol.list_command_families():
+        family = ctx.protocol.list_command_family(segment)
+        if len(family) == 1 and family[0].name == segment:
+            entries.append(
+                {
+                    "name": segment,
+                    "summary": family[0].summary,
+                    "command_count": 1,
+                }
+            )
+            continue
+        own = next((command for command in family if command.name == segment), None)
+        count = len(family)
+        summary = (
+            own.summary
+            if own is not None
+            else f"{count} command{'' if count == 1 else 's'}"
+        )
+        entries.append(
+            {
+                "name": segment,
+                "summary": f"{summary} (/{segment} --help)",
+                "command_count": len(family),
+            }
+        )
+
     lines = ["Available commands:"]
-    lines.extend(f"  /{command.name} - {command.summary}" for command in commands)
+    lines.extend(f"  /{entry['name']} - {entry['summary']}" for entry in entries)
     lines.append("  !<cmd>    - run a terminal command in the local shell")
     return command_response(
         ctx.raw_input,
         "\n".join(lines),
-        data={"commands": [{"name": c.name, "summary": c.summary} for c in commands]},
+        data={"commands": entries},
     )
 
 
@@ -1074,6 +1144,62 @@ def _cmd_debug_context_dump(ctx: CommandContext) -> InterfaceResponse:
         ctx.raw_input,
         f"Context dumped to: {written_path}",
         code="CONTEXT_DUMPED",
+        data={"path": str(written_path), "session_id": ctx.protocol.session_id},
+    )
+
+
+def _required_dump_path(ctx: CommandContext, command: str) -> Path | None:
+    """Read the mandatory destination path from one agent-dump command."""
+
+    raw_path = ctx.argument.strip()
+    if (
+        len(raw_path) >= 2
+        and raw_path[0] in {'"', "'"}
+        and raw_path[-1] == raw_path[0]
+    ):
+        raw_path = raw_path[1:-1].strip()
+    if not raw_path:
+        return None
+    return Path(raw_path)
+
+
+def _cmd_agent_dump_context(ctx: CommandContext) -> InterfaceResponse:
+    """Dump every session agent's canonical context to an explicit path."""
+
+    destination = _required_dump_path(ctx, "agent.dump_context")
+    if destination is None:
+        return error_response(
+            ctx.raw_input,
+            "/agent.dump_context requires a path: /agent.dump_context <path>.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    written_path = ctx.protocol.dump_context(destination)
+    return command_response(
+        ctx.raw_input,
+        f"Canonical context dumped to: {written_path}",
+        code="CONTEXT_DUMPED",
+        data={"path": str(written_path), "session_id": ctx.protocol.session_id},
+    )
+
+
+def _cmd_agent_dump_model_context(ctx: CommandContext) -> InterfaceResponse:
+    """Dump the provider-facing request payloads to an explicit path."""
+
+    destination = _required_dump_path(ctx, "agent.dump_model_context")
+    if destination is None:
+        return error_response(
+            ctx.raw_input,
+            "/agent.dump_model_context requires a path: "
+            "/agent.dump_model_context <path>.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    written_path = ctx.protocol.dump_model_context(destination)
+    return command_response(
+        ctx.raw_input,
+        f"Model-facing context dumped to: {written_path}",
+        code="MODEL_CONTEXT_DUMPED",
         data={"path": str(written_path), "session_id": ctx.protocol.session_id},
     )
 

@@ -96,6 +96,13 @@ class ApplicationContext:
     # session: the runtime *kind* stays `agent`, only the engine class differs.
     main_agent_runtime_factory: Callable[[SessionRecord], AgentRuntime]
     agent_tool_registries: tuple[ToolRegistry, ...]
+    # The two rosters an agent's model is actually shown, before the working
+    # area's tool groups narrow them. Named because which one an agent gets is a
+    # property of its audience, not of a tuple position.
+    main_tool_registry: ToolRegistry
+    subagent_tool_registry: ToolRegistry
+    # Resolves an agent area to its prompt and tool groups.
+    area_registry: AgentAreaRegistry
     # The registry the orchestrator executes tools from (shell + delegate). The
     # major runtime advertises these same definitions to its model; execution is
     # routed here through the tool gateway.
@@ -576,6 +583,9 @@ def build_application(
         topic_service=topic_service,
         main_agent_runtime_factory=build_main_agent_runtime,
         agent_tool_registries=(main_tool_registry, subagent_tool_registry),
+        main_tool_registry=main_tool_registry,
+        subagent_tool_registry=subagent_tool_registry,
+        area_registry=area_registry,
         exec_tool_registry=exec_tool_registry,
         runtime_registry=runtime_registry,
         runtime_scheduler=runtime_scheduler,

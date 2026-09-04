@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib import resources
+from typing import Any, TypeVar
 
 from aiix.config.prompt_collection import PromptCollection
 
@@ -28,6 +30,22 @@ class AgentArea:
 
 class AgentAreaRegistryError(ValueError):
     """Raised when working-area configuration is invalid."""
+
+
+_ToolDefinitionT = TypeVar("_ToolDefinitionT", bound=Any)
+
+
+def select_area_tools(
+    definitions: Iterable[_ToolDefinitionT],
+    area: AgentArea,
+) -> list[_ToolDefinitionT]:
+    """Narrow a registry's definitions to the groups one working area advertises.
+
+    The live runtime and the context dump both resolve their tool surface through
+    this function, so a dump cannot report a roster the model was never shown.
+    """
+
+    return [item for item in definitions if item.tool_group in area.tool_groups]
 
 
 class AgentAreaRegistry:

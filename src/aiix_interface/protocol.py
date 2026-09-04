@@ -837,6 +837,16 @@ class InterfaceProtocol:
 
         return self._commands.children(parent)
 
+    def list_command_families(self) -> list[str]:
+        """Return the first-level command names `/help` chooses between."""
+
+        return self._commands.first_segments()
+
+    def list_command_family(self, parent: str) -> list[InternalCommand]:
+        """Return every command at or below one first-level name."""
+
+        return self._commands.descendants(parent)
+
     def available_models(self) -> list[str]:
         """Return configured model names in display order."""
 
@@ -1028,7 +1038,12 @@ class InterfaceProtocol:
         return self._client.reinitialize_workspace()
 
     def dump_context(self, destination: Path) -> Path:
-        """Write every current session agent's canonical context to JSON."""
+        """Write every current session agent's canonical context to JSON.
+
+        For a session running the topic context engine the main agent's context is
+        the *active topic's* thread plus its frame blocks, which is what the engine
+        would assemble — not the flat transcript behind it.
+        """
 
         if not self.session_id:
             raise InterfaceError("No active session exists.")
@@ -1042,6 +1057,29 @@ class InterfaceProtocol:
             )
         except (OSError, RuntimeError, ValueError) as exc:
             raise InterfaceError(f"Could not dump session context: {exc}") from exc
+
+    def dump_model_context(self, destination: Path) -> Path:
+        """Write the provider request body each agent's next inference would send.
+
+        One step past `dump_context`: the canonical record is translated by the
+        adapter its own model selects, so the file holds the JSON the API would
+        receive. Nothing is sent and no credential is needed.
+        """
+
+        if not self.session_id:
+            raise InterfaceError("No active session exists.")
+        try:
+            from aiix.inference_context import dump_session_model_context
+
+            return dump_session_model_context(
+                self.config.workspace,
+                self.session_id,
+                destination,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InterfaceError(
+                f"Could not dump the model-facing context: {exc}"
+            ) from exc
 
     def dump_history(self, destination: Path) -> Path:
         """Write the frontend's plain conversation-panel history to a text file."""
@@ -1219,13 +1257,27 @@ class InterfaceProtocol:
     def _dispatch_internal_command(self, parsed: ParsedInput) -> InterfaceResponse:
         """Resolve and execute one shared `/` command."""
 
+        tool_call_prefix = "core.tool_call."
+        is_direct_tool_call = parsed.command_name.startswith(tool_call_prefix)
+        # `--help` expands one command family. It is handled before resolution so a
+        # family that owns no command of its own -- `core`, `agent`, `debug` -- can
+        # still answer it. Direct tool calls are exempt: `--help` there is an
+        # argument the tool is entitled to receive.
+        if not is_direct_tool_call and parsed.argument.strip() == "--help":
+            return self._command_family_response(parsed)
+
         command = self._commands.get(parsed.command_name)
         if command is None:
-            prefix = "core.tool_call."
-            if parsed.command_name.startswith(prefix):
-                tool_name = parsed.command_name[len(prefix) :]
+            if is_direct_tool_call:
+                tool_name = parsed.command_name[len(tool_call_prefix) :]
                 if tool_name:
                     return self._dispatch_core_tool_call(parsed, tool_name)
+            # A bare family name lists its commands, matching how the families that
+            # do own a command (`/runtime`, `/temp`) already behave.
+            if not parsed.argument.strip() and self._commands.descendants(
+                parsed.command_name
+            ):
+                return self._command_family_response(parsed)
             return self._unknown_command_response(parsed)
 
         context = CommandContext(
@@ -1300,6 +1352,26 @@ class InterfaceProtocol:
             code="TOOL_CALL_FAILED",
             kind="internal_command",
             data=data,
+        )
+
+    def _command_family_response(self, parsed: ParsedInput) -> InterfaceResponse:
+        """List every command at or below one name, for `--help` and bare families."""
+
+        family = self._commands.descendants(parsed.command_name)
+        if not family:
+            return self._unknown_command_response(parsed)
+        lines = [f"Commands under /{parsed.command_name}:"]
+        lines.extend(f"  /{command.name} - {command.summary}" for command in family)
+        return command_response(
+            parsed.raw_input,
+            "\n".join(lines),
+            data={
+                "parent": parsed.command_name,
+                "commands": [
+                    {"name": command.name, "summary": command.summary}
+                    for command in family
+                ],
+            },
         )
 
     @staticmethod

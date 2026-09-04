@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
 
-from aiix.config.agent_areas import AgentAreaRegistry
+from aiix.config.agent_areas import AgentAreaRegistry, select_area_tools
 from aiix.domain.inference import (
     CanonicalMessage,
     CanonicalToolCall,
@@ -317,8 +317,9 @@ class AgentRuntime(AiixUnit):
         definitions = self._tool_registry.list_definitions()
         if not agent_area:
             return definitions
-        groups = self._area_registry.get_area(agent_area).tool_groups
-        return [item for item in definitions if item.tool_group in groups]
+        return select_area_tools(
+            definitions, self._area_registry.get_area(agent_area)
+        )
 
     def run_message(
         self,
