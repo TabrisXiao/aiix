@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import sys
+from datetime import datetime
 from pathlib import Path
 
 
@@ -27,7 +28,26 @@ def collect_runtime_environment_info() -> dict[str, object]:
         "python_version": platform.python_version(),
         "python_executable": sys.executable,
         "current_working_directory": str(Path.cwd()),
+        "agent_started_at": format_local_timestamp(),
     }
+
+
+def format_local_timestamp(moment: datetime | None = None) -> str:
+    """Render local wall-clock time with the weekday and UTC offset.
+
+    The model needs all three parts to resolve a relative date such as
+    "tomorrow": the calendar date, the weekday it falls on, and the zone the
+    user is speaking from. A bare UTC stamp answers none of those cleanly.
+
+    This is stamped once per agent, when that agent is created - not once per
+    session. A subagent spawned later therefore carries a fresher reading than
+    its parent, which is the point: a delegated task gets the clock as it stood
+    when the task was handed over.
+    """
+
+    local = (moment or datetime.now()).astimezone()
+    zone = local.tzname() or "unknown zone"
+    return f"{local.isoformat(timespec='seconds')} ({local:%A}, {zone})"
 
 
 def detect_shell_hint() -> str:
@@ -66,6 +86,7 @@ def format_runtime_environment_heads_up(info: dict[str, object] | None = None) -
         "python_version",
         "python_executable",
         "current_working_directory",
+        "agent_started_at",
     ]
     lines = [
         "User's runtime environment:",
