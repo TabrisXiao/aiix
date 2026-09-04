@@ -625,9 +625,32 @@ class InternetAccessService:
                 content_type=content_type,
                 text=extracted,
             )
+            if self._wants_preview(payload.get("preview")):
+                artifact = {
+                    **artifact,
+                    "preview": self._artifacts.read(
+                        session_id,
+                        str(artifact["artifact_id"]),
+                        offset=0,
+                        limit=_PREVIEW_BYTES,
+                    ),
+                }
             return ToolResult(tool_name="web_fetch", success=True, output=artifact)
         except (InternetAccessError, LookupError, OSError, UnicodeError) as exc:
             return self._failure("web_fetch", str(exc))
+
+    @staticmethod
+    def _wants_preview(requested: object) -> bool:
+        """Report whether the caller asked for the inline preview.
+
+        Absent means no preview. A quoted `"true"` is honoured because models
+        routinely send booleans as strings, and rejecting one would cost a whole
+        round trip to learn nothing.
+        """
+
+        if isinstance(requested, str):
+            return requested.strip().casefold() == "true"
+        return requested is True
 
     def artifact_read(self, payload: dict[str, object], context: ToolExecutionContext) -> ToolResult:
         artifact_id = payload.get("artifact_id")
@@ -647,6 +670,12 @@ class InternetAccessService:
     @staticmethod
     def _failure(tool_name: str, message: str) -> ToolResult:
         return ToolResult(tool_name=tool_name, success=False, error=message)
+
+
+# How much extracted text `preview: true` returns inline. Fixed, not caller-tuned:
+# the preview is a sniff that tells the agent whether the page is worth reading,
+# not a substitute for artifact_read.
+_PREVIEW_BYTES = 500
 
 
 WEB_SEARCH_DEFINITION = ToolDefinition(
@@ -670,11 +699,24 @@ WEB_FETCH_DEFINITION = ToolDefinition(
     name="web_fetch",
     description=(
         "Fetch one public HTTP(S) page through SSRF protections, extract text, and "
-        "store it as a session-local untrusted artifact."
+        "store it as a session-local untrusted artifact. Set `preview` to true to "
+        "also receive the first 500 bytes of that text inline, so a page that is "
+        "wrong, empty, or a login wall can be discarded without a second call. The "
+        "preview reports `eof`: false means text remains, and artifact_read returns "
+        "the rest from `next_offset`."
     ),
     input_schema={
         "type": "object",
-        "properties": {"url": {"type": "string"}},
+        "properties": {
+            "url": {"type": "string"},
+            "preview": {
+                "type": "boolean",
+                "description": (
+                    "Return the first 500 bytes of extracted text inline under "
+                    "`preview`. Omit for the artifact reference alone."
+                ),
+            },
+        },
         "required": ["url"],
     },
     concurrency_class="parallel",

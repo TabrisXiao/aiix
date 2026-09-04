@@ -35,14 +35,20 @@ from inproc_harness import InProcApp  # noqa: E402
 
 class _FakeHttp:
     def get(self, url: str, **_kwargs) -> HttpResponse:
+        # "/long" stands in for a real page: more text than one preview window,
+        # with the part worth reading sitting past the site navigation.
+        body = (
+            b"<html><body><p>" + b"Toggle navigation HOME FORECAST " * 40
+            + b"</p><p>The fact worth reading.</p></body></html>"
+            if url.endswith("/long")
+            else b"<html><body><h1>Public title</h1><script>steal()</script>"
+            b"<p>Visible untrusted text.</p></body></html>"
+        )
         return HttpResponse(
             status=200,
             final_url=url,
             headers={"content-type": "text/html; charset=utf-8"},
-            body=(
-                b"<html><body><h1>Public title</h1><script>steal()</script>"
-                b"<p>Visible untrusted text.</p></body></html>"
-            ),
+            body=body,
         )
 
 
@@ -343,6 +349,47 @@ def main() -> int:
             "Public title\nVisible untrusted text."
         )
         assert fetched.output["trust"] == "untrusted_internet_content"
+        assert "preview" not in fetched.output
+
+        # The preview must be byte-for-byte what the equivalent artifact_read
+        # returns, so an agent can trust it instead of re-reading to confirm.
+        previewed = service.web_fetch(
+            {"url": "https://example.com/page", "preview": True}, context
+        )
+        assert previewed.success
+        mirror = service.artifact_read(
+            {
+                "artifact_id": str(previewed.output["artifact_id"]),
+                "offset": 0,
+                "limit": 500,
+            },
+            context,
+        )
+        assert previewed.output["preview"] == mirror.output
+        assert previewed.output["preview"]["content"] == (
+            "Public title\nVisible untrusted text."
+        )
+        # This page is shorter than the window, so the sniff is the whole text.
+        assert previewed.output["preview"]["eof"] is True
+
+        # The window is fixed: a caller cannot widen it by asking.
+        long_body = service.web_fetch(
+            {"url": "https://example.com/long", "preview": True}, context
+        )
+        assert long_body.output["content_bytes"] > 500
+        assert long_body.output["preview"]["bytes_read"] == 500
+        assert long_body.output["preview"]["next_offset"] == 500
+        assert long_body.output["preview"]["eof"] is False
+
+        # Absent means off, and so does anything that is not a true flag.
+        for ignored in (False, None, 500, "no"):
+            assert "preview" not in service.web_fetch(
+                {"url": "https://example.com/page", "preview": ignored}, context
+            ).output
+        # A boolean sent as a string is still a boolean.
+        assert "preview" in service.web_fetch(
+            {"url": "https://example.com/page", "preview": "true"}, context
+        ).output
 
         read = service.artifact_read(
             {"artifact_id": artifact_id, "offset": 0, "limit": 12},
