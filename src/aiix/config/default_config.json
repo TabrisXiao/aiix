@@ -18,7 +18,7 @@
       "enable_session_memory": true,
       "enable_user_profile_memory": false,
       "enable_long_term_memory": false,
-      "max_iterations": 8
+      "max_iterations": 500
     },
     "engine": {
       "normal_engine": {},
