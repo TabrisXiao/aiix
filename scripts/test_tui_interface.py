@@ -32,6 +32,7 @@ from aiix_tui.app import (
     TASK_FLOW_PENDING_STYLE,
     TASK_FLOW_RUNNING_STYLE,
     THINKING_STYLE,
+    THINKING_TEXT,
     AiixApp,
     InteractionOptionList,
     SessionOptionList,
@@ -194,22 +195,88 @@ async def _run() -> None:
                 status_widget = app.query_one("#status", Static)
                 assert "ready" not in str(status_widget.render()).lower()
 
+                # The indicator lives under the transcript, not inside it, so
+                # it stays on the last line as output keeps arriving.
+                indicator = app.query_one("#thinking", Static)
                 app._begin_run()  # noqa: SLF001
-                thinking_history = app._conversation_history()  # noqa: SLF001
-                assert thinking_history == "aiix> thinking..."
-                thinking_lines = [
-                    line for line in transcript.lines if "thinking..." in line.text
-                ]
-                assert len(thinking_lines) == 1
+                assert app._conversation_history() == ""  # noqa: SLF001
+                assert indicator.display is False
+
+                def _inference(runtime_id: str, phase: str) -> None:
+                    app._on_control_event(  # noqa: SLF001
+                        {
+                            "type": "signal.agent.inference",
+                            "data": {"phase": phase, "runtime_id": runtime_id},
+                        }
+                    )
+
+                _inference("runtime_agent_1", "start")
+                assert indicator.display is True
+                content = indicator.render()
+                assert content.plain == THINKING_TEXT
                 assert any(
-                    THINKING_STYLE.lower() in str(segment.style).lower()
-                    for segment in thinking_lines[0]
+                    THINKING_STYLE.lower() in str(span.style).lower()
+                    for span in content.spans
                 )
+                assert app._thinking_pulse is not None  # noqa: SLF001
+
+                # Transcript output does not displace it, and it is not part of
+                # the conversation history the user can copy.
                 app._assistant("The actual response.")  # noqa: SLF001
-                replaced_history = app._conversation_history()  # noqa: SLF001
-                assert "thinking..." not in replaced_history
-                assert replaced_history == "aiix> The actual response."
+                assert app._conversation_history() == "aiix> The actual response."  # noqa: SLF001
+                assert indicator.display is True
+                await pilot.pause()
+                assert transcript.region.y < indicator.region.y
+                assert indicator.region.y < composer_row.region.y
+
+                # A subagent still inferring keeps it up after the parent stops.
+                _inference("runtime_subagent_1", "start")
+                _inference("runtime_agent_1", "done")
+                assert indicator.display is True
+                _inference("runtime_subagent_1", "done")
+                assert indicator.display is False
+                assert app._thinking_pulse is None  # noqa: SLF001
+
+                # A run that ends without a matching "done" still clears it.
+                _inference("runtime_agent_1", "start")
+                assert indicator.display is True
                 app._end_run()  # noqa: SLF001
+                assert indicator.display is False
+                assert not app._inferring_runtimes  # noqa: SLF001
+                app._clear_transcript()  # noqa: SLF001
+
+                # Delegation reads as a phrase, with identifiers spelled out.
+                assert app._describe_subagent(  # noqa: SLF001
+                    "internet_research", "check_the_date"
+                ) == "Subagent of internet research for check the date"
+                assert app._describe_subagent(  # noqa: SLF001
+                    "internet_research", ""
+                ) == "Subagent of internet research"
+                assert app._describe_subagent("", "") == "Subagent"  # noqa: SLF001
+
+                # One delegation is one line that changes state, not two lines.
+                started = {
+                    "subagent_area": "internet_research",
+                    "subagent_runtime_id": "runtime_subagent_inplace",
+                    "task_name": "latest-openai-model",
+                }
+                subject = "Subagent of internet research for latest-openai-model"
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.subagent.started", "data": started}
+                )
+                running = app._conversation_history()  # noqa: SLF001
+                assert f"run> {subject} is running..." in running
+                app._on_control_event(  # noqa: SLF001
+                    {"type": "signal.subagent.completed", "data": started}
+                )
+                settled = app._conversation_history()  # noqa: SLF001
+                assert f"run> {subject} done." in settled
+                assert "is running..." not in settled
+                assert settled.count(subject) == 1
+                settled_line = next(
+                    line for line in transcript.lines if f"{subject} done." in line.text
+                )
+                assert any("green" in str(segment.style) for segment in settled_line)
                 app._clear_transcript()  # noqa: SLF001
 
                 create_request = {
@@ -522,12 +589,15 @@ async def _run() -> None:
                 app._on_control_event(  # noqa: SLF001
                     {"type": "signal.subagent.started", "data": second_subagent}
                 )
-                assert "started subagent for inspect runtime routing" in (
-                    app._conversation_history()  # noqa: SLF001
+                first_line = (
+                    "Subagent of software engineering for inspect runtime routing"
                 )
-                assert "started subagent for verify detached work" in (
-                    app._conversation_history()  # noqa: SLF001
+                second_line = (
+                    "Subagent of software engineering for verify detached work"
                 )
+                history = app._conversation_history()  # noqa: SLF001
+                assert f"{first_line} is running..." in history
+                assert f"{second_line} is running..." in history
                 activity_status = status_widget.render()
                 assert "1 shell job, 2 subagents" in str(activity_status)
                 assert "ready" not in str(activity_status).lower()
@@ -560,9 +630,14 @@ async def _run() -> None:
                     }
                 )
                 assert "subagent" not in str(status_widget.render())
-                assert "software_engineering yielded: detached work handed to parent" in (
-                    app._conversation_history()  # noqa: SLF001
+                # Yield settles the same line rather than adding a second one.
+                yielded_history = app._conversation_history()  # noqa: SLF001
+                assert (
+                    f"{second_line} yielded: detached work handed to parent"
+                    in yielded_history
                 )
+                assert f"{second_line} is running..." not in yielded_history
+                assert yielded_history.count(second_line) == 1
                 job_done_history = app._conversation_history()  # noqa: SLF001
                 assert "terminal> Job sig_detached_shell is done." in job_done_history
                 job_status_lines = [
@@ -1183,14 +1258,18 @@ async def _run() -> None:
                     await pilot.pause(0.05)
                 assert command_app._connected
                 assert command_app._client.session_id == "sess_command_only"
-                await _wait_for(command_app, pilot, "software_engineering done")
+                await _wait_for(
+                    command_app,
+                    pilot,
+                    "Subagent of software engineering for saved task done.",
+                )
                 replayed = command_app._conversation_history()  # noqa: SLF001
                 assert (
                     "you> /core.tool_call.start_subagent "
                     '"software_engineering" "saved task" "inspect saved state"'
                     in replayed
                 )
-                assert "run> started subagent for saved task" in replayed
+                assert "run> Subagent of software engineering for saved task done." in replayed
                 assert "terminal> echo saved" in replayed
                 assert "Success" in replayed
                 assert "terminal> echo saved job" in replayed
@@ -1199,12 +1278,13 @@ async def _run() -> None:
                 assert replayed.count("Success") == 1
                 assert "Running ..." not in replayed
                 assert "run>   apply patch failed: saved failure" in replayed
-                assert "run> software_engineering done" in replayed
-                assert replayed.index("started subagent for saved task") < replayed.index(
+                # The delegation is one entry that settled in place, so it keeps
+                # the position it was written at and appears exactly once.
+                saved_subagent = "Subagent of software engineering for saved task"
+                assert replayed.count(saved_subagent) == 1
+                assert f"{saved_subagent} is running..." not in replayed
+                assert replayed.index(saved_subagent) < replayed.index(
                     "terminal> echo saved"
-                )
-                assert replayed.index("Success") < replayed.index(
-                    "software_engineering done"
                 )
                 replay_log = command_app.query_one("#transcript", RichLog)
                 replay_lines = replay_log.lines
@@ -1217,7 +1297,7 @@ async def _run() -> None:
                         color in str(segment.style) for segment in rendered_line
                     )
 
-                assert line_has_style("started subagent for saved task", "cyan")
+                assert line_has_style(f"{saved_subagent} done.", "green")
                 assert line_has_style("Success", "green")
                 assert line_has_style("Started the job sig_saved_job", "#fea62b")
                 assert line_has_style("Job sig_saved_job is done", "#fea62b")

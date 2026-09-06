@@ -33,6 +33,7 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.selection import Selection
 from textual.strip import Strip
+from textual.timer import Timer
 from textual.theme import Theme
 from textual.widgets import Label, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
@@ -60,8 +61,12 @@ MAX_COMPOSER_LINES = 4
 HIDE_TERMINAL_CURSOR = Control.show_cursor(False).segment.text
 TERMINAL_PREFIX = "terminal> "
 SHELL_JOB_STATUS_STYLE = "bold #FEA62B"
-THINKING_ENTRY_ID = "assistant-thinking"
 THINKING_STYLE = "bold #8B949E"
+THINKING_TEXT = "aiix is thinking ..."
+# The indicator breathes rather than blinks: a slow fade in and out reads as
+# "still working" without the twitch of a hard on/off blink.
+THINKING_PULSE_SECONDS = 1.1
+THINKING_DIM_OPACITY = 0.35
 ACTIVITY_STATUS_STYLE = "bold #7DD3FC"
 TASK_FLOW_DONE_STYLE = "bold #2E8B57"
 TASK_FLOW_RUNNING_STYLE = "bold blink #FEA62B"
@@ -584,6 +589,13 @@ class AiixApp(App[None], inherit_bindings=False):
         padding: 0 1;
         background: $surface;
     }
+    #thinking {
+        width: 1fr;
+        height: 1;
+        padding: 0 1;
+        background: $surface;
+        display: none;
+    }
     #inspector {
         height: 12;
         padding: 0 1;
@@ -733,6 +745,14 @@ class AiixApp(App[None], inherit_bindings=False):
         self._conv_status: dict[str, Any] | None = None
         self._active_shell_jobs: set[str] = set()
         self._active_subagents: set[str] = set()
+        # Subject phrase and starting indent per delegated runtime, so the line
+        # written at start can be rewritten in place when the child settles.
+        self._subagent_lines: dict[str, tuple[str, int]] = {}
+        # Every runtime with a model call in flight, main agent and subagents
+        # alike, so the indicator survives a parent that is only waiting.
+        self._inferring_runtimes: set[str] = set()
+        self._thinking_pulse: Timer | None = None
+        self._thinking_dim = False
         self._interaction_queue: deque[_PendingTuiInteraction] = deque()
         self._active_interaction: _PendingTuiInteraction | None = None
         self._awaiting_interaction_direction = False
@@ -756,6 +776,9 @@ class AiixApp(App[None], inherit_bindings=False):
             yield Static("starting session...", id="app-context")
             yield Static(f"v{__version__}", id="app-version")
         yield SelectableRichLog(id="transcript", wrap=True, markup=False)
+        # Pinned under the transcript rather than written into it: the log is
+        # append-only, so an entry inside it cannot both stay last and pulse.
+        yield Static("", id="thinking")
         yield SelectableRichLog(id="inspector", wrap=True, markup=False)
         with Container(id="interaction-panel"):
             yield Static("", id="interaction-question")
@@ -854,11 +877,6 @@ class AiixApp(App[None], inherit_bindings=False):
         if is_chat:
             if not self._client.has_active_work():
                 self._begin_run()
-            else:
-                # A safe-checkpoint instruction is still part of the active turn.
-                # Keep its pending response placeholder after the newest user input.
-                self._remove_transcript(THINKING_ENTRY_ID)
-                self._show_thinking()
         self._handle_input(content)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
@@ -1172,9 +1190,6 @@ class AiixApp(App[None], inherit_bindings=False):
             self._user(str(action.get("content") or ""))
             if not self._client.has_active_work():
                 self._begin_run()
-            else:
-                self._remove_transcript(THINKING_ENTRY_ID)
-                self._show_thinking()
             return
         tool_name = str(action.get("tool_name") or "tool")
         arguments = action.get("arguments", {})
@@ -1406,8 +1421,14 @@ class AiixApp(App[None], inherit_bindings=False):
             self._set_run_state(self._describe_run_status(str(data.get("status", ""))))
             return
         if message_type == "signal.agent.inference":
-            if data.get("phase") == "start":
+            runtime_id = str(data.get("runtime_id") or "unknown")
+            phase = str(data.get("phase") or "")
+            if phase == "start":
+                self._inferring_runtimes.add(runtime_id)
                 self._set_run_state("thinking...")
+            elif phase == "done":
+                self._inferring_runtimes.discard(runtime_id)
+            self._refresh_thinking()
             return
         if message_type == "signal.session.updated":
             self._apply_session_update(data)
@@ -1462,8 +1483,8 @@ class AiixApp(App[None], inherit_bindings=False):
                 return
             if tool_name == "start_subagent":
                 # The tool acknowledgement means only that delegation was admitted.
-                # The child lifecycle signal below has the task name and is the one
-                # useful line to show in the transcript.
+                # The child lifecycle signal below has the area and task name and
+                # is the one useful line to show in the transcript.
                 self._set_run_state("starting subagent...")
                 return
             description = f"{label}: {detail}".rstrip(": ")
@@ -1600,12 +1621,10 @@ class AiixApp(App[None], inherit_bindings=False):
             task_name = str(data.get("task_name") or "").strip()
             self._active_subagents.add(runtime_id)
             self._refresh_status()
-            started_text = (
-                f"started subagent for {task_name}"
-                if task_name
-                else f"started {subagent} subagent"
-            )
-            self._progress(started_text, style="cyan")
+            subject = self._describe_subagent(subagent, task_name)
+            self._subagent_lines[runtime_id] = (subject, self._progress_indent)
+            started_text = f"{subject} is running..."
+            self._set_subagent_status(runtime_id, started_text, style="cyan")
             self._progress_indent += 1
             self._set_run_state(started_text)
             return
@@ -1615,7 +1634,8 @@ class AiixApp(App[None], inherit_bindings=False):
             self._active_subagents.discard(runtime_id)
             self._refresh_status()
             self._progress_indent = max(0, self._progress_indent - 1)
-            self._progress(f"{subagent} done", style="green")
+            subject = self._settled_subagent_subject(runtime_id, subagent)
+            self._set_subagent_status(runtime_id, f"{subject} done.", style="green")
             return
         if message_type == "signal.subagent.yielded":
             subagent = str(data.get("subagent_area", "subagent"))
@@ -1624,7 +1644,10 @@ class AiixApp(App[None], inherit_bindings=False):
             self._active_subagents.discard(runtime_id)
             self._refresh_status()
             self._progress_indent = max(0, self._progress_indent - 1)
-            self._progress(f"{subagent} yielded: {summary}", style="#79C0FF")
+            subject = self._settled_subagent_subject(runtime_id, subagent)
+            self._set_subagent_status(
+                runtime_id, f"{subject} yielded: {summary}", style="#79C0FF"
+            )
             return
         if message_type == "signal.subagent.failed":
             subagent = str(data.get("subagent_area", "subagent"))
@@ -1632,7 +1655,8 @@ class AiixApp(App[None], inherit_bindings=False):
             self._active_subagents.discard(runtime_id)
             self._refresh_status()
             self._progress_indent = max(0, self._progress_indent - 1)
-            self._progress(f"{subagent} FAILED", style="red")
+            subject = self._settled_subagent_subject(runtime_id, subagent)
+            self._set_subagent_status(runtime_id, f"{subject} FAILED", style="red")
 
     def _on_stream_chunk(self, event: PortPackage) -> None:
         """Render one typed tool stdout/stderr chunk in the main history."""
@@ -1839,6 +1863,9 @@ class AiixApp(App[None], inherit_bindings=False):
         self._progress_indent = 0
         self._active_shell_jobs.clear()
         self._active_subagents.clear()
+        self._subagent_lines.clear()
+        self._inferring_runtimes.clear()
+        self._refresh_thinking()
         for item in self._protocol.replay_session(restored):
             filtered = self._protocol.filter_output_item(item)
             if filtered is not None:
@@ -1849,14 +1876,17 @@ class AiixApp(App[None], inherit_bindings=False):
         """Reset progress nesting and mark a newly submitted run as active."""
 
         self._progress_indent = 0
-        self._show_thinking()
         self._set_run_state("working...")
 
     def _end_run(self) -> None:
         """Return the status line to idle when no run remains."""
 
         self._progress_indent = 0
-        self._remove_transcript(THINKING_ENTRY_ID)
+        self._subagent_lines.clear()
+        # A run can end without a matching "done" phase - cancelled, failed, or
+        # stopped mid-call - so the indicator clears on the run boundary too.
+        self._inferring_runtimes.clear()
+        self._refresh_thinking()
         self._set_run_state("ready")
 
     def _set_run_state(self, text: str) -> None:
@@ -1896,6 +1926,57 @@ class AiixApp(App[None], inherit_bindings=False):
                 status.append(" | ")
             status.append(label, style=style)
         self.query_one("#status", Static).update(status)
+
+    @staticmethod
+    def _describe_subagent(area: str, task_name: str) -> str:
+        """Name one delegation the way a reader would say it aloud.
+
+        Both halves arrive as identifiers - `internet_research`, `check_the_date`
+        - so the underscores come out to leave "Subagent of internet research for
+        check the date". Either half can be missing, and the phrase still has to
+        read. The result is a subject, not a sentence: the lifecycle handlers
+        finish it with "is running..." or "done.".
+        """
+
+        readable_area = area.replace("_", " ").strip()
+        readable_task = task_name.replace("_", " ").strip()
+        subject = f"Subagent of {readable_area}" if readable_area else "Subagent"
+        return f"{subject} for {readable_task}" if readable_task else subject
+
+    def _settled_subagent_subject(self, runtime_id: str, area: str) -> str:
+        """Return the subject phrase for a delegation that has just settled.
+
+        Only the start signal carries the task name, so the phrase is recalled
+        rather than rebuilt. A session restored while a child was already running
+        has no memory of it, and falls back to naming the area alone.
+        """
+
+        remembered, _ = self._subagent_lines.get(runtime_id, ("", 0))
+        return remembered or self._describe_subagent(area, "")
+
+    def _set_subagent_status(
+        self,
+        runtime_id: str,
+        text: str,
+        *,
+        style: str,
+    ) -> None:
+        """Create or replace the single visible status line for one subagent.
+
+        The line is written once when the child starts and rewritten in place
+        when it settles, so one delegation reads as one entry that changes state
+        rather than a pair of lines the reader has to match up. The indent is the
+        one in force when the child started, since by the time it finishes the
+        nesting has already unwound.
+        """
+
+        _, indent = self._subagent_lines.get(runtime_id, ("", self._progress_indent))
+        body = Text("  " * indent + text, style=style)
+        content = Text.assemble(Text("run> "), body)
+        renderable = self._prefixed_renderable("run> ", body, "dim cyan")
+        entry_id = f"subagent-status:{runtime_id}"
+        if not self._replace_transcript(entry_id, content, renderable=renderable):
+            self._write_transcript(content, entry_id=entry_id, renderable=renderable)
 
     def _activity_status_text(self) -> str:
         """Return pluralized counts for live detached work."""
@@ -2035,31 +2116,49 @@ class AiixApp(App[None], inherit_bindings=False):
         body = Text(text)
         content = Text.assemble(Text("aiix> "), body)
         renderable = self._prefixed_renderable("aiix> ", body, "bold green")
-        if self._replace_transcript(
-            THINKING_ENTRY_ID,
-            content,
-            renderable=renderable,
-            final=True,
-        ):
-            return
         self._write_transcript(content, renderable=renderable)
 
-    def _show_thinking(self) -> None:
-        """Show one gray response placeholder that the agent answer can replace."""
+    def _refresh_thinking(self) -> None:
+        """Show or hide the indicator to match the runtimes currently inferring."""
 
-        body = Text("thinking...", style=THINKING_STYLE)
-        content = Text.assemble(Text("aiix> "), body)
-        renderable = self._prefixed_renderable("aiix> ", body, "dim")
-        if not self._replace_transcript(
-            THINKING_ENTRY_ID,
-            content,
-            renderable=renderable,
-        ):
-            self._write_transcript(
-                content,
-                entry_id=THINKING_ENTRY_ID,
-                renderable=renderable,
-            )
+        if self._inferring_runtimes:
+            self._start_thinking()
+        else:
+            self._stop_thinking()
+
+    def _start_thinking(self) -> None:
+        """Pin the pulsing indicator under the transcript."""
+
+        indicator = self.query_one("#thinking", Static)
+        if self._thinking_pulse is not None:
+            return
+        indicator.update(Text(THINKING_TEXT, style=THINKING_STYLE))
+        indicator.display = True
+        self._thinking_dim = False
+        self._thinking_pulse = self.set_interval(
+            THINKING_PULSE_SECONDS, self._pulse_thinking
+        )
+        self._pulse_thinking()
+
+    def _pulse_thinking(self) -> None:
+        """Fade the indicator toward the other end of its range."""
+
+        self._thinking_dim = not self._thinking_dim
+        self.query_one("#thinking", Static).styles.animate(
+            "text_opacity",
+            value=THINKING_DIM_OPACITY if self._thinking_dim else 1.0,
+            duration=THINKING_PULSE_SECONDS,
+        )
+
+    def _stop_thinking(self) -> None:
+        """Hide the indicator and leave no animation running behind it."""
+
+        if self._thinking_pulse is not None:
+            self._thinking_pulse.stop()
+            self._thinking_pulse = None
+        indicator = self.query_one("#thinking", Static)
+        indicator.styles.text_opacity = 1.0
+        indicator.display = False
 
     def _system(self, text: str) -> None:
         """Render one subdued system line."""
