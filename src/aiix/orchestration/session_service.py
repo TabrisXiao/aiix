@@ -677,10 +677,7 @@ class SessionService:
             serialized_entries: list[dict[str, object]] = []
             for entry in entries:
                 execution_status = (
-                    "interrupted"
-                    if entry.previous_status
-                    in {"starting", "running", "terminating"}
-                    else "abandoned"
+                    "interrupted" if entry.previous_status == "active" else "abandoned"
                 )
                 serialized = {
                     "runtime_id": entry.runtime_id,

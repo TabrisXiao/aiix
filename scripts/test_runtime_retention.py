@@ -127,9 +127,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
         storage = FilesystemStorageProvider(Path(temp_dir))
         repository = storage.runtimes
-        repository.save(_record("runtime_old", status="terminated", days_ago=60))
-        repository.save(_record("runtime_new", status="terminated", days_ago=1))
-        repository.save(_record("runtime_active", status="running", days_ago=60))
+        repository.save(_record("runtime_old", status="lost", days_ago=60))
+        repository.save(_record("runtime_new", status="lost", days_ago=1))
+        repository.save(_record("runtime_active", status="active", days_ago=60))
         repository.save(_record("runtime_protected", status="lost", days_ago=60))
 
         artifacts = storage.layout.session_temp_dir("sess_retention")

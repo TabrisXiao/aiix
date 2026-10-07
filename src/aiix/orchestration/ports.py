@@ -182,7 +182,7 @@ class InterfaceEndpoint:
         # Inbound request copies are accepted only for developer activity tracing.
         WORKSPACE_INIT = "request.workspace.init"
         ORCHESTRATOR_TERMINATE = "request.orchestrator.terminate"
-        STATUS_CHECK = "request.backend.status_check"
+        ORCHESTRATOR_STATUS_REQUEST = "request.orchestrator.status"
         SESSION_CREATE = "request.session.create"
         SESSION_LIST = "request.session.list"
         SESSION_RESUME = "request.session.resume"
@@ -205,7 +205,7 @@ class InterfaceEndpoint:
         ACCEPTED = "signal.accepted"
         ERROR = "signal.error"
         WORKSPACE_STATUS = "signal.workspace.status"
-        BACKEND_STATUS = "signal.backend.status"
+        ORCHESTRATOR_STATUS = "signal.orchestrator.status"
         SECRET_STATUS = "signal.secret.status"
         SESSION_STATUS = "signal.session.status"
         SESSION_UPDATED = "signal.session.updated"
@@ -246,7 +246,7 @@ class InterfaceEndpoint:
             return self.name in {
                 "ERROR",
                 "WORKSPACE_STATUS",
-                "BACKEND_STATUS",
+                "ORCHESTRATOR_STATUS",
                 "SECRET_STATUS",
                 "SESSION_STATUS",
                 "SESSION_CATALOG",
@@ -320,7 +320,7 @@ class OrchestratorEndpoint(InterfaceEndpoint):
 
         WORKSPACE_INIT = "request.workspace.init"
         ORCHESTRATOR_TERMINATE = "request.orchestrator.terminate"
-        STATUS_CHECK = "request.backend.status_check"
+        ORCHESTRATOR_STATUS_REQUEST = "request.orchestrator.status"
         SESSION_CREATE = "request.session.create"
         SESSION_LIST = "request.session.list"
         SESSION_RESUME = "request.session.resume"

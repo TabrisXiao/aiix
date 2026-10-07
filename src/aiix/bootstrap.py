@@ -72,7 +72,6 @@ from aiix.runtime.triage import AgentTriageService
 from aiix.runtime.shell_tool import build_default_tool_registry
 from aiix.security.secret_store import InMemorySecretStore
 from aiix.storage.filesystem import FilesystemStorageProvider
-from aiix.unit import UnitStatus, UnitStatusCode
 
 if TYPE_CHECKING:
     from aiix.orchestration.event_bus import EventBus
@@ -118,79 +117,6 @@ class ApplicationContext:
     # what a read-only diagnostic build is: it can read state but cannot run a turn.
     agent_turn_executor: Any | None = None
     # The single broker a confirmation-required tool call waits on.
-
-    def unit_statuses(self) -> dict[str, dict[str, str]]:
-        """Return health for the workspace-bound backend units."""
-
-        def status_of(unit) -> dict[str, str]:
-            check = getattr(unit, "check_status", None)
-            status = check() if callable(check) else UnitStatus(UnitStatusCode.GOOD)
-            return status.to_dict()
-
-        statuses = {
-            "storage_service": status_of(self.storage),
-            "memory_system": status_of(self.memory_service),
-            "model_gateway": status_of(self.model_gateway),
-            "tool_runtime": status_of(self.exec_tool_registry),
-        }
-        statuses.update(self.module_manager.unit_statuses())
-        active_snapshots = [
-            runtime.check_status()
-            for session in self.session_service.list_sessions()
-            for runtime in self.runtime_registry.list_session(session.session_id)
-        ]
-        failed = [
-            snapshot
-            for snapshot in active_snapshots
-            if snapshot.status == "lost"
-        ]
-        agent_snapshots = [
-            snapshot
-            for snapshot in active_snapshots
-            if snapshot.runtime_kind in {"agent", "subagent"}
-        ]
-        statuses["agent_runtime"] = {
-            "status": (
-                "Bad"
-                # A runtime status no longer encodes work failure, so `lost` is the only
-                # status that still means something went wrong. `error` joins it when
-                # the recovery mechanism lands (refactor.md G4).
-                if any(snapshot.status == "lost" for snapshot in agent_snapshots)
-                else "Good"
-            ),
-            "message": f"{len(agent_snapshots)} runtime-owned agent engine(s).",
-        }
-        statuses["runtime_registry"] = {
-            "status": "Bad" if failed else "Good",
-            "message": (
-                f"{len(active_snapshots)} active runtime object(s); "
-                f"{len(failed)} failed/lost; "
-                f"{self.runtime_registry.startup_reconciliation.count} "
-                "startup record(s) reconciled."
-            ),
-        }
-        scheduler = self.runtime_scheduler.snapshot()
-        statuses["runtime_scheduler"] = {
-            "status": "Good",
-            "message": (
-                f"{scheduler.active_runtimes} runtime lease(s); "
-                f"{scheduler.active_operations} operation lease(s); "
-                f"{scheduler.active_shell_jobs} shell job lease(s); "
-                f"{scheduler.waiting_admissions} waiting admission(s)."
-            ),
-        }
-        retention = self.runtime_retention.last_report
-        statuses["runtime_retention"] = {
-            "status": "Bad" if retention.errors else "Good",
-            "message": (
-                f"{retention.deleted_runtime_records} record(s), "
-                f"{retention.deleted_operation_artifacts} operation artifact(s), "
-                f"{retention.deleted_job_artifacts} job artifact(s) removed; "
-                f"{retention.deleted_internet_artifacts} internet artifact(s) removed; "
-                f"{retention.quota_shortfall_bytes} quota byte(s) protected/unresolved."
-            ),
-        }
-        return statuses
 
     def stop(self) -> None:
         """Stop workspace-bound units in dependency order."""
@@ -397,7 +323,7 @@ def build_application(
     runtime_registry.subscribe(
         lambda snapshot: (
             runtime_retention.request_cleanup()
-            if snapshot.status in {"terminated", "lost"}
+            if snapshot.status == "lost"
             else None
         )
     )

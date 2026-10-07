@@ -108,7 +108,7 @@ def _test_records_both_directions() -> None:
         orchestrator._activity_recorder = recorder  # noqa: SLF001
         bus.put_input(
             build_workflow_package(
-                OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                OrchestratorEndpoint.PortDataType.ORCHESTRATOR_STATUS_REQUEST,
                 Empty(),
                 source=Source.FRONTEND,
                 signature="sig_in",
@@ -331,7 +331,7 @@ def _test_every_inbound_route_is_recorded() -> None:
         bus.set_recorder(recorder)
         bus.put_input(
             build_workflow_package(
-                OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                OrchestratorEndpoint.PortDataType.ORCHESTRATOR_STATUS_REQUEST,
                 Empty(),
                 source=Source.FRONTEND,
                 signature="sig_direct",
@@ -339,7 +339,7 @@ def _test_every_inbound_route_is_recorded() -> None:
         )
         bus.submit(
             build_workflow_package(
-                OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                OrchestratorEndpoint.PortDataType.ORCHESTRATOR_STATUS_REQUEST,
                 Empty(),
                 source=Source.FRONTEND,
                 signature="sig_port",

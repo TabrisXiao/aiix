@@ -69,7 +69,6 @@ class InProcApp:
         self.client.init_workspace()
         # Services exist only after the workspace is established.
         self.context = self.orchestrator.context
-        self.client.check_status()
         session_id = self.client.create_session()
         self._drainer = threading.Thread(target=self._drain, daemon=True)
         self._drainer.start()

@@ -17,6 +17,7 @@ from aiix.inference_context import (
     build_session_model_payloads,
     dump_session_inference_context,
     dump_session_model_context,
+    dump_session_topic_context,
 )
 from aiix.runtime.mock_gateway import MockModelGateway
 from aiix.runtime.tool_gateway import DisabledToolGateway
@@ -174,6 +175,112 @@ def _test_model_dump_follows_the_selected_adapter(root: Path) -> None:
     assert _main_entry(payloads, session)["adapter_type"] == "anthropic"
 
 
+def _test_topic_context_dump(root: Path) -> None:
+    """Dump the topic frame, and refuse - without writing - on other engines."""
+
+    app = _application(root / "topic_dump")
+    session = app.session_service.create_session(
+        title="Topics", session_config={"engine": "topic_context_engine"}
+    )
+    app.topic_service.ensure_seeded(
+        session.session_id, title="Data pipeline", abstract="Ingestion design."
+    )
+    _say(app, session, "how should ingestion batch records?")
+    app.topic_service.apply_pivot(
+        session.session_id,
+        title="Schema validation",
+        abstract="Choosing a validation approach.",
+        summary=TopicSummary(
+            goal="Batching.", approach="Sized to the limit.", results="Batches of 500."
+        ),
+        completion="done",
+        turn_signature="sig_turn_1",
+        confidence=0.82,
+    )
+    _say(app, session, "which validation library?")
+    linear = app.session_service.create_session(title="Linear")
+    _say(app, linear, "hello")
+
+    written = dump_session_topic_context(
+        root / "topic_dump", session.session_id, root / "out" / "topic_ctx.json"
+    )
+    payload = json.loads(written.read_text(encoding="utf-8"))
+    assert payload["engine"] == "topic_context_engine"
+    # The frame is what the engine hands the model: only the active topic's
+    # thread, with the folded topic reduced to an index line.
+    assert payload["replayed_turn_signature"] == "sig_turn_1"
+    kinds = [block["kind"] for block in payload["frame"]["blocks"]]
+    assert "topic_index" in kinds and "topic_guidance" in kinds
+    index = next(
+        block["content"]
+        for block in payload["frame"]["blocks"]
+        if block["kind"] == "topic_index"
+    )
+    assert "Data pipeline" in index
+    threads = [message["content"] for message in payload["thread"]]
+    assert threads == ["which validation library?"]
+    assert payload["frame"]["thread_message_ids"]
+    # The stored graph behind the frame travels with it, both topics included.
+    titles = {node["title"] for node in payload["state"]["nodes"].values()}
+    assert titles == {"Data pipeline", "Schema validation"}
+    assert payload["frame"]["active_topic_id"] == payload["state"]["active_topic_id"]
+
+    # Any other engine has no frame to show, and must leave no file behind.
+    refused = root / "out" / "never_written.json"
+    try:
+        dump_session_topic_context(root / "topic_dump", linear.session_id, refused)
+    except ValueError as error:
+        assert "topic_context_engine" in str(error)
+    else:
+        raise AssertionError("a non-topic session must not be dumped")
+    assert not refused.exists()
+
+
+def _test_topic_dump_command_defaults_its_path() -> None:
+    """The command runs with no argument, defaulting the destination."""
+
+    from aiix_interface.commands import (
+        CommandContext,
+        DEFAULT_TOPIC_CONTEXT_DUMP,
+        build_default_registry,
+    )
+
+    registry = build_default_registry()
+    command = registry.get("debug.dump_topic_context")
+    assert command is not None
+
+    seen: list[Path] = []
+
+    class _Protocol:
+        session_id = "sess_x"
+
+        def dump_topic_context(self, destination: Path) -> Path:
+            seen.append(destination)
+            return destination
+
+    def _run(argument: str) -> None:
+        seen.clear()
+        response = command.handler(
+            CommandContext(
+                protocol=_Protocol(),
+                name="debug.dump_topic_context",
+                argument=argument,
+                raw_input=f"/debug.dump_topic_context {argument}".strip(),
+            )
+        )
+        assert response.status["code"] == "TOPIC_CONTEXT_DUMPED", response.status
+
+    _run("")
+    assert seen == [Path.cwd() / DEFAULT_TOPIC_CONTEXT_DUMP], seen
+    assert DEFAULT_TOPIC_CONTEXT_DUMP == "_topic_ctx.json"
+
+    # An explicit path wins, quoted or bare.
+    _run("elsewhere/frame.json")
+    assert seen == [Path("elsewhere/frame.json")], seen
+    _run('"quoted path/frame.json"')
+    assert seen == [Path("quoted path/frame.json")], seen
+
+
 def _test_commands_require_a_path() -> None:
     from aiix_interface.commands import build_default_registry
 
@@ -311,6 +418,8 @@ def main() -> int:
         _test_topic_dump_uses_the_active_thread(root)
         _test_model_dump_follows_the_selected_adapter(root)
         _test_dump_reports_each_agent_area_tool_surface(root)
+        _test_topic_context_dump(root)
+    _test_topic_dump_command_defaults_its_path()
     _test_commands_through_the_interface()
     print("agent context dumps: canonical, topic-aware, and provider-facing: ok")
     return 0

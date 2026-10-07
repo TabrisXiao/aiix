@@ -13,7 +13,6 @@ from uuid import uuid4
 
 from aiix.domain.protocol import utc_now_iso
 from aiix.modules import ModuleTaskFlowNode, ModuleTaskFlowSnapshot
-from aiix.unit import UnitStatus, UnitStatusCode
 
 from .graph import (
     WorkflowValidationError,
@@ -80,10 +79,10 @@ class WorkflowStore:
         with self._lock:
             self._started = False
 
-    def check_status(self) -> UnitStatus:
-        if self._last_error:
-            return UnitStatus(UnitStatusCode.ERROR, self._last_error)
-        return UnitStatus(UnitStatusCode.GOOD)
+    def last_error(self) -> str | None:
+        """Report the latest store failure to the orchestrator status summary."""
+
+        return self._last_error or None
 
     def subscribe_task_flow(
         self, listener: Callable[[ModuleTaskFlowSnapshot], None]

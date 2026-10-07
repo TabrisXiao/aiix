@@ -108,8 +108,11 @@ runtime record, worker, or operation artifact is published.
   scheduler refusal must not discard later admitted packages.
 - Each runtime owns the transient request graph for work it is waiting on. Do not add
   a global waiter registry.
-- A runtime status describes executor lifecycle. Work success/failure travels in a
-  final signed response.
+- A runtime status describes executor lifecycle and is exactly `idle`, `active`,
+  `error`, or `lost`. Work success/failure travels in a final signed response. The
+  record's `end_reason` (`terminated`/`finished`) only lets orchestrator projections
+  and the `request.orchestrator.status` summary say why a runtime is `lost`.
+  Backend units (`AiixUnit`) have a start/stop lifecycle but no health status.
 - TUI exit sends `request.orchestrator.terminate`; shutdown cancels and joins every
   runtime wrapper and releases registry notifier/subscriber state.
 - Agent runtimes advertise area-filtered tool definitions and execute tools only

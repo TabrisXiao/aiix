@@ -60,7 +60,7 @@ def _test_package_shape() -> None:
         {"content": "hi"},
     )
     workflow = build_workflow_package(
-        OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+        OrchestratorEndpoint.PortDataType.ORCHESTRATOR_STATUS_REQUEST,
         Empty(),
         source=Source.FRONTEND,
         signature="sig_contract",
@@ -316,7 +316,7 @@ def main() -> int:
             attached = second_inbox.poll(timeout=5.0)
             assert isinstance(attached, PortPackage), attached
             marker = build_workflow_package(
-                InterfaceEndpoint.PortDataType.STATUS_CHECK,
+                InterfaceEndpoint.PortDataType.ORCHESTRATOR_STATUS_REQUEST,
                 Empty(),
                 source=Source.ORCHESTRATOR,
                 signature="sig_interface_marker",
@@ -527,7 +527,7 @@ def main() -> int:
                 ORCHESTRATOR_TARGET, asker_id
             ).send(
                 build_workflow_package(
-                    OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                    OrchestratorEndpoint.PortDataType.ORCHESTRATOR_STATUS_REQUEST,
                     Empty(),
                     source=Source.FRONTEND,
                     signature=probe_id,
@@ -563,7 +563,7 @@ def main() -> int:
             departing_id = app.orchestrator.attach_interface(departing.deliver)
             app.orchestrator._remember_origin(  # noqa: SLF001
                 build_workflow_package(
-                    OrchestratorEndpoint.PortDataType.STATUS_CHECK,
+                    OrchestratorEndpoint.PortDataType.ORCHESTRATOR_STATUS_REQUEST,
                     Empty(),
                     source=Source.FRONTEND,
                     signature="sig_never_closes",

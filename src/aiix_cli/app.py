@@ -273,7 +273,6 @@ def _serve(
         # Then establish the workspace: the orchestrator has no services until it
         # succeeds, and stops outright if it fails.
         client.init_workspace()
-        client.check_status()
         client.create_session()
         if not renderer._raw:
             _report_api_key_warning(client)

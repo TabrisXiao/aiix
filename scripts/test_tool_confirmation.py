@@ -70,7 +70,6 @@ def _test_last_frontend_leaving_releases_a_paused_agent() -> None:
         )
         interface_id = client.attach()
         client.init_workspace()
-        client.check_status()
         client.create_session(workspace=str(workspace))
 
         signature = client.send_message("run mock stream tool")
@@ -158,7 +157,6 @@ def main() -> int:
             # A port of its own first: replies have nowhere else to go.
             client.attach()
             client.init_workspace()
-            client.check_status()
             session_id = client.create_session(workspace=str(workspace))
 
             lifecycle_signature = client.send_message("run mock stream tool")

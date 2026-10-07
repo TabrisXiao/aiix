@@ -268,7 +268,8 @@ def main() -> int:
             )
         )
         assert cancel_reply.message_type is RuntimeMessageType.ACCEPTED
-        assert _wait_until(lambda: job.check_status().status == "terminated")
+        assert _wait_until(lambda: job.check_status().status == "lost")
+        assert job.check_status().end_reason == "terminated"
         assert job.wait(timeout=2.0)
         assert registry.remove_terminal(job.runtime_id)
 
@@ -283,7 +284,8 @@ def main() -> int:
         )
         assert stored_status.message_type is RuntimeMessageType.STATUS
         assert isinstance(stored_status.payload, RuntimeStatus)
-        assert stored_status.payload.value.status == "terminated"
+        assert stored_status.payload.value.status == "lost"
+        assert stored_status.payload.value.summary_status == "terminated"
 
         registry.stop_all("test complete")
         print("runtime router control checks passed")

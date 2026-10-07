@@ -14,6 +14,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from aiix.orchestration.event_contract import (  # noqa: E402
+    OrchestratorStatus,
     RuntimeCatalog,
     ShellJobCompleted,
     ShellJobStarted,
@@ -80,6 +81,38 @@ def main() -> int:
             # orchestrator and is scoped by no session (`D7`).
             assert "runtime> 1 runtime(s):" in cli_output.getvalue()
             assert "[agent] idle" in cli_output.getvalue()
+
+            # The orchestrator summary covers what no session catalogs: the shared
+            # runtimes. It needs no session and rolls everything up into one status.
+            summarized = app.protocol.handle_input("/orchestrator.status")
+            assert summarized.status["code"] == "ORCHESTRATOR_STATUS_REQUESTED"
+            summary_request = str(summarized.data["signature"])
+            assert _wait_request(
+                app, summary_request, InterfaceEndpoint.PortDataType.ORCHESTRATOR_STATUS
+            )
+            summary_replies = _events_for(app, summary_request)
+            assert [event.data_type for event in summary_replies] == [
+                InterfaceEndpoint.PortDataType.ACCEPTED,
+                InterfaceEndpoint.PortDataType.ORCHESTRATOR_STATUS,
+            ]
+            summary = summary_replies[-1].payload
+            assert isinstance(summary, OrchestratorStatus)
+            assert summary.status == "idle", summary
+            assert summary.workspace
+            summarized_ids = {state.runtime_id for state in summary.runtimes}
+            assert session.main_runtime_id in summarized_ids
+            assert app.orchestrator.tool_runtime_id in summarized_ids
+            assert all(
+                state.status in {"idle", "active", "error", "lost", "terminated", "finished"}
+                for state in summary.runtimes
+            )
+            summary_output = StringIO()
+            summary_renderer = CliRenderer(output_stream=summary_output, simple=True)
+            summary_renderer.set_interactive(True)
+            summary_renderer.render_item(summary_replies[-1])
+            assert "orchestrator> idle (workspace " in summary_output.getvalue()
+            assert "[shell_execution] idle" in summary_output.getvalue()
+            assert "scheduler> " in summary_output.getvalue()
 
             shell_output = StringIO()
             shell_renderer = CliRenderer(output_stream=shell_output, simple=True)

@@ -424,9 +424,10 @@ def main() -> int:
                 failures.append("one-shot subagent runtime record was not persisted")
             elif runtime_record.runtime_kind != "subagent":
                 failures.append("delegated runtime has the wrong runtime kind")
-            elif runtime_record.status != "terminated":
+            elif runtime_record.summary_status != "finished":
                 failures.append(
-                    f"delegated runtime did not finish successfully: {runtime_record.status}"
+                    "delegated runtime did not finish successfully: "
+                    f"{runtime_record.summary_status}"
                 )
             elif (
                 runtime_record.parent_runtime_id

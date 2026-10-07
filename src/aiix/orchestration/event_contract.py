@@ -274,15 +274,6 @@ class Error(Payload):
 
 
 @dataclass(slots=True, frozen=True)
-class BackendStatus(Payload):
-    """Orchestration-layer readiness."""
-
-    status: str
-    message: str = ""
-    units: dict[str, dict[str, str]] = field(default_factory=dict)
-
-
-@dataclass(slots=True, frozen=True)
 class SecretStatus(Payload):
     """Whether a named secret is set. The raw value is never included."""
 
@@ -494,7 +485,12 @@ class SubagentFailed(Payload):
 
 @dataclass(slots=True, frozen=True)
 class RuntimeState:
-    """Typed frontend projection of one live snapshot or durable record."""
+    """Typed frontend projection of one live snapshot or durable record.
+
+    `status` is the orchestrator's summary status: a live runtime's own
+    `idle`/`active`/`error`, or, once it is `lost`, why it ended when that is known
+    (`terminated`, `finished`) and `lost` otherwise.
+    """
 
     runtime_id: str
     runtime_kind: str
@@ -558,6 +554,42 @@ class RuntimeStatus(Payload):
     """Return one live or durable runtime state."""
 
     runtime: RuntimeState
+
+
+@dataclass(slots=True, frozen=True)
+class ModuleState:
+    """One loaded feature module in the orchestrator status summary."""
+
+    module_id: str
+    status: str  # `idle` or `error`
+    message: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class SchedulerState:
+    """Admission counters from the runtime scheduler."""
+
+    active_runtimes: int = 0
+    active_operations: int = 0
+    active_shell_jobs: int = 0
+    waiting_admissions: int = 0
+
+
+@dataclass(slots=True, frozen=True)
+class OrchestratorStatus(Payload):
+    """Summarize everything the orchestrator manages.
+
+    `status` rolls the rest up: `error` when any live runtime or loaded module is in
+    error, else `active` when any runtime is handling work, else `idle`. `workspace`
+    is empty until `request.workspace.init` succeeds, and then so is everything else.
+    """
+
+    status: str
+    workspace: str = ""
+    runtimes: tuple[RuntimeState, ...] = ()
+    modules: tuple[ModuleState, ...] = ()
+    scheduler: SchedulerState = field(default_factory=SchedulerState)
+    retention_errors: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)

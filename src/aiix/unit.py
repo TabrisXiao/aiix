@@ -1,101 +1,56 @@
-"""Shared lifecycle and health contract for the major aiix backend units."""
+"""Shared lifecycle contract for the major aiix backend units."""
 
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
-from enum import Enum
-
-
-class UnitStatusCode(str, Enum):
-    """The three health states exposed by every backend unit."""
-
-    GOOD = "Good"
-    NONE = "None"
-    ERROR = "Error"
-
-
-@dataclass(slots=True, frozen=True)
-class UnitStatus:
-    """One unit health result.
-
-    ``message`` is intentionally empty for healthy and absent units and contains
-    the failure detail only for ``Error``.
-    """
-
-    status: UnitStatusCode
-    message: str = ""
-
-    def to_dict(self) -> dict[str, str]:
-        """Return a JSON-friendly status representation."""
-
-        return {"status": self.status.value, "message": self.message}
-
-    def __iter__(self):
-        """Allow convenient ``status, message = unit.check_status()`` unpacking."""
-
-        yield self.status.value
-        yield self.message
 
 
 class AiixUnit:
-    """Provide a small, thread-safe lifecycle shared by backend units.
+    """Provide a small, thread-safe start/stop lifecycle shared by backend units.
 
     Concrete units may override ``_on_start`` and ``_on_stop`` for resource
     management. Constructors call ``start`` once their own dependencies have
-    been assigned, so a successfully constructed unit begins in ``Good``.
+    been assigned, so a successfully constructed unit begins started.
+
+    A unit has no health status of its own: runtime health is the runtime status
+    (`idle`/`active`/`error`/`lost`), and the orchestrator status summary is built
+    from runtimes and module errors.
     """
 
     def __init__(self) -> None:
         self._unit_lock = threading.RLock()
-        self._unit_status = UnitStatus(UnitStatusCode.NONE)
+        self._started = False
 
-    def check_status(self) -> UnitStatus:
-        """Return the unit's current health without mutating it."""
-
-        with self._unit_lock:
-            return self._unit_status
-
-    def start(self) -> UnitStatus:
-        """Initialize the unit and mark it healthy."""
+    @property
+    def started(self) -> bool:
+        """Return whether ``start`` completed and ``stop`` has not run since."""
 
         with self._unit_lock:
-            if self._unit_status.status is UnitStatusCode.GOOD:
-                return self._unit_status
-            try:
-                self._on_start()
-            except Exception as exc:
-                self._unit_status = UnitStatus(UnitStatusCode.ERROR, str(exc))
-                raise
-            self._unit_status = UnitStatus(UnitStatusCode.GOOD)
-            return self._unit_status
+            return self._started
 
-    def stop(self) -> UnitStatus:
-        """Release the unit and mark it absent."""
+    def start(self) -> None:
+        """Initialize the unit; a no-op when it is already started."""
 
         with self._unit_lock:
-            if self._unit_status.status is UnitStatusCode.NONE:
-                return self._unit_status
-            try:
-                self._on_stop()
-            except Exception as exc:
-                self._unit_status = UnitStatus(UnitStatusCode.ERROR, str(exc))
-                raise
-            self._unit_status = UnitStatus(UnitStatusCode.NONE)
-            return self._unit_status
+            if self._started:
+                return
+            self._on_start()
+            self._started = True
 
-    def reset(self) -> UnitStatus:
+    def stop(self) -> None:
+        """Release the unit; a no-op when it is not started."""
+
+        with self._unit_lock:
+            if not self._started:
+                return
+            self._on_stop()
+            self._started = False
+
+    def reset(self) -> None:
         """Restart the unit using its existing configuration."""
 
         self.stop()
-        return self.start()
-
-    def _mark_error(self, error: Exception | str) -> UnitStatus:
-        """Record an operational error for subclasses handling failures."""
-
-        with self._unit_lock:
-            self._unit_status = UnitStatus(UnitStatusCode.ERROR, str(error))
-            return self._unit_status
+        self.start()
 
     def _on_start(self) -> None:
         """Subclass hook invoked by ``start``."""

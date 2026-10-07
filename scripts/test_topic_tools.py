@@ -55,11 +55,6 @@ class ScriptedGateway:
     def start(self) -> None:
         return None
 
-    def check_status(self):
-        from aiix.unit import UnitStatus, UnitStatusCode
-
-        return UnitStatus(UnitStatusCode.GOOD)
-
     def complete_for_session(self, session_config, messages, tools, system_prompt=None):
         import json
 

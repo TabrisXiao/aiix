@@ -101,7 +101,6 @@ def main() -> int:
             # A port of its own first: replies have nowhere else to go.
             client.attach()
             client.init_workspace()
-            client.check_status()
             client.create_session()
 
             listed = protocol.handle_input("/model")
@@ -190,8 +189,9 @@ def main() -> int:
             assert model_error is not None, "missing model did not produce an EventBus error"
             assert "not configured" in model_error.payload.message
 
-            units = orchestrator.context.unit_statuses()
-            assert all(status["status"] == "Good" for status in units.values())
+            summary = orchestrator._orchestrator_status()  # noqa: SLF001
+            assert summary.status in {"idle", "active"}, summary
+            assert all(runtime.status != "error" for runtime in summary.runtimes)
 
             luna_usage = OpenAIUsageCostPlugin().build_usage_snapshot(
                 "gpt-5.6-luna",
@@ -219,7 +219,7 @@ def main() -> int:
 
             bus.close_input()
             thread.join(timeout=3)
-            assert orchestrator.check_status().status.value == "None"
+            assert not orchestrator.started
             print("model catalog + /model selection: ok")
     finally:
         if old_backend is None:

@@ -16,7 +16,7 @@ from aiix.storage.base import RuntimeRepository
 # Two distinct vocabularies. A runtime status describes the runtime; a job manifest
 # status describes the work. They were aliased while both used the same words, but a
 # runtime no longer carries a work outcome — see refactor.md G4.
-_TERMINAL_STATUSES = {"terminated", "lost"}
+_TERMINAL_STATUSES = {"lost"}
 _JOB_TERMINAL_STATUSES = {"succeeded", "failed", "cancelled", "lost"}
 
 

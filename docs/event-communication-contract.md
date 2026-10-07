@@ -80,7 +80,7 @@ frontends can rely on:
   emitted before dispatch exits and every live runtime wrapper is cancelled, joined,
   and released.
 - **Independent requests run in parallel.** Requests that do not target the busy
-  session's run — `request.backend.status_check`, `request.secret.*`,
+  session's run — `request.orchestrator.status`, `request.secret.*`,
   `request.session.create`, and stopping a *different* session — are answered
   immediately even while a run is active.
 
@@ -251,7 +251,7 @@ they do not put dictionaries on the bus.
 Purpose:
 
 - establish the orchestrator's workspace folder. This must be the first
-  state-changing request; a read-only `request.backend.status_check` is safe
+  state-changing request; a read-only `request.orchestrator.status` is safe
   beforehand
 
 Input:
@@ -277,11 +277,11 @@ Expected orchestrator flow:
 - `signal.accepted`
 - `signal.workspace.status` with `status: "ready"`, `root`, and the resolved `paths`
 
-### 6.1 `request.backend.status_check`
+### 6.1 `request.orchestrator.status`
 
 Purpose:
 
-- verify that the backend process is alive and ready
+- summarize every runtime and module the orchestrator manages; no session needed
 
 Input:
 
@@ -294,7 +294,7 @@ Input:
 Expected orchestrator flow:
 
 - `signal.accepted`
-- `signal.backend.status`
+- `signal.orchestrator.status`
 
 ### 6.2 `request.session.create`
 
@@ -793,16 +793,51 @@ kills any live shell subprocess the run started (its watchdog watches the same
 token). The run ends with `signal.run.status` = `interrupted` followed by
 `info.run.response` with `mode: "interrupted"` (§7.6).
 
-### 7.3 `signal.backend.status`
+### 7.3 `signal.orchestrator.status`
 
 Meaning:
 
-- backend readiness state after a status check
+- the orchestrator status summary; closes `request.orchestrator.status`
 
-Current values:
+Data:
 
-- `uninitialized`
-- `ready`
+```json
+{
+  "status": "idle | active | error",
+  "workspace": "/home/you/.aiix",
+  "runtimes": [
+    {
+      "runtime_id": "runtime_agent_...",
+      "runtime_kind": "agent",
+      "session_id": "sess_...",
+      "parent_runtime_id": null,
+      "signature": null,
+      "status": "idle | active | error | lost | terminated | finished",
+      "created_at": "...",
+      "updated_at": "...",
+      "worker_alive": false,
+      "active_operations": 0,
+      "pending_instructions": 0,
+      "pending_requests": 0
+    }
+  ],
+  "modules": [{ "module_id": "workflow", "status": "idle | error", "message": "" }],
+  "scheduler": {
+    "active_runtimes": 2,
+    "active_operations": 0,
+    "active_shell_jobs": 0,
+    "waiting_admissions": 0
+  },
+  "retention_errors": []
+}
+```
+
+`status` is `error` when any live runtime or loaded module is in error, else `active`
+when any runtime is handling work, else `idle`. Before `request.workspace.init` it is
+`idle` with an empty `workspace` and nothing else. A runtime's own status is one of
+`idle`, `active`, `error`, `lost`; the summary shows `terminated` (the orchestrator
+stopped it) or `finished` (a one-shot runtime completed) in place of `lost` when the
+end is accounted for.
 
 ### 7.3.1 `signal.secret.status`
 

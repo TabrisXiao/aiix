@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from aiix.domain.models import SESSION_HOST_RUNTIME_KINDS, RuntimeRecord
+from aiix.domain.models import (
+    RUNTIME_TERMINAL_STATUSES,
+    SESSION_HOST_RUNTIME_KINDS,
+    RuntimeRecord,
+)
 from aiix.domain.protocol import new_message_id, utc_now_iso
 from aiix.runtime.runtime_object import RuntimeModule, RuntimeObject, RuntimeSnapshot
 from aiix.runtime.runtime_retention import RuntimeArtifactGuard
@@ -111,6 +115,9 @@ class RuntimeRegistry:
             for record in self._repository.list_active():
                 previous_status = record.status
                 record.status = "lost"
+                # Nobody accounted for this end, whatever was requested before the
+                # previous process died.
+                record.end_reason = None
                 record.updated_at = timestamp
                 self._repository.save(record)
                 entries.append(
@@ -242,7 +249,7 @@ class RuntimeRegistry:
                 # caller's port to the runtime it created is checked against.
                 created_by_runtime_id=parent_runtime_id,
                 signature=signature,
-                status="starting",
+                status="idle",
                 created_at=timestamp,
                 updated_at=timestamp,
             )
@@ -385,6 +392,28 @@ class RuntimeRegistry:
             for runtime in runtimes
             for path in runtime.active_artifact_dirs()
         }
+
+    def list_states(self) -> tuple[RuntimeSnapshot | RuntimeRecord, ...]:
+        """Return every runtime this registry knows, live snapshots over records.
+
+        Unlike `list_session_states`, this includes the orchestrator-owned shared
+        runtimes, which no session scopes. Ended runtimes stay listed until retention
+        deletes their records.
+        """
+
+        states: dict[str, RuntimeSnapshot | RuntimeRecord] = {
+            record.runtime_id: record for record in self._repository.list_all()
+        }
+        with self._lock:
+            runtimes = tuple(self._objects.values())
+        for runtime in runtimes:
+            states[runtime.runtime_id] = runtime.check_status()
+        return tuple(
+            sorted(
+                states.values(),
+                key=lambda state: (state.created_at, state.runtime_id),
+            )
+        )
 
     def list_session_states(
         self,
@@ -561,7 +590,7 @@ class RuntimeRegistry:
             runtime = self._objects.get(runtime_id)
             if runtime is None:
                 return False
-            if runtime.check_status().status not in {"terminated", "lost"}:
+            if runtime.check_status().status not in RUNTIME_TERMINAL_STATUSES:
                 return False
             self._objects.pop(runtime_id, None)
             return True

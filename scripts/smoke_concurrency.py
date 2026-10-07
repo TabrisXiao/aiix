@@ -255,9 +255,9 @@ def main() -> int:
             print("instruction queue: ok")
 
             # 2. Parallel: a status check is answered while the run is active.
-            _send(bus, InterfaceEndpoint.PortDataType.STATUS_CHECK, Empty())
+            _send(bus, InterfaceEndpoint.PortDataType.ORCHESTRATOR_STATUS_REQUEST, Empty())
             assert collector.wait_for_type(
-                InterfaceEndpoint.PortDataType.BACKEND_STATUS
+                InterfaceEndpoint.PortDataType.ORCHESTRATOR_STATUS
             ), "status check blocked by active run"
             print("parallel status check: ok")
 

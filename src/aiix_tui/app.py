@@ -1061,7 +1061,6 @@ class AiixApp(App[None], inherit_bindings=False):
             # inbox, which is the only place replies can arrive.
             self._client.attach()
             self._client.init_workspace()
-            self._client.check_status()
             restored: dict[str, Any] | None = None
             if self._load_session:
                 sessions = self._client.list_sessions()
@@ -1449,6 +1448,9 @@ class AiixApp(App[None], inherit_bindings=False):
             if isinstance(state, dict):
                 self._runtime_message(self._format_runtime_state(state))
             return
+        if message_type == "signal.orchestrator.status":
+            self._render_orchestrator_status(data)
+            return
         if message_type == "signal.runtime.control":
             action = str(data.get("action") or "control")
             runtime_id = str(data.get("runtime_id") or "runtime")
@@ -1733,6 +1735,43 @@ class AiixApp(App[None], inherit_bindings=False):
             text,
             prefix_style="bold magenta",
         )
+
+    def _render_orchestrator_status(self, data: dict[str, Any]) -> None:
+        """Render the orchestrator status summary as runtime transcript lines."""
+
+        status = str(data.get("status") or "unknown")
+        workspace = str(data.get("workspace") or "")
+        self._runtime_message(
+            f"orchestrator {status}"
+            + (f" (workspace {workspace})" if workspace else " (no workspace)")
+        )
+        runtimes = data.get("runtimes")
+        items = runtimes if isinstance(runtimes, (list, tuple)) else ()
+        self._runtime_message(f"{len(items)} runtime(s):")
+        for state in items:
+            if isinstance(state, dict):
+                self._runtime_message(self._format_runtime_state(state))
+        modules = data.get("modules")
+        for module in modules if isinstance(modules, (list, tuple)) else ():
+            if not isinstance(module, dict):
+                continue
+            message = str(module.get("message") or "")
+            self._runtime_message(
+                f"module {module.get('module_id') or 'module'} "
+                f"{module.get('status') or 'unknown'}"
+                + (f": {message}" if message else "")
+            )
+        scheduler = data.get("scheduler")
+        if isinstance(scheduler, dict):
+            self._runtime_message(
+                f"scheduler {int(scheduler.get('active_runtimes') or 0)} runtime lease(s), "
+                f"{int(scheduler.get('active_operations') or 0)} operation lease(s), "
+                f"{int(scheduler.get('active_shell_jobs') or 0)} shell job lease(s), "
+                f"{int(scheduler.get('waiting_admissions') or 0)} waiting"
+            )
+        errors = data.get("retention_errors")
+        for error in errors if isinstance(errors, (list, tuple)) else ():
+            self._runtime_message(f"retention error: {error}")
 
     @staticmethod
     def _format_runtime_state(state: dict[str, Any]) -> str:

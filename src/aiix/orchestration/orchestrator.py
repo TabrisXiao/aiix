@@ -36,15 +36,17 @@ from aiix.domain.models import (
     PER_REQUEST_RUNTIME_KINDS,
     SESSION_HOST_RUNTIME_KINDS,
     RuntimeRecord,
+    runtime_summary_status,
 )
 from aiix.domain.protocol import new_message_id
 from aiix.orchestration.event_bus import EventBus
 from aiix.orchestration.event_contract import (
     Accepted,
     AgentInstruction,
-    BackendStatus,
     Error,
     InterfaceAttached,
+    ModuleState,
+    OrchestratorStatus,
     RunMessage,
     RunResponse,
     RuntimeCancelRequest,
@@ -57,6 +59,7 @@ from aiix.orchestration.event_contract import (
     RuntimeSubscribeRequest,
     RuntimeSubscription,
     RuntimeUpdated,
+    SchedulerState,
     SecretStatus,
     ShellJobCompleted,
     SessionCatalog,
@@ -567,8 +570,8 @@ class Orchestrator(AiixUnit):
         if package.data_type is InboundDataType.WORKSPACE_INIT:
             self._handle_workspace_init(package)
             return
-        if package.data_type is InboundDataType.STATUS_CHECK:
-            self._handle_status_check(package)
+        if package.data_type is InboundDataType.ORCHESTRATOR_STATUS_REQUEST:
+            self._handle_orchestrator_status(package)
             return
         if package.data_type is InboundDataType.ORCHESTRATOR_TERMINATE:
             self._handle_orchestrator_terminate(package)
@@ -1283,37 +1286,52 @@ class Orchestrator(AiixUnit):
 
     # -- Fast, runtime-independent requests -------------------------------------
 
-    def _handle_status_check(self, request: PortPackage) -> None:
-        """Confirm the orchestration layer is alive and ready."""
+    def _handle_orchestrator_status(self, request: PortPackage) -> None:
+        """Summarize every runtime and module the orchestrator manages.
 
-        own_status = self.check_status()
-        units: dict[str, dict[str, str]] = {
-            "communicate_io": self._bus.check_status().to_dict(),
-            "orchestrator": own_status.to_dict(),
-        }
-        if self._ctx is None:
-            absent = {"status": "None", "message": ""}
-            units.update(
-                {
-                    name: dict(absent)
-                    for name in (
-                        "agent_runtime",
-                        "storage_service",
-                        "memory_system",
-                        "model_gateway",
-                        "tool_runtime",
-                    )
-                }
-            )
-            readiness = "uninitialized"
-        else:
-            units.update(self._ctx.unit_statuses())
-            readiness = "ready"
+        Answered before workspace init too, as an `idle` summary with no workspace,
+        so it doubles as a liveness probe that never waits on runtime work.
+        """
+
+        summary = self._orchestrator_status()
         self._accept(request, "Request accepted.")
-        self._reply(
-            request,
-            FrontendDataType.BACKEND_STATUS,
-            BackendStatus(status=readiness, message=own_status.message, units=units),
+        self._reply(request, FrontendDataType.ORCHESTRATOR_STATUS, summary)
+
+    def _orchestrator_status(self) -> OrchestratorStatus:
+        """Build the orchestrator status summary from live state."""
+
+        if self._ctx is None or self._runtime_registry is None:
+            return OrchestratorStatus(status="idle")
+        states = self._runtime_registry.list_states()
+        module_errors = self._ctx.module_manager.module_errors()
+        modules = tuple(
+            ModuleState(
+                module_id=module_id,
+                status="error" if module_id in module_errors else "idle",
+                message=module_errors.get(module_id, ""),
+            )
+            for module_id in self._ctx.module_manager.loaded_module_ids()
+        )
+        live = {state.status for state in states}
+        if "error" in live or module_errors:
+            status = "error"
+        elif "active" in live:
+            status = "active"
+        else:
+            status = "idle"
+        scheduler = self._ctx.runtime_scheduler.snapshot()
+        return OrchestratorStatus(
+            status=status,
+            workspace=str(self._workspace.root) if self._workspace is not None else "",
+            runtimes=tuple(_runtime_state(state) for state in states),
+            modules=modules,
+            scheduler=SchedulerState(
+                active_runtimes=scheduler.active_runtimes,
+                active_operations=scheduler.active_operations,
+                active_shell_jobs=scheduler.active_shell_jobs,
+                waiting_admissions=scheduler.waiting_admissions,
+            ),
+            retention_errors=tuple(self._ctx.runtime_retention.last_report.errors),
         )
 
     def _handle_temp_status(self, request: PortPackage) -> None:
@@ -3001,7 +3019,7 @@ def _runtime_state(state: RuntimeSnapshot | RuntimeRecord) -> RuntimeState:
         session_id=state.session_id,
         parent_runtime_id=state.parent_runtime_id,
         signature=state.signature,
-        status=state.status,
+        status=runtime_summary_status(state.status, state.end_reason),
         created_at=state.created_at,
         updated_at=state.updated_at,
         worker_alive=(

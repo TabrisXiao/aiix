@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Any
 
 INTERFACE_SCHEMA_VERSION = "0.1"
+# Where /debug.dump_topic_context writes when no path is given.
+DEFAULT_TOPIC_CONTEXT_DUMP = "_topic_ctx.json"
 
 
 @dataclass
@@ -349,6 +351,11 @@ def build_default_registry() -> CommandRegistry:
     registry.register("stop", _cmd_stop, "Interrupt the active run.")
     registry.register("status", _cmd_status, "Show session, run, and key status.")
     registry.register(
+        "orchestrator.status",
+        _cmd_orchestrator_status,
+        "Show every runtime and module the orchestrator manages.",
+    )
+    registry.register(
         "tool.confirm",
         _cmd_tool_confirm,
         "Resolve a paused tool call: /tool.confirm <signature> <approve|reject>.",
@@ -419,6 +426,11 @@ def build_default_registry() -> CommandRegistry:
         "agent.dump_model_context",
         _cmd_agent_dump_model_context,
         "Dump the provider request payloads: /agent.dump_model_context <path>.",
+    )
+    registry.register(
+        "debug.dump_topic_context",
+        _cmd_debug_dump_topic_context,
+        "Dump the topic frame and graph: /debug.dump_topic_context [path].",
     )
     registry.register(
         "debug.history.dump",
@@ -526,6 +538,25 @@ def _cmd_status(ctx: CommandContext) -> InterfaceResponse:
             "model": client.current_model,
             "api_key_set": has_key,
         },
+    )
+
+
+def _cmd_orchestrator_status(ctx: CommandContext) -> InterfaceResponse:
+    """Request the orchestrator status summary without blocking the output consumer."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "Usage: /orchestrator.status.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    signature = ctx.protocol.orchestrator_status()
+    return command_response(
+        ctx.raw_input,
+        "Orchestrator status requested.",
+        code="ORCHESTRATOR_STATUS_REQUESTED",
+        data={"signature": signature, "action": "status"},
     )
 
 
@@ -1200,6 +1231,22 @@ def _cmd_agent_dump_model_context(ctx: CommandContext) -> InterfaceResponse:
         ctx.raw_input,
         f"Model-facing context dumped to: {written_path}",
         code="MODEL_CONTEXT_DUMPED",
+        data={"path": str(written_path), "session_id": ctx.protocol.session_id},
+    )
+
+
+def _cmd_debug_dump_topic_context(ctx: CommandContext) -> InterfaceResponse:
+    """Dump the active session's topic frame and stored graph to JSON."""
+
+    destination = (
+        _required_dump_path(ctx, "debug.dump_topic_context")
+        or Path.cwd() / DEFAULT_TOPIC_CONTEXT_DUMP
+    )
+    written_path = ctx.protocol.dump_topic_context(destination)
+    return command_response(
+        ctx.raw_input,
+        f"Topic context dumped to: {written_path}",
+        code="TOPIC_CONTEXT_DUMPED",
         data={"path": str(written_path), "session_id": ctx.protocol.session_id},
     )
 

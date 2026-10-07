@@ -201,7 +201,6 @@ class ReplayRunner:
         try:
             client.attach()
             client.init_workspace()
-            client.check_status()
             session_id = client.create_session(workspace=str(working_workspace))
 
             for raw_action in self.actions:

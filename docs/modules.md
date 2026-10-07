@@ -276,16 +276,18 @@ The module object and objects passed to `registrar.add_unit()` may implement:
 ```python
 def start(self): ...
 def stop(self): ...
-def check_status(self) -> UnitStatus: ...
+def last_error(self) -> str | None: ...
 ```
 
 Registration happens once during workspace composition. `register()` should declare
 capabilities and validate settings; it should not start background threads or perform
 long-running work. Acquire resources in `start()` and release them in `stop()`.
 
-Health appears as `module.<module_id>` for the module and
-`module.<module_id>.unit.<number>` for added units. Lifecycle startup is rolled back
-if a later unit fails to start.
+`last_error()` returns the current failure detail, or `None` when healthy. The
+orchestrator status summary lists each loaded module once, as `error` when the
+manager recorded an error for it (a failed context contribution, runtime factory, or
+task-flow snapshot) or when the module or any added unit reports one, and as `idle`
+otherwise. Lifecycle startup is rolled back if a later unit fails to start.
 
 ## Registering a custom runtime
 

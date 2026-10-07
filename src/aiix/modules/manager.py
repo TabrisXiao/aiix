@@ -45,7 +45,7 @@ from aiix.runtime.runtime_object import (
 )
 from aiix.runtime.runtime_registry import RuntimeRegistry
 from aiix.runtime.tool_registry import ToolRegistry
-from aiix.unit import AiixUnit, UnitStatus, UnitStatusCode
+from aiix.unit import AiixUnit
 
 MODULE_API_VERSION = "1"
 MODULE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -430,18 +430,30 @@ class ModuleManager(AiixUnit):
             for module_id in sorted(self._available)
         ]
 
-    def unit_statuses(self) -> dict[str, dict[str, str]]:
-        statuses: dict[str, dict[str, str]] = {}
+    def module_errors(self) -> dict[str, str]:
+        """Return each loaded module's current error; a healthy module is absent.
+
+        An error the manager recorded for the module wins. Otherwise the module object
+        and its added units are asked, in order, through their optional `last_error()`.
+        """
+
+        errors: dict[str, str] = {}
         for module_id in sorted(self._loaded):
             loaded = self._loaded[module_id]
             error = self._errors.get(module_id)
-            status = _status_of(loaded.instance)
+            if not error:
+                for unit in (loaded.instance, *loaded.contributions.units):
+                    error = _last_error_of(unit)
+                    if error:
+                        break
             if error:
-                status = UnitStatus(UnitStatusCode.ERROR, error)
-            statuses[f"module.{module_id}"] = status.to_dict()
-            for index, unit in enumerate(loaded.contributions.units, start=1):
-                statuses[f"module.{module_id}.unit.{index}"] = _status_of(unit).to_dict()
-        return statuses
+                errors[module_id] = error
+        return errors
+
+    def loaded_module_ids(self) -> tuple[str, ...]:
+        """Return the ids of enabled, loaded modules."""
+
+        return tuple(sorted(self._loaded))
 
     def _validate_compatibility(self, descriptor: ModuleDescriptor) -> None:
         if descriptor.module_api != MODULE_API_VERSION:
@@ -589,15 +601,17 @@ def discover_descriptors(
     return tuple(by_id[module_id] for module_id in sorted(by_id))
 
 
-def _status_of(unit: Any) -> UnitStatus:
-    check = getattr(unit, "check_status", None)
-    if not callable(check):
-        return UnitStatus(UnitStatusCode.GOOD)
+def _last_error_of(unit: Any) -> str:
+    """Ask one module unit for its optional `last_error()`; failing to answer is one."""
+
+    report = getattr(unit, "last_error", None)
+    if not callable(report):
+        return ""
     try:
-        status = check()
+        error = report()
     except Exception as exc:  # noqa: BLE001
-        return UnitStatus(UnitStatusCode.ERROR, str(exc))
-    return status if isinstance(status, UnitStatus) else UnitStatus(UnitStatusCode.GOOD)
+        return str(exc)
+    return str(error) if error else ""
 
 
 def _normalize_module_config(config: dict[str, Any] | None) -> dict[str, dict[str, Any]]:

@@ -74,8 +74,9 @@ The frontend startup sequence is:
    inbox consumer.
 
 `ApplicationContext` owns the dependency graph and lifecycle ordering. Its
-`start()`, `stop()`, and `unit_statuses()` methods provide a common lifecycle and
-health boundary for the workspace-bound units.
+`start()` and `stop()` methods provide a common lifecycle boundary for the
+workspace-bound units. Health is reported by the orchestrator status summary (§14),
+not by the units.
 
 ## 3. Communication architecture
 
@@ -159,7 +160,7 @@ directly.
 Every frontend request has a unique `signature`. Its acceptance, progress, stream,
 result, and error packages echo that signature, and exactly one package with
 `final=True` closes it. `session_id` is included only for session-scoped traffic;
-workspace, backend-status, and interface-attachment packages do not require one.
+workspace, orchestrator-status, and interface-attachment packages do not require one.
 `signal.accepted` is an opening handshake and is not final.
 
 The frontend envelope does not carry a separate turn identifier. Runtime operations
@@ -278,13 +279,29 @@ The wrapper owns:
 
 A `RuntimeOperationKey` is `(source_runtime_id, signature)`. A persistent runtime can
 execute a sequence of transient operations without mixing their identity with the
-runtime's own identity. A one-shot runtime becomes `terminated` after its sole work
-ends regardless of whether that work succeeded; work outcome belongs to the final
-request report, not the runtime status.
+runtime's own identity. A one-shot runtime becomes `lost` after its sole work ends
+regardless of whether that work succeeded; work outcome belongs to the final request
+report, not the runtime status.
 
-The runtime lifecycle vocabulary is `starting`, `idle`, `running`, `terminating`,
-`terminated`, `lost`, and reserved `error`. `lost` is assigned to durable records
-during recovery; a live wrapper does not transition itself to `lost`.
+A runtime reports exactly four statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `idle` | Ready, with no work running. |
+| `active` | Handling work, including work still unwinding after a cancel. |
+| `error` | Still registered but broken (its worker vanished without retiring its operation). It refuses new work until stopped. |
+| `lost` | Gone; it can no longer be reached or run anything. The only terminal status. |
+
+The record also keeps an `end_reason` beside `lost`, set by whoever ended it:
+`terminated` when the orchestrator asked it to stop (cancel, session stop,
+shutdown) and `finished` when a one-shot runtime completed and closed. Startup
+recovery clears it, because nothing accounted for that end. The end reason never
+changes the runtime status. Only the orchestrator's projections use it: every
+`RuntimeState` a frontend receives (`/runtime.list`, `/runtime.status`, runtime watch,
+`/orchestrator.status`) shows `terminated` or `finished` in place of `lost` when the
+reason is known (`runtime_summary_status` in `domain/models.py`). Records written
+before this model load with `starting` → `idle`, `running`/`terminating` →
+`active`, and `terminated` → `lost` + `terminated`.
 
 ### 4.1 Runtime kinds and ownership
 
@@ -669,6 +686,12 @@ first entry, or an Anthropic payload carrying `system` beside the messages. Noth
 is sent and no credential is read, so both commands work offline and against a mock
 backend.
 
+`/debug.dump_topic_context [path]` writes the topic frame itself: the active
+topic id, the thread's message ids, the rendered index/results/guidance blocks,
+the active thread, and the stored graph those were derived from. It defaults to
+`_topic_ctx.json` in the working directory. A session on any other engine has no
+frame to show, so the command reports the engine mismatch and writes nothing.
+
 `PromptCollection` resolves safe nested Markdown assets under `config/prompts`.
 `AgenticContextEngineer` is the single prompt-producing boundary. For each inference
 it emits canonical instruction blocks in this order:
@@ -843,9 +866,21 @@ credential fields. An observer failure never affects delivery.
 
 Runtime lifecycle projection is opt-in through runtime watch commands. Registry
 subscribers run on a notifier thread to avoid lock inversion with runtime workers.
-Health combines the common `AiixUnit` lifecycle with scheduler counters, runtime
-reconciliation, retention reports, provider status, storage, memory, and tool
-registries.
+`AiixUnit` is a start/stop lifecycle only; units have no health status. The
+orchestrator status summary (`request.orchestrator.status` →
+`signal.orchestrator.status`, `/orchestrator.status`) is the single health view:
+
+- `status`: `error` when any live runtime or loaded module is in error, else
+  `active` when any runtime is handling work, else `idle`;
+- `workspace`: the initialized workspace root, empty before
+  `request.workspace.init` (the request is answered then too, as an empty `idle`
+  summary);
+- `runtimes`: every live runtime, including the shared `shell_execution` and
+  `internet_access` runtimes, plus ended runtimes whose records retention has not
+  deleted yet, as `RuntimeState` with summary status;
+- `modules`: each loaded module as `idle` or `error` with its message;
+- `scheduler`: runtime, operation, and shell-job leases and waiting admissions;
+- `retention_errors`: errors from the last retention pass.
 
 ## 15. Important invariants
 

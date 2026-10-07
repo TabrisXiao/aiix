@@ -274,6 +274,115 @@ def build_session_model_payloads(
     return payloads
 
 
+def build_session_topic_context(
+    workspace: Path,
+    session_id: str,
+) -> dict[str, Any]:
+    """Return the topic frame the next main-agent inference would carry.
+
+    Two layers, because debugging a topic session means comparing them: `frame`
+    is what the engine hands the model - the active thread's message ids and the
+    rendered index, results, and guidance blocks - and `state` is the stored
+    graph those were derived from.
+
+    A session not running the topic context engine has no frame to show, and
+    raises rather than writing a file that would only ever say "not applicable".
+    """
+
+    resolved_workspace = workspace.expanduser().resolve()
+    normalized_session_id = session_id.removesuffix(".json").strip()
+    if not normalized_session_id:
+        raise ValueError("The session id must not be empty.")
+    core_config = load_core_config(Workspace(resolved_workspace))
+    application = build_application(
+        data_root=resolved_workspace,
+        tool_gateway=DisabledToolGateway(),
+        agent_defaults=(
+            core_config.get("agent")
+            if isinstance(core_config.get("agent"), dict)
+            else None
+        ),
+        model_defaults=(
+            core_config.get("models")
+            if isinstance(core_config.get("models"), dict)
+            else None
+        ),
+        modules_config=(
+            core_config.get("modules")
+            if isinstance(core_config.get("modules"), dict)
+            else None
+        ),
+    )
+    try:
+        session = application.session_service.get_session(normalized_session_id)
+        engine = SessionService.session_agent_engine(session)
+        if engine != TOPIC_CONTEXT_ENGINE:
+            raise ValueError(
+                f"Session {normalized_session_id} runs the '{engine}' engine; "
+                f"a topic context exists only under '{TOPIC_CONTEXT_ENGINE}'."
+            )
+        composer = TopicContextComposer(application.topic_service)
+        # Guidance is written per turn rather than stored, so the dump replays the
+        # most recent recorded turn to show the narration the last inference had.
+        state = session.topics
+        last_turn = next(
+            (
+                decision.turn_signature
+                for decision in reversed(state.decisions if state else ())
+                if decision.turn_signature
+            ),
+            None,
+        )
+        frame = composer.compose(session, turn_signature=last_turn)
+        if frame is None:
+            raise ValueError(
+                f"Session {normalized_session_id} has no active topic yet; "
+                "its graph is unseeded, so there is no frame to dump."
+            )
+        return {
+            "schema_version": 1,
+            "session_id": session.session_id,
+            "engine": engine,
+            "replayed_turn_signature": last_turn,
+            "frame": {
+                "active_topic_id": frame.active_topic_id,
+                "thread_message_ids": list(frame.thread_message_ids),
+                "blocks": [
+                    {
+                        "kind": block.kind,
+                        "source": block.source,
+                        "content": block.content,
+                    }
+                    for block in frame.blocks
+                ],
+            },
+            "thread": [
+                {
+                    "info_id": message.sys.info_id,
+                    "role": message.role,
+                    "origin": message.origin,
+                    "content": message.content,
+                }
+                for message in composer.thread(session)
+            ],
+            "state": state.to_dict() if state else None,
+        }
+    finally:
+        application.stop()
+
+
+def dump_session_topic_context(
+    workspace: Path,
+    session_id: str,
+    destination: Path,
+) -> Path:
+    """Write the session's topic frame and stored graph as JSON."""
+
+    return _write_json(
+        destination, build_session_topic_context(workspace, session_id)
+    )
+
+
 def dump_session_model_context(
     workspace: Path,
     session_id: str,

@@ -290,7 +290,8 @@ requires-aiix = ">=0.1,<1"
                 session_config={"agent_area": "general"},
             )
             assert canonical.instructions[-1].content == "demo setting=configured"
-            assert context.unit_statuses()["module.demo"]["status"] == "Good"
+            assert "demo" in context.module_manager.loaded_module_ids()
+            assert "demo" not in context.module_manager.module_errors()
 
             tool_runtime = context.runtime_registry.get(orchestrator.tool_runtime_id or "")
             assert tool_runtime is not None and tool_runtime.conduit is not None

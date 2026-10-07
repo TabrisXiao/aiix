@@ -311,7 +311,7 @@ class FilesystemMemoryRepository(MemoryRepository):
 class FilesystemRuntimeRepository(RuntimeRepository):
     """Persist one lifecycle-only JSON record per runtime object."""
 
-    _TERMINAL_STATUSES = {"terminated", "lost"}
+    _TERMINAL_STATUSES = {"lost"}
 
     def __init__(self, layout: FilesystemLayout) -> None:
         """Store the shared filesystem layout helper."""

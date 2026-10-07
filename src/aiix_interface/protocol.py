@@ -903,6 +903,11 @@ class InterfaceProtocol:
 
         return self._client.list_runtimes()
 
+    def orchestrator_status(self) -> str:
+        """Request the orchestrator's runtime and module status summary."""
+
+        return self._client.orchestrator_status()
+
     def temp_status(self) -> str:
         """Request current workspace temp usage."""
 
@@ -1080,6 +1085,26 @@ class InterfaceProtocol:
             raise InterfaceError(
                 f"Could not dump the model-facing context: {exc}"
             ) from exc
+
+    def dump_topic_context(self, destination: Path) -> Path:
+        """Write the session's topic frame and the stored graph behind it.
+
+        Only meaningful under the topic context engine; a session on any other
+        engine reports that and writes nothing.
+        """
+
+        if not self.session_id:
+            raise InterfaceError("No active session exists.")
+        try:
+            from aiix.inference_context import dump_session_topic_context
+
+            return dump_session_topic_context(
+                self.config.workspace,
+                self.session_id,
+                destination,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InterfaceError(f"Could not dump the topic context: {exc}") from exc
 
     def dump_history(self, destination: Path) -> Path:
         """Write the frontend's plain conversation-panel history to a text file."""

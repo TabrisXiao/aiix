@@ -11,7 +11,7 @@ Two request styles:
 - **Non-blocking** (`send_message`, `interrupt_run`, `stop_session`, `set_secret`):
   the request is sent and the reply renders later, when the frontend's consumer
   reads it off this client's inbox. This is the normal interactive path.
-- **Blocking** (`check_status`, `create_session`, `refresh_secret_status`): the
+- **Blocking** (`init_workspace`, `create_session`, `refresh_secret_status`): the
   client sends the request and then drains its own inbox until the matching reply
   arrives. These are used only during **startup**, before the frontend's renderer
   is draining that inbox — never concurrently with it.
@@ -351,15 +351,6 @@ class GatewayClient:
             "paths": dict(getattr(status.payload, "paths", {}) or {}),
         }
 
-    def check_status(self) -> None:
-        """Verify the orchestration layer is ready (blocking; startup only)."""
-
-        self._request_blocking(
-            self._build_package(InboundDataType.STATUS_CHECK, Empty()),
-            stop_when=lambda package: package.data_type
-            is FrontendDataType.BACKEND_STATUS,
-        )
-
     def create_session(self, workspace: str | None = None) -> str:
         """Create one session and remember its id (blocking; startup only).
 
@@ -541,6 +532,21 @@ class GatewayClient:
         """Request the active session's durable/live runtime catalog."""
 
         return self._submit_runtime_request(InboundDataType.RUNTIME_LIST, Empty())
+
+    def orchestrator_status(self) -> str:
+        """Request the orchestrator status summary without blocking the renderer.
+
+        Needs no session: the summary covers every runtime and module the
+        orchestrator manages, including the shared ones no session owns.
+        """
+
+        package = self._build_package(
+            InboundDataType.ORCHESTRATOR_STATUS_REQUEST,
+            Empty(),
+            session_id=self._session_id,
+        )
+        self._send(package)
+        return str(package.signature)
 
     def temp_status(self) -> str:
         """Request workspace temp usage without blocking the renderer."""

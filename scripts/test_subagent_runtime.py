@@ -138,7 +138,7 @@ def main() -> int:
             record = context.storage.runtimes.load(runtime_id)
             assert record is not None
             assert record.runtime_kind == "subagent"
-            assert record.status == "terminated"
+            assert record.status == "lost" and record.summary_status == "finished"
             assert record.parent_runtime_id == session.main_runtime_id
             assert record.signature
             assert runtime_id in session.runtime_ids
@@ -227,10 +227,12 @@ def main() -> int:
                 event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_FAILED for event in terminal
             ), [event.data_type.value for event in terminal]
             record = context.storage.runtimes.load(runtime_id)
-            assert record is not None and record.status == "terminated"
+            assert record is not None and record.status == "lost"
+            # Cancelled with terminate=True: the orchestrator asked for this end.
+            assert record.summary_status == "terminated", record
             assert context.runtime_registry.get(runtime_id) is None
-            assert subagent_runtime.module.engine.check_status().status.value == "None"
-            assert main_runtime.module.engine.check_status().status.value == "Good"
+            assert not subagent_runtime.module.engine.started
+            assert main_runtime.module.engine.started
         finally:
             gateway.release.set()
             bus.close_input()

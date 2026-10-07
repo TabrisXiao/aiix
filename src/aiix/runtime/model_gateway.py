@@ -12,7 +12,7 @@ from aiix.domain.inference import CanonicalInferenceContext
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.security.secret_store import SecretStore, load_secret_from_environment
 from aiix.runtime.usage_cost_plugin import OpenAIUsageCostPlugin, UsageCostPlugin, UsageSnapshot
-from aiix.unit import AiixUnit, UnitStatus, UnitStatusCode
+from aiix.unit import AiixUnit
 
 DEFAULT_OPENAI_SECRET_NAME = "openai_api_key"
 OPENAI_CHAT_TOOL_REASONING_NONE_MODELS = frozenset({"gpt-5.6-luna"})
@@ -176,16 +176,13 @@ def canonical_gateway_inputs(
 class ModelGateway(Protocol):
     """Define the minimal interface for a model provider adapter."""
 
-    def check_status(self) -> UnitStatus:
-        """Return provider health."""
-
-    def start(self) -> UnitStatus:
+    def start(self) -> None:
         """Initialize the provider."""
 
-    def stop(self) -> UnitStatus:
+    def stop(self) -> None:
         """Release the provider."""
 
-    def reset(self) -> UnitStatus:
+    def reset(self) -> None:
         """Restart the provider."""
 
     def complete_context(
@@ -320,22 +317,6 @@ class RoutingModelGateway(AiixUnit):
             model=context.target.model,
             secret_name=context.target.credential_name,
         )
-
-    def check_status(self) -> UnitStatus:
-        """Return router health, including provider-adapter failures."""
-
-        own_status = super().check_status()
-        if own_status.status is not UnitStatusCode.GOOD:
-            return own_status
-        for adapter_name, adapter in self._adapters.items():
-            check = getattr(adapter, "check_status", None)
-            if not callable(check):
-                continue
-            adapter_status = check()
-            if adapter_status.status is not UnitStatusCode.GOOD:
-                message = adapter_status.message or f"Adapter '{adapter_name}' is not started."
-                return UnitStatus(adapter_status.status, message)
-        return own_status
 
     def _on_start(self) -> None:
         """Start provider adapters that expose the unit lifecycle."""

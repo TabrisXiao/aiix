@@ -426,7 +426,6 @@ def _test_orchestrator_tool_and_port_path(root: Path) -> None:
         client = GatewayClient(config, bus, core_tool_service=orchestrator)
         client.attach()
         client.init_workspace()
-        client.check_status()
         client.create_session()
 
         created = client.call_tool("workflow_create", _definition())
@@ -476,7 +475,6 @@ def _test_agent_nested_workflow_persistence(root: Path) -> None:
         client = GatewayClient(config, bus, core_tool_service=orchestrator)
         client.attach()
         client.init_workspace()
-        client.check_status()
         client.create_session()
         signature = client.send_message("Create the workflow graph.")
 

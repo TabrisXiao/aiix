@@ -126,7 +126,6 @@ backend_thread.start()
 
 # Blocking startup occurs before a renderer starts draining the output plane.
 client.init_workspace()
-client.check_status()
 client.create_session()
 
 response = protocol.handle_input("hello")

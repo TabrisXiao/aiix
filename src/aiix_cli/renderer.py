@@ -411,7 +411,7 @@ class CliRenderer:
     _TRACE_QUALIFIER_FIELD = {
         InterfaceEndpoint.PortDataType.ERROR: "code",
         InterfaceEndpoint.PortDataType.WORKSPACE_STATUS: "status",
-        InterfaceEndpoint.PortDataType.BACKEND_STATUS: "status",
+        InterfaceEndpoint.PortDataType.ORCHESTRATOR_STATUS: "status",
         InterfaceEndpoint.PortDataType.SESSION_STATUS: "status",
         InterfaceEndpoint.PortDataType.SESSION_UPDATED: "title",
         InterfaceEndpoint.PortDataType.RUN_STATUS: "status",
@@ -590,6 +590,11 @@ class CliRenderer:
                 )
             return
 
+        if event.data_type is InterfaceEndpoint.PortDataType.ORCHESTRATOR_STATUS:
+            for line in self._format_orchestrator_status(payload):
+                self._write_system_message(line)
+            return
+
         if event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_STATUS:
             state = getattr(payload, "runtime", None)
             if state is not None:
@@ -696,6 +701,41 @@ class CliRenderer:
             else:
                 self._write_system_message(f"sys> {subagent_area} subagent failed.")
             return
+
+    @classmethod
+    def _format_orchestrator_status(cls, payload: object) -> list[str]:
+        """Render the orchestrator status summary as stable system lines."""
+
+        status = str(getattr(payload, "status", "unknown"))
+        workspace = str(getattr(payload, "workspace", "") or "")
+        lines = [
+            f"orchestrator> {status}"
+            + (f" (workspace {workspace})" if workspace else " (no workspace)")
+        ]
+        runtimes = tuple(getattr(payload, "runtimes", ()) or ())
+        lines.append(f"orchestrator> {len(runtimes)} runtime(s):")
+        lines.extend("runtime> " + cls._format_runtime_state(state) for state in runtimes)
+        for module in tuple(getattr(payload, "modules", ()) or ()):
+            module_id = str(getattr(module, "module_id", "module"))
+            module_status = str(getattr(module, "status", "unknown"))
+            message = str(getattr(module, "message", "") or "")
+            lines.append(
+                f"module> {module_id} {module_status}" + (f": {message}" if message else "")
+            )
+        scheduler = getattr(payload, "scheduler", None)
+        if scheduler is not None:
+            lines.append(
+                "scheduler> "
+                f"{int(getattr(scheduler, 'active_runtimes', 0) or 0)} runtime lease(s), "
+                f"{int(getattr(scheduler, 'active_operations', 0) or 0)} operation lease(s), "
+                f"{int(getattr(scheduler, 'active_shell_jobs', 0) or 0)} shell job lease(s), "
+                f"{int(getattr(scheduler, 'waiting_admissions', 0) or 0)} waiting."
+            )
+        lines.extend(
+            f"retention> error: {error}"
+            for error in tuple(getattr(payload, "retention_errors", ()) or ())
+        )
+        return lines
 
     @staticmethod
     def _format_runtime_state(state: object) -> str:

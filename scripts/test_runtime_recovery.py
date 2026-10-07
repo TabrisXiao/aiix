@@ -77,7 +77,7 @@ def main() -> int:
                 session.main_runtime_id,
                 "agent",
                 session.session_id,
-                "running",
+                "active",
             )
         )
         crashed_app.storage.runtimes.save(
@@ -85,7 +85,7 @@ def main() -> int:
                 child.runtime_id,
                 "subagent",
                 session.session_id,
-                "running",
+                "active",
                 parent_runtime_id=session.main_runtime_id,
                 signature="sig_subagent_recovery",
             )
@@ -97,7 +97,7 @@ def main() -> int:
                 stopped.main_runtime_id,
                 "agent",
                 stopped.session_id,
-                "running",
+                "active",
             )
         )
         shared_internet_runtime_id = "runtime_internet_access_crashed"
@@ -106,7 +106,7 @@ def main() -> int:
                 shared_internet_runtime_id,
                 "internet_access",
                 None,
-                "running",
+                "active",
             )
         )
 
@@ -137,7 +137,7 @@ def main() -> int:
             stopped.main_runtime_id,
             shared_internet_runtime_id,
         }
-        assert entries[session.main_runtime_id].previous_status == "running"
+        assert entries[session.main_runtime_id].previous_status == "active"
         assert entries[session.main_runtime_id].action == "reset_host"
         assert entries[child.runtime_id].action == "mark_lost"
         assert entries[shared_internet_runtime_id].session_id is None

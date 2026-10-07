@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from aiix.domain.models import RuntimeRecord
+from aiix.domain.models import RUNTIME_TERMINAL_STATUSES, RuntimeRecord
 from aiix.domain.protocol import utc_now_iso
 from aiix.runtime.cancellation import CancellationToken
 from aiix.runtime.runtime_request import RuntimeRequestController
@@ -73,6 +73,7 @@ class RuntimeSnapshot:
     active_operations: int
     pending_instructions: int
     pending_requests: int
+    end_reason: str | None = None
 
 
 class RuntimeModule(Protocol):
@@ -149,11 +150,9 @@ class RuntimeObject:
     lifecycle only.
     """
 
-    # Statuses that imply a live worker should exist. `idle` is alive but has none.
-    _ACTIVE_STATUSES = {"starting", "running", "terminating"}
-    # `lost` is included because a record may carry it, but no transition below ever
-    # produces it — that is the record-only invariant (refactor.md G4).
-    _TERMINAL_STATUSES = {"terminated", "lost"}
+    # The status that implies a live worker should exist. `idle` is alive but has none.
+    _ACTIVE_STATUSES = {"active"}
+    _TERMINAL_STATUSES = RUNTIME_TERMINAL_STATUSES
 
     def __init__(
         self,
@@ -204,6 +203,9 @@ class RuntimeObject:
         self._closed = False
         self._detaching = False
         self._module_closed = False
+        # A rehydrated host reuses its stored record; the previous life's end reason
+        # does not describe this one.
+        self.record.end_reason = None
         self._transition("idle")
         self._on_update = on_update
 
@@ -222,13 +224,9 @@ class RuntimeObject:
             if self.record.status in self._ACTIVE_STATUSES and not alive:
                 # A normal worker removes itself and returns the persistent wrapper
                 # to idle before exiting. Reaching this branch means wrapper state
-                # and worker liveness diverged unexpectedly.
-                #
-                # The worker is gone, so the runtime has stopped; why it stopped is not
-                # the status's job. This is a natural `error` case once a recovery
-                # mechanism exists, but `error` is unassigned for now, and `lost` is
-                # record-only and must never be produced by a live runtime.
-                self._transition_locked("terminated")
+                # and worker liveness diverged unexpectedly: the runtime still exists
+                # but can no longer be trusted with work until it is stopped.
+                self._transition_locked("error")
             return self._snapshot_locked(worker_alive=alive)
 
     def active_operation_keys(self) -> tuple[RuntimeOperationKey, ...]:
@@ -275,6 +273,11 @@ class RuntimeObject:
                 return RuntimeAdmission.rejected(
                     "runtime_closed",
                     f"Runtime is closed: {self.runtime_id}",
+                )
+            if self.record.status == "error":
+                return RuntimeAdmission.rejected(
+                    "runtime_error",
+                    f"Runtime is in error: {self.runtime_id}",
                 )
             if key in self._operations:
                 return RuntimeAdmission.rejected(
@@ -343,6 +346,13 @@ class RuntimeObject:
                     "runtime_closed",
                     f"Runtime is closed: {self.runtime_id}",
                 )
+            if self.record.status == "error":
+                if lease is not None:
+                    lease.release()
+                return RuntimeAdmission.rejected(
+                    "runtime_error",
+                    f"Runtime is in error: {self.runtime_id}",
+                )
             if key in self._operations:
                 if lease is not None:
                     lease.release()
@@ -401,7 +411,7 @@ class RuntimeObject:
                 thread=worker,
                 lease=lease,
             )
-            self._transition_locked("running")
+            self._transition_locked("active")
             if before_start is not None:
                 try:
                     before_start()
@@ -444,6 +454,8 @@ class RuntimeObject:
         with self._lock:
             if self._closed or self.record.status in self._TERMINAL_STATUSES:
                 raise RuntimeError(f"Runtime is closed: {self.runtime_id}")
+            if self.record.status == "error":
+                raise RuntimeError(f"Runtime is in error: {self.runtime_id}")
             if len(self._instructions) >= self._max_instructions:
                 raise RuntimeMailboxFullError("instruction", self._max_instructions)
             self._instructions.append(instruction)
@@ -549,7 +561,11 @@ class RuntimeObject:
             if self._closed or self.record.status in self._TERMINAL_STATUSES:
                 return
             self._closed = True
-            self._transition_locked("terminating")
+            # Recorded now, applied when the runtime reaches `lost`: the orchestrator
+            # asked for this end, whatever the unwinding work reports. Work still
+            # unwinding keeps the runtime `active` until its last worker retires.
+            self.record.end_reason = "terminated"
+            self._touch_locked()
             operations = tuple(self._operations.values())
             self.requests.cancel_all()
         for operation in operations:
@@ -557,7 +573,7 @@ class RuntimeObject:
             self._call_cancel_hook(operation.context, reason)
         if not operations:
             with self._lock:
-                self._transition_locked("terminated")
+                self._transition_locked("lost")
             self._close_module(reason)
 
     def detach(self, reason: str = "runtime detached") -> None:
@@ -616,15 +632,15 @@ class RuntimeObject:
             result = self.module.run(context, payload)
             with self._lock:
                 if not self._persistent and not self._detaching:
-                    # A one-shot runtime that finishes is `terminated` however its work
+                    # A one-shot runtime that returns has `finished` however its work
                     # went; success or failure travels in the request's final response.
-                    self._transition_locked("terminated")
+                    self._end_locked("finished")
             if not self._detaching:
                 on_result(result)
         except BaseException as exc:  # noqa: BLE001
             with self._lock:
                 if not self._persistent and not self._detaching:
-                    self._transition_locked("terminated")
+                    self._end_locked("finished")
             try:
                 if not self._detaching:
                     on_error(exc)
@@ -648,19 +664,20 @@ class RuntimeObject:
                     close_module = not self._operations
                 elif self._closed:
                     if not self._operations:
-                        self._transition_locked("terminated")
-                        transitioned = True
+                        if self.record.status not in self._TERMINAL_STATUSES:
+                            self._end_locked("terminated")
+                            transitioned = True
                         close_module = True
                 elif not self._persistent and not self._operations:
                     if self.record.status not in self._TERMINAL_STATUSES:
-                        self._transition_locked("terminated")
+                        self._end_locked("finished")
                         transitioned = True
                     close_module = True
                 elif not self._operations:
                     self._transition_locked("idle")
                     transitioned = True
                 else:
-                    self._transition_locked("running")
+                    self._transition_locked("active")
                     transitioned = True
                 # Retiring an operation frees capacity, so anything still queued gets
                 # announced again. Deciding this under the same lock that retires the
@@ -705,6 +722,17 @@ class RuntimeObject:
             close(reason)
         except Exception:  # noqa: BLE001
             pass
+
+    def _end_locked(self, end_reason: str) -> None:
+        """Move to `lost`, keeping an end reason the orchestrator already recorded.
+
+        A cancel requested before a one-shot runtime returns stays `terminated`: the
+        orchestrator asked for that end first.
+        """
+
+        if self.record.end_reason is None:
+            self.record.end_reason = end_reason
+        self._transition_locked("lost")
 
     def _transition(self, status: str) -> None:
         """Persist one lifecycle transition."""
@@ -757,6 +785,7 @@ class RuntimeObject:
             active_operations=len(self._operations),
             pending_instructions=len(self._instructions),
             pending_requests=self.requests.pending_count(),
+            end_reason=self.record.end_reason,
         )
 
     def _notify_update_locked(self) -> None:

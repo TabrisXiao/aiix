@@ -353,7 +353,7 @@ class AgentRuntime(AiixUnit):
         a model call and a tool call, so storage never stops mid-write.
         """
 
-        if self.check_status().status.value != "Good":
+        if not self.started:
             raise RuntimeError("Agent runtime is not started.")
         if not runtime_id:
             raise ValueError("Agent turns require an orchestrator-assigned runtime_id.")

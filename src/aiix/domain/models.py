@@ -45,23 +45,46 @@ MODULE_RUNTIME_KIND_PATTERN = re.compile(
 )
 
 # A runtime status describes the *runtime*. How its work turned out is carried by the
-# request's final response, which is why there is no succeeded/failed/cancelled here:
-# a one-shot runtime becomes `terminated` however its work went.
+# request's final response, which is why there is no succeeded/failed/cancelled here.
 #
-# `lost` is a record-only status. It is assigned by the orchestrator to a runtime it
-# cannot or will not reconstruct; no live runtime ever holds it.
+# - `idle`: ready, with no work running.
+# - `active`: handling work, including while that work unwinds after a cancel.
+# - `error`: still registered but broken (its worker vanished without retiring its
+#   operation). It refuses new work until it is stopped.
+# - `lost`: gone. It can no longer be reached or run anything. This is the only
+#   terminal status.
+RUNTIME_STATUSES = {"idle", "active", "error", "lost"}
+RUNTIME_TERMINAL_STATUSES = frozenset({"lost"})
+
+# Why a runtime became `lost`, when the orchestrator knows. It never changes the
+# runtime's own status; it only lets the orchestrator's status summary say more than
+# `lost`. Unset means nobody accounted for the end: a crash, or a record that startup
+# recovery found orphaned by a previous process.
 #
-# `error` is a reserved placeholder for a recovery mechanism that does not exist yet.
-# Nothing assigns it and nothing branches on it — see refactor.md G4.
-RUNTIME_STATUSES = {
-    "starting",
-    "idle",
-    "running",
-    "terminating",
-    "terminated",
-    "lost",
-    "error",
+# - `terminated`: the orchestrator asked it to stop (cancel, session stop, shutdown).
+# - `finished`: a one-shot runtime completed its work and closed.
+RUNTIME_END_REASONS = frozenset({"terminated", "finished"})
+
+# Records written before the four-status model. Read-time only: every write uses the
+# current vocabulary, so a legacy record is rewritten the next time it is saved.
+_LEGACY_RUNTIME_STATUSES: dict[str, tuple[str, str | None]] = {
+    "starting": ("idle", None),
+    "running": ("active", None),
+    "terminating": ("active", None),
+    "terminated": ("lost", "terminated"),
 }
+
+
+def runtime_summary_status(status: str, end_reason: str | None) -> str:
+    """Return the status the orchestrator summary shows for one runtime.
+
+    Live statuses pass through. A `lost` runtime shows why it ended when that is
+    known, so a stopped or completed runtime is not reported as if it vanished.
+    """
+
+    if status in RUNTIME_TERMINAL_STATUSES and end_reason in RUNTIME_END_REASONS:
+        return end_reason
+    return status
 
 
 @dataclass(slots=True)
@@ -85,6 +108,8 @@ class RuntimeRecord:
     # agent waiting on it. One field cannot carry both: addressing needs the creator
     # (a capability it was handed), reporting needs the reporter.
     created_by_runtime_id: str | None = None
+    # Set together with the transition to `lost`; see `RUNTIME_END_REASONS`.
+    end_reason: str | None = None
 
     def __post_init__(self) -> None:
         """Reject unsupported kinds and lifecycle states at the domain boundary."""
@@ -96,6 +121,14 @@ class RuntimeRecord:
             raise ValueError(f"Unsupported runtime kind: {self.runtime_kind}")
         if self.status not in RUNTIME_STATUSES:
             raise ValueError(f"Unsupported runtime status: {self.status}")
+        if self.end_reason is not None and self.end_reason not in RUNTIME_END_REASONS:
+            raise ValueError(f"Unsupported runtime end reason: {self.end_reason}")
+
+    @property
+    def summary_status(self) -> str:
+        """Return the orchestrator-summary status for this record."""
+
+        return runtime_summary_status(self.status, self.end_reason)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert the lifecycle record into a serializable dictionary."""
@@ -106,6 +139,13 @@ class RuntimeRecord:
     def from_dict(cls, payload: dict[str, Any]) -> "RuntimeRecord":
         """Build a lifecycle record from stored JSON."""
 
+        status = str(payload["status"])
+        end_reason = (
+            str(payload["end_reason"]) if payload.get("end_reason") is not None else None
+        )
+        if status in _LEGACY_RUNTIME_STATUSES:
+            status, legacy_reason = _LEGACY_RUNTIME_STATUSES[status]
+            end_reason = end_reason or legacy_reason
         return cls(
             runtime_id=str(payload["runtime_id"]),
             runtime_kind=str(payload["runtime_kind"]),
@@ -131,9 +171,10 @@ class RuntimeRecord:
                 if payload.get("signature") is not None
                 else None
             ),
-            status=str(payload["status"]),
+            status=status,
             created_at=str(payload["created_at"]),
             updated_at=str(payload["updated_at"]),
+            end_reason=end_reason,
         )
 
 

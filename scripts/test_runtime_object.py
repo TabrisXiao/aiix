@@ -12,7 +12,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from aiix.domain.models import RuntimeRecord  # noqa: E402
+from aiix.domain.models import RuntimeRecord, runtime_summary_status  # noqa: E402
 from aiix.domain.protocol import utc_now_iso  # noqa: E402
 from aiix.runtime.cancellation import CancellationToken  # noqa: E402
 from aiix.runtime.runtime_object import (  # noqa: E402
@@ -66,6 +66,83 @@ def _wait_until(predicate, timeout: float = 3.0) -> bool:
     return False
 
 
+def _record(runtime_id: str, runtime_kind: str = "agent") -> RuntimeRecord:
+    timestamp = utc_now_iso()
+    return RuntimeRecord(
+        runtime_id=runtime_id,
+        runtime_kind=runtime_kind,
+        session_id="sess_test",
+        parent_runtime_id=None,
+        signature=None,
+        status="idle",
+        created_at=timestamp,
+        updated_at=timestamp,
+    )
+
+
+def _check_status_model(storage: FilesystemStorageProvider) -> None:
+    """Cover `finished`, `error`, and the summary mapping of the four statuses."""
+
+    # A one-shot runtime that returns is `lost`, and the summary says it finished.
+    module = RecordingModule()
+    module.release.set()
+    one_shot = RuntimeObject(
+        _record("runtime_subagent_done", "subagent"),
+        module,
+        storage.runtimes,
+        storage.layout.temp_artifact_root,
+        persistent=False,
+    )
+    assert one_shot.start_operation(
+        RuntimeOperationKey("frontend", "sig_done"),
+        {},
+        on_result=lambda _: None,
+        on_error=lambda _: None,
+    )
+    assert _wait_until(lambda: one_shot.check_status().status == "lost")
+    assert one_shot.check_status().end_reason == "finished"
+    stored = storage.runtimes.load("runtime_subagent_done")
+    assert stored is not None and stored.summary_status == "finished"
+
+    # An active runtime whose worker vanished is `error`: still registered, refusing
+    # work, and still stoppable, which then ends it as terminated.
+    broken = RuntimeObject(
+        _record("runtime_agent_broken"),
+        RecordingModule(),
+        storage.runtimes,
+        storage.layout.temp_artifact_root,
+    )
+    broken._transition("active")  # noqa: SLF001 - simulate the divergence
+    assert broken.check_status().status == "error"
+    admission = broken.start_operation(
+        RuntimeOperationKey("frontend", "sig_refused"),
+        {},
+        on_result=lambda _: None,
+        on_error=lambda _: None,
+    )
+    assert not admission and admission.code == "runtime_error"
+    broken.request_cancel("stop broken runtime")
+    assert broken.check_status().status == "lost"
+    assert broken.check_status().end_reason == "terminated"
+
+    # Unaccounted ends stay `lost`; live statuses pass through the summary.
+    assert runtime_summary_status("lost", None) == "lost"
+    assert runtime_summary_status("idle", None) == "idle"
+    assert runtime_summary_status("error", None) == "error"
+
+    # Records from before the four-status model still load.
+    legacy = _record("runtime_legacy").to_dict()
+    legacy.pop("end_reason")
+    for old, expected, summary in (
+        ("starting", "idle", "idle"),
+        ("running", "active", "active"),
+        ("terminating", "active", "active"),
+        ("terminated", "lost", "terminated"),
+    ):
+        loaded = RuntimeRecord.from_dict(dict(legacy, status=old))
+        assert (loaded.status, loaded.summary_status) == (expected, summary), old
+
+
 def main() -> int:
     callback_token = CancellationToken()
     callbacks: list[str] = []
@@ -84,7 +161,7 @@ def main() -> int:
             session_id="sess_test",
             parent_runtime_id=None,
             signature=None,
-            status="starting",
+            status="idle",
             created_at=timestamp,
             updated_at=timestamp,
         )
@@ -107,7 +184,7 @@ def main() -> int:
         assert module.entered.wait(timeout=2), "module worker did not start"
 
         snapshot = runtime.check_status()
-        assert snapshot.status == "running"
+        assert snapshot.status == "active"
         assert snapshot.worker_alive
         assert snapshot.active_operations == 1
         assert snapshot.pending_requests == 0
@@ -243,8 +320,12 @@ def main() -> int:
         assert "result" not in raw and "error" not in raw
 
         runtime.request_cancel("test complete")
-        assert runtime.check_status().status == "terminated"
+        assert runtime.check_status().status == "lost"
+        assert runtime.check_status().end_reason == "terminated"
+        stored = storage.runtimes.load(runtime.runtime_id)
+        assert stored is not None and stored.summary_status == "terminated"
         assert module.closed
+        _check_status_model(storage)
         print("runtime object lifecycle checks passed")
         return 0
 
