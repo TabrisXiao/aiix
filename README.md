@@ -85,8 +85,9 @@ $env:OPENAI_API_KEY="..."
 $env:ANTHROPIC_API_KEY="..."
 ```
 
-Use `/model` to select `gpt-4.1-mini`, `gpt-5.6-luna`, `gpt-5.6-sol`, or
-`claude-sonnet-4-6`. Manage credentials with `/secret`, `/secret.list`,
+Use `/model` to select a bundled model: `gpt-4.1-mini`, `gpt-5.6-luna`,
+`gpt-5.6-sol`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `claude-sonnet-4-6`,
+`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, or `claude-fable-5-1`. Manage credentials with `/secret`, `/secret.list`,
 `/secret.set <item_name> <value>`, and `/secret.clear <item_name>`. Overwrites
 and clears use a frontend confirmation continuation. An `/api` command
 is not supported.
@@ -110,7 +111,7 @@ transition.
 
 Each model selects its provider protocol through `core.models` in `config.json`.
 The bundled defaults keep GPT-4.1 mini on Chat Completions and use the Responses
-API for GPT-5.6 Luna and Sol:
+API for the GPT-5.6 and GPT-6 families (excerpt):
 
 ```json
 "models": {
@@ -122,9 +123,13 @@ API for GPT-5.6 Luna and Sol:
     "adapter_type": "openai_response",
     "credential_name": "openai_api_key"
   },
-  "gpt-5.6-sol": {
+  "gpt-6.1-sol": {
     "adapter_type": "openai_response",
     "credential_name": "openai_api_key"
+  },
+  "claude-opus-5-5": {
+    "adapter_type": "anthropic",
+    "credential_name": "claude_api_key"
   }
 }
 ```

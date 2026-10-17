@@ -172,8 +172,9 @@ same reasoning-and-tool combination through Chat Completions.
 - Use `openai_chat_completion` only for models intentionally routed through
   `/v1/chat/completions`.
 - Do not use the removed legacy value `openai`.
-- Current bundled configuration routes `gpt-5.6-luna` and `gpt-5.6-sol` through
-  `openai_response`.
+- Current bundled configuration routes `gpt-5.6-luna`, `gpt-5.6-sol`,
+  `gpt-6.1-sol`, `gpt-6-sol`, and `gpt-6-luna` through `openai_response`. The
+  GPT-6 family needs the Responses API for tool calling.
 - Keep provider-specific translation and compatibility handling inside model
   gateways. Do not add model-specific branches to the agent loop.
 

@@ -11,12 +11,16 @@ from unittest.mock import patch
 from aiix.domain.inference import (
     CanonicalInferenceContext,
     CanonicalMessage,
+    CanonicalToolCall,
     CanonicalToolDefinition,
     InferenceOrigin,
     InferenceTarget,
     InformationMetadata,
 )
-from aiix.runtime.anthropic_gateway import AnthropicModelGateway
+from aiix.runtime.anthropic_gateway import (
+    AnthropicModelGateway,
+    _replayable_content,
+)
 from aiix.runtime.model_gateway import (
     ModelMessage,
     RequestedToolCall,
@@ -24,6 +28,22 @@ from aiix.runtime.model_gateway import (
 )
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.security.secret_store import InMemorySecretStore
+
+
+class _FakeStream:
+    """Mimic the SDK's stream manager: a context manager with a final message."""
+
+    def __init__(self, response: object) -> None:
+        self._response = response
+
+    def __enter__(self) -> "_FakeStream":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+    def get_final_message(self) -> object:
+        return self._response
 
 
 def _tool() -> ToolDefinition:
@@ -71,10 +91,14 @@ def _test_request_translation() -> None:
         messages=_conversation(),
         tools=[_tool()],
         system_prompt="Core policy.",
+        model="claude-sonnet-4-6",
     )
 
     assert payload["model"] == "claude-sonnet-4-6"
-    assert payload["max_tokens"] == 4096
+    assert payload["max_tokens"] == 64000
+    assert "thinking" not in payload
+    assert "fallbacks" not in payload
+    assert "betas" not in payload
     assert payload["system"] == "Core policy.\n\nRuntime context."
     assert [message["role"] for message in payload["messages"]] == [
         "user",
@@ -217,9 +241,9 @@ def _test_response_translation_and_environment_key() -> None:
     )
 
     class FakeMessages:
-        def create(self, **payload):
+        def stream(self, **payload):
             captured["payload"] = payload
-            return response
+            return _FakeStream(response)
 
     class FakeAnthropicClient:
         def __init__(self, api_key: str) -> None:
@@ -237,6 +261,7 @@ def _test_response_translation_and_environment_key() -> None:
         result = gateway.complete(
             messages=[ModelMessage(role="user", content="Use the tool.")],
             tools=[_tool()],
+            model="claude-sonnet-4-6",
         )
 
     assert captured["api_key"] == "sk-ant-from-environment"
@@ -253,11 +278,198 @@ def _test_response_translation_and_environment_key() -> None:
     print("anthropic response + usage translation: ok")
 
 
+def _test_latest_model_request_options() -> None:
+    """Always-thinking models opt into drop_block binding and refusal fallbacks."""
+
+    gateway = AnthropicModelGateway(InMemorySecretStore())
+    messages = [ModelMessage(role="user", content="Hello.")]
+
+    default_payload = gateway.build_request_payload(messages, [])
+    assert default_payload["model"] == "claude-opus-5-5"
+
+    for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"):
+        payload = gateway.build_request_payload(messages, [], model=model)
+        assert payload["thinking"] == {
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        }
+        assert payload["fallbacks"] == "default"
+        assert payload["betas"] == [
+            "thinking-binding-controls-2026-08-01",
+            "server-side-fallback-2026-07-01",
+        ]
+
+    haiku = gateway.build_request_payload(messages, [], model="claude-haiku-5-5")
+    assert haiku["thinking"]["type"] == "adaptive"
+    assert "fallbacks" not in haiku
+    assert haiku["betas"] == ["thinking-binding-controls-2026-08-01"]
+    print("latest-model request options: ok")
+
+
+def _loop_context(messages: tuple[CanonicalMessage, ...]) -> CanonicalInferenceContext:
+    return CanonicalInferenceContext(
+        origin=InferenceOrigin(
+            session_id="sess_thinking",
+            runtime_id="agent_main",
+            agent_area="software_engineering",
+            workspace="C:\\workspace",
+        ),
+        target=InferenceTarget(
+            model="claude-opus-5-5",
+            adapter_type="anthropic",
+            credential_name="claude_api_key",
+        ),
+        instructions=(),
+        messages=messages,
+        tools=(
+            CanonicalToolDefinition(
+                name="lookup",
+                description="Look up one value.",
+                input_schema={"type": "object", "properties": {}},
+            ),
+        ),
+    )
+
+
+def _test_thinking_replay_within_tool_loop() -> None:
+    """Thinking blocks return unchanged with their tool results, then are dropped."""
+
+    first_response = SimpleNamespace(
+        model="claude-opus-5-5",
+        stop_reason="tool_use",
+        content=[
+            {"type": "thinking", "thinking": "", "signature": "sig-1"},
+            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "x"}},
+        ],
+        usage=None,
+    )
+    final_response = SimpleNamespace(
+        model="claude-opus-5-5",
+        stop_reason="end_turn",
+        content=[
+            {"type": "thinking", "thinking": "", "signature": "sig-2"},
+            {"type": "text", "text": "Done."},
+        ],
+        usage=None,
+    )
+    captured: list[dict[str, object]] = []
+    responses = [first_response, final_response]
+
+    class FakeBetaMessages:
+        def stream(self, **payload):
+            captured.append(payload)
+            return _FakeStream(responses.pop(0))
+
+    class FakeAnthropicClient:
+        def __init__(self, api_key: str) -> None:
+            self.beta = SimpleNamespace(messages=FakeBetaMessages())
+
+    fake_module = ModuleType("anthropic")
+    fake_module.Anthropic = FakeAnthropicClient
+    store = InMemorySecretStore()
+    store.set_secret("claude_api_key", "sk-ant-test")
+    gateway = AnthropicModelGateway(store)
+
+    user = CanonicalMessage(
+        sys=InformationMetadata(info_id="info_user"),
+        role="user",
+        content="Look it up.",
+    )
+    with patch.dict(sys.modules, {"anthropic": fake_module}):
+        first = gateway.complete_context(_loop_context((user,)))
+        assert first.tool_calls[0].id == "toolu_1"
+        assert captured[0]["extra_body"]["fallbacks"] == "default"
+        assert "fallbacks" not in captured[0]
+
+        # AIIX mints its own tool signature; the replay must map it back to the
+        # provider's tool_use id.
+        assistant = CanonicalMessage(
+            sys=InformationMetadata(info_id="info_agent"),
+            role="agent",
+            content="",
+            tool_calls=(
+                CanonicalToolCall(
+                    sys=InformationMetadata(info_id="aiix_sig_1"),
+                    name="lookup",
+                    arguments={"q": "x"},
+                ),
+            ),
+        )
+        tool_result = CanonicalMessage(
+            sys=InformationMetadata(info_id="info_tool", parent_id="aiix_sig_1"),
+            role="user",
+            kind="tool_result",
+            name="lookup",
+            content='{"success": true, "output": "y"}',
+        )
+        second = gateway.complete_context(_loop_context((user, assistant, tool_result)))
+
+    assert second.content == "Done."
+    replayed = captured[1]["messages"]
+    assert replayed[1]["content"][0] == {
+        "type": "thinking",
+        "thinking": "",
+        "signature": "sig-1",
+    }
+    assert replayed[2]["content"][0]["tool_use_id"] == "toolu_1"
+    assert gateway._continuations == {}
+    print("thinking replay within tool loop: ok")
+
+
+def _test_refusal_and_fallback_boundary() -> None:
+    gateway = AnthropicModelGateway(InMemorySecretStore())
+    refused = gateway._parse_response(
+        SimpleNamespace(
+            model="claude-opus-5-5",
+            stop_reason="refusal",
+            stop_details=SimpleNamespace(category="cyber"),
+            content=[{"type": "tool_use", "id": "t", "name": "lookup", "input": {}}],
+            usage=None,
+        ),
+        "claude-opus-5-5",
+    )
+    assert refused.tool_calls == []
+    assert refused.content == "[The model declined this request (category: cyber).]"
+
+    fell_back = SimpleNamespace(
+        model="claude-opus-5",
+        stop_reason="tool_use",
+        content=[
+            {"type": "thinking", "thinking": "", "signature": "declined"},
+            {"type": "text", "text": "Partial. "},
+            {"type": "tool_use", "id": "stale", "name": "lookup", "input": {}},
+            {
+                "type": "fallback",
+                "from": {"model": "claude-opus-5-5"},
+                "to": {"model": "claude-opus-5"},
+            },
+            {"type": "tool_use", "id": "live", "name": "lookup", "input": {}},
+        ],
+        usage=SimpleNamespace(
+            input_tokens=10,
+            cache_creation_input_tokens=0,
+            cache_read_input_tokens=0,
+            output_tokens=5,
+        ),
+    )
+    parsed = gateway._parse_response(fell_back, "claude-opus-5-5")
+    assert [call.id for call in parsed.tool_calls] == ["live"]
+    assert parsed.usage is not None and parsed.usage.model == "claude-opus-5"
+    assert [block["type"] for block in _replayable_content(fell_back)] == [
+        "text",
+        "tool_use",
+    ]
+    print("refusal + fallback boundary: ok")
+
+
 def main() -> int:
     _test_request_translation()
     _test_background_completion_merges_after_tool_result()
     _test_canonical_schema_is_json_serializable()
     _test_response_translation_and_environment_key()
+    _test_latest_model_request_options()
+    _test_thinking_replay_within_tool_loop()
+    _test_refusal_and_fallback_boundary()
     print("anthropic gateway test passed")
     return 0
 

@@ -713,6 +713,18 @@ Configured model adapters are strict:
 - `openai_response`;
 - `anthropic`.
 
+Both stateless tool-loop adapters keep transient provider state only while one
+model/tool loop is active, keyed by `(session_id, runtime_id)`, and discard it on the
+final response. `openai_response` replays the Responses reasoning and function-call
+items. `anthropic` replays the exact assistant content blocks, including `thinking`
+blocks, because the always-thinking Claude models (Opus 5.5, Sonnet 5.5, Haiku 5.5,
+Fable 5.1) require them back unchanged with their tool results. The durable
+transcript never stores provider thinking. For those models the adapter streams each
+request and sends adaptive thinking with `prefix_mismatch_behavior: drop_block`.
+Except for Haiku 5.5, it also opts into server-side refusal fallbacks
+(`fallbacks: "default"`). A final `stop_reason: refusal` becomes a visible notice and
+never executes tool calls.
+
 `AIIX_MODEL_BACKEND=mock` replaces provider routing with the deterministic mock
 gateway for local tests.
 

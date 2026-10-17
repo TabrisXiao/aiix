@@ -816,9 +816,9 @@ async def _run() -> None:
 
                 await _submit(app, pilot, "/model")
                 await _wait_for(app, pilot, "Enter a model number to select it.")
-                await _submit(app, pilot, "4")
+                await _submit(app, pilot, "7")
                 await _wait_for(app, pilot, "Model selected: claude-sonnet-4-6")
-                assert "you> 4" not in _transcript(app)
+                assert "you> 7" not in _transcript(app)
 
                 await _submit(app, pilot, "!python --version")
                 await _wait_for(app, pilot, "[exit 0]")

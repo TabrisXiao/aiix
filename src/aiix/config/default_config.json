@@ -125,7 +125,35 @@
         "adapter_type": "openai_response",
         "credential_name": "openai_api_key"
       },
+      "gpt-6.1-sol": {
+        "adapter_type": "openai_response",
+        "credential_name": "openai_api_key"
+      },
+      "gpt-6-sol": {
+        "adapter_type": "openai_response",
+        "credential_name": "openai_api_key"
+      },
+      "gpt-6-luna": {
+        "adapter_type": "openai_response",
+        "credential_name": "openai_api_key"
+      },
       "claude-sonnet-4-6": {
+        "adapter_type": "anthropic",
+        "credential_name": "claude_api_key"
+      },
+      "claude-opus-5-5": {
+        "adapter_type": "anthropic",
+        "credential_name": "claude_api_key"
+      },
+      "claude-sonnet-5-5": {
+        "adapter_type": "anthropic",
+        "credential_name": "claude_api_key"
+      },
+      "claude-haiku-5-5": {
+        "adapter_type": "anthropic",
+        "credential_name": "claude_api_key"
+      },
+      "claude-fable-5-1": {
         "adapter_type": "anthropic",
         "credential_name": "claude_api_key"
       }

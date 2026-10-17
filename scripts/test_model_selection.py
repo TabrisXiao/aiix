@@ -109,7 +109,14 @@ def main() -> int:
                 "gpt-4.1-mini",
                 "gpt-5.6-luna",
                 "gpt-5.6-sol",
+                "gpt-6.1-sol",
+                "gpt-6-sol",
+                "gpt-6-luna",
                 "claude-sonnet-4-6",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "claude-fable-5-1",
                 "gpt-4.4",
             ]
             assert listed.data["current"] == "gpt-4.1-mini"
