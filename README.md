@@ -52,6 +52,21 @@ aiix --replay .\tests\replays\<test_name>.json
 Replay mode uses the scripted mock agent, needs no provider credential, and leaves
 the completed transcript open read-only for inspection. Press `Q` to exit it.
 
+Memory is shared by every session and lives in `<workspace>/memory.json` by
+default. Load a different memory file, or the `memory.json` inside a folder, with
+`--load_memory` (both `aiix` and `aiixc` accept it):
+
+```powershell
+aiix --load_memory .\memories\work.json
+```
+
+The file is portable and minimal. It holds five classes of memory, each a
+fixed-size most-recent-first queue: `conversation`, `experience`, `key_info`,
+`terms`, and `behavior`. Each class can be turned off or resized under
+`core.memory` in `config.json`, and `enable_memory: false` in `core.agent` turns
+memory off for a session. Only one session at a time may write to a memory file;
+others read it. See `docs/memory.md` for the design and its implementation status.
+
 ### Interactive CLI
 
 Start the installed CLI:

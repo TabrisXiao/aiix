@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterator, TypeVar
 
-from aiix.domain.models import MemoryRecord, RuntimeRecord, SessionRecord, UserProfile
+from aiix.domain.memory import MemoryQueues
+from aiix.domain.models import RuntimeRecord, SessionRecord, UserProfile
 from aiix.storage.base import (
     MemoryRepository,
     ProfileRepository,
@@ -24,22 +25,37 @@ RecordType = TypeVar("RecordType")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
 
 
+def resolve_memory_path(path: str | Path) -> Path:
+    """Resolve a user-supplied memory location to the memory file it names.
+
+    A directory, or a path without a `.json` suffix, names the `memory.json` inside
+    it, so a folder can hold one portable memory set.
+    """
+
+    resolved = Path(path).expanduser().resolve()
+    if resolved.is_dir() or resolved.suffix.lower() != ".json":
+        return resolved / "memory.json"
+    return resolved
+
+
 class FilesystemLayout:
     """Manage filesystem paths for the first storage adapter.
 
     The root is the orchestrator's **workspace** folder. Sessions are
     self-contained (each session file carries its agents, and every agent carries
     its own messages), so there are no separate agent or message
-    stores — only cross-session profile and memory stores sit alongside `sessions/`.
+    stores — only the cross-session profile store and memory file sit alongside
+    `sessions/`. The memory file defaults to `memory.json` in the workspace but may
+    be any file the user loads.
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, memory_path: Path | None = None) -> None:
         """Store the workspace root for all backend data files."""
 
         self.root = root
         self.sessions_dir = root / "sessions"
         self.profiles_dir = root / "profiles"
-        self.memories_dir = root / "memories"
+        self.memory_path = resolve_memory_path(memory_path) if memory_path else root / "memory.json"
         self.runtimes_dir = root / "runtimes"
         # Reserved only for work that belongs to no session. Session-owned
         # artifacts live beside their session record under
@@ -55,7 +71,7 @@ class FilesystemLayout:
             self.root,
             self.sessions_dir,
             self.profiles_dir,
-            self.memories_dir,
+            self.memory_path.parent,
             self.runtimes_dir,
             self.temp_dir,
             self.dev_act_records_dir,
@@ -178,11 +194,6 @@ class FilesystemLayout:
 
         return self.profiles_dir / f"{user_id}.json"
 
-    def memory_path(self, memory_id: str) -> Path:
-        """Return the storage path for one memory record."""
-
-        return self.memories_dir / f"{memory_id}.json"
-
     def runtime_path(self, runtime_id: str) -> Path:
         """Return the storage path for one runtime lifecycle record."""
 
@@ -264,48 +275,101 @@ class FilesystemProfileRepository(ProfileRepository):
 
 
 class FilesystemMemoryRepository(MemoryRepository):
-    """Persist memory records as one JSON file per memory item."""
+    """Persist the five memory queues in one portable JSON file.
+
+    The file maps each non-empty class to its queue, most recent first, for
+    example `{"behavior": [{"text": "..."}], "terms": [...]}`. A missing file is an
+    empty store.
+
+    Write access is an exclusive lease recorded beside the file in
+    `<memory file>.lock` as `{"pid": ..., "session_id": ...}`. Another process
+    holding a live lease leaves this process read-only; a lease whose process has
+    exited is stale and is taken over. Within one process the lease moves to the
+    session that claims it last.
+    """
 
     def __init__(self, layout: FilesystemLayout) -> None:
         """Store the shared filesystem layout helper."""
 
         self._layout = layout
 
-    def save(self, memory: MemoryRecord) -> None:
-        """Write one memory record to disk."""
+    @property
+    def location(self) -> str:
+        """Return the path of the loaded memory file."""
 
-        self._layout.write_json(self._layout.memory_path(memory.memory_id), memory.to_dict())
+        return str(self._layout.memory_path)
 
-    def load(self, memory_id: str) -> MemoryRecord | None:
-        """Load one memory record from disk if it exists."""
+    @property
+    def _lock_path(self) -> Path:
+        return self._layout.memory_path.with_name(self._layout.memory_path.name + ".lock")
 
-        payload = self._layout.read_json(self._layout.memory_path(memory_id))
-        if payload is None:
+    def load(self) -> MemoryQueues:
+        """Return every valid memory item, by class."""
+
+        payload = self._layout.read_json(self._layout.memory_path)
+        return MemoryQueues.from_dict(payload or {})
+
+    def save(self, queues: MemoryQueues) -> None:
+        """Atomically replace the memory file."""
+
+        self._layout.memory_path.parent.mkdir(parents=True, exist_ok=True)
+        self._layout.write_json(self._layout.memory_path, queues.to_dict())
+
+    def lease_holder(self) -> tuple[int, str] | None:
+        """Return the live `(pid, session_id)` holding the write lease, if any."""
+
+        from aiix.runtime.shell_job_store import process_exists
+
+        payload = self._layout.read_json(self._lock_path)
+        if not payload:
             return None
-        return MemoryRecord.from_dict(payload)
+        try:
+            pid = int(payload["pid"])
+            session_id = str(payload["session_id"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if pid != os.getpid() and not process_exists(pid):
+            return None
+        return pid, session_id
 
-    def list_by_session(self, session_id: str) -> list[MemoryRecord]:
-        """Return session-scoped memory records ordered by update time."""
+    def acquire_lease(self, session_id: str) -> str | None:
+        """Take the write lease for `session_id`; return the blocking holder, if any.
 
-        memories = [
-            MemoryRecord.from_dict(payload)
-            for path in self._layout.list_json_files(self._layout.memories_dir)
-            if (payload := self._layout.read_json(path)) is not None
-            and payload.get("scope") == "session"
-            and payload.get("session_id") == session_id
-        ]
-        return list(reversed(_sort_records_by_timestamp(memories, "updated_at")))
+        Returns `None` on success. When another live process holds the lease, the
+        lease is left alone and that holder's session id is returned.
+        """
 
-    def list_by_scope(self, scope: str) -> list[MemoryRecord]:
-        """Return memory records for one logical scope ordered by update time."""
+        holder = self.lease_holder()
+        if holder is not None and holder[0] != os.getpid():
+            return holder[1]
+        record = {"pid": os.getpid(), "session_id": session_id}
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if holder is None and not self._lock_path.exists():
+            try:
+                descriptor = os.open(
+                    self._lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                )
+            except FileExistsError:
+                # Another process created it between the check and the open.
+                return self.acquire_lease(session_id)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(record, handle)
+            return None
+        self._layout.write_json(self._lock_path, record)
+        return None
 
-        memories = [
-            MemoryRecord.from_dict(payload)
-            for path in self._layout.list_json_files(self._layout.memories_dir)
-            if (payload := self._layout.read_json(path)) is not None
-            and payload.get("scope") == scope
-        ]
-        return list(reversed(_sort_records_by_timestamp(memories, "updated_at")))
+    def release_lease(self, session_id: str | None = None) -> None:
+        """Drop this process's lease, optionally only when `session_id` holds it."""
+
+        holder = self.lease_holder()
+        if holder is None or holder[0] != os.getpid():
+            return
+        if session_id is not None and holder[1] != session_id:
+            return
+        try:
+            self._lock_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 class FilesystemRuntimeRepository(RuntimeRepository):
@@ -412,11 +476,11 @@ class FilesystemStorageProvider(AiixUnit):
     stable interface so the rest of the backend does not depend on file I/O.
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, memory_path: Path | None = None) -> None:
         """Create the storage layout and ready-to-use repositories."""
 
         super().__init__()
-        self.layout = FilesystemLayout(root=root)
+        self.layout = FilesystemLayout(root=root, memory_path=memory_path)
         self._sessions = FilesystemSessionRepository(self.layout)
         self._profiles = FilesystemProfileRepository(self.layout)
         self._memories = FilesystemMemoryRepository(self.layout)

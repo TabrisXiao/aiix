@@ -1241,7 +1241,7 @@ class TopicService:
             if topic_id is not None and owner_id != topic_id:
                 continue
             record = memory_service.promote_candidate_memory(
-                session_id=session_id, content=candidate.content
+                session_id=session_id, content=candidate.content, kind=candidate.kind
             )
             if record is None:
                 continue

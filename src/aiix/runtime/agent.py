@@ -523,13 +523,6 @@ class AgentRuntime(AiixUnit):
                         # report still reached the transcript above, which is what the
                         # agent actually needs.
                         pass
-                if role == "user" and origin == "user" and self._memory_service is not None and bool(
-                    session_config.get("enable_session_memory", True)
-                ):
-                    self._memory_service.capture_session_memory_from_user_message(
-                        session_id=session_id,
-                        content=content.strip(),
-                    )
                 if instruction_applied is not None:
                     instruction_applied(instruction)
                 applied = True
@@ -980,7 +973,7 @@ class AgentRuntime(AiixUnit):
         turn_signature: str,
         cancellation: CancellationToken | None,
     ) -> MessageRecord | None:
-        """Persist this turn's input and capture session memory from it.
+        """Persist this turn's input.
 
         This is a seam, not merely a helper: a topic-mode engine classifies the
         input *before* it is persisted, so it can move the frame the message will
@@ -1007,17 +1000,6 @@ class AgentRuntime(AiixUnit):
                     origin=input_origin,
                     content=user_message,
                 )
-        if (
-            user_message
-            and input_role == "user"
-            and input_origin == "user"
-            and self._memory_service is not None
-            and bool(session_config.get("enable_session_memory", True))
-        ):
-            self._memory_service.capture_session_memory_from_user_message(
-                session_id=session_id,
-                content=user_message,
-            )
         return user_record
 
     def _frame_for_iteration(

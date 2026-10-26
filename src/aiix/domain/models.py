@@ -616,31 +616,3 @@ class UserProfile:
             preferences=dict(payload.get("preferences", {})),
             updated_at=str(payload["updated_at"]),
         )
-
-
-@dataclass(slots=True)
-class MemoryRecord:
-    """Represent a future memory entry placeholder."""
-
-    memory_id: str
-    scope: str
-    session_id: str | None
-    content: str
-    updated_at: str
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert the record into a plain serializable dictionary."""
-
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "MemoryRecord":
-        """Build a memory record from stored JSON data."""
-
-        return cls(
-            memory_id=str(payload["memory_id"]),
-            scope=str(payload["scope"]),
-            session_id=payload.get("session_id"),
-            content=str(payload["content"]),
-            updated_at=str(payload["updated_at"]),
-        )

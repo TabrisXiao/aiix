@@ -701,9 +701,7 @@ class SubagentService:
             {
                 "agent_area": area.name,
                 "instruction_prompt": "",
-                "enable_session_memory": False,
-                "enable_user_profile_memory": False,
-                "enable_long_term_memory": False,
+                "enable_memory": False,
                 "max_iterations": int(area.max_iterations or 12),
             }
         )

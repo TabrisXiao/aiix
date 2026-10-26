@@ -1703,6 +1703,8 @@ class Orchestrator(AiixUnit):
             workspace=getattr(payload, "workspace", None),
         )
         session = self._ensure_session_runtimes(session.session_id)
+        # The frontend's current session occupies the memory file for writing.
+        self._ctx.memory_service.claim(session.session_id)
         self._accept(request, "Session created.", session_id=session.session_id)
         self._reply(
             request,
@@ -1806,6 +1808,7 @@ class Orchestrator(AiixUnit):
             self._reject(request, str(exc), code="REQUEST_FAILED")
             return
 
+        self._ctx.memory_service.claim(session_id)
         self._accept(request, "Session resumed.", session_id=session_id)
         main_agent = _main_agent(session)
         self._reply(
@@ -1896,6 +1899,8 @@ class Orchestrator(AiixUnit):
             self._ctx.shell_execution.cancel_session(session_id, "session stopped")
         if self._runtime_registry is not None:
             self._runtime_registry.stop_session(session_id, "session stopped")
+        if self._ctx is not None:
+            self._ctx.memory_service.release(session_id)
         try:
             self._ctx.session_service.touch_session(session_id, status="stopped")
         except RuntimeError as exc:

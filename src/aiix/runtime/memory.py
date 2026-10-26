@@ -1,169 +1,216 @@
-"""Simple memory service for the aiix prototype."""
+"""Session-independent memory service for aiix."""
 
 from __future__ import annotations
 
+import os
 import re
-from uuid import uuid4
+import threading
 
-from aiix.domain.models import MemoryRecord
-from aiix.domain.protocol import utc_now_iso
+from aiix.config.memory_settings import MemorySettings
+from aiix.domain.memory import (
+    BEHAVIOR,
+    CONVERSATION,
+    KEY_INFO,
+    BehaviorMemory,
+    KeyInfoMemory,
+    MemoryItem,
+)
 from aiix.storage.base import StorageProvider
 from aiix.unit import AiixUnit
 
+HISTORICAL_NOTE = (
+    "These come from earlier conversations and may have changed since; confirm "
+    "with the user when it matters."
+)
+
+# Topic-fold candidates carry the summarizer's coarse kind. Preferences about the
+# agent's conduct are behavior; anything else is key information.
+_CANDIDATE_CLASSES = {
+    "behavior": BEHAVIOR,
+    "preference": BEHAVIOR,
+    "fact": KEY_INFO,
+}
+
 
 class SimpleMemoryService(AiixUnit):
-    """Provide the first memory implementation for the runtime.
+    """Own the memory file every session shares, and its exclusive write lease.
 
-    This service intentionally keeps the algorithm simple:
-    - only session memory is implemented for real
-    - user-profile memory and long-term memory are scaffolds
-    - session memory stores a small number of durable-looking user notes
-    - retrieval returns a bounded recent list that ACE can inject
+    Memory is five most-recent-first queues (see `aiix.domain.memory`). One
+    session at a time holds the write lease: the session the orchestrator created
+    or resumed last in this process, unless another live process already holds
+    it. Every other session reads only, and its recalls do not reorder queues.
+
+    Each class can be switched off in `core.memory`; a disabled class neither
+    registers nor recalls. Recall placement per class:
+
+    - behavior: rendered into the prompt's behavior section, fixed per session;
+    - conversation: abstracts rendered into the prompt, fixed per session;
+    - experience, key information, terms: recalled only by search.
     """
 
-    def __init__(self, storage: StorageProvider) -> None:
-        """Store the backend storage provider used for memory persistence."""
+    def __init__(
+        self,
+        storage: StorageProvider,
+        settings: MemorySettings | None = None,
+    ) -> None:
+        """Store the storage provider and per-class settings."""
 
         super().__init__()
         self._storage = storage
+        self._settings = settings or MemorySettings()
+        # One lock for every read-modify-write of the shared file.
+        self._lock = threading.Lock()
+        self._snapshots: dict[str, dict[str, str]] = {}
         self.start()
 
-    def list_session_memory(self, session_id: str, limit: int = 5) -> list[MemoryRecord]:
-        """Return the most recent session memory records for one session."""
+    @property
+    def location(self) -> str:
+        """Return where the loaded memory file lives."""
 
-        return self._storage.memories.list_by_session(session_id)[:max(limit, 0)]
+        return self._storage.memories.location
 
-    def list_user_profile_memory(self, limit: int = 5) -> list[MemoryRecord]:
-        """Return user-profile memory scaffold records.
+    @property
+    def settings(self) -> MemorySettings:
+        """Return the per-class settings."""
 
-        This remains a scaffold for now so the ACE layer has an explicit future
-        integration point without needing the full implementation yet.
+        return self._settings
+
+    # -- Lease ------------------------------------------------------------------
+
+    def claim(self, session_id: str) -> bool:
+        """Give `session_id` the write lease when it is free; return writability."""
+
+        with self._lock:
+            return self._storage.memories.acquire_lease(session_id) is None
+
+    def can_write(self, session_id: str) -> bool:
+        """Return whether `session_id` currently holds the write lease."""
+
+        holder = self._storage.memories.lease_holder()
+        return holder == (os.getpid(), session_id)
+
+    def release(self, session_id: str | None = None) -> None:
+        """Release this process's lease, or only `session_id`'s."""
+
+        with self._lock:
+            self._storage.memories.release_lease(session_id)
+
+    # -- Read, register, recall -------------------------------------------------
+
+    def list_items(self, memory_class: str) -> list[MemoryItem]:
+        """Return one class's queue, most recent first."""
+
+        return self._storage.memories.load().items(memory_class)
+
+    def register(self, session_id: str, item: MemoryItem) -> bool:
+        """Register one item for `session_id`; return whether it was stored.
+
+        Refused when the class is disabled or the session does not hold the lease.
         """
 
-        _ = limit
-        return []
+        memory_class = item.memory_class
+        if not self._settings.enabled(memory_class) or not self.can_write(session_id):
+            return False
+        with self._lock:
+            queues = self._storage.memories.load()
+            changed = queues.register(item, self._settings.capacity(memory_class))
+            if changed:
+                self._storage.memories.save(queues)
+        return True
 
-    def list_long_term_memory(self, limit: int = 5) -> list[MemoryRecord]:
-        """Return long-term memory scaffold records."""
+    def touch(self, session_id: str, memory_class: str, key: str) -> None:
+        """Move a recalled item to the top, when this session may write."""
 
-        _ = limit
-        return []
-
-    def capture_session_memory_from_user_message(
-        self,
-        session_id: str,
-        content: str,
-    ) -> MemoryRecord | None:
-        """Persist one simple session memory note when the user message looks durable.
-
-        The first implementation favors predictability over sophistication. It
-        stores a session memory note only when the user message is long enough
-        and looks like a request, goal, preference, or session decision.
-        """
-
-        normalized_content = self._normalize_memory_text(content)
-        if not self._should_store_session_memory(normalized_content):
-            return None
-
-        existing_records = self._storage.memories.list_by_session(session_id)
-        if self._is_duplicate_session_memory(normalized_content, existing_records):
-            return None
-
-        memory = MemoryRecord(
-            memory_id=f"mem_{uuid4().hex[:12]}",
-            scope="session",
-            session_id=session_id,
-            content=normalized_content,
-            updated_at=utc_now_iso(),
-        )
-        self._storage.memories.save(memory)
-        return memory
+        if not self._settings.enabled(memory_class) or not self.can_write(session_id):
+            return
+        with self._lock:
+            queues = self._storage.memories.load()
+            if queues.touch(memory_class, key):
+                self._storage.memories.save(queues)
 
     def promote_candidate_memory(
         self,
         session_id: str,
         content: str,
-        scope: str = "session",
-    ) -> MemoryRecord | None:
-        """Persist one *validated* candidate memory extracted when a topic folded.
+        kind: str = "fact",
+    ) -> MemoryItem | None:
+        """Register one *validated* topic-fold candidate in its matching class.
 
-        This is the deliberate channel, distinct from
-        `capture_session_memory_from_user_message`: the summarizer marks candidates
-        and never decides, so nothing reaches storage until a promotion step like
-        this one accepts it. The durability heuristics that guard the automatic
-        path are deliberately not applied — the content was already judged durable
-        by whoever promoted it — but de-duplication still is.
+        The summarizer marks candidates and never decides, so nothing reaches
+        memory until a promotion step like this one accepts it. Returns `None` when
+        nothing was stored, so the candidate stays a candidate.
         """
 
-        normalized_content = self._normalize_memory_text(content)
-        if not normalized_content:
+        text = re.sub(r"\s+", " ", content.strip())
+        if not text:
             return None
-        existing_records = self._storage.memories.list_by_session(session_id)
-        if self._is_duplicate_session_memory(normalized_content, existing_records):
-            return None
-        memory = MemoryRecord(
-            memory_id=f"mem_{uuid4().hex[:12]}",
-            scope=scope,
-            session_id=session_id,
-            content=normalized_content,
-            updated_at=utc_now_iso(),
+        memory_class = _CANDIDATE_CLASSES.get(kind, KEY_INFO)
+        item: MemoryItem = (
+            BehaviorMemory(text=text)
+            if memory_class == BEHAVIOR
+            else KeyInfoMemory(text=text)
         )
-        self._storage.memories.save(memory)
-        return memory
+        return item if self.register(session_id, item) else None
 
-    def build_session_memory_block(self, session_id: str, limit: int = 5) -> str:
-        """Format recent session memory into one compact ACE context block."""
+    # -- Prompt blocks ----------------------------------------------------------
 
-        records = self.list_session_memory(session_id=session_id, limit=limit)
-        if not records:
-            return ""
+    def behavior_block(self, session_id: str) -> str:
+        """Return remembered behavior preferences for the behavior section."""
 
-        lines = ["Session memory:"]
-        for record in records:
-            lines.append(f"- {record.content}")
-        return "\n".join(lines)
+        return self._snapshot(session_id).get(BEHAVIOR, "")
 
-    def _normalize_memory_text(self, content: str) -> str:
-        """Normalize one candidate memory note before scoring or saving."""
+    def conversation_block(self, session_id: str) -> str:
+        """Return abstracts of recent earlier conversations."""
 
-        return re.sub(r"\s+", " ", content.strip())
+        return self._snapshot(session_id).get(CONVERSATION, "")
 
-    def _should_store_session_memory(self, content: str) -> bool:
-        """Return whether a user message is durable enough for session memory.
+    def _snapshot(self, session_id: str) -> dict[str, str]:
+        """Render the prompt-resident classes once per session.
 
-        This intentionally simple algorithm stores only non-trivial user text
-        that looks like a goal, preference, instruction, or session decision.
+        The blocks are fixed at the session's first inference so the system prompt
+        stays stable for prompt caching; memory registered later reaches the next
+        session.
         """
 
-        if len(content) < 16:
-            return False
+        with self._lock:
+            cached = self._snapshots.get(session_id)
+            if cached is not None:
+                return cached
+            queues = self._storage.memories.load()
+            snapshot: dict[str, str] = {}
+            if self._settings.enabled(BEHAVIOR):
+                rules = [item.text for item in queues.items(BEHAVIOR)]
+                if rules:
+                    snapshot[BEHAVIOR] = "\n".join(
+                        [
+                            "Remembered user preferences about how you work. "
+                            + HISTORICAL_NOTE,
+                            *(f"- {rule}" for rule in rules),
+                        ]
+                    )
+            if self._settings.enabled(CONVERSATION):
+                # The session's own topics are already in its context.
+                earlier = [
+                    item
+                    for item in queues.items(CONVERSATION)
+                    if not item.ref.startswith(f"{session_id}#")
+                    and not item.ref.startswith(f"{session_id}@")
+                ]
+                if earlier:
+                    snapshot[CONVERSATION] = "\n".join(
+                        [
+                            "Recent conversations with this user. " + HISTORICAL_NOTE,
+                            *(
+                                f"- {item.title + ': ' if item.title else ''}"
+                                f"{item.abstract} (ref: {item.ref})"
+                                for item in earlier
+                            ),
+                        ]
+                    )
+            self._snapshots[session_id] = snapshot
+            return snapshot
 
-        lowered = content.lower()
-        durable_markers = (
-            "goal",
-            "remember",
-            "prefer",
-            "please",
-            "use ",
-            "we need",
-            "we should",
-            "we will",
-            "i want",
-            "let's",
-            "this session",
-            "important",
-        )
-        return any(marker in lowered for marker in durable_markers)
+    def _on_stop(self) -> None:
+        """Release this process's write lease."""
 
-    def _is_duplicate_session_memory(
-        self,
-        content: str,
-        existing_records: list[MemoryRecord],
-    ) -> bool:
-        """Return whether the candidate memory already exists in this session."""
-
-        normalized_candidate = content.casefold()
-        for record in existing_records:
-            if record.content.casefold() == normalized_candidate:
-                return True
-        return False
+        self._storage.memories.release_lease()

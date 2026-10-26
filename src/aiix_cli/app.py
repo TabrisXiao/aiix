@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
+from pathlib import Path
 from collections import deque
 
 from aiix.bootstrap import build_orchestrator
@@ -110,7 +111,12 @@ def _capture_tool_interaction(
         interactions.append(interaction)
 
 
-def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int:
+def run_cli(
+    log_mode: str | None,
+    api_key: str | None,
+    raw: bool = False,
+    memory_path: Path | None = None,
+) -> int:
     """Run the CLI over the in-process orchestration layer.
 
     The frontend and the orchestrator run in one process and share an in-memory
@@ -131,7 +137,7 @@ def run_cli(log_mode: str | None, api_key: str | None, raw: bool = False) -> int
     # The orchestrator then just loads it on `request.workspace.init`.
     config.ensure_workspace()
     bus = EventBus()
-    orchestrator, _ = build_orchestrator(bus=bus)
+    orchestrator, _ = build_orchestrator(bus=bus, memory_path=memory_path)
     client = GatewayClient(config, bus, core_tool_service=orchestrator)
     protocol = InterfaceProtocol(client)
 
@@ -475,6 +481,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the protocol's structured JSON (handle_input results and backend "
         "events) as indented JSON instead of rendered text — a direct visual check.",
     )
+    parser.add_argument(
+        "--load_memory",
+        type=Path,
+        metavar="PATH",
+        help="Use this memory file (or the memory.json in this folder) instead of "
+        "the workspace's own memory. It is created on first write.",
+    )
     return parser
 
 
@@ -483,7 +496,12 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
-    return run_cli(log_mode=args.log, api_key=args.api_key, raw=args.raw)
+    return run_cli(
+        log_mode=args.log,
+        api_key=args.api_key,
+        raw=args.raw,
+        memory_path=args.load_memory,
+    )
 
 
 if __name__ == "__main__":

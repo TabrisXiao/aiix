@@ -15,10 +15,15 @@
       "engine": "normal_engine",
       "model": "gpt-4.1-mini",
       "instruction_prompt": "",
-      "enable_session_memory": true,
-      "enable_user_profile_memory": false,
-      "enable_long_term_memory": false,
+      "enable_memory": true,
       "max_iterations": 500
+    },
+    "memory": {
+      "conversation": {"enabled": true, "capacity": 20},
+      "experience": {"enabled": true, "capacity": 50},
+      "key_info": {"enabled": true, "capacity": 50},
+      "terms": {"enabled": true, "capacity": 100},
+      "behavior": {"enabled": true, "capacity": 30}
     },
     "engine": {
       "normal_engine": {},

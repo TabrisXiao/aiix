@@ -1332,9 +1332,7 @@ Current safe fields the backend understands:
   entry)
 - `agent_area`
 - `user_system_prompt`
-- `enable_session_memory`
-- `enable_user_profile_memory`
-- `enable_long_term_memory`
+- `enable_memory`
 - `max_iterations`
 - `api_key`
 
@@ -1348,9 +1346,8 @@ Notes:
   working-area prompt from the canonical area registry
 - `user_system_prompt` is optional user-provided text injected after the area and
   behavior guide and before tool-call instructions
-- `enable_session_memory` defaults to on and controls simple session-memory retrieval/write behavior
-- `enable_user_profile_memory` is scaffolded for now and defaults to off
-- `enable_long_term_memory` is scaffolded for now and defaults to off
+- `enable_memory` defaults to on and gates memory capture and recall for the
+  session; the memory store itself is shared by every session
 
 If `session_config` is omitted at session creation, the backend uses the
 workspace's resolved `core.agent` defaults. `request.run.message` never carries

@@ -137,6 +137,21 @@ class AgenticContextEngineer:
                 ),
             ),
         ]
+        # Remembered behavior preferences belong with the behavior guide rather
+        # than among memory notes: they direct how the agent works.
+        memory_enabled = self._memory_service is not None and bool(
+            session_config.get("enable_memory", True)
+        )
+        if memory_enabled:
+            behavior_block = self._memory_service.behavior_block(origin.session_id)
+            if behavior_block:
+                instruction_blocks.append(
+                    InstructionBlock(
+                        kind="behavior_guide",
+                        source="memory:behavior",
+                        content=behavior_block,
+                    )
+                )
         instruction_file = self._load_instruction_prompt(
             session_config.get("instruction_prompt"),
             workspace=origin.workspace,
@@ -165,54 +180,18 @@ class AgenticContextEngineer:
         if frame is not None:
             instruction_blocks.extend(frame.blocks)
 
-        if self._memory_service is not None:
-            if bool(session_config.get("enable_session_memory", True)):
-                session_memory_block = self._memory_service.build_session_memory_block(
-                    session_id=origin.session_id
+        if memory_enabled:
+            conversation_block = self._memory_service.conversation_block(
+                origin.session_id
+            )
+            if conversation_block:
+                instruction_blocks.append(
+                    InstructionBlock(
+                        kind="injection_note",
+                        source="memory:conversation",
+                        content=conversation_block,
+                    )
                 )
-                if session_memory_block:
-                    instruction_blocks.append(
-                        InstructionBlock(
-                            kind="injection_note",
-                            source=f"session:{origin.session_id}",
-                            content=session_memory_block,
-                        )
-                    )
-
-            # Scaffolds for later memory layers. These blocks stay disabled by
-            # default until those memory types have a real implementation.
-            if bool(session_config.get("enable_user_profile_memory", False)):
-                user_profile_records = self._memory_service.list_user_profile_memory()
-                if user_profile_records:
-                    instruction_blocks.append(
-                        InstructionBlock(
-                            kind="injection_note",
-                            source="user_profile",
-                            content=(
-                                "User profile memory:\n"
-                                + "\n".join(
-                                    f"- {record.content}"
-                                    for record in user_profile_records
-                                )
-                            ),
-                        )
-                    )
-            if bool(session_config.get("enable_long_term_memory", False)):
-                long_term_records = self._memory_service.list_long_term_memory()
-                if long_term_records:
-                    instruction_blocks.append(
-                        InstructionBlock(
-                            kind="injection_note",
-                            source="long_term_memory",
-                            content=(
-                                "Long-term memory:\n"
-                                + "\n".join(
-                                    f"- {record.content}"
-                                    for record in long_term_records
-                                )
-                            ),
-                        )
-                    )
 
         if self._module_manager is not None:
             from aiix.modules.contracts import ModuleContextRequest

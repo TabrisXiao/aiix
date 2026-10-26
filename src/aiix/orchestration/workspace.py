@@ -16,7 +16,7 @@ owns at runtime inside the given path::
           session.json  # one self-contained session record
           temp/         # flat artifact directories owned by this session
       profiles/     # cross-session user profile records
-      memories/     # cross-session memory records
+      memory.json   # default memory file shared by every session
 
 Sessions are self-contained — each session file carries its agents and each
 agent's messages and run history — so there is no separate agent, message, or
@@ -52,7 +52,7 @@ CONFIG_FILENAME = "config.json"
 TEMP_DIRNAME = "temp"
 SESSIONS_DIRNAME = "sessions"
 PROFILES_DIRNAME = "profiles"
-MEMORIES_DIRNAME = "memories"
+MEMORY_FILENAME = "memory.json"
 MODULES_DIRNAME = "modules"
 MODULE_DATA_DIRNAME = "module_data"
 
@@ -92,10 +92,10 @@ class Workspace:
         return self.root / PROFILES_DIRNAME
 
     @property
-    def memories_dir(self) -> Path:
-        """Return the cross-session memory folder."""
+    def memory_path(self) -> Path:
+        """Return the default memory file, shared by every session."""
 
-        return self.root / MEMORIES_DIRNAME
+        return self.root / MEMORY_FILENAME
 
     @property
     def modules_dir(self) -> Path:
@@ -118,7 +118,7 @@ class Workspace:
             "temp_dir": str(self.temp_dir),
             "sessions_dir": str(self.sessions_dir),
             "profiles_dir": str(self.profiles_dir),
-            "memories_dir": str(self.memories_dir),
+            "memory_path": str(self.memory_path),
             "modules_dir": str(self.modules_dir),
             "module_data_dir": str(self.module_data_dir),
         }
@@ -171,7 +171,6 @@ def initialize_workspace(path: str | Path) -> Workspace:
             workspace.temp_dir,
             workspace.sessions_dir,
             workspace.profiles_dir,
-            workspace.memories_dir,
             workspace.modules_dir,
             workspace.module_data_dir,
         ):

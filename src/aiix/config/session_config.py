@@ -15,9 +15,7 @@ PERSISTED_CONFIG_KEYS = {
     "credential_name",
     "agent_area",
     "instruction_prompt",
-    "enable_session_memory",
-    "enable_user_profile_memory",
-    "enable_long_term_memory",
+    "enable_memory",
     "max_iterations",
     "engine",
 }
@@ -169,25 +167,11 @@ class SessionConfigManager:
             )
         merged["instruction_prompt"] = instruction_prompt.strip()
 
-        merged["enable_session_memory"] = self._coerce_boolean_config(
-            name="enable_session_memory",
+        merged["enable_memory"] = self._coerce_boolean_config(
+            name="enable_memory",
             value=merged.get(
-                "enable_session_memory",
-                default_config.get("enable_session_memory", True),
-            ),
-        )
-        merged["enable_user_profile_memory"] = self._coerce_boolean_config(
-            name="enable_user_profile_memory",
-            value=merged.get(
-                "enable_user_profile_memory",
-                default_config.get("enable_user_profile_memory", False),
-            ),
-        )
-        merged["enable_long_term_memory"] = self._coerce_boolean_config(
-            name="enable_long_term_memory",
-            value=merged.get(
-                "enable_long_term_memory",
-                default_config.get("enable_long_term_memory", False),
+                "enable_memory",
+                default_config.get("enable_memory", True),
             ),
         )
 

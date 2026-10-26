@@ -86,9 +86,7 @@ def _seed_session(
     session_config = {
         "agent_area": "general",
         "instruction_prompt": "",
-        "enable_session_memory": True,
-        "enable_user_profile_memory": False,
-        "enable_long_term_memory": False,
+        "enable_memory": True,
         "max_iterations": 8,
     }
     messages = []

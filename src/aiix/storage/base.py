@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from aiix.domain.models import MemoryRecord, RuntimeRecord, SessionRecord, UserProfile
+from aiix.domain.memory import MemoryQueues
+from aiix.domain.models import RuntimeRecord, SessionRecord, UserProfile
 
 
 class SessionRepository(Protocol):
@@ -31,19 +32,31 @@ class ProfileRepository(Protocol):
 
 
 class MemoryRepository(Protocol):
-    """Define how memory records are loaded and saved."""
+    """Define how the loaded memory file is read, replaced, and leased.
 
-    def save(self, memory: MemoryRecord) -> None:
-        """Persist one memory record."""
+    One file holds the five memory queues, shared by all sessions. Exactly one
+    session at a time holds the write lease; every other session reads only.
+    Callers hold their own lock across each read-modify-write.
+    """
 
-    def load(self, memory_id: str) -> MemoryRecord | None:
-        """Load one memory record if it exists."""
+    @property
+    def location(self) -> str:
+        """Return a human-readable location of the loaded memory store."""
 
-    def list_by_session(self, session_id: str) -> list[MemoryRecord]:
-        """Return stored session memory records for one session."""
+    def load(self) -> MemoryQueues:
+        """Return every memory queue."""
 
-    def list_by_scope(self, scope: str) -> list[MemoryRecord]:
-        """Return stored memory records for one logical scope."""
+    def save(self, queues: MemoryQueues) -> None:
+        """Replace the stored memory queues."""
+
+    def lease_holder(self) -> tuple[int, str] | None:
+        """Return the live `(pid, session_id)` holding the write lease, if any."""
+
+    def acquire_lease(self, session_id: str) -> str | None:
+        """Take the write lease; return the blocking holder's session id, if any."""
+
+    def release_lease(self, session_id: str | None = None) -> None:
+        """Release this process's write lease."""
 
 
 class RuntimeRepository(Protocol):

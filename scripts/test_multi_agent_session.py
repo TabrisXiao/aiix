@@ -137,7 +137,7 @@ def main() -> int:
             appended_message="Use the nested-agent constraints.",
             agent_config={
                 "agent_area": "software_engineering",
-                "enable_session_memory": False,
+                "enable_memory": False,
             },
         )
         app.session_service.save_message(

@@ -692,6 +692,7 @@ class AiixApp(App[None], inherit_bindings=False):
         *,
         load_session: bool = False,
         replay_path: Path | str | None = None,
+        memory_path: Path | str | None = None,
     ) -> None:
         """Compose the shared interface stack with an optional key override."""
 
@@ -700,6 +701,8 @@ class AiixApp(App[None], inherit_bindings=False):
         self.theme = AIIX_THEME.name
         if load_session and replay_path is not None:
             raise ValueError("A replay cannot also load an existing session.")
+        if memory_path is not None and replay_path is not None:
+            raise ValueError("A replay runs isolated and cannot load a memory file.")
         self._replay = None
         self._replay_workspace: tempfile.TemporaryDirectory[str] | None = None
         if replay_path is not None:
@@ -720,6 +723,7 @@ class AiixApp(App[None], inherit_bindings=False):
             model_gateway=(
                 self._replay.mock_agent if self._replay is not None else None
             ),
+            memory_path=Path(memory_path) if memory_path is not None else None,
         )
         self._history_lock = threading.Lock()
         self._history_entries: list[str] = []
@@ -2378,6 +2382,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Run a mock replay session automatically from a replay JSON file.",
     )
+    parser.add_argument(
+        "--load_memory",
+        type=Path,
+        metavar="PATH",
+        help="Use this memory file (or the memory.json in this folder) instead of "
+        "the workspace's own memory. It is created on first write.",
+    )
     return parser
 
 
@@ -2391,6 +2402,7 @@ def main(argv: list[str] | None = None) -> int:
             api_key=args.api_key,
             load_session=args.load,
             replay_path=args.replay,
+            memory_path=args.load_memory,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         parser.error(str(exc))

@@ -82,7 +82,7 @@ def main() -> int:
                 task_name="debug dump coverage",
                 agent_config={
                     "agent_area": "software_engineering",
-                    "enable_session_memory": False,
+                    "enable_memory": False,
                 },
             )
             original_cwd = Path.cwd()

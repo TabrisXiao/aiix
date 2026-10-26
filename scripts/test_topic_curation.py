@@ -149,15 +149,25 @@ def _test_candidate_memory_promotion(root: Path) -> None:
     assert len(candidates) == 2
     assert all(item.status == "candidate" for _, item in candidates)
     # Nothing is auto-committed: the candidates are not in memory yet.
-    assert app.memory_service.list_session_memory(session_id) == []
+    assert app.memory_service.list_items("behavior") == []
 
+    # A session without the write lease promotes nothing; candidates stay put.
+    assert topics.promote_candidate_memories(session_id, app.memory_service) == []
+    assert len(topics.collect_candidate_memories(session_id)) == 2
+
+    assert app.memory_service.claim(session_id)
     promoted = topics.promote_candidate_memories(session_id, app.memory_service)
     assert sorted(promoted) == [
         "Prefers explicit batch sizes.",
         "Runs the suite before every commit.",
     ]
-    stored = {record.content for record in app.memory_service.list_session_memory(session_id)}
-    assert stored == set(promoted)
+    # Preferences and behaviors about the agent's conduct land in behavior memory.
+    stored = [item.text for item in app.memory_service.list_items("behavior")]
+    assert sorted(stored) == [
+        "Prefers explicit batch sizes.",
+        "Runs the suite before every commit.",
+    ]
+    app.memory_service.release()
     state = topics.get_state(session_id)
     assert all(
         item.status == "promoted" for item in state.nodes[folding].candidate_memories

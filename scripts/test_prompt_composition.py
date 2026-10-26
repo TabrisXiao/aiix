@@ -23,14 +23,11 @@ from aiix.runtime.tool_registry import ToolDefinition
 
 
 class _Memory:
-    def build_session_memory_block(self, session_id: str) -> str:
-        return f"Session memory for {session_id}."
+    def behavior_block(self, session_id: str) -> str:
+        return f"Remembered behavior for {session_id}."
 
-    def list_user_profile_memory(self):
-        return []
-
-    def list_long_term_memory(self):
-        return []
+    def conversation_block(self, session_id: str) -> str:
+        return f"Recent conversations before {session_id}."
 
 
 class _Modules:
@@ -119,11 +116,12 @@ def main() -> int:
         session_config={
             "agent_area": "code_review",
             "instruction_prompt": str(instruction_file),
-            "enable_session_memory": True,
+            "enable_memory": True,
         },
     )
     assert [block.kind for block in main_context.instructions] == [
         "working_area",
+        "behavior_guide",
         "behavior_guide",
         "injection_note",
         "injection_note",
@@ -133,8 +131,9 @@ def main() -> int:
     assert [block.source for block in main_context.instructions] == [
         "prompt:areas/code_review",
         "prompt:behaviors/main_agent",
+        "memory:behavior",
         f"file:{instruction_file}",
-        "session:sess_prompt",
+        "memory:conversation",
         "module:demo",
         "prompt:tools/main_agent",
     ]
@@ -153,7 +152,7 @@ def main() -> int:
         tools=[_tool()],
         session_config={
             "agent_area": "software_engineering",
-            "enable_session_memory": False,
+            "enable_memory": False,
         },
     )
     assert subagent_context.instructions[0].source == (

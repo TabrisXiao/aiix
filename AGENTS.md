@@ -221,6 +221,10 @@ manager recovery/cancellation/retention.
 ## Data and configuration
 
 - Session/runtime/message records: `src/aiix/domain/models.py`
+- Session-independent memory: five sliding-queue classes in
+  `src/aiix/domain/memory.py`, one shared memory file per workspace (`memory.json`,
+  or `--load_memory <path>`) with an exclusive write lease, `core.memory` settings
+  in `src/aiix/config/memory_settings.py`; design and status in `docs/memory.md`
 - Canonical model-facing records: `src/aiix/domain/inference.py`
 - Filesystem repositories and layout: `src/aiix/storage/filesystem.py`
 - Feature-module framework and guide: `src/aiix/modules/`, `docs/modules.md`
@@ -272,6 +276,7 @@ Focused architecture checks:
   `test_tui_interface.py`
 - mock-agent workflow replay: `test_replay_module.py`
 - optional feature modules: `test_module_system.py`
+- memory store and `--load_memory`: `test_memory_store.py`
 - agent context dumps: `test_agent_context_dump.py`
 - topic context frame: `test_topic_state.py`, `test_topic_runtime.py`,
   `test_topic_tools.py`, `test_topic_subdivide.py`, `test_topic_rollback.py`,

@@ -812,12 +812,12 @@ its beginning. The stage-1 skip rule (§6.2) prevents double inference on turn o
 
 ### 11.2 Memory
 
-`capture_session_memory_from_user_message` continues untouched (it is orthogonal,
-message-level). Topic folding adds the *deliberate* channel: summarizer-extracted
+`capture_from_user_message` continues untouched (it is orthogonal, message-level).
+Topic folding adds the *deliberate* channel: summarizer-extracted
 `candidate_memories` sit on the node until a promotion step (user command or a
-future curator pass) validates them into `SimpleMemoryService` — matching both the
-idea doc ("validated before promotion, rather than auto-committed") and the
-existing scaffold flags (`enable_user_profile_memory`, `enable_long_term_memory`).
+future curator pass) validates them into the session-independent memory store
+through `SimpleMemoryService.promote_candidate_memory`, keeping their kind —
+matching the idea doc ("validated before promotion, rather than auto-committed").
 
 ### 11.3 Subagents and the workflow module
 

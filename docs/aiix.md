@@ -338,7 +338,7 @@ The normal chat path is:
 5. `AgentTurnExecutor` records crash-recovery metadata, optionally triages the first
    human message, builds a request-correlated `GatewayEventSink`, and calls the
    runtime's `AgentRuntime` engine.
-6. `AgentRuntime` persists the input, captures eligible session memory, rebuilds the
+6. `AgentRuntime` persists the input, captures eligible memory, rebuilds the
    agent's canonical conversation, and enters the model/tool loop.
 7. `AgenticContextEngineer` assembles ordered prompt blocks, enabled memory blocks,
    canonical messages, tool definitions, origin, target model, and options into a
@@ -570,12 +570,43 @@ The storage layer is defined by repository protocols. The current adapter,
     temp/<artifact_id>/
   runtimes/<runtime_id>.json
   profiles/<user_id>.json
-  memories/<memory_id>.json
+  memory.json
   modules/<module_id>/
   module_data/<module_id>/
   temp/<artifact_id>/
   dev_act_records/<process-run>.jsonl
 ```
+
+### Memory
+
+Memory is independent of sessions; `docs/memory.md` is the full design. One
+`SimpleMemoryService` per workspace owns one memory file shared by every session:
+`<workspace>/memory.json` by default, or the file a frontend passed with
+`--load_memory <path>` (a folder means its `memory.json`).
+`build_orchestrator(memory_path=...)` carries that path into
+`FilesystemStorageProvider`, and `FilesystemMemoryRepository` is the only code that
+reads or writes the file (atomically) and its lease.
+
+The file holds five classes, each a most-recent-first queue of minimal items
+(`aiix/domain/memory.py`): `conversation`, `experience`, `key_info`, `terms`, and
+`behavior`. Registering inserts at the top (same key replaces) and evicts the tail
+past the class capacity; a recall moves an item to the top. `core.memory.<class>`
+sets `enabled` and `capacity`; the session's `enable_memory` is the master switch
+and is off for subagents.
+
+Writes need the exclusive write lease in `<memory file>.lock`. The orchestrator
+claims it for a session on create and resume (within one process the session
+claimed last holds it), releases it on session stop, and the service releases it at
+shutdown. A lease held by another live process leaves this one read-only; a stale
+lease is taken over.
+
+`AgenticContextEngineer` renders behavior memory into the behavior section
+(`memory:behavior`) and other sessions' conversation abstracts as a memory note
+(`memory:conversation`), both fixed at the session's first inference and marked as
+historical. Experience, key information, and terms are recalled only by search.
+Topic-fold candidates are promoted into `behavior` or `key_info` by
+`TopicService.promote_candidate_memories`. The memory tools, the memory worker, and
+conversation registration are not implemented yet (`docs/memory.md` §6).
 
 A session directory collects its self-contained record and every temporary artifact
 owned by that session. Its `temp/` directory is flat: each direct child is one

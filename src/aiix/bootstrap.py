@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from aiix.config.agent_areas import AgentAreaRegistry
+from aiix.config.memory_settings import MemorySettings
 from aiix.config.models import ModelCatalog
 from aiix.config.prompt_collection import PromptCollection
 from aiix.config.session_config import (
@@ -166,6 +167,8 @@ def build_application(
     external_modules_root: Path | None = None,
     conduit_factory: "Callable[[str], object] | None" = None,
     event_publisher: "Callable[[object], None] | None" = None,
+    memory_path: Path | None = None,
+    memory_defaults: dict | None = None,
 ) -> ApplicationContext:
     """Create the default application wiring for the local prototype.
 
@@ -178,6 +181,9 @@ def build_application(
 
     `conduit_factory` mints each runtime's port conduit, bound to its id. Omit it and
     runtimes hold none, which suits a read-only build that never routes anything.
+
+    `memory_path` selects the memory file shared by every session; omit it for the
+    workspace's own `memory.json`.
 
     Building an application never recovers runtimes. Recovery *writes* — it marks
     runtimes it cannot account for as lost and reports that loss to their parents — so
@@ -193,7 +199,7 @@ def build_application(
         resolved_data_root = Path(env_data_root)
     else:
         resolved_data_root = Path.cwd() / "data"
-    storage = FilesystemStorageProvider(resolved_data_root)
+    storage = FilesystemStorageProvider(resolved_data_root, memory_path=memory_path)
     secret_store = InMemorySecretStore()
     prompt_collection = PromptCollection()
     area_registry = AgentAreaRegistry(prompt_collection=prompt_collection)
@@ -239,7 +245,14 @@ def build_application(
         config_manager=config_manager,
         workspace=str(resolved_data_root),
     )
-    memory_service = SimpleMemoryService(storage=storage)
+    memory_service = SimpleMemoryService(
+        storage=storage,
+        settings=MemorySettings.from_dict(
+            memory_defaults
+            if isinstance(memory_defaults, dict)
+            else bundled_core.get("memory")
+        ),
+    )
     resolved_engine_defaults = (
         engine_defaults
         if isinstance(engine_defaults, dict)
@@ -526,6 +539,7 @@ def build_application(
 def build_orchestrator(
     model_gateway: ModelGateway | None = None,
     bus: "EventBus | None" = None,
+    memory_path: Path | None = None,
 ) -> "tuple[Orchestrator, EventBus]":
     """Wire the in-process orchestration layer with full tool inversion.
 
@@ -534,6 +548,9 @@ def build_orchestrator(
     establishes the workspace, so storage and config are always bound to a real
     workspace folder. Tool calls round-trip through the runtime-owned request
     controller via `RuntimeToolGateway`.
+
+    `memory_path` is the memory file a frontend loaded with `--load_memory`; every
+    workspace this orchestrator initializes shares it instead of its `memory.json`.
     """
 
     from aiix.orchestration.event_bus import EventBus
@@ -587,6 +604,7 @@ def build_orchestrator(
         internet_defaults = core_config.get("internet")
         runtime_defaults = core_config.get("runtime")
         modules_config = core_config.get("modules")
+        memory_defaults = core_config.get("memory")
         if modules_config is not None and not isinstance(modules_config, dict):
             raise ValueError("core.modules must be an object.")
         return build_application(
@@ -608,6 +626,10 @@ def build_orchestrator(
             modules_config=modules_config,
             conduit_factory=for_runtime,
             event_publisher=publish_event,
+            memory_path=memory_path,
+            memory_defaults=(
+                memory_defaults if isinstance(memory_defaults, dict) else None
+            ),
         )
 
     orchestrator = Orchestrator(context_factory, shared_bus)
