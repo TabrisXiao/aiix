@@ -40,6 +40,7 @@ from aiix.runtime.memory_conversation import (
     ConversationMemoryRecorder,
     RecallConfirmationPolicy,
 )
+from aiix.runtime.memory_experience import ExperienceSweeper
 from aiix.runtime.memory_tools import (
     MEMORY_TOOL_DEFINITIONS,
     MemoryToolService,
@@ -128,6 +129,8 @@ class ApplicationContext:
     memory_tool_registry: ToolRegistry
     # Records conversation memory and serves `recall_context`.
     memory_conversations: ConversationMemoryRecorder
+    # Sweeps completed main-agent turns for diagnosed, unregistered failures.
+    experience_sweeper: ExperienceSweeper
     module_manager: ModuleManager
     # How one agent turn runs. None in a composition with no outbound route, which is
     # what a read-only diagnostic build is: it can read state but cannot run a turn.
@@ -168,6 +171,11 @@ class ApplicationContext:
         for registry in self.agent_tool_registries:
             registry.start()
         self.runtime_retention.start()
+
+
+# How long the main agent waits, before a model call, for its finished subagents'
+# lessons to be filed in one worker call; the turn carries on if it runs out.
+SUBAGENT_LESSON_FILING_SECONDS = 60.0
 
 
 def build_application(
@@ -427,6 +435,9 @@ def build_application(
             tool_call_policy=shell_policy,
             tool_gateway=tool_gateway,
             area_registry=area_registry,
+            # Lessons are extracted at the end of each subagent turn, before its
+            # result reaches the parent; only the main agent's loop files them.
+            turn_observer=experience_sweeper.on_subagent_turn_finished,
         )
 
     subagent_service = SubagentService(
@@ -455,9 +466,10 @@ def build_application(
         exec_tool_registry.register(definition, handler)
     # Memory tools are advertised to main agents only; the memory runtime executes
     # them from its own registry.
+    memory_worker = MemoryWorker(resolved_model_gateway, prompt_collection)
     memory_tools = MemoryToolService(
         memory_service,
-        MemoryWorker(resolved_model_gateway, prompt_collection),
+        memory_worker,
         session_service.get_agent_config,
     )
     memory_tool_registry = memory_tools.build_registry()
@@ -467,11 +479,35 @@ def build_application(
         topic_service,
         TopicSummarizer(resolved_model_gateway, topic_settings, prompt_collection),
         memory_tools.submit,
+        worker=memory_worker,
     )
     memory_tool_registry.register(
         RECALL_CONTEXT_DEFINITION, memory_conversations.recall_context
     )
     topic_service.set_fold_listener(memory_conversations.on_topic_folded)
+    # Main-agent turns that met a failure the agent did not register are swept for
+    # diagnosed lessons after they complete.
+    def runtime_live(runtime_id: str) -> bool:
+        snapshot = runtime_registry.snapshot(runtime_id)
+        return snapshot is not None and snapshot.status in ("idle", "active")
+
+    experience_sweeper = ExperienceSweeper(
+        memory_service,
+        memory_worker,
+        session_service,
+        memory_tools.submit,
+        runtime_live=runtime_live,
+    )
+
+    def file_subagent_lessons(session_id: str, runtime_id: str) -> None:
+        """Before the main agent responds, file what its finished subagents learned."""
+
+        _ = runtime_id
+        if experience_sweeper.ready_to_file(session_id):
+            memory_tools.run_and_wait(
+                lambda: experience_sweeper.file_pending(session_id),
+                SUBAGENT_LESSON_FILING_SECONDS,
+            )
     # Only the main agent can recall earlier conversations, and the first recall
     # into each earlier session asks the user.
     main_tool_call_policy = RecallConfirmationPolicy(shell_policy, memory_conversations)
@@ -510,6 +546,8 @@ def build_application(
             "tool_call_policy": main_tool_call_policy,
             "tool_gateway": tool_gateway,
             "area_registry": area_registry,
+            "turn_observer": experience_sweeper.on_turn_finished,
+            "before_inference": file_subagent_lessons,
         }
         if SessionService.session_agent_engine(session) == TOPIC_CONTEXT_ENGINE:
             return TopicAgentRuntime(
@@ -583,6 +621,7 @@ def build_application(
         memory_tools=memory_tools,
         memory_tool_registry=memory_tool_registry,
         memory_conversations=memory_conversations,
+        experience_sweeper=experience_sweeper,
         module_manager=module_manager,
     )
 

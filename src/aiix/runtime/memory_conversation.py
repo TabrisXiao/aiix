@@ -30,8 +30,13 @@ from aiix.domain.protocol import utc_now_iso
 from aiix.domain.topics import TopicNode
 from aiix.orchestration.session_service import SessionService
 from aiix.orchestration.topic_service import FoldedTopic, TopicService
-from aiix.runtime.memory import HISTORICAL_NOTE, SimpleMemoryService
-from aiix.runtime.memory_tools import MEMORY_RUNTIME_KIND, MEMORY_TOOL_GROUP
+from aiix.runtime.memory import HISTORICAL_NOTE, SimpleMemoryService, candidate_class
+from aiix.runtime.memory_tools import (
+    MEMORY_RUNTIME_KIND,
+    MEMORY_TOOL_GROUP,
+    MemoryWorker,
+    looks_like_secret,
+)
 from aiix.runtime.tool_policy import ToolCallPolicy, ToolCallPolicyDecision
 from aiix.runtime.tool_registry import ToolDefinition, ToolExecutionContext, ToolResult
 from aiix.runtime.topic_classifier import TopicSummarizer
@@ -93,7 +98,10 @@ def ref_session(ref: str) -> str | None:
 class ConversationMemoryRecorder:
     """Record conversation memory and serve `recall_context`.
 
-    `submit` runs work on the memory worker, off every agent turn.
+    `submit` runs work on the memory worker, off every agent turn. With a
+    `worker`, the memory candidates a folding topic's summary marked are filed
+    through it as well: the worker adds, updates, or rejects each one, and the
+    candidate's status records the outcome.
     """
 
     def __init__(
@@ -103,7 +111,9 @@ class ConversationMemoryRecorder:
         topic_service: TopicService,
         summarizer: TopicSummarizer,
         submit: Callable[[Callable[[], None]], None],
+        worker: MemoryWorker | None = None,
     ) -> None:
+        self._worker = worker
         self._memory = memory_service
         self._sessions = session_service
         self._topics = topic_service
@@ -120,16 +130,54 @@ class ConversationMemoryRecorder:
         if not self._memory_enabled(folded.session_id):
             return
         abstract = folded.abstract.strip() or folded.goal.strip()
-        if not abstract:
-            return
-        self._memory.register(
-            folded.session_id,
-            ConversationMemory(
-                title=folded.title.strip(),
-                abstract=abstract,
-                ref=f"{folded.session_id}#{folded.topic_id}",
-            ),
-        )
+        if abstract:
+            self._memory.register(
+                folded.session_id,
+                ConversationMemory(
+                    title=folded.title.strip(),
+                    abstract=abstract,
+                    ref=f"{folded.session_id}#{folded.topic_id}",
+                ),
+            )
+        if self._worker is not None and self._memory.can_write(folded.session_id):
+            self._submit(
+                lambda: self.promote_candidates(folded.session_id, folded.topic_id)
+            )
+
+    def promote_candidates(self, session_id: str, topic_id: str) -> int:
+        """File one folded topic's pending candidates through the worker."""
+
+        if self._worker is None:
+            return 0
+        config = self._main_config(session_id)
+        promoted = 0
+        for owner_id, candidate in self._topics.collect_candidate_memories(session_id):
+            if owner_id != topic_id:
+                continue
+            memory_class = candidate_class(candidate.kind)
+            if not self._memory.settings.enabled(memory_class):
+                continue
+            if not self._memory.can_write(session_id):
+                # The lease moved on; leave the rest as candidates.
+                return promoted
+            filed = self._worker.file_note(
+                config,
+                memory_class,
+                candidate.content,
+                self._memory.list_items(memory_class),
+            )
+            item = filed.item
+            if item is None or looks_like_secret(" ".join(item.to_dict().values())):
+                status = "rejected"
+            elif self._memory.register(session_id, item, replaces=filed.replaces):
+                status = "promoted"
+                promoted += 1
+            else:
+                continue
+            self._topics.set_candidate_status(
+                session_id, topic_id=owner_id, content=candidate.content, status=status
+            )
+        return promoted
 
     def session_ended(self, session_id: str | None) -> None:
         """Queue the end-of-session record for `session_id` on the memory worker."""

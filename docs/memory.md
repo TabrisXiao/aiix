@@ -152,10 +152,34 @@ The user's preferences about how the agent works.
   off the agent's turn, so registration never slows or fails a turn.
 - **Search.** `memory_search(class, query)` is answered by the same worker: an
   exact key match first, then a model match over the class queue.
-- **Code backstops.** Topic close registers conversation memory deterministically.
-  A turn-end failure sweep hands the worker any failed tool calls the agent did not
-  register as experience, together with its follow-up; the worker registers an
-  experience only when the cause was identified.
+- **Code backstops.** Topic close registers conversation memory deterministically,
+  and the memory candidates its summary marked are filed through the worker (add,
+  update, or reject); each candidate's status records the outcome, and a candidate
+  whose lease moved on stays pending for `TopicService.promote_candidate_memories`.
+- **Failure sweep.** After each completed main-agent turn, `ExperienceSweeper`
+  checks that turn's tool results. A failure is a result with `success: false` or a
+  non-zero `return_code`, except memory tools and calls the user rejected. When one
+  failed and the agent registered no experience itself during the turn, the worker
+  reads the turn (12,000 characters, keeping its start and end, failures marked
+  FAILED) through `internal/memory_experience_sweep` and records at most three
+  lessons, only where the cause was identified. Turns without a failure cost no
+  model call.
+- **Subagent turns.** Subagent work is swept too, but a subagent never writes
+  memory. At the end of each completed subagent turn, before its result reaches the
+  main agent, one worker call *extracts* that turn's lessons without consulting the
+  queue (none for a turn without a failure). They are saved in the subagent's own
+  agent record (`metadata.memory_pending_lessons`), so they are durable and stay
+  with the work that taught them. Right before the main agent's next model call,
+  once no subagent of the session is still running, its loop waits (up to 60
+  seconds) while one worker call files every pending lesson against the
+  experience queue as it is then, through `internal/memory_experience_file` (add,
+  merge into an existing item, or leave out); the pending lists are then cleared.
+  A subagent counts as running until its last turn ended `completed`, `failed`, or
+  `interrupted`, or its runtime is no longer live. Every write from subagent work
+  therefore happens in the main agent's loop, serialized with all other memory
+  writes on the worker. Model calls: one per subagent turn that met a failure,
+  plus one for the whole batch. The main agent's `enable_memory` switch and model
+  govern its subagents' sweeps; a subagent's own config always has memory off.
 - **Ownership.** The memory tools run in one shared `MemoryRuntime` per
   orchestrator, like `internet_access`. It admits only a session's main agent;
   subagents are never shown the tools, and a session with `enable_memory` off is
@@ -182,7 +206,17 @@ The lease is recorded beside the memory file in `<memory file>.lock` as
   without it. Reads always work. The one exception is an ending session's
   conversation record, written under process authority (§3.1).
 
-## 6. Status
+## 6. Open issues
+
+- **Subagents that do not finish normally.** Only completed subagent turns are
+  extracted for lessons. A subagent that fails, is interrupted, or crashes is
+  skipped, although those runs may hold the most useful lessons. This belongs to a
+  wider subagent diagnostics topic, outside memory: the parent should see each
+  subagent's real end state (completed, failed, interrupted, crashed), be told when
+  one did not finish normally, and be able to inspect that subagent's context.
+  Deferred; to be designed separately.
+
+## 7. Status
 
 | Part | Status |
 | --- | --- |
@@ -190,11 +224,11 @@ The lease is recorded beside the memory file in `<memory file>.lock` as
 | Sliding queues, per-class switches and capacities (`core.memory`) | Done |
 | Exclusive write lease | Done |
 | Behavior rendered in the behavior section; conversation abstracts in the prompt | Done |
-| Topic-fold candidates promoted into `behavior` / `key_info` | Done (promotion step still manual) |
+| Topic-fold candidates promoted into `behavior` / `key_info` | Done (filed through the worker at fold) |
 | Keyword-heuristic capture | Removed |
 | Phase 2: shared memory runtime, `memory_register`, `memory_search` (experience, key info, terms) | Done |
 | Phase 3: conversation registration at topic close / session end, `recall_context` | Done |
-| Phase 4: turn-end failure sweep | Planned |
+| Phase 4: turn-end failure sweep | Done |
 
 Code: `src/aiix/domain/memory.py` (items and queues), `src/aiix/config/memory_settings.py`
 (`core.memory`), `src/aiix/storage/filesystem.py` (`FilesystemMemoryRepository`,
@@ -203,7 +237,11 @@ placement in `src/aiix/runtime/agentic_context_engineering.py`, tools and worker
 `src/aiix/runtime/memory_tools.py`, the runtime in `src/aiix/runtime/runtime_modules.py`
 (`MemoryRuntime`) and `src/aiix/orchestration/orchestrator.py`, prompts
 `behaviors/memory.md`, `internal/memory_register.md`, `internal/memory_search.md`;
-conversation recording, `recall_context`, and its approval policy in
-`src/aiix/runtime/memory_conversation.py`, with the fold listener on `TopicService`.
+conversation recording, candidate filing, `recall_context`, and its approval policy
+in `src/aiix/runtime/memory_conversation.py`, with the fold listener on
+`TopicService`; the failure sweep in `src/aiix/runtime/memory_experience.py` with
+`internal/memory_experience_sweep.md`, fed by `AgentRuntime`'s `turn_observer`
+(main and subagent engines) and `before_inference` (main engine), and
+`internal/memory_experience_file.md` for filing subagent lessons.
 Tests: `scripts/test_memory_store.py`, `scripts/test_memory_tools.py`,
-`scripts/test_memory_conversation.py`.
+`scripts/test_memory_conversation.py`, `scripts/test_memory_experience.py`.

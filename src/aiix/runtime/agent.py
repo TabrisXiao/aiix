@@ -287,11 +287,21 @@ class AgentRuntime(AiixUnit):
         system_prompt: str | None = None,
         max_iterations: int = 8,
         area_registry: AgentAreaRegistry | None = None,
+        turn_observer: Callable[[str, str, int], None] | None = None,
+        before_inference: Callable[[str, str], None] | None = None,
     ) -> None:
         """Store the runtime dependencies needed for one loop execution.
 
         `tool_registry` supplies the tool *definitions* advertised to the model.
         Tool *execution* always goes through the required `tool_gateway`.
+
+        `turn_observer(session_id, runtime_id, start_index)` is told about each
+        completed turn, with the transcript index where the turn began. It must
+        not block; its failures never affect the turn.
+
+        `before_inference(session_id, runtime_id)` runs before every model call,
+        after queued instructions are applied. It may block briefly; its failures
+        never affect the turn.
         """
 
         super().__init__()
@@ -307,7 +317,30 @@ class AgentRuntime(AiixUnit):
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
         self._area_registry = area_registry or AgentAreaRegistry()
+        self._turn_observer = turn_observer
+        self._before_inference = before_inference
         self.start()
+
+    def _run_before_inference(self, session_id: str, runtime_id: str) -> None:
+        if self._before_inference is None:
+            return
+        try:
+            self._before_inference(session_id, runtime_id)
+        except Exception:  # noqa: BLE001 - a hook never fails the turn
+            pass
+
+    def _notify_turn_finished(
+        self,
+        session_id: str,
+        runtime_id: str,
+        start_index: int,
+    ) -> None:
+        if self._turn_observer is None:
+            return
+        try:
+            self._turn_observer(session_id, runtime_id, start_index)
+        except Exception:  # noqa: BLE001 - an observer never fails the turn
+            pass
 
     def list_tool_definitions(
         self,
@@ -385,6 +418,8 @@ class AgentRuntime(AiixUnit):
         )
         if input_role not in {"agent", "user"}:
             raise ValueError(f"Unsupported agent input role: {input_role}")
+        # The transcript is append-only, so this turn is everything from here on.
+        turn_start_index = len(active_agent.messages)
         # A turn may start with no message of its own: a runtime woken because its
         # inbox holds queued work has nothing to append, and drains that work at the
         # loop's first safe checkpoint instead.
@@ -569,6 +604,7 @@ class AgentRuntime(AiixUnit):
             for _ in range(max_iterations):
                 self._raise_if_cancelled(cancellation)
                 apply_pending_instructions()
+                self._run_before_inference(session_id, resolved_runtime_id)
                 canonical_context = self._context_engineer.prepare_context(
                     frame=self._frame_for_iteration(
                         session_id=session_id,
@@ -641,6 +677,9 @@ class AgentRuntime(AiixUnit):
                         run_status="completed",
                         session_config=session_config,
                         usage_snapshots=usage_snapshots,
+                    )
+                    self._notify_turn_finished(
+                        session_id, resolved_runtime_id, turn_start_index
                     )
                     return AgentRunResult(
                         turn_signature=turn_signature,

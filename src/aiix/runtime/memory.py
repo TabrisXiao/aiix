@@ -32,6 +32,12 @@ _CANDIDATE_CLASSES = {
 }
 
 
+def candidate_class(kind: str) -> str:
+    """Return the memory class a topic-fold candidate of `kind` belongs to."""
+
+    return _CANDIDATE_CLASSES.get(kind, KEY_INFO)
+
+
 class SimpleMemoryService(AiixUnit):
     """Own the memory file every session shares, and its exclusive write lease.
 
@@ -176,7 +182,7 @@ class SimpleMemoryService(AiixUnit):
         text = re.sub(r"\s+", " ", content.strip())
         if not text:
             return None
-        memory_class = _CANDIDATE_CLASSES.get(kind, KEY_INFO)
+        memory_class = candidate_class(kind)
         item: MemoryItem = (
             BehaviorMemory(text=text)
             if memory_class == BEHAVIOR

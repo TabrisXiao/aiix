@@ -1303,22 +1303,33 @@ class TopicService:
             if record is None:
                 continue
             promoted.append(candidate.content)
-
-            def mutate(
-                state: TopicState,
-                session: SessionRecord,
-                _owner: str = owner_id,
-                _content: str = candidate.content,
-            ) -> None:
-                node = state.nodes.get(_owner)
-                if node is None:
-                    return
-                for item in node.candidate_memories:
-                    if item.status == "candidate" and item.content == _content:
-                        item.status = "promoted"
-
-            self._sessions.mutate_topic_state(session_id, mutate)
+            self.set_candidate_status(
+                session_id,
+                topic_id=owner_id,
+                content=candidate.content,
+                status="promoted",
+            )
         return promoted
+
+    def set_candidate_status(
+        self,
+        session_id: str,
+        *,
+        topic_id: str,
+        content: str,
+        status: str,
+    ) -> None:
+        """Record the outcome of one still-pending candidate memory."""
+
+        def mutate(state: TopicState, session: SessionRecord) -> None:
+            node = state.nodes.get(topic_id)
+            if node is None:
+                return
+            for item in node.candidate_memories:
+                if item.status == "candidate" and item.content == content:
+                    item.status = status
+
+        self._sessions.mutate_topic_state(session_id, mutate)
 
     # -- Internals -------------------------------------------------------------
 

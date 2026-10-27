@@ -123,7 +123,9 @@ runtime record, worker, or operation artifact is published.
 - Only main agents get `memory_register`, `memory_search`, and `recall_context`
   (tool group `memory`); the memory runtime refuses any other caller, memory writes
   need the memory file's exclusive write lease, and the first `recall_context` into
-  each earlier session needs the user's approval.
+  each earlier session needs the user's approval. Subagent turns are swept for
+  lessons, but those are filed only from the main agent's loop, before its next
+  model call.
 - Shell start/status/wait/read/cancel are tool operations inside that same runtime;
   do not create a job runtime, job port, self-addressed package, or runtime record.
 - Frontends render `signal.tool.completed` as shell success only for foreground
@@ -184,7 +186,7 @@ runtime record, worker, or operation artifact is published.
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |
 | Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
 | Internet access | `runtime/internet_access.py` | runtime modules, tool routing, agent areas, retention, privacy/security tests |
-| Memory | `docs/memory.md`, `runtime/memory.py`, `runtime/memory_tools.py`, `runtime/memory_conversation.py` | `domain/memory.py`, storage lease, memory runtime in `orchestrator.py`, ACE placement, memory tests |
+| Memory | `docs/memory.md`, `runtime/memory.py`, `runtime/memory_tools.py`, `runtime/memory_conversation.py`, `runtime/memory_experience.py` | `domain/memory.py`, storage lease, memory runtime in `orchestrator.py`, ACE placement, memory tests |
 | Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
 | Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
@@ -285,6 +287,7 @@ Focused architecture checks:
 - memory store and `--load_memory`: `test_memory_store.py`
 - memory tools, worker, and memory runtime: `test_memory_tools.py`
 - conversation memory and `recall_context`: `test_memory_conversation.py`
+- turn-end failure sweep: `test_memory_experience.py`
 - agent context dumps: `test_agent_context_dump.py`
 - topic context frame: `test_topic_state.py`, `test_topic_runtime.py`,
   `test_topic_tools.py`, `test_topic_subdivide.py`, `test_topic_rollback.py`,

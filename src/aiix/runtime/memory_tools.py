@@ -250,6 +250,75 @@ class MemoryWorker:
                     matches.append(index)
         return matches[:_MAX_MATCHES]
 
+    def sweep_failures(
+        self,
+        session_config: dict[str, Any],
+        trace: str,
+        existing: list[MemoryItem],
+    ) -> list[FiledMemory]:
+        """Extract diagnosed-failure lessons from one turn's trace, if any."""
+
+        decision = self._complete(
+            session_config,
+            "internal/memory_experience_sweep",
+            f"Existing experience items:\n{_numbered(existing)}\n\nTurn:\n{trace}",
+        )
+        return _parse_experiences(decision, existing, limit=3)
+
+    def file_lessons(
+        self,
+        session_config: dict[str, Any],
+        lessons: list[MemoryItem],
+        existing: list[MemoryItem],
+    ) -> list[FiledMemory] | None:
+        """File new lessons against the experience queue in one call.
+
+        Returns `None` when the call failed, so the caller can tell a failure from
+        a decision to keep nothing.
+        """
+
+        decision = self._complete(
+            session_config,
+            "internal/memory_experience_file",
+            f"Existing experience items:\n{_numbered(existing)}\n\n"
+            f"New lessons:\n{_numbered(lessons)}",
+        )
+        if decision is None or not isinstance(decision.get("experiences"), list):
+            return None
+        return _parse_experiences(decision, existing, limit=len(lessons))
+
+
+def _parse_experiences(
+    decision: dict[str, Any] | None,
+    existing: list[MemoryItem],
+    *,
+    limit: int,
+) -> list[FiledMemory]:
+    """Read an `{"experiences": [...]}` reply into filed experience items."""
+
+    raw_items = decision.get("experiences") if decision is not None else None
+    if not isinstance(raw_items, list):
+        return []
+    filed: list[FiledMemory] = []
+    for raw in raw_items[: max(limit, 0)]:
+        if not isinstance(raw, dict):
+            continue
+        if str(raw.get("action", "add")).lower() not in ("add", "update"):
+            continue
+        item_payload = raw.get("item")
+        if not isinstance(item_payload, dict):
+            continue
+        try:
+            item = parse_memory_item(EXPERIENCE, item_payload)
+        except ValueError:
+            continue
+        replaces = None
+        raw_replaces = raw.get("replaces")
+        if isinstance(raw_replaces, int) and 1 <= raw_replaces <= len(existing):
+            replaces = existing[raw_replaces - 1].key()
+        filed.append(FiledMemory(item, replaces))
+    return filed
+
 
 @dataclass(slots=True, frozen=True)
 class _RegistrationJob:
@@ -306,6 +375,24 @@ class MemoryToolService(AiixUnit):
         """Run one memory job on the background worker, after earlier ones."""
 
         self._jobs.put(job)
+
+    def run_and_wait(self, job: Callable[[], None], timeout: float = 60.0) -> bool:
+        """Run `job` on the memory worker, after queued jobs, and wait for it.
+
+        Returns whether it finished within `timeout`. Running it on the worker keeps
+        every memory write in one serial order.
+        """
+
+        done = threading.Event()
+
+        def wrapped() -> None:
+            try:
+                job()
+            finally:
+                done.set()
+
+        self.submit(wrapped)
+        return done.wait(timeout)
 
     def wait_idle(self, timeout: float = 10.0) -> bool:
         """Block until every queued memory job has run, or `timeout` passes."""

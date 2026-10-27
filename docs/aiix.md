@@ -607,8 +607,9 @@ lease is taken over.
 (`memory:behavior`) and other sessions' conversation abstracts as a memory note
 (`memory:conversation`), both fixed at the session's first inference and marked as
 historical. Experience, key information, and terms are recalled only by search.
-Topic-fold candidates are promoted into `behavior` or `key_info` by
-`TopicService.promote_candidate_memories`.
+Topic-fold candidates are filed into `behavior` or `key_info` through the memory
+worker when their topic folds; `TopicService.promote_candidate_memories` remains for
+candidates left pending.
 
 The main agent registers and searches memory through `memory_register` and
 `memory_search` (tool group `memory`, `runtime_kind="memory"`). The shared
@@ -635,6 +636,18 @@ returns the referenced transcript or `context is removed`;
 `RecallConfirmationPolicy` wraps the main agent's tool policy so the first recall
 into each earlier session asks the user. Tool policies receive the caller's
 `session_id` for such per-session rules.
+
+`AgentRuntime` accepts a `turn_observer(session_id, runtime_id, start_index)` told
+about each completed turn, and a `before_inference(session_id, runtime_id)` hook run
+before every model call. `ExperienceSweeper` (`runtime/memory_experience.py`) uses
+both. For a main-agent turn, the memory worker checks its tool results, and when one
+failed and the agent registered no experience itself, reads the turn through
+`internal/memory_experience_sweep` and records only lessons whose cause was
+identified. A subagent turn is only extracted, synchronously before its result goes
+to the parent, into lessons saved in the subagent's own agent record
+(`memory_pending_lessons`). Once no subagent of the session is still running, the
+main agent's `before_inference` hook waits while one worker call files them all
+against the current queue, so subagents never write memory themselves.
 
 A session directory collects its self-contained record and every temporary artifact
 owned by that session. Its `temp/` directory is flat: each direct child is one

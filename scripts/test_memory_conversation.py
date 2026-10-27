@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from aiix.bootstrap import build_application  # noqa: E402
 from aiix.domain.memory import ConversationMemory  # noqa: E402
+from aiix.domain.topics import TopicSummary  # noqa: E402
 from aiix.orchestration.event_contract import SessionCreate  # noqa: E402
 from aiix.orchestration.ports import InterfaceEndpoint, OrchestratorEndpoint  # noqa: E402
 from aiix.runtime.memory_conversation import (  # noqa: E402
@@ -29,6 +31,7 @@ from aiix_interface import InterfaceConfig  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
 _CLOSE_MARKER = "Summarize one finished stretch of conversation"
+_REGISTER_MARKER = "File one note into the agent's long-term memory"
 
 
 def _close_summary(abstract: str = "Planned the memory design.") -> str:
@@ -52,6 +55,7 @@ class _SummaryGateway(MockModelGateway):
         super().__init__()
         self.summaries: list[str] = []
         self.close_calls = 0
+        self.filings: list[object] = []
 
     def complete_for_session(self, session_config, messages, tools, system_prompt=None):
         if system_prompt and _CLOSE_MARKER in system_prompt:
@@ -59,6 +63,9 @@ class _SummaryGateway(MockModelGateway):
             if self.summaries:
                 return ModelResponse(content=self.summaries.pop(0))
             return ModelResponse(content="not json")
+        if system_prompt and _REGISTER_MARKER in system_prompt:
+            reply = self.filings.pop(0) if self.filings else {"action": "skip"}
+            return ModelResponse(content=json.dumps(reply))
         return super().complete_for_session(session_config, messages, tools, system_prompt)
 
 
@@ -85,6 +92,29 @@ def _ctx(session_id: str) -> ToolExecutionContext:
     return ToolExecutionContext(
         signature="sig_recall", session_id=session_id, source_runtime_id="runtime_main"
     )
+
+
+def _run_turns(app, session_id: str, texts: tuple[str, ...]) -> None:
+    """Send each message only once the previous turn has fully finished.
+
+    A message sent while the agent is still busy is queued as a mid-turn
+    instruction rather than starting a run of its own, which is not what these
+    checks exercise.
+    """
+
+    for text in texts:
+        app.protocol.handle_input(text)
+        assert app.wait_for(
+            lambda event: event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
+            and event.session_id == session_id,
+            timeout=10,
+        ), f"no reply to {text!r}"
+        deadline = time.time() + 10
+        while app.orchestrator.has_active_run(session_id) and time.time() < deadline:
+            time.sleep(0.02)
+        assert not app.orchestrator.has_active_run(session_id)
+        with app._lock:  # noqa: SLF001
+            app.events.clear()
 
 
 def _test_ref_parsing() -> None:
@@ -295,15 +325,7 @@ def _test_orchestrated_session_end(root: Path) -> None:
         assert RECALL_CONTEXT_TOOL not in {
             d.name for d in context.subagent_tool_registry.list_definitions()
         }
-        for text in ("Plan the memory design.", "Add the recall tool."):
-            app.protocol.handle_input(text)
-            assert app.wait_for(
-                lambda event: event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
-                and event.session_id == first_session,
-                timeout=10,
-            )
-            with app._lock:  # noqa: SLF001
-                app.events.clear()
+        _run_turns(app, first_session, ("Plan the memory design.", "Add the recall tool."))
 
         # Switching sessions ends the first one: its stretch is summarized.
         gateway.summaries.append(_close_summary("Session one."))
@@ -333,15 +355,7 @@ def _test_orchestrated_session_end(root: Path) -> None:
         assert len(refs) == 1 and refs[0].startswith(f"{first_session}@")
         assert context.memory_service.can_write(second_session)
 
-        for text in ("Second session work.", "More second session work."):
-            app.protocol.handle_input(text)
-            assert app.wait_for(
-                lambda event: event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
-                and event.session_id == second_session,
-                timeout=10,
-            )
-            with app._lock:  # noqa: SLF001
-                app.events.clear()
+        _run_turns(app, second_session, ("Second session work.", "More second session work."))
         gateway.summaries.append(_close_summary("Session two."))
     finally:
         # Shutdown ends the current session too.
@@ -427,11 +441,59 @@ def _test_recall_confirmation_end_to_end(root: Path) -> None:
     print("recall_context approval end to end: ok")
 
 
+def _test_fold_promotes_candidates(root: Path) -> None:
+    gateway = _SummaryGateway()
+    app = _app(root, gateway)
+    try:
+        session = app.session_service.create_session(
+            title="Candidates", session_config={"engine": "topic_context_engine"}
+        )
+        sid = session.session_id
+        topics = app.topic_service
+        topics.ensure_seeded(sid, title="Preferences", abstract="Working preferences.")
+        folding = str(topics.get_state(sid).active_topic_id)
+        _say(app, session, "user", "I prefer short answers; we deploy on Fridays.")
+        assert app.memory_service.claim(sid)
+        gateway.filings.extend(
+            [
+                {"action": "add", "item": {"text": "Keep answers short."}},
+                {"action": "skip"},
+            ]
+        )
+        topics.apply_pivot(
+            sid,
+            title="Next",
+            abstract="Other work.",
+            summary=TopicSummary(goal="G", approach="A", results="R"),
+            candidate_memories=[
+                {"content": "Prefers short answers.", "kind": "preference"},
+                {"content": "Deploys happen on Fridays.", "kind": "fact"},
+            ],
+        )
+        assert app.memory_tools.wait_idle()
+        assert [item.text for item in app.memory_service.list_items("behavior")] == [
+            "Keep answers short."
+        ]
+        assert app.memory_service.list_items("key_info") == []
+        statuses = {
+            item.content: item.status
+            for item in topics.get_state(sid).nodes[folding].candidate_memories
+        }
+        assert statuses == {
+            "Prefers short answers.": "promoted",
+            "Deploys happen on Fridays.": "rejected",
+        }
+    finally:
+        app.stop()
+    print("fold files memory candidates through the worker: ok")
+
+
 def main() -> int:
     _test_ref_parsing()
     with tempfile.TemporaryDirectory(prefix="aiix-memory-conversation-") as raw_root:
         root = Path(raw_root)
         _test_topic_fold_records_conversation(root / "topics")
+        _test_fold_promotes_candidates(root / "candidates")
         _test_normal_session_end_summarizes(root / "normal")
         _test_recall_context(root / "recall")
         _test_recall_approval_once_per_session(root / "approval")
