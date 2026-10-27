@@ -35,6 +35,16 @@ from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.anthropic_gateway import AnthropicModelGateway
 from aiix.runtime.delegate_tool import build_delegate_tool
 from aiix.runtime.memory import SimpleMemoryService
+from aiix.runtime.memory_conversation import (
+    RECALL_CONTEXT_DEFINITION,
+    ConversationMemoryRecorder,
+    RecallConfirmationPolicy,
+)
+from aiix.runtime.memory_tools import (
+    MEMORY_TOOL_DEFINITIONS,
+    MemoryToolService,
+    MemoryWorker,
+)
 from aiix.runtime.internet_access import (
     ARTIFACT_READ_DEFINITION,
     WEB_FETCH_DEFINITION,
@@ -113,6 +123,11 @@ class ApplicationContext:
     shell_execution: ShellJobManager
     internet_access: InternetAccessService
     internet_tool_registry: ToolRegistry
+    # The memory runtime's tool host: memory tools and their background worker.
+    memory_tools: MemoryToolService
+    memory_tool_registry: ToolRegistry
+    # Records conversation memory and serves `recall_context`.
+    memory_conversations: ConversationMemoryRecorder
     module_manager: ModuleManager
     # How one agent turn runs. None in a composition with no outbound route, which is
     # what a read-only diagnostic build is: it can read state but cannot run a turn.
@@ -129,6 +144,8 @@ class ApplicationContext:
             registry.stop()
         self.exec_tool_registry.stop()
         self.internet_tool_registry.stop()
+        self.memory_tool_registry.stop()
+        self.memory_tools.stop()
         stop_gateway = getattr(self.model_gateway, "stop", None)
         if callable(stop_gateway):
             stop_gateway()
@@ -146,6 +163,8 @@ class ApplicationContext:
         self.module_manager.start()
         self.exec_tool_registry.start()
         self.internet_tool_registry.start()
+        self.memory_tools.start()
+        self.memory_tool_registry.start()
         for registry in self.agent_tool_registries:
             registry.start()
         self.runtime_retention.start()
@@ -434,6 +453,35 @@ def build_application(
     for definition, handler in build_topic_tools(topic_service):
         main_tool_registry.register(definition, handler)
         exec_tool_registry.register(definition, handler)
+    # Memory tools are advertised to main agents only; the memory runtime executes
+    # them from its own registry.
+    memory_tools = MemoryToolService(
+        memory_service,
+        MemoryWorker(resolved_model_gateway, prompt_collection),
+        session_service.get_agent_config,
+    )
+    memory_tool_registry = memory_tools.build_registry()
+    memory_conversations = ConversationMemoryRecorder(
+        memory_service,
+        session_service,
+        topic_service,
+        TopicSummarizer(resolved_model_gateway, topic_settings, prompt_collection),
+        memory_tools.submit,
+    )
+    memory_tool_registry.register(
+        RECALL_CONTEXT_DEFINITION, memory_conversations.recall_context
+    )
+    topic_service.set_fold_listener(memory_conversations.on_topic_folded)
+    # Only the main agent can recall earlier conversations, and the first recall
+    # into each earlier session asks the user.
+    main_tool_call_policy = RecallConfirmationPolicy(shell_policy, memory_conversations)
+    for definition in (*MEMORY_TOOL_DEFINITIONS, RECALL_CONTEXT_DEFINITION):
+        main_tool_registry.register(
+            definition,
+            lambda arguments, context, name=definition.name: memory_tool_registry.call(
+                name, arguments, context
+            ),
+        )
     module_manager.install_tool_contributions(
         main=main_tool_registry,
         subagent=subagent_tool_registry,
@@ -459,7 +507,7 @@ def build_application(
                 module_manager=module_manager,
             ),
             "memory_service": memory_service,
-            "tool_call_policy": shell_policy,
+            "tool_call_policy": main_tool_call_policy,
             "tool_gateway": tool_gateway,
             "area_registry": area_registry,
         }
@@ -532,6 +580,9 @@ def build_application(
         shell_execution=shell_execution,
         internet_access=internet_access,
         internet_tool_registry=internet_tool_registry,
+        memory_tools=memory_tools,
+        memory_tool_registry=memory_tool_registry,
+        memory_conversations=memory_conversations,
         module_manager=module_manager,
     )
 

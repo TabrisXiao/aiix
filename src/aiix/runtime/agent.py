@@ -22,6 +22,7 @@ from aiix.domain.models import MessageRecord
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.cancellation import CancellationToken, RunCancelled
 from aiix.runtime.memory import SimpleMemoryService
+from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
 from aiix.runtime.model_gateway import ModelGateway, RequestedToolCall
 from aiix.runtime.runtime_modules import AgentRuntimeModule
 from aiix.runtime.runtime_object import RuntimeInstruction
@@ -311,10 +312,21 @@ class AgentRuntime(AiixUnit):
     def list_tool_definitions(
         self,
         agent_area: str | None = None,
+        *,
+        memory_enabled: bool = True,
     ) -> list[ToolDefinition]:
-        """Return the exact tool surface advertised by this runtime."""
+        """Return the exact tool surface advertised by this runtime.
+
+        A session with memory turned off is not shown the memory tools.
+        """
 
         definitions = self._tool_registry.list_definitions()
+        if not memory_enabled:
+            definitions = [
+                definition
+                for definition in definitions
+                if definition.tool_group != MEMORY_TOOL_GROUP
+            ]
         if not agent_area:
             return definitions
         return select_area_tools(
@@ -576,7 +588,10 @@ class AgentRuntime(AiixUnit):
                         credential_name=active_agent.credential_name,
                     ),
                     messages=conversation,
-                    tools=self.list_tool_definitions(active_agent.agent_area),
+                    tools=self.list_tool_definitions(
+                        active_agent.agent_area,
+                        memory_enabled=bool(session_config.get("enable_memory", True)),
+                    ),
                     session_config=session_config,
                     fallback_system_prompt=self._system_prompt,
                 )
@@ -1235,6 +1250,7 @@ class AgentRuntime(AiixUnit):
             tool_name=tool_name,
             arguments=payload,
             tool_definition=tool_definition,
+            session_id=session_id,
         )
         confirmation_options = list(policy_decision.confirmation_options)
         if policy_decision.requires_confirmation and not confirmation_options:

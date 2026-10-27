@@ -89,8 +89,14 @@ class ToolCallPolicy(Protocol):
         tool_name: str,
         arguments: dict[str, object],
         tool_definition: ToolDefinition | None,
+        *,
+        session_id: str | None = None,
     ) -> ToolCallPolicyDecision:
-        """Return the confirmation requirements for one tool call."""
+        """Return the confirmation requirements for one tool call.
+
+        `session_id` is the calling agent's session, for rules that remember an
+        approval for the rest of a session.
+        """
 
 
 class AllowAllToolCallPolicy:
@@ -106,9 +112,12 @@ class AllowAllToolCallPolicy:
         tool_name: str,
         arguments: dict[str, object],
         tool_definition: ToolDefinition | None,
+        *,
+        session_id: str | None = None,
     ) -> ToolCallPolicyDecision:
         """Allow the tool call to execute immediately."""
 
+        _ = session_id
         _ = tool_name
         _ = arguments
         _ = tool_definition
@@ -138,10 +147,12 @@ class ShellCommandPolicy:
         tool_name: str,
         arguments: dict[str, object],
         tool_definition: ToolDefinition | None,
+        *,
+        session_id: str | None = None,
     ) -> ToolCallPolicyDecision:
         """Return the confirmation decision for one tool call."""
 
-        _ = tool_definition
+        _ = (tool_definition, session_id)
         if tool_name != SHELL_TOOL_NAME:
             return ToolCallPolicyDecision(requires_confirmation=False)
 

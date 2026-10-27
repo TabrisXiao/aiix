@@ -32,7 +32,7 @@ CLI or TUI
   -> Orchestrator inbound package-priority queue
   -> Orchestrator dispatch
   -> RuntimeObject operation worker
-  -> AgentRuntime / ShellExecutionRuntime / InternetAccessRuntime / subagent
+  -> AgentRuntime / ShellExecutionRuntime / InternetAccessRuntime / MemoryRuntime / subagent
   -> Orchestrator publish
   -> addressed frontend port
   -> that frontend's InterfaceInbox
@@ -204,6 +204,7 @@ are:
 | `AgentRuntimeModule` | `SESSION_INPUT`, `UPDATE` |
 | `ShellExecutionRuntime` | `TOOL_EXEC`, `UPDATE` |
 | `InternetAccessRuntime` | `TOOL_EXEC`, `UPDATE` |
+| `MemoryRuntime` | `TOOL_EXEC`, `UPDATE` |
 | `SubagentRuntimeModule` | `TASK`, `PROCEED` |
 
 The string values, such as `agent.session.input` and `shell_execution.tool.exec`, are
@@ -264,7 +265,8 @@ runtime lifecycle records.
 ## 4. Runtime model
 
 `RuntimeObject` is the reusable execution and lifecycle shell. Domain modules such as
-an agent turn, `ShellExecutionRuntime`, `InternetAccessRuntime`, or a subagent run
+an agent turn, `ShellExecutionRuntime`, `InternetAccessRuntime`, `MemoryRuntime`, or a
+subagent run
 inside it. Shell jobs are
 managed work owned by `ShellExecutionRuntime`, not runtime modules of their own.
 The wrapper owns:
@@ -310,6 +312,7 @@ before this model load with `starting` → `idle`, `running`/`terminating` →
 | `agent` | One main runtime per active session | Session lifetime, max one operation | Stable ID from the session; a fresh idle wrapper is rehydrated after restart |
 | `shell_execution` | One `ShellExecutionRuntime` per orchestrator, shared by all sessions | Process lifetime, up to eight tool operations plus managed shell jobs | Has no session ID; recreated at startup and attaches healthy durable jobs |
 | `internet_access` | One `InternetAccessRuntime` per orchestrator, shared by all sessions | Process lifetime, up to eight parallel operations | Has no session ID; recreated at startup; fetched text is session-owned data rather than recoverable work |
+| `memory` | One `MemoryRuntime` per orchestrator, shared by all sessions | Process lifetime, up to four operations | Has no session ID; recreated at startup; memory lives in the memory file, and queued registration notes are not recovered |
 | `subagent` | Fresh child for each delegation | One-shot | Session-scoped agent transcript is durable; interrupted execution is marked lost and never replayed |
 | `module.<id>.<kind>` | Created by the orchestrator from an enabled module's registered factory | Module-declared one-shot or process-persistent wrapper | Interrupted work is marked lost; module recovery/reattachment is not yet supported |
 
@@ -413,7 +416,7 @@ AgentRuntime
   -> plan signed request in its RuntimeRequestController
   -> RuntimeToolGateway
   -> capability port selected by trusted ToolDefinition.runtime_kind
-  -> shell_execution or internet_access runtime inbox
+  -> shell_execution, internet_access, or memory runtime inbox
   -> RuntimeObject operation
   -> executable ToolRegistry handler
   -> RuntimeRouter signed result
@@ -605,8 +608,33 @@ lease is taken over.
 (`memory:conversation`), both fixed at the session's first inference and marked as
 historical. Experience, key information, and terms are recalled only by search.
 Topic-fold candidates are promoted into `behavior` or `key_info` by
-`TopicService.promote_candidate_memories`. The memory tools, the memory worker, and
-conversation registration are not implemented yet (`docs/memory.md` §6).
+`TopicService.promote_candidate_memories`.
+
+The main agent registers and searches memory through `memory_register` and
+`memory_search` (tool group `memory`, `runtime_kind="memory"`). The shared
+`MemoryRuntime` executes them from `MemoryToolService`'s registry and admits only a
+session's main agent; subagent rosters never contain them, and a session with
+`enable_memory` off is not shown them. The memory rules prompt
+(`prompts/behaviors/memory.md`) is added only when memory is on. Registration checks
+class, switch, length, secrets, and the lease, then queues the note; a background
+`MemoryWorker` on the session's model files it (add, update with `replaces`, or
+skip) through the `internal/memory_register` prompt. Search answers in the
+operation: an exact term match, then the `internal/memory_search` model match, then
+a lexical fallback, and hits move to the top for the lease holder.
+
+`ConversationMemoryRecorder` (`runtime/memory_conversation.py`) records conversation
+memory. `TopicService` notifies its fold listener after each committed pivot or
+return fold, and the recorder stores the topic's title and abstract under
+`<session_id>#<topic_id>`. When a session ends (another session takes the lease,
+`request.session.stop`, or orchestrator shutdown, which waits up to 15 seconds), the
+memory worker records the active topic of a topic-engine session, or summarizes a
+normal-engine session's new messages with the topic-close prompt under
+`<session_id>@<first>..<last>`. These records use process authority, since the
+ending session may have handed its lease on. `recall_context(ref)` (memory runtime)
+returns the referenced transcript or `context is removed`;
+`RecallConfirmationPolicy` wraps the main agent's tool policy so the first recall
+into each earlier session asks the user. Tool policies receive the caller's
+`session_id` for such per-session rules.
 
 A session directory collects its self-contained record and every temporary artifact
 owned by that session. Its `temp/` directory is flat: each direct child is one
@@ -918,8 +946,8 @@ orchestrator status summary (`request.orchestrator.status` →
 - `workspace`: the initialized workspace root, empty before
   `request.workspace.init` (the request is answered then too, as an empty `idle`
   summary);
-- `runtimes`: every live runtime, including the shared `shell_execution` and
-  `internet_access` runtimes, plus ended runtimes whose records retention has not
+- `runtimes`: every live runtime, including the shared `shell_execution`,
+  `internet_access`, and `memory` runtimes, plus ended runtimes whose records retention has not
   deleted yet, as `RuntimeState` with summary status;
 - `modules`: each loaded module as `idle` or `error` with its message;
 - `scheduler`: runtime, operation, and shell-job leases and waiting admissions;

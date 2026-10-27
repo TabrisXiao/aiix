@@ -50,7 +50,7 @@ CLI/TUI
   -> inbound EventBus (emergency before ordinary input)
   -> Orchestrator
   -> RuntimeObject operation
-  -> AgentRuntime / ShellExecutionRuntime / InternetAccessRuntime / subagent
+  -> AgentRuntime / ShellExecutionRuntime / InternetAccessRuntime / MemoryRuntime / subagent
   -> Orchestrator package publisher
   -> addressed frontend port
   -> that frontend's InterfaceInbox
@@ -83,6 +83,7 @@ Important communication distinctions:
 | `agent` | One per active session | Persistent session host; one operation at a time |
 | `shell_execution` | One `ShellExecutionRuntime` per orchestrator, shared by all sessions | Persistent tool host and manager for every shell job |
 | `internet_access` | One `InternetAccessRuntime` per orchestrator, shared by all sessions | Persistent, parallel, security-bounded internet host |
+| `memory` | One `MemoryRuntime` per orchestrator, shared by all sessions | Persistent host for main-agent memory tools and the shared memory file |
 | `subagent` | Fresh child per delegation | One-shot; never replayed after a crash |
 
 Shell jobs are not runtimes. `ShellJobManager` inside `ShellExecutionRuntime` owns
@@ -119,6 +120,10 @@ runtime record, worker, or operation artifact is published.
   through the definition-selected orchestrator-owned shared runtime.
 - Only the subagent-only `internet_research` area has `web_search`, `web_fetch`, and
   `artifact_read`; it has no shell, patch, delegation, or module-mutation tools.
+- Only main agents get `memory_register`, `memory_search`, and `recall_context`
+  (tool group `memory`); the memory runtime refuses any other caller, memory writes
+  need the memory file's exclusive write lease, and the first `recall_context` into
+  each earlier session needs the user's approval.
 - Shell start/status/wait/read/cancel are tool operations inside that same runtime;
   do not create a job runtime, job port, self-addressed package, or runtime record.
 - Frontends render `signal.tool.completed` as shell success only for foreground
@@ -179,6 +184,7 @@ runtime record, worker, or operation artifact is published.
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |
 | Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
 | Internet access | `runtime/internet_access.py` | runtime modules, tool routing, agent areas, retention, privacy/security tests |
+| Memory | `docs/memory.md`, `runtime/memory.py`, `runtime/memory_tools.py`, `runtime/memory_conversation.py` | `domain/memory.py`, storage lease, memory runtime in `orchestrator.py`, ACE placement, memory tests |
 | Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
 | Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
@@ -277,6 +283,8 @@ Focused architecture checks:
 - mock-agent workflow replay: `test_replay_module.py`
 - optional feature modules: `test_module_system.py`
 - memory store and `--load_memory`: `test_memory_store.py`
+- memory tools, worker, and memory runtime: `test_memory_tools.py`
+- conversation memory and `recall_context`: `test_memory_conversation.py`
 - agent context dumps: `test_agent_context_dump.py`
 - topic context frame: `test_topic_state.py`, `test_topic_runtime.py`,
   `test_topic_tools.py`, `test_topic_subdivide.py`, `test_topic_rollback.py`,

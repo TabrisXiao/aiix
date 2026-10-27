@@ -120,6 +120,9 @@ def main() -> int:
                 "topic_close",
                 "topic_expand",
                 "topic_return",
+                "memory_register",
+                "memory_search",
+                "recall_context",
             }
             assert {
                 tool["name"]

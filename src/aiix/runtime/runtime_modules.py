@@ -42,6 +42,13 @@ class InternetAccessPayload:
     request: Any
 
 
+@dataclass(slots=True, frozen=True)
+class MemoryPayload:
+    """Describe one signed operation handled by the memory runtime."""
+
+    request: Any
+
+
 class AgentRuntimeModule:
     """Own one session agent engine inside its `RuntimeObject`."""
 
@@ -156,6 +163,39 @@ class InternetAccessRuntime:
         self,
         context: RuntimeOperationContext,
         payload: InternetAccessPayload,
+    ) -> Any:
+        return self._execute(context, payload)
+
+    def cancel(self, context: RuntimeOperationContext, reason: str) -> None:
+        _ = reason
+        context.cancellation.cancel()
+
+    def close(self, reason: str) -> None:
+        _ = reason
+
+
+class MemoryRuntime:
+    """Execute memory tool operations against the shared memory file.
+
+    One per orchestrator, shared by every session. Registration notes are filed by
+    the memory tool service's own background worker, so an operation here only
+    validates and queues them; searches answer within the operation.
+    """
+
+    class PortDataType(str, Enum):
+        TOOL_EXEC = "memory.tool.exec"
+        UPDATE = "memory.update"
+
+    def __init__(
+        self,
+        execute: Callable[[RuntimeOperationContext, MemoryPayload], Any],
+    ) -> None:
+        self._execute = execute
+
+    def run(
+        self,
+        context: RuntimeOperationContext,
+        payload: MemoryPayload,
     ) -> Any:
         return self._execute(context, payload)
 

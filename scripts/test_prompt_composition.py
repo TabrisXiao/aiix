@@ -123,6 +123,7 @@ def main() -> int:
         "working_area",
         "behavior_guide",
         "behavior_guide",
+        "behavior_guide",
         "injection_note",
         "injection_note",
         "injection_note",
@@ -131,6 +132,7 @@ def main() -> int:
     assert [block.source for block in main_context.instructions] == [
         "prompt:areas/code_review",
         "prompt:behaviors/main_agent",
+        "prompt:behaviors/memory",
         "memory:behavior",
         f"file:{instruction_file}",
         "memory:conversation",

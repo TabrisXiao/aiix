@@ -4,14 +4,14 @@
     "description": "General questions, mixed conversation, and requests that do not clearly fit another working area.",
     "prompt_name": "areas/general",
     "audiences": ["main"],
-    "tool_groups": ["local"]
+    "tool_groups": ["local", "memory"]
   },
   {
     "name": "software_engineering",
     "description": "Software design, codebase investigation, debugging, implementation, refactoring, testing, tooling, and developer workflows.",
     "prompt_name": "areas/software_engineering",
     "audiences": ["main", "subagent"],
-    "tool_groups": ["local"],
+    "tool_groups": ["local", "memory"],
     "max_iterations": 20,
     "summary_budget": 6000
   },
@@ -20,7 +20,7 @@
     "description": "Review code or proposed changes for defects, regressions, security risks, architectural violations, and missing tests.",
     "prompt_name": "areas/code_review",
     "audiences": ["main", "subagent"],
-    "tool_groups": ["local"],
+    "tool_groups": ["local", "memory"],
     "max_iterations": 20,
     "summary_budget": 6000
   },
@@ -29,14 +29,14 @@
     "description": "Investigation, explanation, comparison, synthesis, and structured analysis where the primary task is understanding information.",
     "prompt_name": "areas/research",
     "audiences": ["main"],
-    "tool_groups": ["local"]
+    "tool_groups": ["local", "memory"]
   },
   {
     "name": "local_operations",
     "description": "Concrete local actions such as running commands, inspecting the environment, and manipulating files.",
     "prompt_name": "areas/local_operations",
     "audiences": ["main"],
-    "tool_groups": ["local"]
+    "tool_groups": ["local", "memory"]
   },
   {
     "name": "internet_research",

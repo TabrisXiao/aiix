@@ -52,6 +52,17 @@ class TopicSubdivisionError(ValueError):
 
 
 @dataclass(slots=True, frozen=True)
+class FoldedTopic:
+    """What a fold listener learns about one topic that just folded."""
+
+    session_id: str
+    topic_id: str
+    title: str
+    abstract: str
+    goal: str = ""
+
+
+@dataclass(slots=True, frozen=True)
 class TopicTransition:
     """Describe one applied stage-1 or tool transition for the guidance block."""
 
@@ -120,6 +131,40 @@ class TopicService:
 
         self._sessions = session_service
         self._settings = settings or TopicContextSettings()
+        self._fold_listener: Callable[[FoldedTopic], None] | None = None
+
+    def set_fold_listener(self, listener: Callable[[FoldedTopic], None] | None) -> None:
+        """Be told about each topic once its fold is committed.
+
+        The listener runs after the topic-state write, never inside it, and its
+        failures are swallowed: a fold must never fail because of what listens.
+        """
+
+        self._fold_listener = listener
+
+    def _notify_folded(self, folded: list[FoldedTopic]) -> None:
+        listener = self._fold_listener
+        if listener is None:
+            return
+        for topic in folded:
+            try:
+                listener(topic)
+            except Exception:  # noqa: BLE001
+                continue
+
+    @staticmethod
+    def _folded(session: SessionRecord, node: TopicNode) -> FoldedTopic | None:
+        """Describe a folded node, or `None` when it never held any message."""
+
+        if not node.segments:
+            return None
+        return FoldedTopic(
+            session_id=session.session_id,
+            topic_id=node.topic_id,
+            title=node.title,
+            abstract=node.abstract,
+            goal=node.summary.goal,
+        )
 
     @property
     def settings(self) -> TopicContextSettings:
@@ -508,8 +553,10 @@ class TopicService:
         related = list(related)
         candidates = list(candidate_memories)
         outcome: list[TopicTransition] = []
+        folded: list[FoldedTopic] = []
 
         def mutate(state: TopicState, session: SessionRecord) -> None:
+            folded.clear()
             messages = self.main_messages(session)
             previous = state.active_node()
             previous_id = previous.topic_id if previous is not None else None
@@ -522,6 +569,9 @@ class TopicService:
                     exclusion_note=exclusion_note,
                     candidate_memories=candidates,
                 )
+                description = self._folded(session, previous)
+                if description is not None:
+                    folded.append(description)
             node = self._new_node(
                 state,
                 title=title,
@@ -558,6 +608,7 @@ class TopicService:
             )
 
         self._sessions.mutate_topic_state(session_id, mutate)
+        self._notify_folded(folded)
         return outcome[0]
 
     def apply_return(
@@ -577,8 +628,10 @@ class TopicService:
 
         candidates = list(candidate_memories)
         outcome: list[TopicTransition] = []
+        folded: list[FoldedTopic] = []
 
         def mutate(state: TopicState, session: SessionRecord) -> None:
+            folded.clear()
             target = state.nodes.get(target_topic_id)
             if target is None:
                 raise KeyError(f"Unknown topic: {target_topic_id}")
@@ -594,6 +647,9 @@ class TopicService:
                     exclusion_note=exclusion_note,
                     candidate_memories=candidates,
                 )
+                description = self._folded(session, previous)
+                if description is not None:
+                    folded.append(description)
             target.status = "active"
             target.stats.revisit_count += 1
             target.stats.weighted_reference_score += 1.0
@@ -638,6 +694,7 @@ class TopicService:
             )
 
         self._sessions.mutate_topic_state(session_id, mutate)
+        self._notify_folded(folded)
         return outcome[0]
 
     def apply_rollback(

@@ -62,18 +62,33 @@ are skipped on load.
 The abstract of a recent conversation topic and where to find it, so the agent knows
 what the user last worked on with it.
 
-- **Register.** When a topic closes, store the topic engine's existing title and
-  abstract with `ref = <session_id>#<topic_id>`. No extra model call. Sessions on
-  the normal engine are summarized at session end with the same topic-close
-  prompt, with `ref = <session_id>@<first_info_id>..<last_info_id>`. Trivial
-  exchanges are skipped. A reopened topic updates its item and moves it to the top.
+- **Register.** When a topic folds (pivot or return), store the topic engine's
+  existing title and abstract with `ref = <session_id>#<topic_id>`. No extra model
+  call; a topic that never held a message is skipped. When a session ends, a
+  topic-engine session records its active topic the same way, and a normal-engine
+  session has the messages since its last record summarized with the topic-close
+  prompt, with `ref = <session_id>@<first_info_id>..<last_info_id>`. A stretch with
+  fewer than two user messages, or a failed summary, records nothing. The session's
+  `memory_conversation_through` metadata marks where the last record ended, so each
+  stretch is recorded once. A reopened topic updates its item and moves it to the
+  top.
+- **Session end.** A session ends when another session of the same process takes
+  the write lease (create or resume), when it is stopped, and when the orchestrator
+  shuts down; shutdown waits up to 15 seconds for the record. Frontends create or
+  resume a session only at startup, so in practice shutdown is the usual trigger.
+  The ending session may already have handed the lease on, so its record is written
+  under *process* authority: allowed while any session of this process holds the
+  lease, never into a file another process holds.
 - **Recall.** Abstracts from *other* sessions are in the prompt as "Recent
   conversations". To read a topic's actual context the agent calls
   `recall_context(ref)`, which needs the user's agreement through the tool
-  confirmation flow, once per recalled session per current session. A successful
-  recall moves the item to the top. If the referenced session no longer exists, the
-  tool returns the error `context is removed`. A `ref` from a memory file loaded
-  from another workspace resolves the same way.
+  confirmation flow, once per recalled session per current session (approvals are
+  kept for the life of the process). A successful recall moves the item to the top.
+  If the referenced session, topic, or message range no longer exists, the tool
+  returns the error `context is removed`; a `ref` from a memory file loaded from
+  another workspace resolves the same way. A ref into the current session is
+  refused, since that context is already present. The transcript is capped at
+  24,000 characters, keeping the opening third and the closing rest.
 
 ### 3.2 Experience (`experience`)
 
@@ -141,8 +156,16 @@ The user's preferences about how the agent works.
   A turn-end failure sweep hands the worker any failed tool calls the agent did not
   register as experience, together with its follow-up; the worker registers an
   experience only when the cause was identified.
-- **Ownership.** The memory tools run in one shared memory runtime per
-  orchestrator, like `internet_access`, which owns the file lock and the worker.
+- **Ownership.** The memory tools run in one shared `MemoryRuntime` per
+  orchestrator, like `internet_access`. It admits only a session's main agent;
+  subagents are never shown the tools, and a session with `enable_memory` off is
+  not either. `MemoryToolService` owns the background registration queue.
+- **Search order.** An exact term match answers `terms` without a model call;
+  otherwise the worker matches over the numbered class queue; if the model call
+  fails, a lexical overlap match is used. An empty class answers without a call.
+- **Timing.** `memory_register` returns `queued` once its checks pass; the note is
+  filed in the background, so a search in the same breath may not see it yet.
+  Pending notes are dropped at shutdown rather than waited on.
 
 ## 5. Write lease
 
@@ -156,7 +179,8 @@ The lease is recorded beside the memory file in `<memory file>.lock` as
 - A lease held by another live process leaves this process read-only. A lease
   whose process has exited is stale and is taken over by the next claim.
 - Writes (`register`, `touch`, candidate promotion) check the lease and are refused
-  without it. Reads always work.
+  without it. Reads always work. The one exception is an ending session's
+  conversation record, written under process authority (§3.1).
 
 ## 6. Status
 
@@ -168,12 +192,18 @@ The lease is recorded beside the memory file in `<memory file>.lock` as
 | Behavior rendered in the behavior section; conversation abstracts in the prompt | Done |
 | Topic-fold candidates promoted into `behavior` / `key_info` | Done (promotion step still manual) |
 | Keyword-heuristic capture | Removed |
-| Phase 2: shared memory runtime, `memory_register`, `memory_search` (experience, key info, terms) | Planned |
-| Phase 3: conversation registration at topic close / session end, `recall_context` | Planned |
+| Phase 2: shared memory runtime, `memory_register`, `memory_search` (experience, key info, terms) | Done |
+| Phase 3: conversation registration at topic close / session end, `recall_context` | Done |
 | Phase 4: turn-end failure sweep | Planned |
 
 Code: `src/aiix/domain/memory.py` (items and queues), `src/aiix/config/memory_settings.py`
 (`core.memory`), `src/aiix/storage/filesystem.py` (`FilesystemMemoryRepository`,
 file and lease), `src/aiix/runtime/memory.py` (`SimpleMemoryService`), and prompt
-placement in `src/aiix/runtime/agentic_context_engineering.py`. Tests:
-`scripts/test_memory_store.py`.
+placement in `src/aiix/runtime/agentic_context_engineering.py`, tools and worker in
+`src/aiix/runtime/memory_tools.py`, the runtime in `src/aiix/runtime/runtime_modules.py`
+(`MemoryRuntime`) and `src/aiix/orchestration/orchestrator.py`, prompts
+`behaviors/memory.md`, `internal/memory_register.md`, `internal/memory_search.md`;
+conversation recording, `recall_context`, and its approval policy in
+`src/aiix/runtime/memory_conversation.py`, with the fold listener on `TopicService`.
+Tests: `scripts/test_memory_store.py`, `scripts/test_memory_tools.py`,
+`scripts/test_memory_conversation.py`.

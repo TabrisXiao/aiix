@@ -89,6 +89,14 @@ class SimpleMemoryService(AiixUnit):
         holder = self._storage.memories.lease_holder()
         return holder == (os.getpid(), session_id)
 
+    def lease_session(self) -> str | None:
+        """Return the session in this process that holds the lease, if any."""
+
+        holder = self._storage.memories.lease_holder()
+        if holder is None or holder[0] != os.getpid():
+            return None
+        return holder[1]
+
     def release(self, session_id: str | None = None) -> None:
         """Release this process's lease, or only `session_id`'s."""
 
@@ -102,10 +110,17 @@ class SimpleMemoryService(AiixUnit):
 
         return self._storage.memories.load().items(memory_class)
 
-    def register(self, session_id: str, item: MemoryItem) -> bool:
+    def register(
+        self,
+        session_id: str,
+        item: MemoryItem,
+        replaces: str | None = None,
+    ) -> bool:
         """Register one item for `session_id`; return whether it was stored.
 
-        Refused when the class is disabled or the session does not hold the lease.
+        `replaces` is the key of an older item this one supersedes (for example a
+        changed decision), removed in the same write. Refused when the class is
+        disabled or the session does not hold the lease.
         """
 
         memory_class = item.memory_class
@@ -113,10 +128,27 @@ class SimpleMemoryService(AiixUnit):
             return False
         with self._lock:
             queues = self._storage.memories.load()
+            removed = (
+                replaces is not None
+                and replaces != item.key()
+                and queues.remove(memory_class, replaces)
+            )
             changed = queues.register(item, self._settings.capacity(memory_class))
-            if changed:
+            if changed or removed:
                 self._storage.memories.save(queues)
         return True
+
+    def register_as_process(self, item: MemoryItem) -> bool:
+        """Register bookkeeping that belongs to no live agent turn.
+
+        Used for the conversation record of a session that just ended, which may
+        already have handed the lease to the next session of this process. It
+        needs this *process* to hold the lease, so another process's memory file
+        stays untouched.
+        """
+
+        session_id = self.lease_session()
+        return session_id is not None and self.register(session_id, item)
 
     def touch(self, session_id: str, memory_class: str, key: str) -> None:
         """Move a recalled item to the top, when this session may write."""

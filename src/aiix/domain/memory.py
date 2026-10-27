@@ -206,6 +206,16 @@ class MemoryQueues:
         del queue[max(capacity, 0):]
         return True
 
+    def remove(self, memory_class: str, key: str) -> bool:
+        """Drop the item with `key`; return whether one was removed."""
+
+        queue = self.queues.get(memory_class, [])
+        for index, item in enumerate(queue):
+            if item.key() == key:
+                del queue[index]
+                return True
+        return False
+
     def touch(self, memory_class: str, key: str) -> bool:
         """Move the item with `key` to the top after a recall."""
 

@@ -108,6 +108,8 @@ from aiix.runtime.runtime_modules import (
     AgentTurnPayload,
     InternetAccessPayload,
     InternetAccessRuntime,
+    MemoryPayload,
+    MemoryRuntime,
     ShellExecutionRuntime,
     ShellExecutionPayload,
     SubagentRuntimeModule,
@@ -147,6 +149,13 @@ if TYPE_CHECKING:
 
 InboundDataType = OrchestratorEndpoint.PortDataType
 FrontendDataType = InterfaceEndpoint.PortDataType
+
+# Memory operations are short: registration only queues a note, and a search makes
+# at most one model call over a small queue.
+MEMORY_MAX_OPERATIONS = 4
+# How long shutdown waits for the ending session's conversation record, which may
+# need one summarizer call. Shutdown proceeds when it runs out.
+MEMORY_SHUTDOWN_GRACE_SECONDS = 15.0
 
 
 def _describe(value: Any) -> Any:
@@ -218,6 +227,8 @@ class RuntimeToolGateway:
             data_type = ShellExecutionRuntime.PortDataType.TOOL_EXEC
         elif runtime_kind == "internet_access":
             data_type = InternetAccessRuntime.PortDataType.TOOL_EXEC
+        elif runtime_kind == "memory":
+            data_type = MemoryRuntime.PortDataType.TOOL_EXEC
         else:
             raise RuntimeError(f"Unsupported tool runtime kind: {runtime_kind}")
         request = build_package(
@@ -287,6 +298,7 @@ class Orchestrator(AiixUnit):
         self._ctx: ApplicationContext | None = None
         self._exec_tools: ToolRegistry | None = None
         self._internet_tools: ToolRegistry | None = None
+        self._memory_tools: ToolRegistry | None = None
         self._workspace: Workspace | None = None
         self._activity_recorder: "ActivityRecorder | None" = None
         self.io = OrchestratorIO(
@@ -302,6 +314,7 @@ class Orchestrator(AiixUnit):
         # The orchestrator's single tool runtime, shared by every session (`D7`).
         self._tool_runtime_id: str | None = None
         self._internet_runtime_id: str | None = None
+        self._memory_runtime_id: str | None = None
         # Which interface each open request came in on, so its answers go back there
         # rather than to everyone. Entries are added when a request arrives through a
         # port and dropped when it closes or its interface detaches -- both, because a
@@ -550,6 +563,16 @@ class Orchestrator(AiixUnit):
         """Cancel in-flight runtime operations and join their workers."""
 
         self._cancel_pending_confirmations("Orchestrator is shutting down.")
+        if self._ctx is not None:
+            # The current session ends with the process: record it while the model
+            # gateway is still running, within a bounded wait.
+            try:
+                self._ctx.memory_conversations.session_ended(
+                    self._ctx.memory_service.lease_session()
+                )
+                self._ctx.memory_tools.wait_idle(MEMORY_SHUTDOWN_GRACE_SECONDS)
+            except Exception:  # noqa: BLE001
+                pass
         if self._runtime_subscription_remove is not None:
             self._runtime_subscription_remove()
             self._runtime_subscription_remove = None
@@ -1002,6 +1025,11 @@ class Orchestrator(AiixUnit):
                 return self._ensure_internet_runtime()
             except Exception:  # noqa: BLE001
                 return None
+        if runtime_kind == "memory":
+            try:
+                return self._ensure_memory_runtime()
+            except Exception:  # noqa: BLE001
+                return None
         session_id = source.record.session_id
         if not session_id:
             return None
@@ -1193,6 +1221,7 @@ class Orchestrator(AiixUnit):
         self._start_activity_recorder(workspace)
         self._exec_tools = context.exec_tool_registry
         self._internet_tools = context.internet_tool_registry
+        self._memory_tools = context.memory_tool_registry
         self._runtime_registry = context.runtime_registry
         self._runtime_router = RuntimeRouter(context.runtime_registry)
         context.subagent_service.set_result_sink(self._submit_background_result)
@@ -1252,6 +1281,7 @@ class Orchestrator(AiixUnit):
             # before any session can ask for a tool: one per orchestrator (`D7`).
             self._ensure_tool_runtime()
             self._ensure_internet_runtime()
+            self._ensure_memory_runtime()
             context.shell_execution.set_result_sink(self._submit_background_result)
         except Exception as exc:  # noqa: BLE001
             context.stop()
@@ -1259,6 +1289,7 @@ class Orchestrator(AiixUnit):
             self._ctx = None
             self._exec_tools = None
             self._internet_tools = None
+            self._memory_tools = None
             self._runtime_registry = None
             self._runtime_router = None
             if self._runtime_subscription_remove is not None:
@@ -1704,7 +1735,7 @@ class Orchestrator(AiixUnit):
         )
         session = self._ensure_session_runtimes(session.session_id)
         # The frontend's current session occupies the memory file for writing.
-        self._ctx.memory_service.claim(session.session_id)
+        self._occupy_memory(session.session_id)
         self._accept(request, "Session created.", session_id=session.session_id)
         self._reply(
             request,
@@ -1808,7 +1839,7 @@ class Orchestrator(AiixUnit):
             self._reject(request, str(exc), code="REQUEST_FAILED")
             return
 
-        self._ctx.memory_service.claim(session_id)
+        self._occupy_memory(session_id)
         self._accept(request, "Session resumed.", session_id=session_id)
         main_agent = _main_agent(session)
         self._reply(
@@ -1887,6 +1918,14 @@ class Orchestrator(AiixUnit):
             session_id=session_id,
         )
 
+    def _occupy_memory(self, session_id: str) -> None:
+        """Give `session_id` the memory write lease; the session it replaces ended."""
+
+        previous = self._ctx.memory_service.lease_session()
+        self._ctx.memory_service.claim(session_id)
+        if previous is not None and previous != session_id:
+            self._ctx.memory_conversations.session_ended(previous)
+
     def _handle_session_stop(self, request: PortPackage) -> None:
         """Stop a session, cancelling any run still active on it."""
 
@@ -1900,6 +1939,7 @@ class Orchestrator(AiixUnit):
         if self._runtime_registry is not None:
             self._runtime_registry.stop_session(session_id, "session stopped")
         if self._ctx is not None:
+            self._ctx.memory_conversations.session_ended(session_id)
             self._ctx.memory_service.release(session_id)
         try:
             self._ctx.session_service.touch_session(session_id, status="stopped")
@@ -2155,6 +2195,61 @@ class Orchestrator(AiixUnit):
         with self._lock:
             self._internet_runtime_id = runtime.runtime_id
         return runtime
+
+    def _ensure_memory_runtime(self) -> RuntimeObject:
+        """Return the orchestrator-owned shared memory runtime."""
+
+        if self._runtime_registry is None or self._ctx is None:
+            raise RuntimeError("The runtime registry is not initialized.")
+        with self._lock:
+            runtime_id = self._memory_runtime_id
+        if runtime_id is not None:
+            existing = self._runtime_registry.get(runtime_id)
+            if existing is not None:
+                return existing
+        module = MemoryRuntime(self._execute_memory_runtime_operation)
+        runtime = self._runtime_registry.create(
+            runtime_kind="memory",
+            session_id=None,
+            module=module,
+            max_operations=MEMORY_MAX_OPERATIONS,
+        )
+        runtime.set_inbox_pending_handler(self._drain_memory_inbox)
+        with self._lock:
+            self._memory_runtime_id = runtime.runtime_id
+        return runtime
+
+    def _drain_memory_inbox(self, runtime_id: str) -> None:
+        """Start queued memory operations while the shared runtime has capacity."""
+
+        if self._runtime_registry is None:
+            return
+        runtime = self._runtime_registry.get(runtime_id)
+        if runtime is None:
+            return
+        while instructions := runtime.drain_instructions(max_items=1):
+            instruction = instructions[0]
+            data_type, data = read_package(instruction.payload)
+            if data_type is MemoryRuntime.PortDataType.UPDATE:
+                self._apply_tool_update(runtime, data)
+                continue
+            if (
+                data_type is not None
+                and data_type is not MemoryRuntime.PortDataType.TOOL_EXEC
+            ):
+                raise NotImplementedError(
+                    "Memory runtime has no handler for port data type "
+                    f"'{data_type.value}'."
+                )
+            request = instruction.payload
+            if not isinstance(request, PortPackage):
+                continue
+            if not self._handle_memory_exec(request):
+                try:
+                    runtime.queue_instruction(instruction, notify=False)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
 
     def _drain_internet_inbox(self, runtime_id: str) -> None:
         """Start queued internet operations while the shared runtime has capacity."""
@@ -2737,6 +2832,86 @@ class Orchestrator(AiixUnit):
                 pass
         return True
 
+    def _handle_memory_exec(self, request: PortPackage) -> bool:
+        """Admit one memory tool call from a session's main agent only."""
+
+        payload = request.payload
+        if not isinstance(payload, ToolExec) or not request.session_id:
+            return True
+        if not payload.source_runtime_id or not payload.signature:
+            return True
+        memory_runtime = self._ensure_memory_runtime()
+        try:
+            source_agent = self._ctx.session_service.get_agent(
+                request.session_id,
+                payload.source_runtime_id,
+            )
+        except Exception:  # noqa: BLE001
+            source_agent = None
+        if source_agent is None or source_agent.parent_runtime_id is not None:
+            self._deliver_runtime_response(
+                memory_runtime.runtime_id,
+                payload.source_runtime_id,
+                request.session_id,
+                payload.signature,
+                ToolResult(
+                    tool_name=payload.tool_name or "memory_tool",
+                    success=False,
+                    error="Memory tools are available only to a session's main agent.",
+                ),
+            )
+            return True
+        key = RuntimeOperationKey(
+            source_runtime_id=payload.source_runtime_id,
+            signature=payload.signature,
+        )
+        started = memory_runtime.start_operation(
+            key,
+            MemoryPayload(request=request),
+            on_result=lambda result: self._deliver_runtime_response(
+                memory_runtime.runtime_id,
+                payload.source_runtime_id,
+                request.session_id or "",
+                payload.signature,
+                result,
+            ),
+            on_error=lambda exc: self._deliver_runtime_response(
+                memory_runtime.runtime_id,
+                payload.source_runtime_id,
+                request.session_id or "",
+                payload.signature,
+                ToolResult(
+                    tool_name=payload.tool_name or "memory_tool",
+                    success=False,
+                    error=str(exc),
+                ),
+            ),
+            thread_name=f"aiix-memory-{payload.tool_name}",
+            session_id=request.session_id,
+        )
+        if not started:
+            if started.retryable:
+                return False
+            self._deliver_runtime_response(
+                memory_runtime.runtime_id,
+                payload.source_runtime_id,
+                request.session_id,
+                payload.signature,
+                ToolResult(
+                    tool_name=payload.tool_name or "memory_tool",
+                    success=False,
+                    error=started.message,
+                ),
+            )
+            return True
+        source_runtime = self._runtime_registry.get(payload.source_runtime_id)
+        if source_runtime is not None:
+            try:
+                source_runtime.requests.mark_accepted(payload.signature)
+            except (KeyError, RuntimeError):
+                pass
+        return True
+
     def _handle_internet_exec(self, request: PortPackage) -> bool:
         """Admit one internet tool call only for the quarantined research area."""
 
@@ -2963,6 +3138,53 @@ class Orchestrator(AiixUnit):
         except Exception as exc:  # noqa: BLE001
             return ToolResult(
                 tool_name=payload.tool_name or "tool",
+                success=False,
+                error=str(exc),
+            )
+
+    def _execute_memory_runtime_operation(
+        self,
+        runtime_context: RuntimeOperationContext,
+        operation: MemoryPayload,
+    ) -> ToolResult:
+        """Execute one memory tool operation for a session's main agent."""
+
+        request = operation.request
+        payload = request.payload
+        if not isinstance(payload, ToolExec):
+            return ToolResult(
+                tool_name="memory_tool",
+                success=False,
+                error="Invalid memory tool request.",
+            )
+        if self._memory_tools is None:
+            return ToolResult(
+                tool_name=payload.tool_name or "memory_tool",
+                success=False,
+                error="Memory is not available.",
+            )
+        context = ToolExecutionContext(
+            signature=payload.signature,
+            stream_id=payload.stream_id,
+            session_id=request.session_id or "",
+            turn_signature=str(request.data.get("turn_signature") or ""),
+            workspace=payload.workspace or None,
+            cancellation=runtime_context.cancellation,
+            frontend_signature=None,
+            runtime_id=runtime_context.runtime_id,
+            source_runtime_id=runtime_context.key.source_runtime_id,
+            conduit=runtime_context.conduit,
+            requests=runtime_context.requests,
+        )
+        try:
+            return self._memory_tools.call(
+                payload.tool_name,
+                payload.arguments,
+                context,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult(
+                tool_name=payload.tool_name or "memory_tool",
                 success=False,
                 error=str(exc),
             )

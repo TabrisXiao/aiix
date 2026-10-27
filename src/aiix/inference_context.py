@@ -8,6 +8,7 @@ from typing import Any
 
 from aiix.bootstrap import ApplicationContext, build_application
 from aiix.config.agent_areas import AgentAreaRegistryError, select_area_tools
+from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
 from aiix.config.prompt_collection import PromptCollection
 from aiix.domain.inference import (
     CanonicalInferenceContext,
@@ -39,7 +40,8 @@ def _advertised_tools(
     carries the internet tools and `apply_patch` but no delegation, and only the
     main agent's registry holds the topic tools. Then the agent's working area
     narrows that registry to its own tool groups, exactly as the live runtime
-    does in `AgentRuntime.list_tool_definitions`.
+    does in `AgentRuntime.list_tool_definitions`, which also hides the memory
+    tools from an agent whose memory is off.
     """
 
     registry = (
@@ -48,6 +50,12 @@ def _advertised_tools(
         else application.subagent_tool_registry
     )
     definitions = registry.list_definitions()
+    if not bool((agent.config or {}).get("enable_memory", True)):
+        definitions = [
+            definition
+            for definition in definitions
+            if definition.tool_group != MEMORY_TOOL_GROUP
+        ]
     if not agent.agent_area:
         return definitions
     try:

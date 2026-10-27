@@ -143,6 +143,13 @@ class AgenticContextEngineer:
             session_config.get("enable_memory", True)
         )
         if memory_enabled:
+            instruction_blocks.append(
+                InstructionBlock(
+                    kind="behavior_guide",
+                    source="prompt:behaviors/memory",
+                    content=self._prompt_collection.load_prompt("behaviors/memory"),
+                )
+            )
             behavior_block = self._memory_service.behavior_block(origin.session_id)
             if behavior_block:
                 instruction_blocks.append(

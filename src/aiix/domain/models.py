@@ -32,7 +32,7 @@ PER_REQUEST_RUNTIME_KINDS = frozenset({"subagent"})
 # Orchestrator-owned: one per orchestrator, shared by every session, owned by nothing
 # smaller (`D7`). Reached as a capability through `get_any_port(kind)`, never named, so
 # no caller has to know there is only one.
-ORCHESTRATOR_RUNTIME_KINDS = frozenset({"shell_execution", "internet_access"})
+ORCHESTRATOR_RUNTIME_KINDS = frozenset({"shell_execution", "internet_access", "memory"})
 
 RUNTIME_KINDS = set(
     SESSION_HOST_RUNTIME_KINDS
