@@ -228,6 +228,7 @@ class InterfaceEndpoint:
         TEMP_STORAGE_STATUS = "signal.temp.status"
         TASK_FLOW_UPDATED = "signal.task_flow.updated"
         TOPIC_UPDATED = "signal.topic.updated"
+        MEMORY_INTEGRATION = "signal.memory.integration"
 
         SESSION_CATALOG = "info.session.catalog"
         SESSION_RESUMED = "info.session.resumed"

@@ -18,6 +18,7 @@ from textual.widgets import RichLog, Static
 
 from aiix.orchestration.event_contract import (
     AgentMessage,
+    MemoryIntegration,
     Source,
     TaskFlowNode,
     TaskFlowUpdated,
@@ -28,6 +29,9 @@ from aiix_tui import __version__
 from aiix_tui.app import (
     AIIX_THEME,
     HIDE_TERMINAL_CURSOR,
+    MEMORY_DONE_STYLE,
+    MEMORY_DONE_TEXT,
+    MEMORY_INTEGRATING_TEXT,
     TASK_FLOW_DONE_STYLE,
     TASK_FLOW_PENDING_STYLE,
     TASK_FLOW_RUNNING_STYLE,
@@ -374,6 +378,45 @@ async def _run() -> None:
                 updated_history = app._conversation_history()  # noqa: SLF001
                 assert updated_history.count("task flow:") == 1
                 assert app._history_entries[flow_index].count("Done") == 2  # noqa: SLF001
+
+                memory_line = app.query_one("#memory-integration")
+                original_progress = app._progress  # noqa: SLF001
+                progress_styles: list[tuple[str, str]] = []
+
+                def record_progress(text, style="", **kwargs):
+                    progress_styles.append((text, style))
+                    original_progress(text, style, **kwargs)
+
+                app._progress = record_progress  # noqa: SLF001
+                app._on_event(  # noqa: SLF001
+                    build_workflow_package(
+                        InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION,
+                        MemoryIntegration(status="started", lessons=2),
+                        source=Source.ORCHESTRATOR,
+                        session_id=app._client.session_id,  # noqa: SLF001
+                        final=False,
+                    )
+                )
+                await pilot.pause()
+                assert memory_line.display
+                assert str(memory_line.render()) == MEMORY_INTEGRATING_TEXT
+                assert app._memory_pulse is not None  # noqa: SLF001
+                app._on_event(  # noqa: SLF001
+                    build_workflow_package(
+                        InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION,
+                        MemoryIntegration(status="completed", lessons=2, stored=1),
+                        source=Source.ORCHESTRATOR,
+                        session_id=app._client.session_id,  # noqa: SLF001
+                        final=False,
+                    )
+                )
+                await pilot.pause()
+                assert not memory_line.display
+                assert app._memory_pulse is None  # noqa: SLF001
+                # Pinned entries stay last, so the line lands just above them.
+                assert f"run> {MEMORY_DONE_TEXT}" in app._history_entries  # noqa: SLF001
+                assert progress_styles == [(MEMORY_DONE_TEXT, MEMORY_DONE_STYLE)]
+                app._progress = original_progress  # noqa: SLF001
 
                 app._progress("processing transcript output", style="cyan")  # noqa: SLF001
                 app._assistant("Processing summary output.")  # noqa: SLF001

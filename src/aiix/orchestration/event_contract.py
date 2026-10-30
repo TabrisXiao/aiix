@@ -318,6 +318,21 @@ class AgentInference(Payload):
 
 
 @dataclass(slots=True, frozen=True)
+class MemoryIntegration(Payload):
+    """Subagent lessons being filed into memory before the main agent responds.
+
+    `status` is `started`, `completed`, or `timed_out` (filing carries on in the
+    background). `lessons` counts the lessons being filed; `stored` counts the
+    memory items written, known only once `completed`.
+    """
+
+    status: str
+    lessons: int = 0
+    stored: int = 0
+    runtime_id: str = ""
+
+
+@dataclass(slots=True, frozen=True)
 class AgentMessage(Payload):
     """Assistant content emitted before its associated tool calls begin."""
 

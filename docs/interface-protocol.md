@@ -420,7 +420,8 @@ Message types a frontend typically renders (contract in
 [event-communication-contract.md](event-communication-contract.md)):
 `info.run.response`
 (`final` / `interrupted`), `signal.busy`, `signal.error`, `signal.run.status`,
-`signal.agent.inference`, `signal.agent.instruction`, `signal.tool.*`,
+`signal.agent.inference`, `signal.memory.integration`, `signal.agent.instruction`,
+`signal.tool.*`,
 `signal.subagent.*`, `info.runtime.catalog`, `info.runtime.status`, and
 `signal.runtime.*`. A message sent while the main agent runtime is active is an
 instruction: `queued` is progress, and `applied`/`rejected` clears that frontend

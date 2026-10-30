@@ -21,11 +21,18 @@ from aiix_interface.interaction import confirmation_interaction
 
 ORANGE = "\x1b[38;5;214m"
 GRAY = "\x1b[90m"
+# Bold, blinking bright magenta: the closest a plain terminal line gets to a glow.
+GLOW = "\x1b[1;5;95m"
+GREEN = "\x1b[1;32m"
 RESET = "\x1b[0m"
+MEMORY_INTEGRATING_TEXT = "learnt some lessons and integrating them into memory..."
+MEMORY_DONE_TEXT = "Memory integration done."
 ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 STD_OUTPUT_HANDLE = -11
 FALLBACK_LOG_COLOR = 0x000E
 FALLBACK_SYSTEM_COLOR = 0x0008
+FALLBACK_GLOW_COLOR = 0x000D
+FALLBACK_SUCCESS_COLOR = 0x000A
 
 
 class COORD(ctypes.Structure):
@@ -416,6 +423,7 @@ class CliRenderer:
         InterfaceEndpoint.PortDataType.SESSION_UPDATED: "title",
         InterfaceEndpoint.PortDataType.RUN_STATUS: "status",
         InterfaceEndpoint.PortDataType.AGENT_INFERENCE: "phase",
+        InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION: "status",
         InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED: "tool_name",
         InterfaceEndpoint.PortDataType.TOOL_STARTED: "tool_name",
         InterfaceEndpoint.PortDataType.TOOL_COMPLETED: "tool_name",
@@ -560,6 +568,22 @@ class CliRenderer:
             return
 
         payload = event.payload
+
+        if event.data_type is InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION:
+            status = str(getattr(payload, "status", ""))
+            if status == "started":
+                self._write_colored_output_line(
+                    f"memory> {MEMORY_INTEGRATING_TEXT}\n", color_kind="glow"
+                )
+            elif status == "completed":
+                self._write_colored_output_line(
+                    f"memory> {MEMORY_DONE_TEXT}\n", color_kind="success"
+                )
+            elif status == "timed_out":
+                self._write_system_message(
+                    "memory> integration is still finishing in the background."
+                )
+            return
 
         if event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_CATALOG:
             runtimes = tuple(getattr(payload, "runtimes", ()) or ())
@@ -817,6 +841,12 @@ class CliRenderer:
         if color_kind == "log":
             ansi_color = ORANGE
             fallback_color = FALLBACK_LOG_COLOR
+        elif color_kind == "glow":
+            ansi_color = GLOW
+            fallback_color = FALLBACK_GLOW_COLOR
+        elif color_kind == "success":
+            ansi_color = GREEN
+            fallback_color = FALLBACK_SUCCESS_COLOR
         else:
             ansi_color = GRAY
             fallback_color = FALLBACK_SYSTEM_COLOR

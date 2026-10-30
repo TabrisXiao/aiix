@@ -647,7 +647,11 @@ identified. A subagent turn is only extracted, synchronously before its result g
 to the parent, into lessons saved in the subagent's own agent record
 (`memory_pending_lessons`). Once no subagent of the session is still running, the
 main agent's `before_inference` hook waits while one worker call files them all
-against the current queue, so subagents never write memory themselves.
+against the current queue, so subagents never write memory themselves. The hook
+reports `signal.memory.integration` (`started`, then `completed` or `timed_out`)
+through the run's event sink; the TUI pins a glowing "learnt some lessons and
+integrating them into memory..." line and then writes a green "Memory integration
+done." line, and the CLI prints the same two lines.
 
 A session directory collects its self-contained record and every temporary artifact
 owned by that session. Its `temp/` directory is flat: each direct child is one

@@ -98,6 +98,17 @@ class RuntimeEventSink(Protocol):
     ) -> None:
         """Receive one agent inference lifecycle event."""
 
+    def on_memory_integration(
+        self,
+        session_id: str,
+        runtime_id: str,
+        turn_signature: str,
+        status: str,
+        lessons: int = 0,
+        stored: int = 0,
+    ) -> None:
+        """Receive one memory integration progress event."""
+
     def on_agent_message(
         self,
         session_id: str,
@@ -209,6 +220,19 @@ class NullRuntimeEventSink:
 
         _ = (session_id, runtime_id, turn_signature, info_id, content)
 
+    def on_memory_integration(
+        self,
+        session_id: str,
+        runtime_id: str,
+        turn_signature: str,
+        status: str,
+        lessons: int = 0,
+        stored: int = 0,
+    ) -> None:
+        """Ignore a memory integration progress event."""
+
+        _ = (session_id, runtime_id, turn_signature, status, lessons, stored)
+
     def on_tool_call_requested(self, request: ToolCallRequest) -> None:
         """Ignore a tool call request."""
 
@@ -288,7 +312,7 @@ class AgentRuntime(AiixUnit):
         max_iterations: int = 8,
         area_registry: AgentAreaRegistry | None = None,
         turn_observer: Callable[[str, str, int], None] | None = None,
-        before_inference: Callable[[str, str], None] | None = None,
+        before_inference: Callable[[str, str, Callable[..., None]], None] | None = None,
     ) -> None:
         """Store the runtime dependencies needed for one loop execution.
 
@@ -299,9 +323,10 @@ class AgentRuntime(AiixUnit):
         completed turn, with the transcript index where the turn began. It must
         not block; its failures never affect the turn.
 
-        `before_inference(session_id, runtime_id)` runs before every model call,
-        after queued instructions are applied. It may block briefly; its failures
-        never affect the turn.
+        `before_inference(session_id, runtime_id, report)` runs before every model
+        call, after queued instructions are applied. It may block briefly; its
+        failures never affect the turn. `report(status, lessons=0, stored=0)` tells
+        the frontend about memory integration it performs.
         """
 
         super().__init__()
@@ -321,11 +346,26 @@ class AgentRuntime(AiixUnit):
         self._before_inference = before_inference
         self.start()
 
-    def _run_before_inference(self, session_id: str, runtime_id: str) -> None:
+    def _run_before_inference(
+        self,
+        session_id: str,
+        runtime_id: str,
+        turn_signature: str,
+        event_sink: RuntimeEventSink,
+    ) -> None:
         if self._before_inference is None:
             return
+
+        def report(status: str, lessons: int = 0, stored: int = 0) -> None:
+            try:
+                event_sink.on_memory_integration(
+                    session_id, runtime_id, turn_signature, status, lessons, stored
+                )
+            except Exception:  # noqa: BLE001 - presentation never fails the hook
+                pass
+
         try:
-            self._before_inference(session_id, runtime_id)
+            self._before_inference(session_id, runtime_id, report)
         except Exception:  # noqa: BLE001 - a hook never fails the turn
             pass
 
@@ -604,7 +644,9 @@ class AgentRuntime(AiixUnit):
             for _ in range(max_iterations):
                 self._raise_if_cancelled(cancellation)
                 apply_pending_instructions()
-                self._run_before_inference(session_id, resolved_runtime_id)
+                self._run_before_inference(
+                    session_id, resolved_runtime_id, turn_signature, active_event_sink
+                )
                 canonical_context = self._context_engineer.prepare_context(
                     frame=self._frame_for_iteration(
                         session_id=session_id,

@@ -435,6 +435,7 @@ Expected orchestrator flow:
 
 - `signal.accepted`
 - zero or more `signal.run.status`
+- zero or more `signal.memory.integration` pairs (`started`, then `completed`)
 - zero or more `signal.agent.inference`
 - zero or more tool and `stream.chunk` events
 - `info.run.response`
@@ -1060,6 +1061,26 @@ Current values used by CLI formatting:
 - `phase: "done"`
 
 This is mainly useful for progress display or debugging.
+
+### 7.7.0 `signal.memory.integration`
+
+Meaning:
+
+- lessons that finished subagents learned are being filed into memory, in the
+  main agent's loop right before its next model call; non-final progress within
+  the run's request
+
+Data:
+
+- `runtime_id` — the main-agent runtime doing the filing
+- `status` — `started`, `completed`, or `timed_out` (filing carries on in the
+  background past the main agent's wait)
+- `lessons` — how many pending lessons are being filed
+- `stored` — how many memory items were written (with `completed`)
+
+Frontends show a glowing "learnt some lessons and integrating them into
+memory..." line on `started` and replace it with a green "Memory integration
+done." on `completed`.
 
 ### 7.7.1 `signal.agent.instruction`
 

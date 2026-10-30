@@ -499,15 +499,25 @@ def build_application(
         runtime_live=runtime_live,
     )
 
-    def file_subagent_lessons(session_id: str, runtime_id: str) -> None:
+    def file_subagent_lessons(session_id: str, runtime_id: str, report) -> None:
         """Before the main agent responds, file what its finished subagents learned."""
 
         _ = runtime_id
-        if experience_sweeper.ready_to_file(session_id):
-            memory_tools.run_and_wait(
-                lambda: experience_sweeper.file_pending(session_id),
-                SUBAGENT_LESSON_FILING_SECONDS,
-            )
+        if not experience_sweeper.ready_to_file(session_id):
+            return
+        lessons = sum(
+            len(items) for items in experience_sweeper.pending_lessons(session_id).values()
+        )
+        outcome: dict[str, int] = {}
+        report("started", lessons=lessons)
+        finished = memory_tools.run_and_wait(
+            lambda: outcome.setdefault("stored", experience_sweeper.file_pending(session_id)),
+            SUBAGENT_LESSON_FILING_SECONDS,
+        )
+        if finished:
+            report("completed", lessons=lessons, stored=outcome.get("stored", 0))
+        else:
+            report("timed_out", lessons=lessons)
     # Only the main agent can recall earlier conversations, and the first recall
     # into each earlier session asks the user.
     main_tool_call_policy = RecallConfirmationPolicy(shell_policy, memory_conversations)

@@ -67,6 +67,14 @@ THINKING_TEXT = "aiix is thinking ..."
 # "still working" without the twitch of a hard on/off blink.
 THINKING_PULSE_SECONDS = 1.1
 THINKING_DIM_OPACITY = 0.35
+# Subagent lessons being filed into memory: a glowing line pinned like the
+# thinking indicator, then a green line in the history once filing finishes.
+MEMORY_INTEGRATING_TEXT = "learnt some lessons and integrating them into memory..."
+MEMORY_INTEGRATING_STYLE = "bold #C084FC"
+MEMORY_DONE_TEXT = "Memory integration done."
+MEMORY_DONE_STYLE = "bold #3FB950"
+MEMORY_PULSE_SECONDS = 0.7
+MEMORY_DIM_OPACITY = 0.45
 ACTIVITY_STATUS_STYLE = "bold #7DD3FC"
 TASK_FLOW_DONE_STYLE = "bold #2E8B57"
 TASK_FLOW_RUNNING_STYLE = "bold blink #FEA62B"
@@ -596,6 +604,14 @@ class AiixApp(App[None], inherit_bindings=False):
         background: $surface;
         display: none;
     }
+
+    #memory-integration {
+        width: 1fr;
+        height: 1;
+        padding: 0 1;
+        background: $surface;
+        display: none;
+    }
     #inspector {
         height: 12;
         padding: 0 1;
@@ -757,6 +773,8 @@ class AiixApp(App[None], inherit_bindings=False):
         self._inferring_runtimes: set[str] = set()
         self._thinking_pulse: Timer | None = None
         self._thinking_dim = False
+        self._memory_pulse: Timer | None = None
+        self._memory_dim = False
         self._interaction_queue: deque[_PendingTuiInteraction] = deque()
         self._active_interaction: _PendingTuiInteraction | None = None
         self._awaiting_interaction_direction = False
@@ -783,6 +801,7 @@ class AiixApp(App[None], inherit_bindings=False):
         # Pinned under the transcript rather than written into it: the log is
         # append-only, so an entry inside it cannot both stay last and pulse.
         yield Static("", id="thinking")
+        yield Static("", id="memory-integration")
         yield SelectableRichLog(id="inspector", wrap=True, markup=False)
         with Container(id="interaction-panel"):
             yield Static("", id="interaction-question")
@@ -1433,6 +1452,17 @@ class AiixApp(App[None], inherit_bindings=False):
                 self._inferring_runtimes.discard(runtime_id)
             self._refresh_thinking()
             return
+        if message_type == "signal.memory.integration":
+            status = str(data.get("status") or "")
+            if status == "started":
+                self._start_memory_integration()
+            elif status == "completed":
+                self._stop_memory_integration()
+                self._progress(MEMORY_DONE_TEXT, style=MEMORY_DONE_STYLE)
+            elif status == "timed_out":
+                self._stop_memory_integration()
+                self._system("memory integration is still finishing in the background")
+            return
         if message_type == "signal.session.updated":
             self._apply_session_update(data)
             return
@@ -1930,6 +1960,7 @@ class AiixApp(App[None], inherit_bindings=False):
         # stopped mid-call - so the indicator clears on the run boundary too.
         self._inferring_runtimes.clear()
         self._refresh_thinking()
+        self._stop_memory_integration()
         self._set_run_state("ready")
 
     def _set_run_state(self, text: str) -> None:
@@ -2200,6 +2231,40 @@ class AiixApp(App[None], inherit_bindings=False):
             self._thinking_pulse.stop()
             self._thinking_pulse = None
         indicator = self.query_one("#thinking", Static)
+        indicator.styles.text_opacity = 1.0
+        indicator.display = False
+
+    def _start_memory_integration(self) -> None:
+        """Pin the glowing memory-integration line under the transcript."""
+
+        indicator = self.query_one("#memory-integration", Static)
+        indicator.update(Text(MEMORY_INTEGRATING_TEXT, style=MEMORY_INTEGRATING_STYLE))
+        indicator.display = True
+        if self._memory_pulse is not None:
+            return
+        self._memory_dim = False
+        self._memory_pulse = self.set_interval(
+            MEMORY_PULSE_SECONDS, self._pulse_memory_integration
+        )
+        self._pulse_memory_integration()
+
+    def _pulse_memory_integration(self) -> None:
+        """Glow: fade the line toward the other end of its range."""
+
+        self._memory_dim = not self._memory_dim
+        self.query_one("#memory-integration", Static).styles.animate(
+            "text_opacity",
+            value=MEMORY_DIM_OPACITY if self._memory_dim else 1.0,
+            duration=MEMORY_PULSE_SECONDS,
+        )
+
+    def _stop_memory_integration(self) -> None:
+        """Hide the glowing line and leave no animation running behind it."""
+
+        if self._memory_pulse is not None:
+            self._memory_pulse.stop()
+            self._memory_pulse = None
+        indicator = self.query_one("#memory-integration", Static)
         indicator.styles.text_opacity = 1.0
         indicator.display = False
 

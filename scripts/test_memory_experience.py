@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+from io import StringIO
 from pathlib import Path
 from uuid import uuid4
 
@@ -25,6 +26,8 @@ from aiix.runtime.memory_tools import MemoryWorker  # noqa: E402
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall  # noqa: E402
 from aiix.runtime.tool_gateway import DisabledToolGateway  # noqa: E402
+from aiix.orchestration.event_contract import Source, build_workflow_package  # noqa: E402
+from aiix_cli.renderer import GLOW, GREEN, CliRenderer  # noqa: E402
 from aiix_interface import InterfaceConfig  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
@@ -414,6 +417,56 @@ def _test_subagent_lessons_end_to_end(root: Path) -> None:
         assert gateway.prompts, "the subagent turn was not extracted"
         assert "[FAILED result shell_command]" in gateway.prompts[0]
         assert gateway.memory_at_response == [ExperienceMemory(**_LESSON)]
+
+        # The frontend is told when filing starts and when it is done, before the
+        # main agent's response.
+        with app._lock:  # noqa: SLF001
+            events = list(app.events)
+        marks = [
+            (index, event.payload)
+            for index, event in enumerate(events)
+            if event.data_type is InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION
+        ]
+        assert [payload.status for _, payload in marks] == ["started", "completed"]
+        assert marks[0][1].lessons == 1 and marks[1][1].stored == 1
+        response_index = next(
+            index
+            for index, event in enumerate(events)
+            if event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
+            and getattr(event.payload, "content", "") == "The subagent finished."
+        )
+        assert marks[1][0] < response_index
+
+        # The CLI shows both lines, glowing then green where colors are on.
+        plain = StringIO()
+        renderer = CliRenderer(output_stream=plain, simple=True)
+        renderer.set_interactive(True)
+        for _, payload in marks:
+            renderer.render_item(
+                build_workflow_package(
+                    InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION,
+                    payload,
+                    source=Source.ORCHESTRATOR,
+                    final=False,
+                )
+            )
+        assert plain.getvalue().splitlines() == [
+            "memory> learnt some lessons and integrating them into memory...",
+            "memory> Memory integration done.",
+        ]
+        colored = StringIO()
+        renderer = CliRenderer(output_stream=colored, simple=True)
+        renderer._color_mode = "ansi"  # noqa: SLF001
+        for _, payload in marks:
+            renderer.render_item(
+                build_workflow_package(
+                    InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION,
+                    payload,
+                    source=Source.ORCHESTRATOR,
+                    final=False,
+                )
+            )
+        assert colored.getvalue().startswith(GLOW) and f"{GREEN}memory> Memory integration done." in colored.getvalue()
     finally:
         app.stop()
     print("subagent lesson filed before the main agent responds: ok")

@@ -178,7 +178,10 @@ The user's preferences about how the agent works.
   `interrupted`, or its runtime is no longer live. Every write from subagent work
   therefore happens in the main agent's loop, serialized with all other memory
   writes on the worker. Model calls: one per subagent turn that met a failure,
-  plus one for the whole batch. The main agent's `enable_memory` switch and model
+  plus one for the whole batch. While the batch is filed, frontends show a
+  glowing "learnt some lessons and integrating them into memory..." line,
+  replaced by a green "Memory integration done." when it finishes
+  (`signal.memory.integration`). The main agent's `enable_memory` switch and model
   govern its subagents' sweeps; a subagent's own config always has memory off.
 - **Ownership.** The memory tools run in one shared `MemoryRuntime` per
   orchestrator, like `internet_access`. It admits only a session's main agent;
