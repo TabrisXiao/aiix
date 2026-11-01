@@ -18,7 +18,8 @@ Top-level packages:
 - `src/aiix_interface/`: shared frontend input protocol, commands, gateway client,
   correlation, workspace config, secret-vault integration, and session replay;
 - `src/aiix_cli/`: plain terminal frontend;
-- `src/aiix_tui/`: Textual frontend.
+- `src/aiix_tui/`: Textual frontend. The output panel is an interchangeable view
+  (`views/`), selected by the session's engine; `BaseView` is the default.
 - `src/modules/`: optional official feature modules. Each module uses the folder name
   as its ID and exports `module.py:create_module`; official modules have no manifest.
 - `src/aiix_test/`: deterministic mock-agent gateway, session-to-replay producer,
@@ -192,7 +193,8 @@ runtime record, worker, or operation artifact is published.
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
 | Optional feature modules | `src/aiix/modules/`, `src/modules/` | `bootstrap.py`, tool/context registries, module runtime and installer tests |
 | CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
-| TUI | `aiix_tui/app.py` | `test_tui_interface.py` |
+| TUI shell (composer, interactions, status) | `aiix_tui/app.py` | `test_tui_interface.py` |
+| TUI output presentation | `aiix_tui/views/` (`contract.py`, `base.py`), `aiix_tui/transcript.py` | engine registry in `views/__init__.py`, `test_tui_interface.py` |
 | Deterministic workflow replay | `aiix_test/replay_producer.py`, `mock_agent.py` | `replay_runner.py`, `test_replay_module.py`, `tests/replays/` |
 
 ## Cross-layer change checklists

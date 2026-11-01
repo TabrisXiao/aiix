@@ -18,7 +18,7 @@ The implementation has four top-level packages:
 | `aiix` | Domain records, orchestration, runtime execution, providers, tools, storage, configuration, and application composition |
 | `aiix_interface` | Shared frontend input language, commands, gateway client, request correlation, frontend configuration, and OS secret-vault access |
 | `aiix_cli` | Plain terminal input/output loop and renderer |
-| `aiix_tui` | Textual application, interaction state, and renderer |
+| `aiix_tui` | Textual application, interaction state, and engine-selected output views |
 
 The frontends do not run models or tools. Both construct the same
 `InterfaceProtocol` and `GatewayClient`, start the same `Orchestrator`, and consume
@@ -916,6 +916,38 @@ Both frontends use one consumer for their inbox. Backend workers, stream readers
 local interface actions enqueue; only the consumer renders. Startup blocking calls
 temporarily drain the inbox before that consumer is started, preventing competing
 readers.
+
+### TUI output views
+
+The TUI splits into an app shell and one interchangeable output view. `AiixApp`
+(`src/aiix_tui/app.py`) owns the header, composer, inline interactions, status bar,
+event inspector, connection worker, and replay driver. The view
+(`src/aiix_tui/views/`) is the widget that owns the output panel: it turns every
+filtered package and frontend notice into transcript entries, pinned pending
+indicators, and in-place status lines, and it keeps the presentation state that
+goes with them (progress nesting, live shell jobs and subagents, inferring
+runtimes, buffered task flows).
+
+- `InterfaceView` (`views/contract.py`) is the contract the app calls:
+  `render_item`, `render_user`/`render_system`/`render_error`, `begin_run`/`end_run`,
+  `reset`, `clear`, `reflow`, `activity_status_text`, and the thread-safe
+  `conversation_history`. A view reaches back only through `ViewHost`: the
+  read-only `client`, `set_run_state`, `refresh_status`, `end_run`,
+  `apply_session_update`, and `request_tool_confirmation` (the app owns the picker
+  and the replay auto-confirmation rule).
+- `BaseView` (`views/base.py`) is the standard presentation described below.
+  Engine-specific views subclass it and override only what they restyle.
+- `Transcript` (`src/aiix_tui/transcript.py`) is shared plumbing, not style: the
+  keyed, pinnable entry store mirrored into the `#transcript` log.
+- `ENGINE_VIEWS` in `views/__init__.py` maps an engine name to a view class; an
+  unregistered engine gets `BaseView`.
+
+The backend reports a session's engine as `engine` on the `created`
+`signal.session.status` payload and on `SessionResumed`; `GatewayClient` exposes it
+as `session_engine`. Workspace config (`core.agent.engine`) is only the default for
+new sessions, so frontends never infer a session's engine from it. The app composes
+`BaseView` first and, once connected, swaps in the engine's view before any session
+output renders, including a resumed session's replayed history.
 
 The TUI temporarily replaces its composer with an inline question and numbered
 option list. Up/Down moves an explicit arrow, Enter selects, and a number selects the

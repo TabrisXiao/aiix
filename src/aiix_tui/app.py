@@ -1,6 +1,8 @@
 """aiix TUI wrapper over the shared interface protocol and typed port packages.
 
-The widgets in this module own presentation and frontend directives. Parsing,
+The widgets in this module own the app shell (header, composer, inline
+interactions, status bar) and frontend directives; the output panel is an
+interchangeable view from ``aiix_tui.views``, selected by the session's engine. Parsing,
 slash commands, terminal commands, secret continuations, correlation, and typed
 backend requests are provided by ``aiix_interface``. The orchestrator and TUI run
 in one process and communicate through addressed ports plus an inbound ``EventBus``.
@@ -21,8 +23,6 @@ from pathlib import Path
 from typing import Any
 
 from rich.control import Control
-from rich.segment import Segment
-from rich.table import Table
 from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
@@ -31,17 +31,15 @@ from textual.containers import Container, Horizontal
 from textual.geometry import Size
 from textual.message import Message
 from textual.screen import ModalScreen
-from textual.selection import Selection
-from textual.strip import Strip
-from textual.timer import Timer
 from textual.theme import Theme
 from textual.widgets import Label, OptionList, RichLog, Static, TextArea
 from textual.widgets.option_list import Option
 
 from aiix.bootstrap import build_orchestrator
-from aiix.orchestration.event_contract import Source, TaskFlowUpdated
-from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
+from aiix.orchestration.ports import PortPackage
 from aiix_tui import __version__
+from aiix_tui.transcript import SelectableRichLog
+from aiix_tui.views import BaseView, InterfaceView, view_class_for_engine
 from aiix_interface import (
     EventBus,
     GatewayClient,
@@ -59,26 +57,7 @@ from aiix_interface import (
 DOUBLE_ESCAPE_SECONDS = 0.5
 MAX_COMPOSER_LINES = 4
 HIDE_TERMINAL_CURSOR = Control.show_cursor(False).segment.text
-TERMINAL_PREFIX = "terminal> "
-SHELL_JOB_STATUS_STYLE = "bold #FEA62B"
-THINKING_STYLE = "bold #8B949E"
-THINKING_TEXT = "aiix is thinking ..."
-# The indicator breathes rather than blinks: a slow fade in and out reads as
-# "still working" without the twitch of a hard on/off blink.
-THINKING_PULSE_SECONDS = 1.1
-THINKING_DIM_OPACITY = 0.35
-# Subagent lessons being filed into memory: a glowing line pinned like the
-# thinking indicator, then a green line in the history once filing finishes.
-MEMORY_INTEGRATING_TEXT = "learnt some lessons and integrating them into memory..."
-MEMORY_INTEGRATING_STYLE = "bold #C084FC"
-MEMORY_DONE_TEXT = "Memory integration done."
-MEMORY_DONE_STYLE = "bold #3FB950"
-MEMORY_PULSE_SECONDS = 0.7
-MEMORY_DIM_OPACITY = 0.45
 ACTIVITY_STATUS_STYLE = "bold #7DD3FC"
-TASK_FLOW_DONE_STYLE = "bold #2E8B57"
-TASK_FLOW_RUNNING_STYLE = "bold blink #FEA62B"
-TASK_FLOW_PENDING_STYLE = "#7DD3FC"
 REPLAY_MODEL_LABEL = "MOCK"
 
 # App-wide Textual colors. CSS variables such as `$panel`, `$accent`, and
@@ -190,55 +169,6 @@ def write_os_clipboard(text: str) -> bool:
         return True
     except Exception:  # noqa: BLE001 - clipboard support must never break the UI
         return False
-
-
-class SelectableRichLog(RichLog):
-    """RichLog that exposes its rendered lines to Textual text selection."""
-
-    can_focus = False
-
-    def render_line(self, y: int) -> Strip:
-        """Render one line with selectable offsets and visible selection style."""
-
-        scroll_x, scroll_y = self.scroll_offset
-        content_y = scroll_y + y
-        line = super().render_line(y)
-        selection = self.text_selection
-        if selection is not None:
-            span = selection.get_span(content_y)
-            if span is not None:
-                start, end = span
-                if end == -1:
-                    end = scroll_x + line.cell_length
-                visible_start = max(0, start - scroll_x)
-                visible_end = min(line.cell_length, end - scroll_x)
-                if visible_end > visible_start:
-                    selection_style = self.screen.get_component_rich_style(
-                        "screen--selection",
-                        partial=True,
-                    )
-                    selected = line.crop(visible_start, visible_end)
-                    selected = Strip(
-                        Segment.apply_style(
-                            selected,
-                            post_style=selection_style,
-                        ),
-                        selected.cell_length,
-                    )
-                    line = Strip.join(
-                        (
-                            line.crop(0, visible_start),
-                            selected,
-                            line.crop(visible_end),
-                        )
-                    )
-        return line.apply_offsets(scroll_x, content_y)
-
-    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
-        """Extract selected text from the log's virtual rendered lines."""
-
-        text = "\n".join(line.text for line in self.lines)
-        return selection.extract(text), "\n"
 
 
 class Composer(TextArea):
@@ -592,26 +522,6 @@ class AiixApp(App[None], inherit_bindings=False):
         content-align: right middle;
         color: $text-muted;
     }
-    #transcript {
-        height: 1fr;
-        padding: 0 1;
-        background: $surface;
-    }
-    #thinking {
-        width: 1fr;
-        height: 1;
-        padding: 0 1;
-        background: $surface;
-        display: none;
-    }
-
-    #memory-integration {
-        width: 1fr;
-        height: 1;
-        padding: 0 1;
-        background: $surface;
-        display: none;
-    }
     #inspector {
         height: 12;
         padding: 0 1;
@@ -741,13 +651,9 @@ class AiixApp(App[None], inherit_bindings=False):
             ),
             memory_path=Path(memory_path) if memory_path is not None else None,
         )
-        self._history_lock = threading.Lock()
-        self._history_entries: list[str] = []
-        self._transcript_entries: list[Any] = []
-        self._transcript_entry_indices: dict[str, int] = {}
-        self._pinned_transcript_entry_ids: set[str] = set()
-        self._workflow_create_signatures: set[str] = set()
-        self._pending_task_flows: dict[str, TaskFlowUpdated] = {}
+        # The output panel. Every session starts on the base view; the session's
+        # engine, once the backend reports it, may swap in a dedicated one.
+        self._view: InterfaceView = BaseView(self, id="output")
         self._client = GatewayClient(
             self._config,
             self._bus,
@@ -763,18 +669,6 @@ class AiixApp(App[None], inherit_bindings=False):
         self._connected = False
         self._run_state = "connecting"
         self._conv_status: dict[str, Any] | None = None
-        self._active_shell_jobs: set[str] = set()
-        self._active_subagents: set[str] = set()
-        # Subject phrase and starting indent per delegated runtime, so the line
-        # written at start can be rewritten in place when the child settles.
-        self._subagent_lines: dict[str, tuple[str, int]] = {}
-        # Every runtime with a model call in flight, main agent and subagents
-        # alike, so the indicator survives a parent that is only waiting.
-        self._inferring_runtimes: set[str] = set()
-        self._thinking_pulse: Timer | None = None
-        self._thinking_dim = False
-        self._memory_pulse: Timer | None = None
-        self._memory_dim = False
         self._interaction_queue: deque[_PendingTuiInteraction] = deque()
         self._active_interaction: _PendingTuiInteraction | None = None
         self._awaiting_interaction_direction = False
@@ -783,7 +677,6 @@ class AiixApp(App[None], inherit_bindings=False):
         self._composer_was_disabled = False
         self._session_title: str | None = None
         self._agent_area: str | None = None
-        self._progress_indent = 0
         self._load_session = load_session
         self._session_choice_ready = threading.Event()
         self._selected_session_id: str | None = None
@@ -797,11 +690,7 @@ class AiixApp(App[None], inherit_bindings=False):
             yield Static("aiix", id="app-brand")
             yield Static("starting session...", id="app-context")
             yield Static(f"v{__version__}", id="app-version")
-        yield SelectableRichLog(id="transcript", wrap=True, markup=False)
-        # Pinned under the transcript rather than written into it: the log is
-        # append-only, so an entry inside it cannot both stay last and pulse.
-        yield Static("", id="thinking")
-        yield Static("", id="memory-integration")
+        yield self._view
         yield SelectableRichLog(id="inspector", wrap=True, markup=False)
         with Container(id="interaction-panel"):
             yield Static("", id="interaction-question")
@@ -851,7 +740,7 @@ class AiixApp(App[None], inherit_bindings=False):
 
         self._hide_terminal_cursor()
         self.call_after_refresh(self._hide_terminal_cursor)
-        self.call_after_refresh(self._rerender_transcript)
+        self.call_after_refresh(self._reflow_view)
 
     def on_key(self, event: events.Key) -> None:
         """Let Q close only a completed, read-only replay session."""
@@ -896,7 +785,7 @@ class AiixApp(App[None], inherit_bindings=False):
             and parsed.command_name.startswith("core.tool_call.")
         )
         if is_chat or is_direct_tool_call:
-            self._user(parsed.content if is_chat else content)
+            self._view.render_user(parsed.content if is_chat else content)
         if is_chat:
             if not self._client.has_active_work():
                 self._begin_run()
@@ -1048,7 +937,7 @@ class AiixApp(App[None], inherit_bindings=False):
             )
         else:
             if direction:
-                self._user(direction)
+                self._view.render_user(direction)
             decision = "approve" if option.value == "approve" else "reject"
             self._resolve_tool_confirmation(
                 pending.interaction.interaction_id,
@@ -1115,16 +1004,19 @@ class AiixApp(App[None], inherit_bindings=False):
                 )
             secret_status = self._client.refresh_secret_status()
         except Exception as exc:  # noqa: BLE001 - surface startup failures in the UI
-            self.call_from_thread(self._error, f"could not start backend: {exc}")
+            self.call_from_thread(self._view.render_error, f"could not start backend: {exc}")
             self._bus.close_input()
             return
 
+        # Before anything of the session renders: a restored transcript is
+        # replayed into whichever view the session's engine selects.
+        self.call_from_thread(self._install_view, self._client.session_engine)
         self.call_from_thread(self._on_connected, session_id, secret_status, restored)
         if self._replay is not None:
             try:
                 self._run_automatic_replay()
             except Exception as exc:  # noqa: BLE001 - keep the TUI available for inspection
-                self.call_from_thread(self._error, f"replay failed: {exc}")
+                self.call_from_thread(self._view.render_error, f"replay failed: {exc}")
             finally:
                 self.call_from_thread(self._finish_automatic_replay)
         while not self._stop_output.is_set():
@@ -1178,7 +1070,7 @@ class AiixApp(App[None], inherit_bindings=False):
                 break
             self._consume_replay_output(item)
         self._replay.mock_agent.assert_consumed()
-        self.call_from_thread(self._system, "replay completed")
+        self.call_from_thread(self._view.render_system, "replay completed")
 
     def _wait_for_replay(self, predicate, deadline: float, description: str) -> None:
         """Consume and render replay output until one deterministic checkpoint."""
@@ -1209,13 +1101,13 @@ class AiixApp(App[None], inherit_bindings=False):
 
         kind = str(action.get("kind") or "")
         if kind == "message":
-            self._user(str(action.get("content") or ""))
+            self._view.render_user(str(action.get("content") or ""))
             if not self._client.has_active_work():
                 self._begin_run()
             return
         tool_name = str(action.get("tool_name") or "tool")
         arguments = action.get("arguments", {})
-        self._user(
+        self._view.render_user(
             f"/core.tool_call.{tool_name} "
             + json.dumps(arguments, ensure_ascii=False, sort_keys=True)
         )
@@ -1237,7 +1129,7 @@ class AiixApp(App[None], inherit_bindings=False):
                 response = self._protocol.handle_input(content)
             self.call_from_thread(self._handle_directive, response)
         except Exception as exc:  # noqa: BLE001 - keep frontend failures visible
-            self.call_from_thread(self._error, f"interface command failed: {exc}")
+            self.call_from_thread(self._view.render_error, f"interface command failed: {exc}")
 
     @work(thread=True, group="interface")
     def _resolve_confirmation(self, confirmation_id: str, accepted: bool) -> None:
@@ -1259,7 +1151,7 @@ class AiixApp(App[None], inherit_bindings=False):
         try:
             self._client.confirm_tool(signature, decision, rejection_reason)
         except Exception as exc:  # noqa: BLE001
-            self.call_from_thread(self._error, f"tool confirmation failed: {exc}")
+            self.call_from_thread(self._view.render_error, f"tool confirmation failed: {exc}")
 
     def on_unmount(self) -> None:
         """Tell the orchestrator to terminate all runtimes before TUI teardown."""
@@ -1294,120 +1186,14 @@ class AiixApp(App[None], inherit_bindings=False):
     # --- Output rendering (main Textual thread) -----------------------------
 
     def _render_output_item(self, item: PortPackage | RenderNotice) -> None:
-        """Render one typed backend event or frontend-local notice."""
+        """Log one item to the inspector and hand it to the active view."""
 
         if isinstance(item, PortPackage):
             self._inspect("event", item.to_dict())
-            self._on_event(item)
-            return
-
-        if item.kind == "request" and isinstance(item.payload, PortPackage):
+        elif item.kind == "request" and isinstance(item.payload, PortPackage):
             self._inspect("request", item.payload.to_dict())
-        elif item.kind == "input" and isinstance(item.payload, dict):
-            role = str(item.payload.get("role") or "user")
-            content = str(item.payload.get("content") or "")
-            if role == "assistant":
-                self._assistant(content)
-            else:
-                self._user(content)
-        elif item.kind == "response" and isinstance(item.payload, dict):
-            self._render_interface_response(item.payload)
-        elif item.kind == "system":
-            self._system(str(item.payload or ""))
-        elif item.kind == "closed":
-            self._error("backend connection closed")
-
-    def _on_event(self, event: PortPackage) -> None:
-        """Route one typed workflow package to history or session chrome."""
-
-        if event.data_type is InterfaceEndpoint.PortDataType.TASK_FLOW_UPDATED:
-            if event.session_id and event.session_id != self._client.session_id:
-                return
-            if isinstance(event.payload, TaskFlowUpdated):
-                if self._workflow_create_signatures:
-                    self._pending_task_flows[event.payload.flow_id] = event.payload
-                else:
-                    self._render_task_flow(event.payload)
             return
-        if event.data_type is InterfaceEndpoint.PortDataType.STREAM_CHUNK:
-            self._on_stream_chunk(event)
-            return
-        if event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE:
-            content = str(getattr(event.payload, "content", "") or "")
-            mode = str(getattr(event.payload, "mode", "final"))
-            if mode == "interrupted":
-                suffix = f": {content}" if content else ""
-                self._system(f"run interrupted{suffix}")
-            elif mode != "yielded" or content:
-                self._assistant(content)
-            if not self._client.has_active_work():
-                self._end_run()
-            return
-        if event.data_type is InterfaceEndpoint.PortDataType.AGENT_MESSAGE:
-            content = str(getattr(event.payload, "content", "") or "")
-            if content:
-                if event.source is Source.SUBAGENT:
-                    self._progress(f"subagent: {content}", style="cyan")
-                else:
-                    self._assistant(content)
-            return
-        # A refusal is a handshake with `status="busy"`, not a type of its own.
-        if (
-            event.data_type is InterfaceEndpoint.PortDataType.ACCEPTED
-            and getattr(event.payload, "status", None) == "busy"
-        ):
-            self._system("the previous message is still running; use /stop to interrupt it")
-            return
-        if event.data_type is InterfaceEndpoint.PortDataType.ERROR:
-            message = str(getattr(event.payload, "message", "Unknown backend error."))
-            self._error(message)
-            if not self._client.has_active_work():
-                self._end_run()
-            return
-        serialized = event.to_dict()
-        self._on_control_event(
-            {
-                "type": serialized["data_type"],
-                "data": serialized["data"].get("payload", {}),
-            }
-        )
-
-    def _render_interface_response(self, response: dict[str, Any]) -> None:
-        """Render one structured result produced by ``InterfaceProtocol``."""
-
-        if response.get("kind") == "conversation":
-            return
-        if response.get("directive") == "interact":
-            return
-        if response.get("kind") == "terminal_command":
-            data = response.get("data")
-            data = data if isinstance(data, dict) else {}
-            stdout = str(data.get("stdout", "") or "")
-            stderr = str(data.get("stderr", "") or "")
-            if stdout:
-                self._write_transcript(Text(stdout.rstrip("\r\n")))
-            if stderr:
-                self._write_transcript(
-                    Text(stderr.rstrip("\r\n"), style="red")
-                )
-            self._system(f"[exit {data.get('return_code')}]")
-            return
-
-        message = response.get("message")
-        message = message if isinstance(message, dict) else {}
-        text = str(message.get("text", "") or "")
-        if not text:
-            return
-        if message.get("role") == "error":
-            self._error(text)
-            status = response.get("status")
-            if isinstance(status, dict) and status.get("code") == "SEND_FAILED":
-                self._end_run()
-        else:
-            self._system(text)
-            data = response.get("data")
-            if isinstance(data, dict) and data.get("model"):
-                self._refresh_status()
+        self._view.render_item(item)
 
     def _handle_directive(self, response: InterfaceResponse) -> None:
         """Honor an explicit frontend action from the protocol result."""
@@ -1431,398 +1217,15 @@ class AiixApp(App[None], inherit_bindings=False):
             return
         self._queue_interaction(interaction, "protocol")
 
-    def _on_control_event(self, message: dict[str, Any]) -> None:
-        """Route a non-terminal contract event to status or main history."""
+    # --- ViewHost: what the active view may ask of the app -----------------
 
-        message_type = str(message.get("type", ""))
-        data = message.get("data")
-        if not isinstance(data, dict):
-            data = {}
+    @property
+    def client(self) -> GatewayClient:
+        """Return the shared gateway client."""
 
-        if message_type == "signal.run.status":
-            self._set_run_state(self._describe_run_status(str(data.get("status", ""))))
-            return
-        if message_type == "signal.agent.inference":
-            runtime_id = str(data.get("runtime_id") or "unknown")
-            phase = str(data.get("phase") or "")
-            if phase == "start":
-                self._inferring_runtimes.add(runtime_id)
-                self._set_run_state("thinking...")
-            elif phase == "done":
-                self._inferring_runtimes.discard(runtime_id)
-            self._refresh_thinking()
-            return
-        if message_type == "signal.memory.integration":
-            status = str(data.get("status") or "")
-            if status == "started":
-                self._start_memory_integration()
-            elif status == "completed":
-                self._stop_memory_integration()
-                self._progress(MEMORY_DONE_TEXT, style=MEMORY_DONE_STYLE)
-            elif status == "timed_out":
-                self._stop_memory_integration()
-                self._system("memory integration is still finishing in the background")
-            return
-        if message_type == "signal.session.updated":
-            self._apply_session_update(data)
-            return
-        if message_type == "info.runtime.catalog":
-            runtimes = data.get("runtimes")
-            items = runtimes if isinstance(runtimes, (list, tuple)) else ()
-            if not items:
-                self._runtime_message("no runtimes found")
-                return
-            self._runtime_message(f"{len(items)} runtime(s):")
-            for state in items:
-                if isinstance(state, dict):
-                    self._runtime_message(self._format_runtime_state(state))
-            return
-        if message_type == "info.runtime.status":
-            state = data.get("runtime")
-            if isinstance(state, dict):
-                self._runtime_message(self._format_runtime_state(state))
-            return
-        if message_type == "signal.orchestrator.status":
-            self._render_orchestrator_status(data)
-            return
-        if message_type == "signal.runtime.control":
-            action = str(data.get("action") or "control")
-            runtime_id = str(data.get("runtime_id") or "runtime")
-            status = str(data.get("status") or "unknown")
-            accepted = bool(data.get("accepted", True))
-            detail = str(data.get("message") or "")
-            suffix = f" {detail}" if detail else ""
-            outcome = action if accepted else f"{action} rejected"
-            self._runtime_message(
-                f"{outcome} {runtime_id}: {status}.{suffix}".rstrip()
-            )
-            return
-        if message_type == "signal.runtime.subscription":
-            runtime_id = str(data.get("runtime_id") or "all")
-            action = "watching" if bool(data.get("enabled")) else "stopped watching"
-            self._runtime_message(f"{action} {runtime_id}")
-            return
-        if message_type == "signal.runtime.updated":
-            state = data.get("runtime")
-            if isinstance(state, dict):
-                self._runtime_message("updated " + self._format_runtime_state(state))
-            return
-        if message_type == "signal.tool.call_requested":
-            label, detail = self._describe_tool(data)
-            tool_name = str(data.get("tool_name") or "")
-            if tool_name == "workflow_create":
-                signature = str(data.get("signature") or "").strip()
-                if signature:
-                    self._workflow_create_signatures.add(signature)
-            if tool_name == "workflow_complete_node":
-                self._set_run_state("updating workflow...")
-                return
-            if tool_name == "start_subagent":
-                # The tool acknowledgement means only that delegation was admitted.
-                # The child lifecycle signal below has the area and task name and
-                # is the one useful line to show in the transcript.
-                self._set_run_state("starting subagent...")
-                return
-            description = f"{label}: {detail}".rstrip(": ")
-            requires_confirmation = bool(data.get("requires_confirmation"))
-            if label == "shell":
-                self._write_prefixed_transcript(
-                    TERMINAL_PREFIX,
-                    detail,
-                    prefix_style="bold cyan",
-                )
-                self._set_shell_status(
-                    data,
-                    "Waiting for approval ..." if requires_confirmation else "Running ...",
-                    style="bold yellow" if requires_confirmation else "bold bright_cyan",
-                )
-            else:
-                state = (
-                    "waiting for approval"
-                    if requires_confirmation
-                    else "checking"
-                    if tool_name == "shell_job_status"
-                    else "waiting"
-                    if tool_name == "shell_job_wait"
-                    else "running"
-                )
-                self._progress(f"{description} ({state})", style="yellow" if requires_confirmation else "cyan")
-            if requires_confirmation:
-                signature = str(data.get("signature") or "")
-                manual_replay_confirmation = (
-                    self._replay is not None
-                    and self._replay.requires_manual_confirmation(signature)
-                )
-                if self._replay is None or manual_replay_confirmation:
-                    self._set_run_state(f"waiting to approve {label}...")
-                    prompt = (
-                        "Approve the shell command?"
-                        if tool_name == "shell_command"
-                        else f"Approve {description or label}?"
-                    )
-                    self._queue_interaction(
-                        confirmation_interaction(
-                            signature,
-                            prompt,
-                            include_other=True,
-                            candidates=(
-                                tuple(data.get("confirmation_options") or ())
-                                or ("approve", "reject")
-                            ),
-                        ),
-                        "tool",
-                    )
-                else:
-                    self._set_run_state(f"running {label}...")
-            else:
-                self._set_run_state(f"running {label}...")
-            return
-        if message_type == "signal.shell_job.started":
-            signature = str(data.get("signature") or "unknown")
-            self._active_shell_jobs.add(signature)
-            self._refresh_status()
-            self._set_shell_job_started(data, signature)
-            return
-        if message_type == "signal.shell_job.completed":
-            signature = str(data.get("signature") or "unknown")
-            self._active_shell_jobs.discard(signature)
-            self._refresh_status()
-            self._write_prefixed_transcript(
-                TERMINAL_PREFIX,
-                Text(f"Job {signature} is done.", style=SHELL_JOB_STATUS_STYLE),
-                prefix_style="bold cyan",
-            )
-            return
-        if message_type == "signal.tool.started":
-            label, _ = self._describe_tool(data)
-            self._set_run_state(f"running {label}...")
-            return
-        if message_type == "signal.tool.completed":
-            label, _ = self._describe_tool(data)
-            tool_name = str(data.get("tool_name") or "")
-            if tool_name == "start_subagent":
-                return
-            if tool_name == "workflow_complete_node":
-                return
-            if label == "shell":
-                self._set_shell_status(data, "Success", style="bold green")
-                return
-            if tool_name in {"shell_job_status", "shell_job_wait"}:
-                result_status = str(data.get("result_status") or "unknown")
-                style = (
-                    "green"
-                    if result_status == "succeeded"
-                    else "red"
-                    if result_status in {"failed", "cancelled", "lost"}
-                    else "cyan"
-                )
-                self._progress(f"{label}: {result_status}", style=style)
-                return
-            if tool_name == "workflow_create":
-                self._finish_workflow_create(data, succeeded=True)
-                return
-            return_code = data.get("return_code")
-            suffix = f" (exit {return_code})" if return_code is not None else ""
-            self._progress(f"{label} finished{suffix}", style="green")
-            return
-        if message_type == "signal.temp.status":
-            total = int(data.get("total_bytes") or 0)
-            reclaimable = int(data.get("reclaimable_bytes") or 0)
-            reclaimed = int(data.get("reclaimed_bytes") or 0)
-            deleted = int(data.get("deleted_artifacts") or 0)
-            if reclaimed or deleted:
-                self._system(
-                    f"temp: deleted {deleted} artifact(s), reclaimed {reclaimed} "
-                    f"byte(s); {total} byte(s) remain"
-                )
-            elif bool(data.get("cleanup_confirmation_required")):
-                self._system(
-                    f"temp limit reached: {total} byte(s), {reclaimable} safely "
-                    "reclaimable; run /temp.cleanup to review deletion"
-                )
-            return
-        if message_type == "signal.tool.failed":
-            label, _ = self._describe_tool(data)
-            error = str(data.get("error") or "failed")
-            if label == "shell":
-                self._set_shell_status(data, f"Failed: {error}", style="bold red")
-                return
-            self._progress(f"{label} failed: {error}", style="red")
-            if str(data.get("tool_name") or "") == "workflow_create":
-                self._finish_workflow_create(data, succeeded=False)
-            return
-        if message_type == "signal.subagent.started":
-            subagent = str(data.get("subagent_area", "subagent"))
-            runtime_id = str(data.get("subagent_runtime_id") or "unknown")
-            task_name = str(data.get("task_name") or "").strip()
-            self._active_subagents.add(runtime_id)
-            self._refresh_status()
-            subject = self._describe_subagent(subagent, task_name)
-            self._subagent_lines[runtime_id] = (subject, self._progress_indent)
-            started_text = f"{subject} is running..."
-            self._set_subagent_status(runtime_id, started_text, style="cyan")
-            self._progress_indent += 1
-            self._set_run_state(started_text)
-            return
-        if message_type == "signal.subagent.completed":
-            subagent = str(data.get("subagent_area", "subagent"))
-            runtime_id = str(data.get("subagent_runtime_id") or "unknown")
-            self._active_subagents.discard(runtime_id)
-            self._refresh_status()
-            self._progress_indent = max(0, self._progress_indent - 1)
-            subject = self._settled_subagent_subject(runtime_id, subagent)
-            self._set_subagent_status(runtime_id, f"{subject} done.", style="green")
-            return
-        if message_type == "signal.subagent.yielded":
-            subagent = str(data.get("subagent_area", "subagent"))
-            runtime_id = str(data.get("subagent_runtime_id") or "unknown")
-            summary = str(data.get("summary") or "handed control to parent")
-            self._active_subagents.discard(runtime_id)
-            self._refresh_status()
-            self._progress_indent = max(0, self._progress_indent - 1)
-            subject = self._settled_subagent_subject(runtime_id, subagent)
-            self._set_subagent_status(
-                runtime_id, f"{subject} yielded: {summary}", style="#79C0FF"
-            )
-            return
-        if message_type == "signal.subagent.failed":
-            subagent = str(data.get("subagent_area", "subagent"))
-            runtime_id = str(data.get("subagent_runtime_id") or "unknown")
-            self._active_subagents.discard(runtime_id)
-            self._refresh_status()
-            self._progress_indent = max(0, self._progress_indent - 1)
-            subject = self._settled_subagent_subject(runtime_id, subagent)
-            self._set_subagent_status(runtime_id, f"{subject} FAILED", style="red")
+        return self._client
 
-    def _on_stream_chunk(self, event: PortPackage) -> None:
-        """Render one typed tool stdout/stderr chunk in the main history."""
-
-        channel = str(getattr(event.payload, "channel", "stdout"))
-        text = str(getattr(event.payload, "content", ""))
-        for line in text.splitlines():
-            if line:
-                self._progress(f"{channel}: {line}", style="dim")
-
-    @staticmethod
-    def _task_flow_text(flow: TaskFlowUpdated) -> Text:
-        """Format one complete workflow snapshot for the main transcript."""
-
-        status_presentation = {
-            "succeeded": ("Done", TASK_FLOW_DONE_STYLE),
-            "skipped": ("Done", TASK_FLOW_DONE_STYLE),
-            "running": ("Running...", TASK_FLOW_RUNNING_STYLE),
-            "awaiting_review": ("Running...", TASK_FLOW_RUNNING_STYLE),
-            "pending": ("Pending", TASK_FLOW_PENDING_STYLE),
-            "failed": ("Failed", "bold red"),
-            "blocked": ("Blocked", "bold red"),
-            "interrupted": ("Paused", "bold yellow"),
-            "cancelled": ("Cancelled", "dim"),
-        }
-        text = Text()
-        text.append(f"{flow.name} flow:\n", style="bold white")
-        for index, node in enumerate(flow.nodes):
-            label, style = status_presentation.get(
-                node.status, (node.status.title() or "Unknown", "dim")
-            )
-            text.append(f"  {label:<12}", style=style)
-            text.append(node.name, style="white")
-            if index < len(flow.nodes) - 1:
-                text.append("\n")
-        return text
-
-    def _render_task_flow(self, flow: TaskFlowUpdated) -> None:
-        """Append or replace one task flow inside the normal transcript."""
-
-        entry_id = f"task-flow:{flow.flow_id}"
-        text = self._task_flow_text(flow)
-        if not self._replace_transcript(entry_id, text, renderable=text):
-            self._write_transcript(text, entry_id=entry_id, pinned=True)
-
-    def _finish_workflow_create(
-        self,
-        data: dict[str, Any],
-        *,
-        succeeded: bool,
-    ) -> None:
-        """Render the created identity and release its buffered task-flow snapshot."""
-
-        signature = str(data.get("signature") or "").strip()
-        if signature:
-            self._workflow_create_signatures.discard(signature)
-        if self._workflow_create_signatures:
-            return
-        snapshots = tuple(self._pending_task_flows.values())
-        self._pending_task_flows.clear()
-        if succeeded:
-            for snapshot in snapshots:
-                self._progress(
-                    f"created workflow: {snapshot.name}  {snapshot.flow_id}",
-                    style="green",
-                )
-                self._render_task_flow(snapshot)
-
-    def _runtime_message(self, text: str) -> None:
-        """Render runtime control output with the shared aligned transcript writer."""
-
-        self._write_prefixed_transcript(
-            "runtime> ",
-            text,
-            prefix_style="bold magenta",
-        )
-
-    def _render_orchestrator_status(self, data: dict[str, Any]) -> None:
-        """Render the orchestrator status summary as runtime transcript lines."""
-
-        status = str(data.get("status") or "unknown")
-        workspace = str(data.get("workspace") or "")
-        self._runtime_message(
-            f"orchestrator {status}"
-            + (f" (workspace {workspace})" if workspace else " (no workspace)")
-        )
-        runtimes = data.get("runtimes")
-        items = runtimes if isinstance(runtimes, (list, tuple)) else ()
-        self._runtime_message(f"{len(items)} runtime(s):")
-        for state in items:
-            if isinstance(state, dict):
-                self._runtime_message(self._format_runtime_state(state))
-        modules = data.get("modules")
-        for module in modules if isinstance(modules, (list, tuple)) else ():
-            if not isinstance(module, dict):
-                continue
-            message = str(module.get("message") or "")
-            self._runtime_message(
-                f"module {module.get('module_id') or 'module'} "
-                f"{module.get('status') or 'unknown'}"
-                + (f": {message}" if message else "")
-            )
-        scheduler = data.get("scheduler")
-        if isinstance(scheduler, dict):
-            self._runtime_message(
-                f"scheduler {int(scheduler.get('active_runtimes') or 0)} runtime lease(s), "
-                f"{int(scheduler.get('active_operations') or 0)} operation lease(s), "
-                f"{int(scheduler.get('active_shell_jobs') or 0)} shell job lease(s), "
-                f"{int(scheduler.get('waiting_admissions') or 0)} waiting"
-            )
-        errors = data.get("retention_errors")
-        for error in errors if isinstance(errors, (list, tuple)) else ():
-            self._runtime_message(f"retention error: {error}")
-
-    @staticmethod
-    def _format_runtime_state(state: dict[str, Any]) -> str:
-        """Render one serialized runtime state as a compact stable line."""
-
-        runtime_id = str(state.get("runtime_id") or "runtime")
-        runtime_kind = str(state.get("runtime_kind") or "unknown")
-        status = str(state.get("status") or "unknown")
-        operations = int(state.get("active_operations") or 0)
-        parent = state.get("parent_runtime_id")
-        parent_text = f" parent={parent}" if parent else ""
-        return (
-            f"{runtime_id} [{runtime_kind}] {status} ops={operations}"
-            f"{parent_text}"
-        )
-
-    def _apply_session_update(self, data: dict[str, Any]) -> None:
+    def apply_session_update(self, data: dict[str, Any]) -> None:
         """Apply backend session metadata to the header and status."""
 
         title = data.get("title")
@@ -1838,7 +1241,7 @@ class AiixApp(App[None], inherit_bindings=False):
             conversation_status = metadata.get("conversation_status")
             if isinstance(conversation_status, dict):
                 self._conv_status = conversation_status
-                self._refresh_status()
+                self.refresh_status()
 
     def _inspect(self, kind: str, payload: dict[str, Any]) -> None:
         """Log one typed contract item into the event inspector panel."""
@@ -1850,48 +1253,23 @@ class AiixApp(App[None], inherit_bindings=False):
             body = json.dumps(payload.get("data", {}), ensure_ascii=False, default=str)
             inspector.write(Text(f"<- {payload.get('type', '?')}  {body}", style="dim"))
 
-    @staticmethod
-    def _describe_run_status(status: str) -> str:
-        """Turn a run status value into a status-line phrase."""
-
-        phrases = {
-            "running": "working...",
-            "waiting": "waiting...",
-            "waiting_instruction": "waiting for input...",
-            "completed": "ready",
-            "interrupted": "interrupted",
-            "failed": "run failed",
-        }
-        return phrases.get(status, status or "working...")
-
-    @staticmethod
-    def _describe_tool(data: dict[str, Any]) -> tuple[str, str]:
-        """Return a short label and detail string for one tool call."""
-
-        name = str(data.get("tool_name", "tool"))
-        if name == "shell_command":
-            label = "shell"
-        elif name.startswith("shell_job_"):
-            label = f'shell job "{name.removeprefix("shell_job_").replace("_", " ")}"'
-        else:
-            label = name.replace("_", " ")
-        arguments = data.get("arguments")
-        detail = ""
-        if isinstance(arguments, dict):
-            if name == "workflow_create":
-                title = arguments.get("title")
-                detail = title if isinstance(title, str) else ""
-            else:
-                command = arguments.get("command")
-                if isinstance(command, str):
-                    detail = command
-                else:
-                    detail = ", ".join(
-                        f"{key}={value}" for key, value in arguments.items()
-                    )
-        return label, detail
-
     # --- UI helpers ----------------------------------------------------------
+
+    async def _install_view(self, engine: str) -> None:
+        """Swap in the view registered for the session's engine, if it differs.
+
+        The engine is fixed at session creation, so this runs once, before the
+        session's first output; the replaced view has shown nothing worth keeping.
+        """
+
+        view_class = view_class_for_engine(engine)
+        if type(self._view) is view_class:
+            return
+        previous = self._view
+        replacement = view_class(self, id="output")
+        await previous.remove()
+        await self.mount(replacement, before="#inspector")
+        self._view = replacement
 
     def _on_connected(
         self,
@@ -1905,9 +1283,9 @@ class AiixApp(App[None], inherit_bindings=False):
         if restored is not None:
             self._restore_session(restored)
         self._refresh_header()
-        self._set_run_state("ready")
+        self.set_run_state("ready")
         if self._startup_notice:
-            self._system(self._startup_notice)
+            self._view.render_system(self._startup_notice)
         composer = self.query_one("#composer", Composer)
         if self._replay is not None:
             composer.placeholder = "Running replay..."
@@ -1920,7 +1298,7 @@ class AiixApp(App[None], inherit_bindings=False):
     def _restore_session(self, restored: dict[str, Any]) -> None:
         """Render visible history and restore session-owned presentation metadata."""
 
-        self._clear_transcript()
+        self._view.reset()
         self._session_title = str(restored.get("title") or "") or None
         session_config = restored.get("session_config")
         if isinstance(session_config, dict):
@@ -1933,45 +1311,74 @@ class AiixApp(App[None], inherit_bindings=False):
             conversation_status = metadata.get("conversation_status")
             if isinstance(conversation_status, dict):
                 self._conv_status = dict(conversation_status)
-        self._progress_indent = 0
-        self._active_shell_jobs.clear()
-        self._active_subagents.clear()
-        self._subagent_lines.clear()
-        self._inferring_runtimes.clear()
-        self._refresh_thinking()
         for item in self._protocol.replay_session(restored):
             filtered = self._protocol.filter_output_item(item)
             if filtered is not None:
                 self._render_output_item(filtered)
-        self._progress_indent = 0
+        # Nesting left over from replayed progress must not indent the next run.
+        self._view.begin_run()
 
     def _begin_run(self) -> None:
-        """Reset progress nesting and mark a newly submitted run as active."""
+        """Reset the view's run state and mark a newly submitted run as active."""
 
-        self._progress_indent = 0
-        self._set_run_state("working...")
+        self._view.begin_run()
+        self.set_run_state("working...")
 
-    def _end_run(self) -> None:
-        """Return the status line to idle when no run remains."""
+    def end_run(self) -> None:
+        """Return the view and the status line to idle when no run remains."""
 
-        self._progress_indent = 0
-        self._subagent_lines.clear()
-        # A run can end without a matching "done" phase - cancelled, failed, or
-        # stopped mid-call - so the indicator clears on the run boundary too.
-        self._inferring_runtimes.clear()
-        self._refresh_thinking()
-        self._stop_memory_integration()
-        self._set_run_state("ready")
+        self._view.end_run()
+        self.set_run_state("ready")
 
-    def _set_run_state(self, text: str) -> None:
+    def request_tool_confirmation(
+        self,
+        data: dict[str, Any],
+        *,
+        label: str,
+        description: str,
+    ) -> None:
+        """Queue the inline approval picker for one tool call.
+
+        A replay answers its recorded confirmations itself, so the picker opens
+        only for a live run or a replay call scripted as ``manual``.
+        """
+
+        signature = str(data.get("signature") or "")
+        manual_replay_confirmation = (
+            self._replay is not None
+            and self._replay.requires_manual_confirmation(signature)
+        )
+        if self._replay is not None and not manual_replay_confirmation:
+            self.set_run_state(f"running {label}...")
+            return
+        self.set_run_state(f"waiting to approve {label}...")
+        prompt = (
+            "Approve the shell command?"
+            if str(data.get("tool_name") or "") == "shell_command"
+            else f"Approve {description or label}?"
+        )
+        self._queue_interaction(
+            confirmation_interaction(
+                signature,
+                prompt,
+                include_other=True,
+                candidates=(
+                    tuple(data.get("confirmation_options") or ())
+                    or ("approve", "reject")
+                ),
+            ),
+            "tool",
+        )
+
+    def set_run_state(self, text: str) -> None:
         """Update the transient run-state phrase and refresh the status line."""
 
         self._run_state = text
-        self._refresh_status()
+        self.refresh_status()
         composer = self.query_one("#composer", Composer)
         self._refresh_assistant_hint(composer.text)
 
-    def _refresh_status(self) -> None:
+    def refresh_status(self) -> None:
         """Rebuild model/accounting chrome plus live background activity."""
 
         parts: list[tuple[str, str]] = []
@@ -1985,7 +1392,7 @@ class AiixApp(App[None], inherit_bindings=False):
         )
         if isinstance(model, str) and model:
             parts.append((model, ""))
-        activity = self._activity_status_text()
+        activity = self._view.activity_status_text()
         if activity:
             parts.append((activity, ACTIVITY_STATUS_STYLE))
         total_tokens = conv.get("total_tokens")
@@ -2000,71 +1407,6 @@ class AiixApp(App[None], inherit_bindings=False):
                 status.append(" | ")
             status.append(label, style=style)
         self.query_one("#status", Static).update(status)
-
-    @staticmethod
-    def _describe_subagent(area: str, task_name: str) -> str:
-        """Name one delegation the way a reader would say it aloud.
-
-        Both halves arrive as identifiers - `internet_research`, `check_the_date`
-        - so the underscores come out to leave "Subagent of internet research for
-        check the date". Either half can be missing, and the phrase still has to
-        read. The result is a subject, not a sentence: the lifecycle handlers
-        finish it with "is running..." or "done.".
-        """
-
-        readable_area = area.replace("_", " ").strip()
-        readable_task = task_name.replace("_", " ").strip()
-        subject = f"Subagent of {readable_area}" if readable_area else "Subagent"
-        return f"{subject} for {readable_task}" if readable_task else subject
-
-    def _settled_subagent_subject(self, runtime_id: str, area: str) -> str:
-        """Return the subject phrase for a delegation that has just settled.
-
-        Only the start signal carries the task name, so the phrase is recalled
-        rather than rebuilt. A session restored while a child was already running
-        has no memory of it, and falls back to naming the area alone.
-        """
-
-        remembered, _ = self._subagent_lines.get(runtime_id, ("", 0))
-        return remembered or self._describe_subagent(area, "")
-
-    def _set_subagent_status(
-        self,
-        runtime_id: str,
-        text: str,
-        *,
-        style: str,
-    ) -> None:
-        """Create or replace the single visible status line for one subagent.
-
-        The line is written once when the child starts and rewritten in place
-        when it settles, so one delegation reads as one entry that changes state
-        rather than a pair of lines the reader has to match up. The indent is the
-        one in force when the child started, since by the time it finishes the
-        nesting has already unwound.
-        """
-
-        _, indent = self._subagent_lines.get(runtime_id, ("", self._progress_indent))
-        body = Text("  " * indent + text, style=style)
-        content = Text.assemble(Text("run> "), body)
-        renderable = self._prefixed_renderable("run> ", body, "dim cyan")
-        entry_id = f"subagent-status:{runtime_id}"
-        if not self._replace_transcript(entry_id, content, renderable=renderable):
-            self._write_transcript(content, entry_id=entry_id, renderable=renderable)
-
-    def _activity_status_text(self) -> str:
-        """Return pluralized counts for live detached work."""
-
-        parts: list[str] = []
-        shell_jobs = len(self._active_shell_jobs)
-        if shell_jobs:
-            suffix = "" if shell_jobs == 1 else "s"
-            parts.append(f"{shell_jobs} shell job{suffix}")
-        subagents = len(self._active_subagents)
-        if subagents:
-            suffix = "" if subagents == 1 else "s"
-            parts.append(f"{subagents} subagent{suffix}")
-        return ", ".join(parts)
 
     def _refresh_header(self) -> None:
         """Show session context beside the brand while preserving version chrome."""
@@ -2107,324 +1449,21 @@ class AiixApp(App[None], inherit_bindings=False):
             hint = "Enter send  Shift+Enter newline  Up history  Esc Esc clear"
         self.query_one("#assistant-hint", Static).update(hint)
 
-    def _progress(
-        self,
-        text: str,
-        style: str = "",
-        *,
-        entry_id: str | None = None,
-        indent: int | None = None,
-    ) -> None:
-        """Append compact tool/subagent progress to the main history."""
-
-        prefix = "  " * (self._progress_indent if indent is None else indent)
-        self._write_prefixed_transcript(
-            "run> ",
-            Text(prefix + text, style=style),
-            prefix_style="dim cyan",
-            entry_id=entry_id,
-        )
-
-    @staticmethod
-    def _tool_status_entry_id(data: dict[str, Any]) -> str | None:
-        """Return the stable transcript entry ID for one tool lifecycle."""
-
-        signature = str(data.get("signature") or "").strip()
-        return f"tool-status:{signature}" if signature else None
-
-    def _set_shell_status(
-        self,
-        data: dict[str, Any],
-        text: str,
-        *,
-        style: str,
-    ) -> None:
-        """Create or replace the single visible status line for a shell call."""
-
-        entry_id = self._tool_status_entry_id(data)
-        prefix = " " * len(TERMINAL_PREFIX)
-        body = Text(text, style=style)
-        content = Text.assemble(prefix, body)
-        renderable = self._prefixed_renderable(prefix, body)
-        if entry_id is None:
-            self._write_transcript(content, renderable=renderable)
-            return
-        if not self._replace_transcript(entry_id, content, renderable=renderable):
-            self._write_transcript(content, entry_id=entry_id, renderable=renderable)
-
-    def _set_shell_job_started(
-        self,
-        data: dict[str, Any],
-        signature: str,
-    ) -> None:
-        """Replace transient shell progress with the durable job identity."""
-
-        entry_id = self._tool_status_entry_id(data)
-        body = Text(f"Started the job {signature}", style=SHELL_JOB_STATUS_STYLE)
-        content = Text.assemble(Text(TERMINAL_PREFIX), body)
-        renderable = self._prefixed_renderable(
-            TERMINAL_PREFIX,
-            body,
-            "bold cyan",
-        )
-        if entry_id is None:
-            self._write_transcript(content, renderable=renderable)
-            return
-        if not self._replace_transcript(entry_id, content, renderable=renderable):
-            self._write_transcript(content, entry_id=entry_id, renderable=renderable)
-
     def _clear_interface(self) -> None:
         """Clear all visible logs in response to the shared ``/clear`` directive."""
 
-        self._clear_transcript()
+        self._view.clear()
         self.query_one("#inspector", RichLog).clear()
 
-    def _user(self, text: str) -> None:
-        """Render one user message."""
+    def _reflow_view(self) -> None:
+        """Reflow the output panel after a terminal resize."""
 
-        self._write_prefixed_transcript("you> ", text, prefix_style="bold cyan")
-
-    def _assistant(self, text: str) -> None:
-        """Render one assistant message."""
-
-        body = Text(text)
-        content = Text.assemble(Text("aiix> "), body)
-        renderable = self._prefixed_renderable("aiix> ", body, "bold green")
-        self._write_transcript(content, renderable=renderable)
-
-    def _refresh_thinking(self) -> None:
-        """Show or hide the indicator to match the runtimes currently inferring."""
-
-        if self._inferring_runtimes:
-            self._start_thinking()
-        else:
-            self._stop_thinking()
-
-    def _start_thinking(self) -> None:
-        """Pin the pulsing indicator under the transcript."""
-
-        indicator = self.query_one("#thinking", Static)
-        if self._thinking_pulse is not None:
-            return
-        indicator.update(Text(THINKING_TEXT, style=THINKING_STYLE))
-        indicator.display = True
-        self._thinking_dim = False
-        self._thinking_pulse = self.set_interval(
-            THINKING_PULSE_SECONDS, self._pulse_thinking
-        )
-        self._pulse_thinking()
-
-    def _pulse_thinking(self) -> None:
-        """Fade the indicator toward the other end of its range."""
-
-        self._thinking_dim = not self._thinking_dim
-        self.query_one("#thinking", Static).styles.animate(
-            "text_opacity",
-            value=THINKING_DIM_OPACITY if self._thinking_dim else 1.0,
-            duration=THINKING_PULSE_SECONDS,
-        )
-
-    def _stop_thinking(self) -> None:
-        """Hide the indicator and leave no animation running behind it."""
-
-        if self._thinking_pulse is not None:
-            self._thinking_pulse.stop()
-            self._thinking_pulse = None
-        indicator = self.query_one("#thinking", Static)
-        indicator.styles.text_opacity = 1.0
-        indicator.display = False
-
-    def _start_memory_integration(self) -> None:
-        """Pin the glowing memory-integration line under the transcript."""
-
-        indicator = self.query_one("#memory-integration", Static)
-        indicator.update(Text(MEMORY_INTEGRATING_TEXT, style=MEMORY_INTEGRATING_STYLE))
-        indicator.display = True
-        if self._memory_pulse is not None:
-            return
-        self._memory_dim = False
-        self._memory_pulse = self.set_interval(
-            MEMORY_PULSE_SECONDS, self._pulse_memory_integration
-        )
-        self._pulse_memory_integration()
-
-    def _pulse_memory_integration(self) -> None:
-        """Glow: fade the line toward the other end of its range."""
-
-        self._memory_dim = not self._memory_dim
-        self.query_one("#memory-integration", Static).styles.animate(
-            "text_opacity",
-            value=MEMORY_DIM_OPACITY if self._memory_dim else 1.0,
-            duration=MEMORY_PULSE_SECONDS,
-        )
-
-    def _stop_memory_integration(self) -> None:
-        """Hide the glowing line and leave no animation running behind it."""
-
-        if self._memory_pulse is not None:
-            self._memory_pulse.stop()
-            self._memory_pulse = None
-        indicator = self.query_one("#memory-integration", Static)
-        indicator.styles.text_opacity = 1.0
-        indicator.display = False
-
-    def _system(self, text: str) -> None:
-        """Render one subdued system line."""
-
-        self._write_prefixed_transcript(
-            "sys> ",
-            Text(text, style="dim"),
-            prefix_style="dim",
-        )
-
-    def _error(self, text: str) -> None:
-        """Render one error line."""
-
-        self._write_prefixed_transcript(
-            "error: ",
-            Text(text, style="bold red"),
-            prefix_style="bold red",
-        )
-
-    @staticmethod
-    def _prefixed_renderable(prefix: str, body: Text, prefix_style: str = "") -> Table:
-        """Build a borderless two-column entry with a hanging body indent."""
-
-        table = Table.grid(padding=0, expand=True)
-        table.add_column(width=len(prefix), no_wrap=True)
-        table.add_column(ratio=1)
-        table.add_row(Text(prefix, style=prefix_style), body)
-        return table
-
-    def _write_prefixed_transcript(
-        self,
-        prefix: str,
-        body: str | Text,
-        *,
-        prefix_style: str = "",
-        body_style: str = "",
-        entry_id: str | None = None,
-    ) -> None:
-        """Write an entry whose wrapped lines align after its fixed prefix."""
-
-        body_text = body if isinstance(body, Text) else Text(body, style=body_style)
-        plain = Text.assemble(Text(prefix), body_text)
-        self._write_transcript(
-            plain,
-            entry_id=entry_id,
-            renderable=self._prefixed_renderable(prefix, body_text, prefix_style),
-        )
-
-    def _write_transcript(
-        self,
-        content: Text,
-        *,
-        entry_id: str | None = None,
-        renderable: Any | None = None,
-        pinned: bool = False,
-    ) -> None:
-        """Write content, keeping pinned status entries after ordinary output."""
-
-        visible = content if renderable is None else renderable
-        with self._history_lock:
-            pinned_indices = (
-                ()
-                if pinned
-                else tuple(
-                    self._transcript_entry_indices[pinned_id]
-                    for pinned_id in self._pinned_transcript_entry_ids
-                    if pinned_id in self._transcript_entry_indices
-                )
-            )
-            index = min(pinned_indices, default=len(self._history_entries))
-            if index == len(self._history_entries):
-                self._log().write(visible)
-                self._transcript_entries.append(visible)
-                self._history_entries.append(content.plain)
-            else:
-                self._transcript_entries.insert(index, visible)
-                self._history_entries.insert(index, content.plain)
-                for key, current in tuple(self._transcript_entry_indices.items()):
-                    if current >= index:
-                        self._transcript_entry_indices[key] = current + 1
-                self._rerender_transcript_locked()
-            if entry_id is not None:
-                self._transcript_entry_indices[entry_id] = index
-                if pinned:
-                    self._pinned_transcript_entry_ids.add(entry_id)
-
-    def _replace_transcript(
-        self,
-        entry_id: str,
-        content: Text,
-        *,
-        renderable: Any | None = None,
-        final: bool = False,
-    ) -> bool:
-        """Replace one keyed transcript entry while preserving its position."""
-
-        with self._history_lock:
-            index = self._transcript_entry_indices.get(entry_id)
-            if index is None:
-                return False
-            self._transcript_entries[index] = content if renderable is None else renderable
-            self._history_entries[index] = content.plain
-            if final:
-                self._transcript_entry_indices.pop(entry_id, None)
-                self._pinned_transcript_entry_ids.discard(entry_id)
-            self._rerender_transcript_locked()
-            return True
-
-    def _remove_transcript(self, entry_id: str) -> bool:
-        """Remove one keyed transient entry and repair following indices."""
-
-        with self._history_lock:
-            index = self._transcript_entry_indices.pop(entry_id, None)
-            if index is None:
-                return False
-            self._pinned_transcript_entry_ids.discard(entry_id)
-            self._transcript_entries.pop(index)
-            self._history_entries.pop(index)
-            for key, current in tuple(self._transcript_entry_indices.items()):
-                if current > index:
-                    self._transcript_entry_indices[key] = current - 1
-            self._rerender_transcript_locked()
-            return True
-
-    def _rerender_transcript(self) -> None:
-        """Reflow every transcript entry for the current terminal width."""
-
-        with self._history_lock:
-            self._rerender_transcript_locked()
-
-    def _rerender_transcript_locked(self) -> None:
-        """Rebuild visible entries while the history lock is held."""
-
-        log = self._log()
-        log.clear()
-        for entry in self._transcript_entries:
-            log.write(entry)
-
-    def _clear_transcript(self) -> None:
-        """Clear both the visible transcript and its plain-text mirror."""
-
-        with self._history_lock:
-            self._log().clear()
-            self._history_entries.clear()
-            self._transcript_entries.clear()
-            self._transcript_entry_indices.clear()
-            self._pinned_transcript_entry_ids.clear()
+        self._view.reflow()
 
     def _conversation_history(self) -> str:
         """Return a thread-safe snapshot of the conversation panel's plain text."""
 
-        with self._history_lock:
-            return "\n".join(self._history_entries)
-
-    def _log(self) -> RichLog:
-        """Return the transcript widget."""
-
-        return self.query_one("#transcript", RichLog)
+        return self._view.conversation_history()
 
 
 def build_parser() -> argparse.ArgumentParser:

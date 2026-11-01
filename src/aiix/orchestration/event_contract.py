@@ -284,9 +284,15 @@ class SecretStatus(Payload):
 
 @dataclass(slots=True, frozen=True)
 class SessionStatus(Payload):
-    """Session lifecycle indicator (`created`, `stopped`)."""
+    """Session lifecycle indicator (`created`, `stopped`).
+
+    `engine` names the engine that runs the session's turns. It is set on
+    `created`: the engine is fixed at creation, so a frontend can choose its
+    presentation once per session.
+    """
 
     status: str
+    engine: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -620,6 +626,8 @@ class SessionResumed(Payload):
     session_metadata: dict[str, Any] = field(default_factory=dict)
     command_tool_calls: tuple[dict[str, Any], ...] = ()
     messages: tuple[dict[str, str], ...] = ()
+    # The engine that runs this session's turns, fixed at creation.
+    engine: str = ""
 
 
 @dataclass(slots=True, frozen=True)

@@ -1740,7 +1740,10 @@ class Orchestrator(AiixUnit):
         self._reply(
             request,
             FrontendDataType.SESSION_STATUS,
-            SessionStatus(status="created"),
+            SessionStatus(
+                status="created",
+                engine=self._ctx.session_service.session_agent_engine(session),
+            ),
             session_id=session.session_id,
         )
 
@@ -1875,6 +1878,7 @@ class Orchestrator(AiixUnit):
                     for message in main_agent.messages
                     if _is_visible_chat_message(message)
                 ),
+                engine=self._ctx.session_service.session_agent_engine(session),
             ),
             session_id=session_id,
         )

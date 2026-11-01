@@ -29,6 +29,13 @@ from aiix_tui import __version__
 from aiix_tui.app import (
     AIIX_THEME,
     HIDE_TERMINAL_CURSOR,
+    AiixApp,
+    InteractionOptionList,
+    SessionOptionList,
+    SessionPickerScreen,
+)
+from aiix_tui.views import ENGINE_VIEWS, BaseView, view_class_for_engine
+from aiix_tui.views.base import (
     MEMORY_DONE_STYLE,
     MEMORY_DONE_TEXT,
     MEMORY_INTEGRATING_TEXT,
@@ -37,10 +44,6 @@ from aiix_tui.app import (
     TASK_FLOW_RUNNING_STYLE,
     THINKING_STYLE,
     THINKING_TEXT,
-    AiixApp,
-    InteractionOptionList,
-    SessionOptionList,
-    SessionPickerScreen,
 )
 from aiix_interface import confirmation_interaction
 
@@ -82,6 +85,7 @@ def _seed_session(
     run_status: str | None = None,
     command_tool_calls: list[dict[str, object]] | None = None,
     extra_agents: dict[str, dict[str, object]] | None = None,
+    engine: str | None = None,
 ) -> None:
     """Write one complete resumable session fixture."""
 
@@ -93,6 +97,8 @@ def _seed_session(
         "enable_memory": True,
         "max_iterations": 8,
     }
+    if engine is not None:
+        session_config["engine"] = engine
     messages = []
     if user_message is not None:
         messages.append(
@@ -191,6 +197,10 @@ async def _run() -> None:
                         break
                     await pilot.pause(0.05)
                 assert app._connected, _transcript(app)
+                # A default session reports its engine and keeps the base view.
+                assert app.client.session_engine == "normal_engine"
+                assert type(app._view) is BaseView  # noqa: SLF001
+                assert app.query_one("#output") is app._view  # noqa: SLF001
                 assert app._orchestrator.context is not None  # noqa: SLF001
                 runtime_registry = app._orchestrator.context.runtime_registry  # noqa: SLF001
                 assert _transcript(app) == ""
@@ -205,7 +215,7 @@ async def _run() -> None:
                 assert indicator.display is False
 
                 def _inference(runtime_id: str, phase: str) -> None:
-                    app._on_control_event(  # noqa: SLF001
+                    app._view._on_control_event(  # noqa: SLF001
                         {
                             "type": "signal.agent.inference",
                             "data": {"phase": phase, "runtime_id": runtime_id},
@@ -220,11 +230,11 @@ async def _run() -> None:
                     THINKING_STYLE.lower() in str(span.style).lower()
                     for span in content.spans
                 )
-                assert app._thinking_pulse is not None  # noqa: SLF001
+                assert app._view._thinking_pulse is not None  # noqa: SLF001
 
                 # Transcript output does not displace it, and it is not part of
                 # the conversation history the user can copy.
-                app._assistant("The actual response.")  # noqa: SLF001
+                app._view._assistant("The actual response.")  # noqa: SLF001
                 assert app._conversation_history() == "aiix> The actual response."  # noqa: SLF001
                 assert indicator.display is True
                 await pilot.pause()
@@ -237,24 +247,24 @@ async def _run() -> None:
                 assert indicator.display is True
                 _inference("runtime_subagent_1", "done")
                 assert indicator.display is False
-                assert app._thinking_pulse is None  # noqa: SLF001
+                assert app._view._thinking_pulse is None  # noqa: SLF001
 
                 # A run that ends without a matching "done" still clears it.
                 _inference("runtime_agent_1", "start")
                 assert indicator.display is True
-                app._end_run()  # noqa: SLF001
+                app.end_run()  # noqa: SLF001
                 assert indicator.display is False
-                assert not app._inferring_runtimes  # noqa: SLF001
-                app._clear_transcript()  # noqa: SLF001
+                assert not app._view._inferring_runtimes  # noqa: SLF001
+                app._view.clear()  # noqa: SLF001
 
                 # Delegation reads as a phrase, with identifiers spelled out.
-                assert app._describe_subagent(  # noqa: SLF001
+                assert BaseView._describe_subagent(  # noqa: SLF001
                     "internet_research", "check_the_date"
                 ) == "Subagent of internet research for check the date"
-                assert app._describe_subagent(  # noqa: SLF001
+                assert BaseView._describe_subagent(  # noqa: SLF001
                     "internet_research", ""
                 ) == "Subagent of internet research"
-                assert app._describe_subagent("", "") == "Subagent"  # noqa: SLF001
+                assert BaseView._describe_subagent("", "") == "Subagent"  # noqa: SLF001
 
                 # One delegation is one line that changes state, not two lines.
                 started = {
@@ -263,12 +273,12 @@ async def _run() -> None:
                     "task_name": "latest-openai-model",
                 }
                 subject = "Subagent of internet research for latest-openai-model"
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.subagent.started", "data": started}
                 )
                 running = app._conversation_history()  # noqa: SLF001
                 assert f"run> {subject} is running..." in running
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.subagent.completed", "data": started}
                 )
                 settled = app._conversation_history()  # noqa: SLF001
@@ -279,7 +289,7 @@ async def _run() -> None:
                     line for line in transcript.lines if f"{subject} done." in line.text
                 )
                 assert any("green" in str(segment.style) for segment in settled_line)
-                app._clear_transcript()  # noqa: SLF001
+                app._view.clear()  # noqa: SLF001
 
                 create_request = {
                     "signature": "sig_workflow_create_tui",
@@ -289,7 +299,7 @@ async def _run() -> None:
                         "nodes": [{"node_id": "task1", "title": "task1"}],
                     },
                 }
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.call_requested", "data": create_request}
                 )
                 requested_history = app._conversation_history()  # noqa: SLF001
@@ -308,7 +318,7 @@ async def _run() -> None:
                         TaskFlowNode("task4", "task4", "pending"),
                     ),
                 )
-                app._on_event(  # noqa: SLF001
+                app._view._on_event(  # noqa: SLF001
                     build_workflow_package(
                         InterfaceEndpoint.PortDataType.TASK_FLOW_UPDATED,
                         flow_payload,
@@ -319,7 +329,7 @@ async def _run() -> None:
                 )
                 await pilot.pause()
                 assert "task flow:" not in app._conversation_history()  # noqa: SLF001
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.tool.completed",
                         "data": {
@@ -330,16 +340,16 @@ async def _run() -> None:
                 )
                 flow_index = next(  # noqa: SLF001
                     index
-                    for index, entry in enumerate(app._history_entries)
+                    for index, entry in enumerate(app._view.transcript.plain_entries)
                     if entry.startswith("task flow:")
                 )
-                assert app._history_entries[flow_index - 1] == (  # noqa: SLF001
+                assert app._view.transcript.plain_entries[flow_index - 1] == (  # noqa: SLF001
                     "run> created workflow: task  wf_tui_flow"
                 )
                 assert "workflow create finished" not in (  # noqa: SLF001
                     app._conversation_history()
                 )
-                rendered_flow = app._transcript_entries[flow_index]  # noqa: SLF001
+                rendered_flow = app._view.transcript.entries[flow_index]  # noqa: SLF001
                 assert rendered_flow.plain == (
                     "task flow:\n"
                     "  Done        task1\n"
@@ -366,7 +376,7 @@ async def _run() -> None:
                         TaskFlowNode("task4", "task4", "pending"),
                     ),
                 )
-                app._on_event(  # noqa: SLF001
+                app._view._on_event(  # noqa: SLF001
                     build_workflow_package(
                         InterfaceEndpoint.PortDataType.TASK_FLOW_UPDATED,
                         updated_flow,
@@ -377,18 +387,18 @@ async def _run() -> None:
                 )
                 updated_history = app._conversation_history()  # noqa: SLF001
                 assert updated_history.count("task flow:") == 1
-                assert app._history_entries[flow_index].count("Done") == 2  # noqa: SLF001
+                assert app._view.transcript.plain_entries[flow_index].count("Done") == 2  # noqa: SLF001
 
                 memory_line = app.query_one("#memory-integration")
-                original_progress = app._progress  # noqa: SLF001
+                original_progress = app._view._progress  # noqa: SLF001
                 progress_styles: list[tuple[str, str]] = []
 
                 def record_progress(text, style="", **kwargs):
                     progress_styles.append((text, style))
                     original_progress(text, style, **kwargs)
 
-                app._progress = record_progress  # noqa: SLF001
-                app._on_event(  # noqa: SLF001
+                app._view._progress = record_progress  # noqa: SLF001
+                app._view._on_event(  # noqa: SLF001
                     build_workflow_package(
                         InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION,
                         MemoryIntegration(status="started", lessons=2),
@@ -400,8 +410,8 @@ async def _run() -> None:
                 await pilot.pause()
                 assert memory_line.display
                 assert str(memory_line.render()) == MEMORY_INTEGRATING_TEXT
-                assert app._memory_pulse is not None  # noqa: SLF001
-                app._on_event(  # noqa: SLF001
+                assert app._view._memory_pulse is not None  # noqa: SLF001
+                app._view._on_event(  # noqa: SLF001
                     build_workflow_package(
                         InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION,
                         MemoryIntegration(status="completed", lessons=2, stored=1),
@@ -412,19 +422,19 @@ async def _run() -> None:
                 )
                 await pilot.pause()
                 assert not memory_line.display
-                assert app._memory_pulse is None  # noqa: SLF001
+                assert app._view._memory_pulse is None  # noqa: SLF001
                 # Pinned entries stay last, so the line lands just above them.
-                assert f"run> {MEMORY_DONE_TEXT}" in app._history_entries  # noqa: SLF001
+                assert f"run> {MEMORY_DONE_TEXT}" in app._view.transcript.plain_entries  # noqa: SLF001
                 assert progress_styles == [(MEMORY_DONE_TEXT, MEMORY_DONE_STYLE)]
-                app._progress = original_progress  # noqa: SLF001
+                app._view._progress = original_progress  # noqa: SLF001
 
-                app._progress("processing transcript output", style="cyan")  # noqa: SLF001
-                app._assistant("Processing summary output.")  # noqa: SLF001
+                app._view._progress("processing transcript output", style="cyan")  # noqa: SLF001
+                app._view._assistant("Processing summary output.")  # noqa: SLF001
                 pinned_history = app._conversation_history()  # noqa: SLF001
                 assert pinned_history.endswith(  # noqa: SLF001
-                    app._history_entries[-1]
+                    app._view.transcript.plain_entries[-1]
                 )
-                assert app._history_entries[-1].startswith("task flow:")  # noqa: SLF001
+                assert app._view.transcript.plain_entries[-1].startswith("task flow:")  # noqa: SLF001
                 assert pinned_history.index("processing transcript output") < (
                     pinned_history.rindex("task flow:")
                 )
@@ -448,15 +458,15 @@ async def _run() -> None:
                     },
                 }
                 history_before_completion = app._conversation_history()  # noqa: SLF001
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.call_requested", "data": complete_node}
                 )
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.completed", "data": complete_node}
                 )
                 assert app._conversation_history() == history_before_completion  # noqa: SLF001
 
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.tool.failed",
                         "data": {**complete_node, "error": "criterion failed"},
@@ -467,9 +477,9 @@ async def _run() -> None:
                     failed_completion_history
                 )
                 assert failed_completion_history.endswith(  # noqa: SLF001
-                    app._history_entries[-1]
+                    app._view.transcript.plain_entries[-1]
                 )
-                assert app._history_entries[-1].startswith("task flow:")  # noqa: SLF001
+                assert app._view.transcript.plain_entries[-1].startswith("task flow:")  # noqa: SLF001
 
                 await _submit(app, pilot, "/runtime.list")
                 # One: the session's agent (`D7`).
@@ -478,10 +488,10 @@ async def _run() -> None:
                 # The tool runtime is the orchestrator's, not this session's
                 # (`D7`), so a session's runtime list does not carry it.
                 assert "[shell_execution]" not in _transcript(app)
-                assert app._history_entries[-1].startswith("task flow:")  # noqa: SLF001
-                app._clear_transcript()  # noqa: SLF001
+                assert app._view.transcript.plain_entries[-1].startswith("task flow:")  # noqa: SLF001
+                app._view.clear()  # noqa: SLF001
 
-                app._assistant(  # noqa: SLF001
+                app._view._assistant(  # noqa: SLF001
                     "A long assistant message should wrap beneath its prefix "
                     "instead of returning to column zero.\n"
                     "An explicit newline should use the same hanging indent."
@@ -496,7 +506,7 @@ async def _run() -> None:
                 assert len(assistant_lines) >= 3
                 assert all(line.startswith(" " * len("aiix> ")) for line in assistant_lines[1:])
                 await pilot.resize_terminal(100, 30)
-                app._clear_transcript()  # noqa: SLF001
+                app._view.clear()  # noqa: SLF001
 
                 composer = app.query_one("#composer")
                 assert not composer.cursor_blink
@@ -519,7 +529,7 @@ async def _run() -> None:
                     "arguments": {"command": "echo second"},
                 }
                 pre_tool_text = "I will run both shell commands now."
-                app._on_event(  # noqa: SLF001
+                app._view._on_event(  # noqa: SLF001
                     build_workflow_package(
                         InterfaceEndpoint.PortDataType.AGENT_MESSAGE,
                         AgentMessage(
@@ -530,10 +540,10 @@ async def _run() -> None:
                         source=Source.ORCHESTRATOR,
                     )
                 )
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.call_requested", "data": first_shell}
                 )
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.call_requested", "data": second_shell}
                 )
                 running_history = app._conversation_history()  # noqa: SLF001
@@ -554,14 +564,14 @@ async def _run() -> None:
                     )
                     for line in running_lines
                 )
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.completed", "data": first_shell}
                 )
                 partial_history = app._conversation_history()  # noqa: SLF001
                 assert partial_history.count("Success") == 1
                 assert partial_history.count("Running ...") == 1
                 failed_shell = dict(second_shell, error="Unknown tool failure.")
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.failed", "data": failed_shell}
                 )
                 failed_history = app._conversation_history()  # noqa: SLF001
@@ -576,10 +586,10 @@ async def _run() -> None:
                     "tool_name": "shell_command",
                     "arguments": {"command": "echo detached", "mode": "job"},
                 }
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.call_requested", "data": detached_shell}
                 )
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.shell_job.started",
                         "data": {"signature": "sig_detached_shell"},
@@ -611,23 +621,23 @@ async def _run() -> None:
                         "task": "Inspect the runtime routing implementation.",
                     },
                 }
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.tool.call_requested",
                         "data": start_subagent_tool,
                     }
                 )
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.tool.completed",
                         "data": start_subagent_tool,
                     }
                 )
                 assert "start subagent finished" not in app._conversation_history()
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.subagent.started", "data": first_subagent}
                 )
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.subagent.started", "data": second_subagent}
                 )
                 first_line = (
@@ -646,11 +656,11 @@ async def _run() -> None:
                     "125, 211, 252" in repr(span.style)
                     for span in activity_status.spans
                 ), activity_status.spans
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.subagent.completed", "data": first_subagent}
                 )
                 assert "1 shell job, 1 subagent" in str(status_widget.render())
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.shell_job.completed",
                         "data": {
@@ -661,7 +671,7 @@ async def _run() -> None:
                 )
                 assert "1 subagent" in str(status_widget.render())
                 assert "shell job" not in str(status_widget.render())
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.subagent.yielded",
                         "data": dict(
@@ -697,7 +707,7 @@ async def _run() -> None:
                     "tool_name": "shell_job_status",
                     "arguments": {"signature": "sig_job_example"},
                 }
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.call_requested", "data": status_check}
                 )
                 checking_history = app._conversation_history()  # noqa: SLF001
@@ -709,7 +719,7 @@ async def _run() -> None:
                     'shell job "status": signature=sig_job_example (running)'
                     not in checking_history
                 )
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.tool.completed",
                         "data": dict(status_check, result_status="running"),
@@ -726,7 +736,7 @@ async def _run() -> None:
                         "wait_seconds": 30,
                     },
                 }
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.tool.call_requested", "data": wait_check}
                 )
                 assert (  # noqa: SLF001
@@ -734,7 +744,7 @@ async def _run() -> None:
                     "wait_seconds=30 (waiting)"
                     in app._conversation_history()
                 )
-                app._on_control_event(  # noqa: SLF001
+                app._view._on_control_event(  # noqa: SLF001
                     {
                         "type": "signal.tool.completed",
                         "data": dict(wait_check, result_status="succeeded"),
@@ -743,7 +753,7 @@ async def _run() -> None:
                 assert (  # noqa: SLF001
                     'shell job "wait": succeeded' in app._conversation_history()
                 )
-                app._clear_transcript()  # noqa: SLF001
+                app._view.clear()  # noqa: SLF001
                 composer.replace_text("copy from input")
                 composer.action_select_all()
                 with patch("aiix_tui.app.write_os_clipboard") as write_clipboard:
@@ -762,7 +772,7 @@ async def _run() -> None:
                 assert app.clipboard == "Copyable title"
                 app.screen.selections = {}
 
-                app._write_transcript(Text("copyable output"))  # noqa: SLF001
+                app._view.transcript.write(Text("copyable output"))  # noqa: SLF001
                 output_selection = Selection.from_offsets(
                     Offset(0, 0), Offset(4, 0)
                 )
@@ -775,8 +785,8 @@ async def _run() -> None:
                 assert app.clipboard == selected_output[0]
                 app.screen.selections = {}
 
-                app._clear_transcript()  # noqa: SLF001
-                app._write_transcript(Text("select partial text"))  # noqa: SLF001
+                app._view.clear()  # noqa: SLF001
+                app._view.transcript.write(Text("select partial text"))  # noqa: SLF001
                 await pilot.pause()
                 await pilot.mouse_down(transcript, offset=(8, 0))
                 await pilot._post_mouse_events(  # noqa: SLF001
@@ -1053,6 +1063,7 @@ async def _run() -> None:
                     await pilot.pause(0.05)
                 assert load_app._connected
                 assert load_app._client.session_id == "sess_older"
+                assert load_app.client.session_engine == "normal_engine"
                 await _wait_for(load_app, pilot, "you> older saved question")
                 await _wait_for(load_app, pilot, "aiix> older saved answer")
                 assert "session resumed:" not in _transcript(load_app)
@@ -1418,6 +1429,103 @@ async def _run() -> None:
             os.environ["AIIX_MOCK_STREAM_COMMAND"] = old_stream_command
 
 
+class _EngineStubView(BaseView):
+    """A registered view used only to observe engine-based view selection."""
+
+
+async def _wait_connected(app: AiixApp, pilot) -> None:
+    for _ in range(100):
+        if app._connected:  # noqa: SLF001
+            break
+        await pilot.pause(0.05)
+    assert app._connected, _transcript(app)  # noqa: SLF001
+
+
+async def _run_engine_views() -> None:
+    """The session's engine, reported by the backend, selects the output view."""
+
+    engine = "topic_context_engine"
+    assert view_class_for_engine(None) is BaseView
+    assert view_class_for_engine("normal_engine") is BaseView
+    old_home = os.environ.get("AIIX_HOME")
+    old_backend = os.environ.get("AIIX_MODEL_BACKEND")
+    previous = ENGINE_VIEWS.get(engine)
+    ENGINE_VIEWS[engine] = _EngineStubView
+    try:
+        with tempfile.TemporaryDirectory() as workspace:
+            os.environ["AIIX_HOME"] = workspace
+            os.environ["AIIX_MODEL_BACKEND"] = "mock"
+
+            # A new session created on the engine.
+            app = AiixApp()
+            app._config.session_config["engine"] = engine  # noqa: SLF001
+            async with app.run_test() as pilot:
+                await _wait_connected(app, pilot)
+                assert app.client.session_engine == engine
+                assert type(app._view) is _EngineStubView  # noqa: SLF001
+                assert len(app.query("#output")) == 1
+                assert app.query_one("#output") is app._view  # noqa: SLF001
+                # The replacement sits where the base view was.
+                layout = list(app.screen.children)
+                assert layout.index(app._view) == layout.index(  # noqa: SLF001
+                    app.query_one("#inspector")
+                ) - 1
+                assert app.query_one("#transcript", RichLog).parent is app._view  # noqa: SLF001
+                app._view.render_system("rendered by the engine view")  # noqa: SLF001
+                await pilot.pause()
+                assert "sys> rendered by the engine view" in _transcript(app)
+                assert (
+                    app._conversation_history()  # noqa: SLF001
+                    == "sys> rendered by the engine view"
+                )
+
+            # A resumed session reports the engine stored at its creation.
+            _seed_session(
+                Path(workspace),
+                session_id="sess_topic",
+                title="Topic session",
+                updated_at="2099-01-01T00:00:00+00:00",
+                user_message="topic question",
+                assistant_message="topic answer",
+                engine=engine,
+            )
+            load_app = AiixApp(load_session=True)
+            async with load_app.run_test() as pilot:
+                for _ in range(100):
+                    if isinstance(load_app.screen, SessionPickerScreen):
+                        break
+                    await pilot.pause(0.05)
+                assert isinstance(load_app.screen, SessionPickerScreen)
+                for _ in range(100):
+                    if load_app.screen.query("#session-options"):
+                        break
+                    await pilot.pause(0.05)
+                options = load_app.screen.query_one("#session-options", SessionOptionList)
+                assert options.get_option_at_index(0).id == "sess_topic"
+                await pilot.press("enter")
+                await _wait_connected(load_app, pilot)
+                assert load_app.client.session_id == "sess_topic"
+                assert load_app.client.session_engine == engine
+                assert type(load_app._view) is _EngineStubView  # noqa: SLF001
+                # The saved history is replayed into the engine's view.
+                await _wait_for(load_app, pilot, "you> topic question")
+                await _wait_for(load_app, pilot, "aiix> topic answer")
+    finally:
+        if previous is None:
+            ENGINE_VIEWS.pop(engine, None)
+        else:
+            ENGINE_VIEWS[engine] = previous
+        if old_home is None:
+            os.environ.pop("AIIX_HOME", None)
+        else:
+            os.environ["AIIX_HOME"] = old_home
+        if old_backend is None:
+            os.environ.pop("AIIX_MODEL_BACKEND", None)
+        else:
+            os.environ["AIIX_MODEL_BACKEND"] = old_backend
+
+
 if __name__ == "__main__":
     asyncio.run(_run())
+    asyncio.run(_run_engine_views())
     print("TUI interface protocol checks passed.")

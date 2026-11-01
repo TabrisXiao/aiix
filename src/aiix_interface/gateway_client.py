@@ -108,6 +108,9 @@ class GatewayClient:
         else:
             self._secret_store = InMemorySecretStore()
         self._session_id: str | None = None
+        # The engine that runs the active session's turns, as the backend reported
+        # it when the session was created or resumed. Empty before then.
+        self._session_engine = ""
         # Where replies land. It exists before `attach()` because attaching is how
         # the orchestrator is *given* it: a frontend has to be able to receive before
         # it can be told the identity it will be addressed by.
@@ -143,6 +146,12 @@ class GatewayClient:
         """Return the active session id, once one is created."""
 
         return self._session_id
+
+    @property
+    def session_engine(self) -> str:
+        """Return the active session's engine name, once a session is open."""
+
+        return self._session_engine
 
     @property
     def current_model(self) -> str:
@@ -380,6 +389,17 @@ class GatewayClient:
         if not isinstance(session_id, str) or not session_id:
             raise InterfaceError("Orchestrator did not return a session_id for session creation.")
         self._session_id = session_id
+        created = next(
+            (
+                package
+                for package in events
+                if package.data_type is FrontendDataType.SESSION_STATUS
+            ),
+            None,
+        )
+        self._session_engine = str(
+            getattr(getattr(created, "payload", None), "engine", "") or ""
+        )
         # Non-blocking: the single frontend consumer will render a warning when the
         # configured limit is reached, and cleanup remains an explicit confirmation.
         self.temp_status()
@@ -440,6 +460,7 @@ class GatewayClient:
                 )
 
         self._session_id = resumed.session_id
+        self._session_engine = str(getattr(payload, "engine", "") or "")
         raw_agents = getattr(payload, "agents", {})
         messages = getattr(payload, "messages", ())
         command_tool_calls = getattr(payload, "command_tool_calls", ())
@@ -457,6 +478,7 @@ class GatewayClient:
                 if isinstance(agent, dict)
             },
             "session_config": session_config,
+            "engine": self._session_engine,
             "session_metadata": dict(getattr(payload, "session_metadata", {}) or {}),
             "command_tool_calls": [
                 dict(record)
