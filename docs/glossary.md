@@ -84,5 +84,6 @@ and add an entry here when you introduce a new one.
 | **Memory classes** | `conversation`, `experience`, `key_info`, `terms`, `behavior`: sliding queues in the shared memory file. |
 | **Write lease (memory)** | Exclusive lock on the memory file; without it a process is read-only. |
 | **Experience sweep** | The post-turn pass that extracts lessons from failed tool results. |
+| **Output formatting layer** | The display-only pipeline (`aiix_interface/output_format.py`) every frontend runs agent-authored text through before drawing it, e.g. folding characters the console font cannot draw to ASCII. Stored text is never changed. |
 | **Module** | An optional feature package registering tools, context, units, and runtimes through `ModuleRegistrar`. |
 | **Replay** | Running a recorded session deterministically against the mock agent (`aiix --replay`). |

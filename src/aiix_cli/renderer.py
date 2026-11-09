@@ -19,6 +19,7 @@ from aiix.orchestration.event_contract import SessionCreate, Source, payload_to_
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix_interface.cost_report import format_cost_report
 from aiix_interface.interaction import confirmation_interaction
+from aiix_interface.output_format import format_agent_text
 
 ORANGE = "\x1b[38;5;214m"
 GRAY = "\x1b[90m"
@@ -323,7 +324,7 @@ class CliRenderer:
             content = getattr(payload, "content", None)
             if isinstance(content, str) and content:
                 if event.source is Source.SUBAGENT:
-                    self._write_system_message(f"subagent> {content}")
+                    self._write_system_message(f"subagent> {format_agent_text(content)}")
                 else:
                     self._print_assistant(content)
             return
@@ -381,10 +382,14 @@ class CliRenderer:
             return
 
     def _print_assistant(self, text: str) -> None:
-        """Print one assistant chat response, offset from the live input line."""
+        """Print one assistant chat response, offset from the live input line.
+
+        History keeps the model's original text; only the printed line goes
+        through the output formatting layer.
+        """
 
         self._record_history(f"aiix> {text}\n")
-        self._output_stream.write(f"\naiix> {text}\n")
+        self._output_stream.write(f"\naiix> {format_agent_text(text)}\n")
         self._output_stream.flush()
 
     def _print_assistant_error(self, text: str) -> None:

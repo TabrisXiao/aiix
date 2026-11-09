@@ -192,6 +192,7 @@ runtime record, worker, or operation artifact is published.
 | Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
 | Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
 | Live context viewer | `aiix_interface/context_viewer/` | `inference_context.py`, `commands.py`, `test_context_viewer.py` |
+| Display formatting of agent text | `aiix_interface/output_format.py` | CLI `renderer.py`, TUI `views/base.py`, `test_output_format.py` |
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
 | Optional feature modules | `src/aiix/modules/`, `src/modules/` | `bootstrap.py`, tool/context registries, module runtime and installer tests |
 | CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
@@ -296,6 +297,7 @@ Focused architecture checks:
 - live context viewer (`/debug.context.show`): `test_context_viewer.py`
 - round/session cost estimate: `test_round_cost_status.py`
 - realized context usage (`ctx` status, `/status`): `test_context_usage.py`
+- output formatting layer (console-unsupported character folds): `test_output_format.py`
 - organization cost (`/cost.today`): `test_org_cost.py`
 - topic context frame: `test_topic_state.py`, `test_topic_runtime.py`,
   `test_topic_tools.py`, `test_topic_subdivide.py`, `test_topic_rollback.py`,

@@ -949,6 +949,16 @@ model/secret commands, and debug dumps. The CLI and TUI only supply interaction 
 rendering behavior. Command confirmations use the same option contract as backend
 tool confirmations.
 
+Agent-authored text (final replies, mid-turn agent messages, subagent messages)
+passes through the shared **output formatting layer**
+(`aiix_interface/output_format.py`) just before a frontend draws it. The layer is
+an ordered pipeline of pure, idempotent `str -> str` steps (`AGENT_TEXT_STEPS`);
+its first step folds characters that classic Windows console fonts (Consolas,
+Lucida Console) cannot draw, such as U+2011 NON-BREAKING HYPHEN, to ASCII. It is
+display-only: transcripts, session records, history dumps, and context dumps keep
+the model's original text. Add future presentation adjustments as further steps
+there rather than inside one frontend.
+
 Both frontends use one consumer for their inbox. Backend workers, stream readers, and
 local interface actions enqueue; only the consumer renders. Startup blocking calls
 temporarily drain the inbox before that consumer is started, preventing competing
@@ -1115,6 +1125,7 @@ Topic-mode sessions add:
 | Persistence | `src/aiix/domain/models.py`, `src/aiix/storage/base.py`, `filesystem.py` |
 | Recovery/retention | `src/aiix/bootstrap.py`, `runtime_registry.py`, `runtime_retention.py` |
 | Shared frontend protocol | `src/aiix_interface/protocol.py`, `gateway_client.py`, `commands.py` |
+| Output formatting layer | `src/aiix_interface/output_format.py` |
 | Deterministic workflow replay | `src/aiix_test/mock_agent.py`, `replay_producer.py`, `replay_runner.py`; cases in `tests/replays/` |
 | Frontends | `src/aiix_cli/`, `src/aiix_tui/` |
 

@@ -298,6 +298,11 @@ The wrapper renders:
 - direct `/core.tool_call.*` input as a `you>` line before its result;
 - errors and busy responses without taking over command parsing.
 
+Assistant and subagent text is drawn through the shared output formatting layer
+(`aiix_interface/output_format.py`), which folds characters the console font
+cannot draw (for example U+2011 in `GPT‑5`) to ASCII. The history mirror keeps the
+original text.
+
 `/debug.history.dump [file_path]` exports this conversation panel as plain UTF-8
 text. With no path it writes `chat.txt` in the current directory. The dump uses
 an internal thread-safe mirror of transcript writes, preserving logical lines

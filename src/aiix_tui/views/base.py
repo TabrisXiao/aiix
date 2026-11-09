@@ -21,6 +21,7 @@ from aiix.orchestration.event_contract import Source, TaskFlowUpdated
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix_interface import RenderNotice
 from aiix_interface.cost_report import format_cost_report
+from aiix_interface.output_format import format_agent_text
 from aiix_tui.transcript import SelectableRichLog, Transcript, prefixed_renderable
 from aiix_tui.views.contract import InterfaceView, ViewHost
 
@@ -229,7 +230,7 @@ class BaseView(InterfaceView):
             content = str(getattr(event.payload, "content", "") or "")
             if content:
                 if event.source is Source.SUBAGENT:
-                    self._progress(f"subagent: {content}", style="cyan")
+                    self._progress(f"subagent: {format_agent_text(content)}", style="cyan")
                 else:
                     self._assistant(content)
             return
@@ -763,10 +764,14 @@ class BaseView(InterfaceView):
         self.transcript.write_prefixed("you> ", text, prefix_style="bold cyan")
 
     def _assistant(self, text: str) -> None:
-        """Render one assistant message."""
+        """Render one assistant message.
 
-        body = Text(text)
-        content = Text.assemble(Text("aiix> "), body)
+        The history copy keeps the model's original text; only the drawn
+        renderable goes through the output formatting layer.
+        """
+
+        content = Text.assemble(Text("aiix> "), Text(text))
+        body = Text(format_agent_text(text))
         renderable = prefixed_renderable("aiix> ", body, "bold green")
         self.transcript.write(content, renderable=renderable)
 
