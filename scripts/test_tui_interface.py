@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from rich.text import Text
 from textual import events
+from textual.css.query import NoMatches
 from textual.geometry import Offset
 from textual.selection import Selection
 from textual.widgets import RichLog, Static
@@ -63,6 +64,22 @@ async def _wait_for(app: AiixApp, pilot, text: str, timeout: float = 5.0) -> Non
             return
         await pilot.pause(0.05)
     raise AssertionError(f"Did not render {text!r}. Transcript:\n{_transcript(app)}")
+
+
+async def _picker_options(app: AiixApp, pilot) -> SessionOptionList:
+    """Wait until the picker's option list is mounted, focused, and highlighted."""
+
+    for _ in range(100):
+        screen = app.screen
+        if isinstance(screen, SessionPickerScreen):
+            try:
+                options = screen.query_one("#session-options", SessionOptionList)
+            except NoMatches:
+                options = None
+            if options is not None and options.highlighted == 0 and options.has_focus:
+                return options
+        await pilot.pause(0.05)
+    raise AssertionError(f"Session picker did not become ready: {app.screen!r}")
 
 
 async def _submit(app: AiixApp, pilot, text: str) -> None:
@@ -915,9 +932,17 @@ async def _run() -> None:
                     f'/debug.history.dump "{history_path}"',
                 )
                 await _wait_for(app, pilot, "Conversation history dumped to:")
-                assert history_path.read_text(encoding="utf-8") == (
-                    expected_history + "\n"
+                # Late output may land between the snapshot and the dump, so the
+                # file must extend the earlier snapshot and be a prefix of the
+                # settled history, without the dump's own completion line.
+                dumped_history = history_path.read_text(encoding="utf-8")
+                assert dumped_history.endswith("\n")
+                dumped_history = dumped_history[:-1]
+                assert dumped_history.startswith(expected_history)
+                assert app._conversation_history().startswith(  # noqa: SLF001
+                    dumped_history
                 )
+                assert "Conversation history dumped to:" not in dumped_history
 
                 await _submit(app, pilot, "/secret.clear openai_api_key")
                 for _ in range(100):
@@ -1067,10 +1092,7 @@ async def _run() -> None:
                         break
                     await pilot.pause(0.05)
                 assert isinstance(load_app.screen, SessionPickerScreen)
-                options = load_app.screen.query_one(
-                    "#session-options",
-                    SessionOptionList,
-                )
+                options = await _picker_options(load_app, pilot)
                 assert options.get_option_at_index(0).id == "sess_newer"
                 assert options.get_option_at_index(1).id == "sess_older"
                 assert options.highlighted == 0
@@ -1400,10 +1422,7 @@ async def _run() -> None:
                         break
                     await pilot.pause(0.05)
                 assert isinstance(interrupted_app.screen, SessionPickerScreen)
-                options = interrupted_app.screen.query_one(
-                    "#session-options",
-                    SessionOptionList,
-                )
+                options = await _picker_options(interrupted_app, pilot)
                 option_text = str(options.get_option_at_index(0).prompt)
                 assert (
                     option_text

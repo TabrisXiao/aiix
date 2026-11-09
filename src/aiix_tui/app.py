@@ -27,6 +27,7 @@ from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from textual.containers import Container, Horizontal
 from textual.geometry import Size
 from textual.message import Message
@@ -448,9 +449,18 @@ class SessionPickerScreen(ModalScreen[str | None], inherit_bindings=False):
             )
 
     def on_mount(self) -> None:
-        """Focus and highlight the newest session."""
+        """Focus and highlight the newest session once the list is mounted."""
 
-        options = self.query_one("#session-options", SessionOptionList)
+        self.call_after_refresh(self._focus_newest_session)
+
+    def _focus_newest_session(self) -> None:
+        """Highlight and focus the first option, tolerating an unmounted list."""
+
+        try:
+            options = self.query_one("#session-options", SessionOptionList)
+        except NoMatches:
+            self.call_after_refresh(self._focus_newest_session)
+            return
         options.highlighted = 0
         options.focus()
 
