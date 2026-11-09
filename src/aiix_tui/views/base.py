@@ -20,6 +20,7 @@ from textual.widgets import RichLog, Static
 from aiix.orchestration.event_contract import Source, TaskFlowUpdated
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix_interface import RenderNotice
+from aiix_interface.cost_report import format_cost_report
 from aiix_tui.transcript import SelectableRichLog, Transcript, prefixed_renderable
 from aiix_tui.views.contract import InterfaceView, ViewHost
 
@@ -78,6 +79,9 @@ class BaseView(InterfaceView):
         self._pending_task_flows: dict[str, TaskFlowUpdated] = {}
         self._active_shell_jobs: set[str] = set()
         self._active_subagents: set[str] = set()
+        # Every delegated runtime seen this session, finished or not, so a late
+        # child inference is never mistaken for the main agent's context.
+        self._subagent_runtime_ids: set[str] = set()
         # Subject phrase and starting indent per delegated runtime, so the line
         # written at start can be rewritten in place when the child settles.
         self._subagent_lines: dict[str, tuple[str, int]] = {}
@@ -159,6 +163,7 @@ class BaseView(InterfaceView):
         self._progress_indent = 0
         self._active_shell_jobs.clear()
         self._active_subagents.clear()
+        self._subagent_runtime_ids.clear()
         self._subagent_lines.clear()
         self._inferring_runtimes.clear()
         self._refresh_thinking()
@@ -305,6 +310,12 @@ class BaseView(InterfaceView):
                 self.host.set_run_state("thinking...")
             elif phase == "done":
                 self._inferring_runtimes.discard(runtime_id)
+                tokens = data.get("context_tokens")
+                if isinstance(tokens, int) and runtime_id not in self._subagent_runtime_ids:
+                    window = data.get("context_window")
+                    self.host.apply_context_usage(
+                        tokens, window if isinstance(window, int) else None
+                    )
             self._refresh_thinking()
             return
         if message_type == "signal.memory.integration":
@@ -331,6 +342,10 @@ class BaseView(InterfaceView):
             for state in items:
                 if isinstance(state, dict):
                     self._runtime_message(self._format_runtime_state(state))
+            return
+        if message_type == "info.cost.report":
+            for line in format_cost_report(data):
+                self.transcript.write_prefixed("cost> ", line, prefix_style="bold yellow")
             return
         if message_type == "info.runtime.status":
             state = data.get("runtime")
@@ -419,6 +434,7 @@ class BaseView(InterfaceView):
             runtime_id = str(data.get("subagent_runtime_id") or "unknown")
             task_name = str(data.get("task_name") or "").strip()
             self._active_subagents.add(runtime_id)
+            self._subagent_runtime_ids.add(runtime_id)
             self.host.refresh_status()
             subject = self._describe_subagent(subagent, task_name)
             self._subagent_lines[runtime_id] = (subject, self._progress_indent)

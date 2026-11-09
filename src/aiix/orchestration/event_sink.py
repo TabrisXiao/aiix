@@ -115,12 +115,20 @@ class GatewayEventSink(RuntimeEventSink):
         turn_signature: str,
         phase: str,
         outcome: str | None = None,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
     ) -> None:
         """Emit one agent inference lifecycle indicator."""
 
         self.emit(
             InterfaceEndpoint.PortDataType.AGENT_INFERENCE,
-            AgentInference(phase=phase, outcome=outcome, runtime_id=runtime_id),
+            AgentInference(
+                phase=phase,
+                outcome=outcome,
+                runtime_id=runtime_id,
+                context_tokens=context_tokens,
+                context_window=context_window,
+            ),
             session_id,
         )
 

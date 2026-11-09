@@ -610,6 +610,33 @@ Expected orchestrator flow:
 - `signal.accepted`
 - `signal.secret.status`
 
+### 6.8.1 `request.cost.today`
+
+Purpose:
+
+- report today's (UTC) organization spend from each provider's admin cost API, for
+  `/cost.today`
+
+Input: no payload fields. `session_id` is optional; the report is not session-scoped.
+
+Notes:
+
+- the backend reads `openai_admin_api_key` (`OPENAI_ADMIN_KEY`) and
+  `claude_admin_api_key` (`ANTHROPIC_ADMIN_KEY`) from its in-memory store, adopting
+  the environment variable when the store is empty. Regular API keys cannot read
+  organization cost.
+- `GatewayClient.cost_today()` first sends `request.secret.set` for each admin key it
+  finds in the OS vault, on the same ordinary plane, so the backend holds them before
+  the query runs.
+- the provider calls run off the dispatch thread; the handshake is sent immediately.
+- a provider with no admin key or a failed query is reported in the result, not as a
+  request error.
+
+Expected orchestrator flow:
+
+- `signal.accepted`
+- `info.cost.report` (final)
+
 ### 6.9 `shell_execution.tool.exec` (internal addressed package)
 
 Status:
@@ -870,6 +897,45 @@ Example:
 }
 ```
 
+### 7.3.2 `info.cost.report`
+
+Meaning:
+
+- organization spend per provider for one UTC day, closing `request.cost.today`
+
+Data:
+
+- `date` — the UTC day, `YYYY-MM-DD`
+- `providers` — one entry per provider (`openai`, `anthropic`):
+  - `provider`
+  - `status` — `ok`, `missing_key`, or `error`
+  - `amount_usd` — the day's billed spend so far, when `ok`
+  - `message` — why it is missing or failed; never contains a credential
+
+This is the provider's billed spend for the whole organization (every key, project,
+and user), so it differs from `conversation_status`, which is a local estimate for
+one agent. Today's bucket is still filling and can lag recent calls.
+
+Example:
+
+```json
+{
+  "type": "info.cost.report",
+  "data": {
+    "date": "2026-11-07",
+    "providers": [
+      {"provider": "openai", "status": "ok", "amount_usd": 1.75, "message": ""},
+      {
+        "provider": "anthropic",
+        "status": "missing_key",
+        "amount_usd": null,
+        "message": "Set the 'claude_admin_api_key' admin key to query organization cost."
+      }
+    ]
+  }
+}
+```
+
 ### 7.4 `signal.session.status`
 
 Meaning:
@@ -937,6 +1003,10 @@ Current `conversation_status` fields:
 - `total_output_tokens`
 - `total_tokens`
 - `total_estimated_cost_usd`
+- `last_round_tokens`
+- `last_round_estimated_cost_usd`
+- `context_tokens`
+- `context_window_tokens`
 - `last_turn_status`
 - `updated_at`
 
@@ -952,6 +1022,18 @@ Frontend guidance:
 - `total_estimated_cost_usd` is the cumulative estimate for this agent record based
   on API usage and bundled model pricing; it is not a billing-dashboard source of
   truth and does not include sibling/subagent records
+- `last_round_tokens` and `last_round_estimated_cost_usd` cover the latest round: from
+  one user input up to the next. A run started by user input resets them; an
+  inbox-only run (a yielded child or detached job reporting back) adds to them
+- `context_tokens` is the realized context: the prompt size the provider reported
+  for this agent's last model call (Anthropic `input_tokens` +
+  `cache_creation_input_tokens` + `cache_read_input_tokens`; OpenAI prompt/input
+  tokens, cached included). It is measured after adapter translation, so it counts
+  the system prompt, tool definitions, and, for a topic-engine session, only the
+  active topic's thread. `null` until the first call; a run with no model call
+  keeps the previous value
+- `context_window_tokens` is that call's model limit from the `core.models`
+  catalog's `context_window`, or `null` when the catalog does not size the model
 
 Example:
 
@@ -973,6 +1055,10 @@ Example:
         "total_output_tokens": 13,
         "total_tokens": 39,
         "total_estimated_cost_usd": 0.0000312,
+        "last_round_tokens": 39,
+        "last_round_estimated_cost_usd": 0.0000312,
+        "context_tokens": 26,
+        "context_window_tokens": 1047576,
         "last_turn_status": "completed",
         "updated_at": "2026-07-13T23:08:51.878130Z"
       }
@@ -1054,6 +1140,10 @@ Data:
 - `runtime_id`
 - `phase`
 - optional `outcome`
+- optional `context_tokens` and `context_window` on `done`: the provider-reported
+  prompt size of this call and the model's limit (when the catalog knows it), the
+  same measurement `conversation_status.context_tokens` stores at the round's end.
+  The TUI uses the main agent's to keep the context figure live mid-round
 
 Current values used by CLI formatting:
 

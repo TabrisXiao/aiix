@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
 
 from aiix.config.agent_areas import AgentAreaRegistry, select_area_tools
+from aiix.config.models import ModelCatalog
 from aiix.domain.inference import (
     CanonicalMessage,
     CanonicalToolCall,
@@ -95,8 +96,14 @@ class RuntimeEventSink(Protocol):
         turn_signature: str,
         phase: str,
         outcome: str | None = None,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
     ) -> None:
-        """Receive one agent inference lifecycle event."""
+        """Receive one agent inference lifecycle event.
+
+        On `done`, `context_tokens` is the provider-reported prompt size of the call
+        and `context_window` the model's limit, when known.
+        """
 
     def on_memory_integration(
         self,
@@ -199,6 +206,8 @@ class NullRuntimeEventSink:
         turn_signature: str,
         phase: str,
         outcome: str | None = None,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
     ) -> None:
         """Ignore an agent inference event."""
 
@@ -313,6 +322,7 @@ class AgentRuntime(AiixUnit):
         area_registry: AgentAreaRegistry | None = None,
         turn_observer: Callable[[str, str, int], None] | None = None,
         before_inference: Callable[[str, str, Callable[..., None]], None] | None = None,
+        model_catalog: ModelCatalog | None = None,
     ) -> None:
         """Store the runtime dependencies needed for one loop execution.
 
@@ -327,6 +337,9 @@ class AgentRuntime(AiixUnit):
         call, after queued instructions are applied. It may block briefly; its
         failures never affect the turn. `report(status, lessons=0, stored=0)` tells
         the frontend about memory integration it performs.
+
+        `model_catalog` supplies each model's context window for the context-usage
+        display; without it the usage is still reported, just without a limit.
         """
 
         super().__init__()
@@ -344,6 +357,7 @@ class AgentRuntime(AiixUnit):
         self._area_registry = area_registry or AgentAreaRegistry()
         self._turn_observer = turn_observer
         self._before_inference = before_inference
+        self._model_catalog = model_catalog
         self.start()
 
     def _run_before_inference(
@@ -638,6 +652,7 @@ class AgentRuntime(AiixUnit):
                             run_status="yielded",
                             session_config=session_config,
                             usage_snapshots=usage_snapshots,
+                            starts_round=user_message is not None,
                         ),
                     )
 
@@ -686,6 +701,12 @@ class AgentRuntime(AiixUnit):
                     turn_signature,
                     "done",
                     outcome=inference_outcome,
+                    context_tokens=(
+                        model_response.usage.input_tokens
+                        if model_response.usage is not None
+                        else None
+                    ),
+                    context_window=self._context_window(active_agent.model),
                 )
 
                 # Honor a stop that arrived while the (possibly slow) model call
@@ -719,6 +740,7 @@ class AgentRuntime(AiixUnit):
                         run_status="completed",
                         session_config=session_config,
                         usage_snapshots=usage_snapshots,
+                        starts_round=user_message is not None,
                     )
                     self._notify_turn_finished(
                         session_id, resolved_runtime_id, turn_start_index
@@ -983,6 +1005,7 @@ class AgentRuntime(AiixUnit):
                             run_status="yielded",
                             session_config=session_config,
                             usage_snapshots=usage_snapshots,
+                            starts_round=user_message is not None,
                         )
                         return AgentRunResult(
                             turn_signature=turn_signature,
@@ -1023,6 +1046,7 @@ class AgentRuntime(AiixUnit):
                 run_status="interrupted",
                 session_config=session_config,
                 usage_snapshots=usage_snapshots,
+                starts_round=user_message is not None,
             )
             return AgentRunResult(
                 turn_signature=turn_signature,
@@ -1046,6 +1070,7 @@ class AgentRuntime(AiixUnit):
                 run_status="failed",
                 session_config=session_config,
                 usage_snapshots=usage_snapshots,
+                starts_round=user_message is not None,
             )
             raise
 
@@ -1432,11 +1457,17 @@ class AgentRuntime(AiixUnit):
         run_status: str,
         session_config: dict[str, object],
         usage_snapshots: list[UsageSnapshot],
+        starts_round: bool,
     ):
         """Persist the latest conversation cost/status summary on the session.
 
         This keeps agent metadata ready for UI inspection without making durable
         session records a second operational lifecycle authority.
+
+        A round spans from one user input to the next and may hold several turns.
+        A turn that starts from user input opens a new round; a drain-only turn (a
+        yielded child or detached job reporting back) continues the current round,
+        so its usage adds to it.
         """
 
         agent = self._session_service.get_agent(session_id, runtime_id)
@@ -1462,6 +1493,26 @@ class AgentRuntime(AiixUnit):
         previous_estimated_cost = self._coerce_float(
             existing_status.get("total_estimated_cost_usd")
         )
+        # The realized context is what the provider counted for the last call: the
+        # canonical context after adapter translation, tool definitions included. A
+        # run with no model call leaves the last measurement standing.
+        if usage_snapshots:
+            context_tokens: int | None = usage_snapshots[-1].input_tokens
+            context_window = self._context_window(usage_snapshots[-1].model)
+        else:
+            stored_context = existing_status.get("context_tokens")
+            context_tokens = (
+                self._coerce_int(stored_context) if stored_context is not None else None
+            )
+            context_window = self._coerce_int(existing_status.get("context_window_tokens")) or None
+        if starts_round:
+            previous_round_tokens = 0
+            previous_round_cost = 0.0
+        else:
+            previous_round_tokens = self._coerce_int(existing_status.get("last_round_tokens"))
+            previous_round_cost = self._coerce_float(
+                existing_status.get("last_round_estimated_cost_usd")
+            )
 
         model = self._resolve_status_model_name(session_config, usage_snapshots)
         provider = (
@@ -1482,6 +1533,13 @@ class AgentRuntime(AiixUnit):
                 previous_estimated_cost + run_estimated_cost_usd,
                 8,
             ),
+            "last_round_tokens": previous_round_tokens + run_total_tokens,
+            "last_round_estimated_cost_usd": round(
+                previous_round_cost + run_estimated_cost_usd,
+                8,
+            ),
+            "context_tokens": context_tokens,
+            "context_window_tokens": context_window,
             "last_turn_status": run_status,
             "updated_at": utc_now_iso(),
         }
@@ -1504,6 +1562,13 @@ class AgentRuntime(AiixUnit):
             return usage_snapshots[-1].model
         configured_model = session_config.get("model", "")
         return str(configured_model).strip()
+
+    def _context_window(self, model: str) -> int | None:
+        """Return one model's context limit from the catalog, when known."""
+
+        if self._model_catalog is None or not model:
+            return None
+        return self._model_catalog.context_window(model)
 
     def _coerce_int(self, value: object) -> int:
         """Convert a previously stored numeric status value into an integer."""

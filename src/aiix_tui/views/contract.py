@@ -36,6 +36,9 @@ class ViewHost(Protocol):
     def apply_session_update(self, data: dict[str, Any]) -> None:
         """Apply backend session metadata (title, area, usage) to app chrome."""
 
+    def apply_context_usage(self, tokens: int, window: int | None) -> None:
+        """Show the main agent's latest provider-reported context size."""
+
     def request_tool_confirmation(
         self,
         data: dict[str, Any],

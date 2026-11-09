@@ -15,8 +15,9 @@ import sys
 import threading
 from typing import Any, TextIO
 
-from aiix.orchestration.event_contract import SessionCreate, Source
+from aiix.orchestration.event_contract import SessionCreate, Source, payload_to_dict
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
+from aiix_interface.cost_report import format_cost_report
 from aiix_interface.interaction import confirmation_interaction
 
 ORANGE = "\x1b[38;5;214m"
@@ -612,6 +613,11 @@ class CliRenderer:
                     f"temp> limit reached: {total} byte(s), {reclaimable} safely "
                     "reclaimable. Run /temp.cleanup to review deletion."
                 )
+            return
+
+        if event.data_type is InterfaceEndpoint.PortDataType.COST_REPORT:
+            for line in format_cost_report(payload_to_dict(payload)):
+                self._write_system_message(f"cost> {line}")
             return
 
         if event.data_type is InterfaceEndpoint.PortDataType.ORCHESTRATOR_STATUS:

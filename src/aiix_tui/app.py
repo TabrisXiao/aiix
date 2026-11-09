@@ -52,6 +52,7 @@ from aiix_interface import (
     UserInteraction,
     confirmation_interaction,
 )
+from aiix_interface.context_usage import context_status_label
 
 # Two ESC presses within this many seconds clear the input box.
 DOUBLE_ESCAPE_SECONDS = 0.5
@@ -669,6 +670,9 @@ class AiixApp(App[None], inherit_bindings=False):
         self._connected = False
         self._run_state = "connecting"
         self._conv_status: dict[str, Any] | None = None
+        # The main agent's last provider-reported context size, seen mid-round
+        # before the round's conversation status catches up.
+        self._live_context: tuple[int, int | None] | None = None
         self._interaction_queue: deque[_PendingTuiInteraction] = deque()
         self._active_interaction: _PendingTuiInteraction | None = None
         self._awaiting_interaction_direction = False
@@ -1241,7 +1245,14 @@ class AiixApp(App[None], inherit_bindings=False):
             conversation_status = metadata.get("conversation_status")
             if isinstance(conversation_status, dict):
                 self._conv_status = conversation_status
+                self._live_context = None
                 self.refresh_status()
+
+    def apply_context_usage(self, tokens: int, window: int | None) -> None:
+        """Show the main agent's latest context size as soon as a call reports it."""
+
+        self._live_context = (tokens, window)
+        self.refresh_status()
 
     def _inspect(self, kind: str, payload: dict[str, Any]) -> None:
         """Log one typed contract item into the event inspector panel."""
@@ -1311,6 +1322,7 @@ class AiixApp(App[None], inherit_bindings=False):
             conversation_status = metadata.get("conversation_status")
             if isinstance(conversation_status, dict):
                 self._conv_status = dict(conversation_status)
+        self._live_context = None
         for item in self._protocol.replay_session(restored):
             filtered = self._protocol.filter_output_item(item)
             if filtered is not None:
@@ -1392,15 +1404,25 @@ class AiixApp(App[None], inherit_bindings=False):
         )
         if isinstance(model, str) and model:
             parts.append((model, ""))
+        context = self._live_context or (
+            conv.get("context_tokens"),
+            conv.get("context_window_tokens"),
+        )
+        context_label = context_status_label(*context)
+        if context_label:
+            parts.append((context_label, ""))
         activity = self._view.activity_status_text()
         if activity:
             parts.append((activity, ACTIVITY_STATUS_STYLE))
         total_tokens = conv.get("total_tokens")
         if isinstance(total_tokens, (int, float)):
             parts.append((f"{int(total_tokens)} tok", ""))
+        round_cost = conv.get("last_round_estimated_cost_usd")
+        if isinstance(round_cost, (int, float)):
+            parts.append((f"round ~${round_cost:.5f}", ""))
         cost = conv.get("total_estimated_cost_usd")
         if isinstance(cost, (int, float)):
-            parts.append((f"~${cost:.5f}", ""))
+            parts.append((f"session ~${cost:.5f}", ""))
         status = Text()
         for index, (label, style) in enumerate(parts):
             if index:

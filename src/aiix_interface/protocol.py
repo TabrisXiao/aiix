@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -55,6 +56,7 @@ from aiix_interface.commands import (
     run_terminal_command,
 )
 from aiix_interface.config import InterfaceConfig
+from aiix_interface.context_viewer import ContextSnapshotSource, ContextViewer
 from aiix_interface.gateway_client import GatewayClient, InterfaceError
 from aiix_interface.interaction import confirmation_interaction
 
@@ -359,6 +361,7 @@ class InterfaceProtocol:
         commands: CommandRegistry | None = None,
         terminal_runner: TerminalRunner = run_terminal_command,
         history_provider: HistoryProvider | None = None,
+        browser_opener: Callable[[str], Any] | None = webbrowser.open,
     ) -> None:
         """Compose parsing, commands, local execution, and backend dispatch."""
 
@@ -369,6 +372,8 @@ class InterfaceProtocol:
         self._history_provider = history_provider
         self._awaiting_model_selection = False
         self._pending_confirmations: dict[str, _PendingConfirmation] = {}
+        self._browser_opener = browser_opener
+        self._context_viewer: ContextViewer | None = None
 
     @property
     def client(self) -> GatewayClient:
@@ -393,6 +398,12 @@ class InterfaceProtocol:
         """Return the model selected for this frontend session."""
 
         return self._client.current_model
+
+    @property
+    def conversation_status(self) -> dict[str, Any]:
+        """Return the main agent's latest conversation status."""
+
+        return self._client.conversation_status
 
     @property
     def awaiting_model_selection(self) -> bool:
@@ -913,6 +924,11 @@ class InterfaceProtocol:
 
         return self._client.temp_status()
 
+    def cost_today(self) -> str:
+        """Request today's organization spend from provider admin cost APIs."""
+
+        return self._client.cost_today()
+
     def cleanup_temp(self) -> str:
         """Request user-confirmed cleanup of eligible inactive artifacts."""
 
@@ -1062,6 +1078,36 @@ class InterfaceProtocol:
             )
         except (OSError, RuntimeError, ValueError) as exc:
             raise InterfaceError(f"Could not dump session context: {exc}") from exc
+
+    def show_context_viewer(self) -> dict[str, Any]:
+        """Start (or reuse) the live context viewer and open it in a browser.
+
+        The viewer follows whichever session is active when the page polls, so it
+        starts even before a session exists and fills in once one does.
+        """
+
+        if self._context_viewer is None:
+            self._context_viewer = ContextViewer(
+                ContextSnapshotSource(self.config.workspace, lambda: self.session_id)
+            )
+        try:
+            url, started = self._context_viewer.start()
+        except OSError as exc:
+            raise InterfaceError(f"Could not start the context viewer: {exc}") from exc
+        opened = False
+        if self._browser_opener is not None:
+            try:
+                opened = bool(self._browser_opener(url))
+            except Exception:  # noqa: BLE001 - the URL is still printed
+                opened = False
+        return {"url": url, "started": started, "opened": opened}
+
+    def stop_context_viewer(self) -> bool:
+        """Stop the live context viewer; return whether one was running."""
+
+        if self._context_viewer is None:
+            return False
+        return self._context_viewer.stop()
 
     def dump_model_context(self, destination: Path) -> Path:
         """Write the provider request body each agent's next inference would send.

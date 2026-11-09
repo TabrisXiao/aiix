@@ -66,6 +66,7 @@ from aiix.orchestration.ports import (
 )
 
 from aiix_interface.config import InterfaceConfig
+from aiix_interface.cost_report import ADMIN_COST_SECRET_NAMES
 from aiix_interface.inbox import InterfaceInbox
 from aiix_interface.secrets import (
     InMemorySecretStore,
@@ -111,6 +112,9 @@ class GatewayClient:
         # The engine that runs the active session's turns, as the backend reported
         # it when the session was created or resumed. Empty before then.
         self._session_engine = ""
+        # The main agent's latest backend conversation status (usage, cost, and
+        # realized context), as the last session update or resume reported it.
+        self._conversation_status: dict[str, Any] = {}
         # Where replies land. It exists before `attach()` because attaching is how
         # the orchestrator is *given* it: a frontend has to be able to receive before
         # it can be told the identity it will be addressed by.
@@ -158,6 +162,12 @@ class GatewayClient:
         """Return the model selected for this frontend session."""
 
         return self._config.current_model
+
+    @property
+    def conversation_status(self) -> dict[str, Any]:
+        """Return the main agent's latest conversation status (a copy)."""
+
+        return dict(self._conversation_status)
 
     def available_models(self) -> list[str]:
         """Return configured model names in display order."""
@@ -461,6 +471,7 @@ class GatewayClient:
 
         self._session_id = resumed.session_id
         self._session_engine = str(getattr(payload, "engine", "") or "")
+        self._remember_conversation_status(getattr(payload, "session_metadata", None))
         raw_agents = getattr(payload, "agents", {})
         messages = getattr(payload, "messages", ())
         command_tool_calls = getattr(payload, "command_tool_calls", ())
@@ -577,6 +588,31 @@ class GatewayClient:
             InboundDataType.TEMP_STATUS_REQUEST,
             Empty(),
         )
+
+    def cost_today(self) -> str:
+        """Request today's organization spend without blocking the renderer.
+
+        Admin keys saved in the OS vault are seeded first: they are not the model's
+        key, so startup never sent them. Both packages take the ordinary FIFO plane,
+        so the backend holds the keys before it runs the query.
+        """
+
+        for name in ADMIN_COST_SECRET_NAMES:
+            value = self.load_stored_secret(name)
+            if value:
+                self._send(
+                    self._build_package(
+                        InboundDataType.SECRET_SET,
+                        SecretSet(value=value, secret_name=name),
+                    )
+                )
+        package = self._build_package(
+            InboundDataType.COST_TODAY,
+            Empty(),
+            session_id=self._session_id,
+        )
+        self._send(package)
+        return str(package.signature)
 
     def terminate_orchestrator(self) -> str:
         """Ask the in-process orchestrator to terminate every runtime and stop."""
@@ -787,6 +823,10 @@ class GatewayClient:
         user actually sees, without the client also draining the inbox.
         """
 
+        if package.data_type is FrontendDataType.SESSION_UPDATED:
+            self._remember_conversation_status(
+                getattr(package.payload, "session_metadata", None)
+            )
         if not isinstance(package.signature, str):
             return
         # The event says whether it closed its request. Asking it beats keeping a list
@@ -799,6 +839,13 @@ class GatewayClient:
         if package.final or instruction_terminal:
             with self._inflight_lock:
                 self._inflight.discard(package.signature)
+
+    def _remember_conversation_status(self, metadata: object) -> None:
+        """Keep the main agent's conversation status from session metadata."""
+
+        status = metadata.get("conversation_status") if isinstance(metadata, dict) else None
+        if isinstance(status, dict):
+            self._conversation_status = dict(status)
 
     def drain(self, timeout: float | None = None) -> bool:
         """Wait until the active chat turn finishes so batch runs complete."""

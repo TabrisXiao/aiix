@@ -175,6 +175,10 @@ def main() -> int:
         "total_output_tokens",
         "total_tokens",
         "total_estimated_cost_usd",
+        "last_round_tokens",
+        "last_round_estimated_cost_usd",
+        "context_tokens",
+        "context_window_tokens",
         "last_turn_status",
         "updated_at",
     }
@@ -187,6 +191,7 @@ def main() -> int:
         "last_turn_cached_input_tokens",
         "last_turn_output_tokens",
         "last_turn_total_tokens",
+        "last_turn_tokens",
         "last_turn_estimated_cost_usd",
     }
     for status in conversation_statuses:

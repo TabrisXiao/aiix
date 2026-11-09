@@ -200,6 +200,7 @@ class InterfaceEndpoint:
         RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
         TEMP_STATUS_REQUEST = "request.temp.status"
         TEMP_CLEANUP = "request.temp.cleanup"
+        COST_TODAY = "request.cost.today"
         TOOL_EXEC = "request.tool.exec"
 
         ACCEPTED = "signal.accepted"
@@ -237,6 +238,7 @@ class InterfaceEndpoint:
         RUNTIME_CATALOG = "info.runtime.catalog"
         RUNTIME_STATUS = "info.runtime.status"
         AGENT_MESSAGE = "info.agent.message"
+        COST_REPORT = "info.cost.report"
 
         STREAM_CHUNK = "stream.chunk"
 
@@ -258,6 +260,7 @@ class InterfaceEndpoint:
                 "RUNTIME_STATUS",
                 "RUNTIME_SUBSCRIPTION",
                 "TEMP_STORAGE_STATUS",
+                "COST_REPORT",
             }
 
     __slots__ = ("_interface_id", "_deliver")
@@ -339,6 +342,7 @@ class OrchestratorEndpoint(InterfaceEndpoint):
         RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
         TEMP_STATUS_REQUEST = "request.temp.status"
         TEMP_CLEANUP = "request.temp.cleanup"
+        COST_TODAY = "request.cost.today"
 
         @property
         def is_emergency(self) -> bool:

@@ -121,7 +121,9 @@ the flexible, scrolling region. The composer starts at one content line, wraps
 long input, and grows through four visible content lines; longer values scroll
 inside that four-line cap. Explicit newlines added with Shift+Enter participate in
 the same sizing. The bottom assistant bar combines live model, run, token, and
-cost state with safe contextual input help. Typing a slash-command prefix shows
+cost state (`round ~$…` for the latest round, `session ~$…` for the session total)
+plus the main agent's realized context (`ctx 45% (450k used, 550k left)`, updated
+after every main-agent model call) with safe contextual input help. Typing a slash-command prefix shows
 up to four matching command names; entered arguments are never echoed there.
 
 Tool and subagent progress is written compactly into the conversation history;
@@ -205,6 +207,8 @@ The current shared command set includes:
 /runtime.watch [runtime_id|all]
 /runtime.unwatch [runtime_id|all]
 /debug.context.dump [file_path]
+/debug.context.show
+/debug.context.stop
 /debug.history.dump [file_path]
 /debug.dump [folder_path]
 /secret

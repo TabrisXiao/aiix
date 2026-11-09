@@ -33,7 +33,8 @@ Top-level packages:
 1. Run `git status --short`. Preserve unrelated user changes and untracked scratch
    files.
 2. Read `docs/aiix.md` for the implemented architecture, then inspect only the source
-   and tests relevant to the task.
+   and tests relevant to the task. Use the terms in `docs/glossary.md` with their
+   defined meanings (notably *round* vs *turn*), and add any new term there.
 3. Trace cross-cutting composition from `src/aiix/bootstrap.py` and dispatch from
    `src/aiix/orchestration/orchestrator.py`.
 4. Reuse existing typed contracts, runtime wrappers, ports, repositories, and
@@ -190,6 +191,7 @@ runtime record, worker, or operation artifact is published.
 | Memory | `docs/memory.md`, `runtime/memory.py`, `runtime/memory_tools.py`, `runtime/memory_conversation.py`, `runtime/memory_experience.py` | `domain/memory.py`, storage lease, memory runtime in `orchestrator.py`, ACE placement, memory tests |
 | Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
 | Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
+| Live context viewer | `aiix_interface/context_viewer/` | `inference_context.py`, `commands.py`, `test_context_viewer.py` |
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
 | Optional feature modules | `src/aiix/modules/`, `src/modules/` | `bootstrap.py`, tool/context registries, module runtime and installer tests |
 | CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
@@ -291,6 +293,10 @@ Focused architecture checks:
 - conversation memory and `recall_context`: `test_memory_conversation.py`
 - turn-end failure sweep: `test_memory_experience.py`
 - agent context dumps: `test_agent_context_dump.py`
+- live context viewer (`/debug.context.show`): `test_context_viewer.py`
+- round/session cost estimate: `test_round_cost_status.py`
+- realized context usage (`ctx` status, `/status`): `test_context_usage.py`
+- organization cost (`/cost.today`): `test_org_cost.py`
 - topic context frame: `test_topic_state.py`, `test_topic_runtime.py`,
   `test_topic_tools.py`, `test_topic_subdivide.py`, `test_topic_rollback.py`,
   `test_topic_curation.py`

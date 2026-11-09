@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from aiix_interface.context_usage import context_status_label
+
 INTERFACE_SCHEMA_VERSION = "0.1"
 # Where /debug.dump_topic_context writes when no path is given.
 DEFAULT_TOPIC_CONTEXT_DUMP = "_topic_ctx.json"
@@ -368,6 +370,12 @@ def build_default_registry() -> CommandRegistry:
         _cmd_temp_cleanup,
         "Delete eligible inactive temp artifacts after confirmation.",
     )
+    registry.register("cost", _cmd_cost, "Show organization-cost subcommands.")
+    registry.register(
+        "cost.today",
+        _cmd_cost_today,
+        "Show today's organization spend from provider admin APIs.",
+    )
     registry.register("runtime.list", _cmd_runtime_list, "List session runtimes.")
     registry.register(
         "runtime.status",
@@ -416,6 +424,16 @@ def build_default_registry() -> CommandRegistry:
         "debug.context.dump",
         _cmd_debug_context_dump,
         "Dump the canonical internal context: /debug.context.dump [file_path].",
+    )
+    registry.register(
+        "debug.context.show",
+        _cmd_debug_context_show,
+        "Open a live, foldable browser view of each agent's canonical context.",
+    )
+    registry.register(
+        "debug.context.stop",
+        _cmd_debug_context_stop,
+        "Stop the live context viewer started by /debug.context.show.",
     )
     registry.register(
         "agent.dump_context",
@@ -522,10 +540,15 @@ def _cmd_status(ctx: CommandContext) -> InterfaceResponse:
     running = client.has_active_work()
     has_key = client.has_stored_api_key() or bool(getattr(client.config, "api_key", None))
     key_state = "set" if has_key else "not set"
+    conversation = client.conversation_status
+    context_tokens = conversation.get("context_tokens")
+    context_window = conversation.get("context_window_tokens")
+    context_label = context_status_label(context_tokens, context_window)
     lines = [
         f"session: {client.session_id or '(none)'}",
         f"run:     {'active' if running else 'idle'}",
         f"model:   {client.current_model}",
+        f"context: {context_label.removeprefix('ctx ') or 'not measured yet'}",
         f"api key: {key_state}",
         f"store:   {client.secret_store_label}",
     ]
@@ -536,6 +559,8 @@ def _cmd_status(ctx: CommandContext) -> InterfaceResponse:
             "session_id": client.session_id,
             "running": running,
             "model": client.current_model,
+            "context_tokens": context_tokens,
+            "context_window_tokens": context_window,
             "api_key_set": has_key,
         },
     )
@@ -657,6 +682,44 @@ def _cmd_temp_status(ctx: CommandContext) -> InterfaceResponse:
         "Temp storage status requested.",
         code="TEMP_REQUESTED",
         data={"signature": signature, "action": "status"},
+    )
+
+
+def _cmd_cost(ctx: CommandContext) -> InterfaceResponse:
+    """Show help for the organization-cost command family."""
+
+    subcommands = ctx.protocol.list_subcommands("cost")
+    return command_response(
+        ctx.raw_input,
+        "Cost commands:\n" + "\n".join(
+            f"  /{command.name} - {command.summary}" for command in subcommands
+        ),
+        data={
+            "parent": "cost",
+            "subcommands": [
+                {"name": command.name, "summary": command.summary}
+                for command in subcommands
+            ],
+        },
+    )
+
+
+def _cmd_cost_today(ctx: CommandContext) -> InterfaceResponse:
+    """Request today's organization spend without blocking the output consumer."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "Usage: /cost.today.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    signature = ctx.protocol.cost_today()
+    return command_response(
+        ctx.raw_input,
+        "Organization cost requested.",
+        code="COST_REQUESTED",
+        data={"signature": signature, "action": "cost today"},
     )
 
 
@@ -1176,6 +1239,37 @@ def _cmd_debug_context_dump(ctx: CommandContext) -> InterfaceResponse:
         f"Context dumped to: {written_path}",
         code="CONTEXT_DUMPED",
         data={"path": str(written_path), "session_id": ctx.protocol.session_id},
+    )
+
+
+def _cmd_debug_context_show(ctx: CommandContext) -> InterfaceResponse:
+    """Start the live context viewer and point a browser at it."""
+
+    info = ctx.protocol.show_context_viewer()
+    lines = [
+        f"Context viewer {'started' if info['started'] else 'running'} at: {info['url']}"
+    ]
+    if not info["opened"]:
+        lines.append("Open the URL in a browser; it refreshes as the session changes.")
+    if not ctx.protocol.session_id:
+        lines.append("No active session yet; the view fills in once one starts.")
+    return command_response(
+        ctx.raw_input,
+        "\n".join(lines),
+        code="CONTEXT_VIEWER_STARTED",
+        data={**info, "session_id": ctx.protocol.session_id},
+    )
+
+
+def _cmd_debug_context_stop(ctx: CommandContext) -> InterfaceResponse:
+    """Stop the live context viewer."""
+
+    stopped = ctx.protocol.stop_context_viewer()
+    return command_response(
+        ctx.raw_input,
+        "Context viewer stopped." if stopped else "Context viewer is not running.",
+        code="CONTEXT_VIEWER_STOPPED",
+        data={"stopped": stopped},
     )
 
 

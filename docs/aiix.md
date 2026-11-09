@@ -2,7 +2,8 @@
 
 This document describes the architecture implemented by the current source tree. It
 is derived from the code in `src/` and the executable regression scripts in
-`scripts/`; older design documents are not treated as authoritative here.
+`scripts/`; older design documents are not treated as authoritative here. Shared
+terminology is defined in `docs/glossary.md`.
 
 ## 1. System shape
 
@@ -768,6 +769,20 @@ the active thread, and the stored graph those were derived from. It defaults to
 `_topic_ctx.json` in the working directory. A session on any other engine has no
 frame to show, so the command reports the engine mismatch and writes nothing.
 
+`/debug.context.show` is the live counterpart of those dumps. It starts one
+loopback HTTP server per frontend (`aiix_interface/context_viewer/`), opens the
+page in the default browser, and prints the URL. The page polls the server, which
+rebuilds the contexts through the same `build_session_inference_context` the dump
+uses and returns them only when their revision hash changed. Each agent renders
+as a foldable tree -- target & options, prompt (every instruction block except
+`tool_instructions`), tool instruction (`tool_instructions` blocks plus tool
+definitions), and the numbered conversation with tool calls nested under their
+message -- with character and approximate token counts per section. The viewer
+follows the active session per poll, reads only persisted state, and never sends
+a `PortPackage`. It binds 127.0.0.1, rejects other `Host` headers, and requires
+the random token in the URL. `/debug.context.stop` shuts it down; it otherwise
+ends with the frontend process.
+
 `PromptCollection` resolves safe nested Markdown assets under `config/prompts`.
 `AgenticContextEngineer` is the single prompt-producing boundary. For each inference
 it emits canonical instruction blocks in this order:
@@ -809,6 +824,28 @@ Credential Manager, macOS Keychain, or a frontend-only memory store. The backend
 receives selected credentials into `aiix.security.InMemorySecretStore` and can also
 adopt known provider environment variables. Raw values are excluded from session
 configuration, status payloads, and activity records.
+
+Two cost figures exist and never mix. The status bar's `round ~$…` and `session ~$…`
+are local estimates: each model response's usage times the bundled price tables
+(`usage_cost_plugin.py`), accumulated in the agent's `conversation_status`.
+`/cost.today` instead reports the provider's billed spend for the whole organization
+today (UTC). `request.cost.today` is answered by `OrgCostService`
+(`runtime/org_cost.py`) off the dispatch thread, using the admin keys
+`openai_admin_api_key` and `claude_admin_api_key`; the frontend seeds those from the
+OS vault right before the request, since startup seeds only the model's key. A
+provider without an admin key, or whose query fails, is reported in
+`info.cost.report` rather than failing the request.
+
+Context usage is measured, not estimated. The canonical context is translated into
+a different provider request per adapter, so the only faithful size is the one the
+provider reports: each main-agent model call's prompt tokens (its usage snapshot's
+`input_tokens`, cache reads and writes included). `AgentRuntime` sends it on the
+`done` inference signal and stores the last call's value as
+`conversation_status.context_tokens`, with the model's limit from the optional
+`core.models.<model>.context_window` as `context_window_tokens`. The TUI status bar
+shows `ctx 45% (450k used, 550k left)`, updated after every main-agent call, and
+`/status` prints the same figure for the CLI. Nothing truncates against the limit;
+it only sizes the display.
 
 ### 10.1 Optional feature modules
 

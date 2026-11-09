@@ -42,5 +42,5 @@ aiix = [
   "config/prompts/internal/*.md",
   "config/prompts/tools/*.md",
 ]
-aiix_interface = ["*.json"]
+aiix_interface = ["*.json", "context_viewer/*.html"]
 modules = ["*/module.py", "*/resources/*"]

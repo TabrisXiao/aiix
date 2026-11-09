@@ -18,6 +18,14 @@
     "brave_search_api_key": {
       "type": "PAT",
       "use_credential_store": true
+    },
+    "openai_admin_api_key": {
+      "type": "PAT",
+      "use_credential_store": true
+    },
+    "claude_admin_api_key": {
+      "type": "PAT",
+      "use_credential_store": true
     }
   }
 }

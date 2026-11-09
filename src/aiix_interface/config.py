@@ -65,6 +65,14 @@ _FALLBACK_CONFIG_TEXT = """{
     "brave_search_api_key": {
       "type": "PAT",
       "use_credential_store": true
+    },
+    "openai_admin_api_key": {
+      "type": "PAT",
+      "use_credential_store": true
+    },
+    "claude_admin_api_key": {
+      "type": "PAT",
+      "use_credential_store": true
     }
   }
 }
@@ -78,6 +86,8 @@ CREDENTIAL_ENVIRONMENT_VARIABLES = {
     "openai_api_key": "OPENAI_API_KEY",
     "claude_api_key": "ANTHROPIC_API_KEY",
     "brave_search_api_key": "BRAVE_SEARCH_API_KEY",
+    "openai_admin_api_key": "OPENAI_ADMIN_KEY",
+    "claude_admin_api_key": "ANTHROPIC_ADMIN_KEY",
 }
 
 
@@ -166,7 +176,14 @@ class InterfaceConfig:
         """Return the built-in defaults for a local source checkout."""
 
         config = cls(workspace=workspace or default_workspace())
-        config._apply_file({"core": _backend_core_default()})
+        # Bundled secret items sit under the workspace file's own, so an item added
+        # in a later release is settable without regenerating config.json.
+        config._apply_file(
+            {
+                "core": _backend_core_default(),
+                "secrets": _bundled_config_dict().get("secrets", {}),
+            }
+        )
         return config
 
     @classmethod

@@ -78,6 +78,7 @@ from aiix.runtime.runtime_retention import (
     RuntimeRetentionManager,
     RuntimeRetentionPolicy,
 )
+from aiix.runtime.org_cost import OrgCostService
 from aiix.runtime.runtime_scheduler import RuntimeScheduler, RuntimeSchedulerLimits
 from aiix.runtime.shell_execution import ShellJobManager
 from aiix.runtime.triage import AgentTriageService
@@ -132,6 +133,8 @@ class ApplicationContext:
     # Sweeps completed main-agent turns for diagnosed, unregistered failures.
     experience_sweeper: ExperienceSweeper
     module_manager: ModuleManager
+    # Reads provider organization spend with admin keys for `request.cost.today`.
+    org_cost: OrgCostService
     # How one agent turn runs. None in a composition with no outbound route, which is
     # what a read-only diagnostic build is: it can read state but cannot run a turn.
     agent_turn_executor: Any | None = None
@@ -438,6 +441,7 @@ def build_application(
             # Lessons are extracted at the end of each subagent turn, before its
             # result reaches the parent; only the main agent's loop files them.
             turn_observer=experience_sweeper.on_subagent_turn_finished,
+            model_catalog=model_catalog,
         )
 
     subagent_service = SubagentService(
@@ -558,6 +562,7 @@ def build_application(
             "area_registry": area_registry,
             "turn_observer": experience_sweeper.on_turn_finished,
             "before_inference": file_subagent_lessons,
+            "model_catalog": model_catalog,
         }
         if SessionService.session_agent_engine(session) == TOPIC_CONTEXT_ENGINE:
             return TopicAgentRuntime(
@@ -633,6 +638,7 @@ def build_application(
         memory_conversations=memory_conversations,
         experience_sweeper=experience_sweeper,
         module_manager=module_manager,
+        org_cost=OrgCostService(secret_store),
     )
 
 

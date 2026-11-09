@@ -43,10 +43,12 @@ from aiix.orchestration.event_bus import EventBus
 from aiix.orchestration.event_contract import (
     Accepted,
     AgentInstruction,
+    CostReport,
     Error,
     InterfaceAttached,
     ModuleState,
     OrchestratorStatus,
+    ProviderCost,
     RunMessage,
     RunResponse,
     RuntimeCancelRequest,
@@ -625,6 +627,7 @@ class Orchestrator(AiixUnit):
             InboundDataType.RUNTIME_SUBSCRIBE: self._handle_runtime_subscribe,
             InboundDataType.TEMP_STATUS_REQUEST: self._handle_temp_status,
             InboundDataType.TEMP_CLEANUP: self._handle_temp_cleanup,
+            InboundDataType.COST_TODAY: self._handle_cost_today,
         }
         handler = handlers.get(package.data_type)
         if handler is None:
@@ -1382,6 +1385,47 @@ class Orchestrator(AiixUnit):
                 ),
             ),
         )
+
+    def _handle_cost_today(self, request: PortPackage) -> None:
+        """Report today's organization spend from each provider's admin cost API.
+
+        The provider calls are network-bound, so they run off the dispatch thread:
+        the handshake goes out now and the report closes the request when it lands.
+        A provider without an admin key or with a failed query is reported in the
+        result rather than failing the request.
+        """
+
+        org_cost = self._ctx.org_cost
+        self._accept(request, "Organization cost requested.")
+
+        def report() -> None:
+            try:
+                day = org_cost.today()
+            except Exception as exc:  # noqa: BLE001
+                self._reject(
+                    request,
+                    f"Organization cost query failed: {exc}",
+                    code="REQUEST_FAILED",
+                )
+                return
+            self._reply(
+                request,
+                FrontendDataType.COST_REPORT,
+                CostReport(
+                    date=day.date,
+                    providers=tuple(
+                        ProviderCost(
+                            provider=item.provider,
+                            status=item.status,
+                            amount_usd=item.amount_usd,
+                            message=item.message,
+                        )
+                        for item in day.providers
+                    ),
+                ),
+            )
+
+        threading.Thread(target=report, name="aiix-cost-today", daemon=True).start()
 
     def _handle_temp_cleanup(self, request: PortPackage) -> None:
         """Delete only eligible inactive artifacts after frontend confirmation."""

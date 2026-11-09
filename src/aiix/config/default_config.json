@@ -120,47 +120,58 @@
     "models": {
       "gpt-4.1-mini": {
         "adapter_type": "openai_chat_completion",
-        "credential_name": "openai_api_key"
+        "credential_name": "openai_api_key",
+        "context_window": 1047576
       },
       "gpt-5.6-luna": {
         "adapter_type": "openai_response",
-        "credential_name": "openai_api_key"
+        "credential_name": "openai_api_key",
+        "context_window": 1050000
       },
       "gpt-5.6-sol": {
         "adapter_type": "openai_response",
-        "credential_name": "openai_api_key"
+        "credential_name": "openai_api_key",
+        "context_window": 1050000
       },
       "gpt-6.1-sol": {
         "adapter_type": "openai_response",
-        "credential_name": "openai_api_key"
+        "credential_name": "openai_api_key",
+        "context_window": 1050000
       },
       "gpt-6-sol": {
         "adapter_type": "openai_response",
-        "credential_name": "openai_api_key"
+        "credential_name": "openai_api_key",
+        "context_window": 1050000
       },
       "gpt-6-luna": {
         "adapter_type": "openai_response",
-        "credential_name": "openai_api_key"
+        "credential_name": "openai_api_key",
+        "context_window": 1050000
       },
       "claude-sonnet-4-6": {
         "adapter_type": "anthropic",
-        "credential_name": "claude_api_key"
+        "credential_name": "claude_api_key",
+        "context_window": 1000000
       },
       "claude-opus-5-5": {
         "adapter_type": "anthropic",
-        "credential_name": "claude_api_key"
+        "credential_name": "claude_api_key",
+        "context_window": 1000000
       },
       "claude-sonnet-5-5": {
         "adapter_type": "anthropic",
-        "credential_name": "claude_api_key"
+        "credential_name": "claude_api_key",
+        "context_window": 1000000
       },
       "claude-haiku-5-5": {
         "adapter_type": "anthropic",
-        "credential_name": "claude_api_key"
+        "credential_name": "claude_api_key",
+        "context_window": 1000000
       },
       "claude-fable-5-1": {
         "adapter_type": "anthropic",
-        "credential_name": "claude_api_key"
+        "credential_name": "claude_api_key",
+        "context_window": 1000000
       }
     }
   }

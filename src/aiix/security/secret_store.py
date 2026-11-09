@@ -15,6 +15,9 @@ SECRET_ENVIRONMENT_VARIABLES = {
     "openai_api_key": "OPENAI_API_KEY",
     "claude_api_key": "ANTHROPIC_API_KEY",
     "brave_search_api_key": "BRAVE_SEARCH_API_KEY",
+    # Organization admin keys: read-only cost reports, never model calls.
+    "openai_admin_api_key": "OPENAI_ADMIN_KEY",
+    "claude_admin_api_key": "ANTHROPIC_ADMIN_KEY",
 }
 
 

@@ -207,6 +207,30 @@ async def _run() -> None:
                 status_widget = app.query_one("#status", Static)
                 assert "ready" not in str(status_widget.render()).lower()
 
+                # A main-agent call's provider-reported prompt size updates the
+                # context figure live; a subagent's never replaces it.
+                def _inference_done(runtime_id: str, tokens: int, window: int) -> None:
+                    app._view._on_control_event(  # noqa: SLF001
+                        {
+                            "type": "signal.agent.inference",
+                            "data": {
+                                "phase": "done",
+                                "runtime_id": runtime_id,
+                                "context_tokens": tokens,
+                                "context_window": window,
+                            },
+                        }
+                    )
+
+                _inference_done("runtime_agent_1", 450_000, 1_000_000)
+                assert "ctx 45% (450k used, 550k left)" in str(status_widget.render())
+                app._view._subagent_runtime_ids.add("runtime_child")  # noqa: SLF001
+                _inference_done("runtime_child", 900_000, 1_000_000)
+                assert "ctx 45% (450k used, 550k left)" in str(status_widget.render())
+                app._view._subagent_runtime_ids.clear()  # noqa: SLF001
+                app._live_context = None  # noqa: SLF001
+                app.refresh_status()
+
                 # The indicator lives under the transcript, not inside it, so
                 # it stays on the last line as output keeps arriving.
                 indicator = app.query_one("#thinking", Static)

@@ -316,11 +316,18 @@ class RunStatus(Payload):
 
 @dataclass(slots=True, frozen=True)
 class AgentInference(Payload):
-    """One agent reasoning pass around the model call."""
+    """One agent reasoning pass around the model call.
+
+    On `done`, `context_tokens` is the prompt size the provider reported for this
+    call (the realized context, after adapter translation) and `context_window` is
+    the model's limit when the catalog knows it.
+    """
 
     phase: str
     outcome: str | None = None
     runtime_id: str = ""
+    context_tokens: int | None = None
+    context_window: int | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -611,6 +618,32 @@ class OrchestratorStatus(Payload):
     modules: tuple[ModuleState, ...] = ()
     scheduler: SchedulerState = field(default_factory=SchedulerState)
     retention_errors: tuple[str, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class ProviderCost:
+    """One provider's organization spend for the reported day.
+
+    `status` is `ok` (with `amount_usd`), `missing_key` (no admin key is set), or
+    `error` (the query failed; `message` says why and never holds a credential).
+    """
+
+    provider: str
+    status: str
+    amount_usd: float | None = None
+    message: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class CostReport(Payload):
+    """Organization spend per provider for one UTC day, from provider admin APIs.
+
+    This is billed spend for the whole provider organization, not an estimate for
+    this workspace; the per-session estimate lives in `conversation_status`.
+    """
+
+    date: str
+    providers: tuple[ProviderCost, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)

@@ -497,6 +497,8 @@ def main() -> int:
                 "openai_api_key",
                 "claude_api_key",
                 "brave_search_api_key",
+                "openai_admin_api_key",
+                "claude_admin_api_key",
             ]
             assert protocol.handle_input("/secret.clear").status["code"] == "INVALID_ARGUMENT"
             assert (
@@ -656,6 +658,8 @@ def main() -> int:
                 "openai_api_key",
                 "claude_api_key",
                 "brave_search_api_key",
+                "openai_admin_api_key",
+                "claude_admin_api_key",
             }
             assert set(config.secrets) == set(secrets)
             assert all("name" not in settings for settings in secrets.values())
