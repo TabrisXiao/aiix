@@ -11,6 +11,8 @@ from typing import Any, Mapping
 
 from aiix.domain.models import AgentRecord, SessionRecord
 from aiix_interface.config import REPLAYS_DIRNAME, default_workspace
+from aiix.config.session_config import TOPIC_CONTEXT_ENGINE
+from aiix.orchestration.session_service import SessionService
 from aiix_test.mock_agent import REPLAY_SCHEMA_VERSION, load_replay
 
 REPLAY_CASES_ENV = "AIIX_REPLAY_CASES_DIR"
@@ -183,6 +185,7 @@ class ReplayProducer:
             **(
                 {"context_graph": session.main_context_graph().to_dict()}
                 if session.main_context_graph() is not None
+                and SessionService.session_agent_engine(session) == TOPIC_CONTEXT_ENGINE
                 else {}
             ),
             "runtime": dict(runtime_config or {}),

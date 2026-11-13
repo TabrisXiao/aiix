@@ -493,7 +493,9 @@ yield produces `signal.subagent.yielded` and a compact parent result whose outco
 `yielded`; it is never projected as failure.
 
 Only the compact completion crosses into the parent transcript. The detailed
-subagent transcript remains isolated in the nested `AgentRecord`.
+subagent transcript remains isolated in the nested `AgentRecord`. In the parent's
+context graph the delegation is a `SubagentNode` anchored at its `start_subagent`
+call; once the completion is in the past it folds into that anchor (§9).
 
 The `internet_research` area is subagent-only and opts into only the `internet` tool
 group. It sees `web_search`, `web_fetch`, and `artifact_read`; it never sees shell,
@@ -564,6 +566,9 @@ another job. Detached completion is persisted and delivered once to its current
 notification owner as that receiver's `UPDATE` package, and is separately projected
 to the frontend as `signal.shell_job.completed`. Detached jobs survive normal AIIX
 shutdown; session stop cancels every job whose manifest owns that `session_id`.
+In the owning agent's context graph a detached job is a `JobNode` (§9): its polls,
+start notice, and completion fold into its anchor once they are in the past, and an
+optional `name` argument labels it.
 
 ## 9. Sessions and persistence
 
@@ -694,17 +699,51 @@ responses, thread state, request graphs, or agent transcripts.
 
 ### Topic state
 
-Topics live in the main agent's **context graph** (`AgentRecord.context_graph`,
-`domain/context_graph.py`; design in `docs/context-graph-design.md`). A session
-running `topic_context_engine` seeds it on its first topic; `normal_engine` sessions
-and child agents do not carry one yet, and the graph never spans sessions. The graph
-holds the prompt root, `TopicNode`s contained by it, their directed semantic edges
-(`subtask_of`, `relates_to`, `blocked_by` between topics; subdivision's are
-`structural`), the focus (the ACTIVE topic), and a bounded decision log. Its
-references are views over the agent's own transcript, and both are validated
-together when a session loads. Session schema 12 introduced it with no converter:
-sessions saved under schema 11 (with a session-level `topics` section) are ignored
-as unsupported.
+Every agent owns a **context graph** (`AgentRecord.context_graph`,
+`domain/context_graph.py`; design in `docs/context-graph-design.md`), and the graph
+never spans sessions. It holds the prompt root, `TopicNode`s contained by it, job and
+subagent nodes contained by the topic they started in, directed semantic edges
+(`subtask_of`, `relates_to`, `blocked_by` between topics, subdivision's being
+`structural`; `references`, `handed_off_to` for jobs and delegations), *claims*
+(transcript messages or single tool calls a job or subagent node owns), the focus
+(the ACTIVE topic), and a bounded decision log. A `topic_context_engine` session
+seeds its main agent's graph with its first topic; every other agent — a
+`normal_engine` main agent and every subagent — is created with the degenerate
+policy: one `top_root` topic (origin `root`) that never folds. All references are
+views over the agent's own transcript and are validated with it when a session
+loads. Session schema 12 introduced the graph with no converter: sessions saved
+under schema 11 (with a session-level `topics` section) are ignored as unsupported.
+
+**Indexing.** `domain/context_indexer.py` runs inside the same save, so a job or a
+delegation enters the graph atomically with the exchange that started it: a
+committed `shell_command` with `mode="job"` becomes a `JobNode` keyed by its
+signature and anchored at that call; `shell_job_*` calls, the start notice, and the
+completion are claimed by it, and the completion copies status, error, and output
+tails onto the node because retention may delete the spool. A committed
+`start_subagent` becomes a `SubagentNode` keyed by the child runtime id; its
+completion, or startup recovery's `Background work lost:` notice, sets its status
+and outcome. A child's `yield_control` handoff records `handed_off_to` edges, and
+the handed job completes in the parent as an anchorless node. An indexing failure
+restores the graph and never fails the save.
+
+**Folding.** `runtime/context_lens.py`, called by `AgenticContextEngineer`, folds
+each job or subagent node into its anchor: claimed exchanges leave the message
+list (a claimed call leaves together with its result; the rest of a mixed
+assistant message stays) and the anchor's tool result is rewritten into one block
+with the node's status and outcome. Only exchanges before the current turn's first
+message fold, and the anchor reports only what was known before it, so everything
+earlier in a turn is byte-stable for prompt caching and Anthropic thinking replay.
+A claim whose anchor is not in the projected messages is never folded.
+`context_expand(node_id)` returns a folded topic's thread, a job's outcome, or a
+delegation's outcome and inner state, from the calling agent's own graph.
+
+**Topic attachments.** When a topic becomes ACTIVE the topic engine attaches up to
+`topic_memory_max_items` lexically matched `key_info`, `experience`, and `terms`
+items; they render, resolved at that moment, as a `topic_memory` graph part. A
+topic's `tool_overlay` narrows the area's tools while it is focused (never widening,
+never hiding `context_expand`/`topic_close`/`topic_return`), and the agent refuses a
+call to any tool the inference did not advertise. `topic_close`/`topic_return`
+refuse outside a topic-engine main agent, so `top_root` never folds.
 
 A topic owns no messages. It owns ordered, non-overlapping **segments** — views over
 the flat, append-only transcript that already exists. Folding, unfolding, rollback
@@ -789,7 +828,14 @@ uses and returns them only when their revision hash changed. Each agent renders
 as a foldable tree -- target & options, prompt (every instruction block except
 `tool_instructions`), tool instruction (`tool_instructions` blocks plus tool
 definitions), and the numbered conversation with tool calls nested under their
-message -- with character and approximate token counts per section. The viewer
+message -- with character and approximate token counts per section. Above them a
+**context graph** section draws the snapshot's `GraphView` as an SVG: the
+containment tree laid out by depth, node colour by kind, border by the fold level
+this inference used (thick expanded, solid summary, dashed headline, faded
+hidden), a ring on the focus, dashed curves for semantic edges, and stub nodes for
+edges into another agent's graph. Clicking a node opens its details; a subagent
+node links to the child's own section. The conversation badges every rewritten
+anchor, and a collapsed list names what folded out. The viewer
 follows the active session per poll, reads only persisted state, and never sends
 a `PortPackage`. It binds 127.0.0.1, rejects other `Host` headers, and requires
 the random token in the URL. `/debug.context.stop` shuts it down; it otherwise

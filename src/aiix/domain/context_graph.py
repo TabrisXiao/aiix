@@ -23,7 +23,7 @@ loadable.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -60,6 +60,23 @@ PROMPT_PART_SECTIONS = frozenset({"instructions", "custom", "graph"})
 # degenerate graph policy of D6, which never folds.
 ROOT_TOPIC_ID = "top_root"
 MODULE_KIND_PREFIX = "module."
+# Tools that move or read the graph itself. A topic's tool overlay may narrow the
+# area's tools but never these, or an agent could lock itself inside a topic (G6).
+GRAPH_CONTROL_TOOLS = frozenset({"context_expand", "topic_close", "topic_return"})
+
+
+def effective_tool_names(ceiling: Iterable[str], overlay: Iterable[str] | None) -> list[str]:
+    """Return the tools a focused node exposes: the ceiling, narrowed by its overlay.
+
+    An overlay can only *narrow*: names outside the ceiling are ignored, and the
+    graph-control tools always survive. Order follows the ceiling.
+    """
+
+    names = list(ceiling)
+    if overlay is None:
+        return names
+    allowed = set(overlay) | GRAPH_CONTROL_TOOLS
+    return [name for name in names if name in allowed]
 
 
 def _clean(value: Any) -> str:
@@ -808,8 +825,19 @@ class ContextGraph:
         return PROMPT_NODE_ID
 
     @classmethod
-    def seeded(cls, *, at: str, title: str = "") -> "ContextGraph":
-        """Return a graph holding only the prompt root."""
+    def seeded(
+        cls,
+        *,
+        at: str,
+        title: str = "",
+        root_topic: bool = False,
+    ) -> "ContextGraph":
+        """Return a graph holding the prompt root, and optionally `top_root`.
+
+        `root_topic` seeds the degenerate policy of D6: one ACTIVE topic that never
+        folds and whose open segment covers the whole transcript from its first
+        message. The topic context engine seeds its own first topic instead.
+        """
 
         root = PromptNode(
             node_id=PROMPT_NODE_ID,
@@ -820,7 +848,20 @@ class ContextGraph:
             updated_at=at,
             container_id=None,
         )
-        return cls(nodes={PROMPT_NODE_ID: root})
+        graph = cls(nodes={PROMPT_NODE_ID: root})
+        if root_topic:
+            graph.nodes[ROOT_TOPIC_ID] = TopicNode(
+                node_id=ROOT_TOPIC_ID,
+                title=title,
+                abstract="",
+                status="active",
+                created_at=at,
+                updated_at=at,
+                origin="root",
+                segments=[TopicSegment()],
+            )
+            graph.focus_id = ROOT_TOPIC_ID
+        return graph
 
     # -- Queries -----------------------------------------------------------------
 
@@ -1045,15 +1086,21 @@ class ContextGraph:
 def validate_transcript_references(
     graph: ContextGraph,
     transcript_info_ids: list[str],
+    tool_call_messages: Mapping[str, str] | None = None,
 ) -> None:
     """Reject references the agent's transcript cannot resolve.
 
-    Topic segments must name known messages, run forwards, and never overlap, as
-    `validate_segment_coverage` requires today; anchors and claims must name known
-    messages, and no exchange may be both an anchor and a claim.
+    Topic segments must name known messages, run forwards, and never overlap.
+    Anchors and claims name either a message or one tool call inside an assistant
+    message (`tool_call_messages` maps each call id to its message id), and no
+    item may be both an anchor and a claim.
     """
 
     position = {info_id: index for index, info_id in enumerate(transcript_info_ids)}
+    reference_position = dict(position)
+    for call_id, message_id in (tool_call_messages or {}).items():
+        if message_id in position:
+            reference_position[call_id] = position[message_id]
     total = len(transcript_info_ids)
     spans: list[tuple[int, int, str]] = []
     for node in graph.topics():
@@ -1085,14 +1132,14 @@ def validate_transcript_references(
         anchor = node.anchor
         if anchor is None:
             continue
-        _position(position, anchor, node.node_id)
+        _position(reference_position, anchor, node.node_id)
         if anchor in anchors:
             raise ValueError(
                 f"Exchange '{anchor}' anchors both '{anchors[anchor]}' and '{node.node_id}'."
             )
         anchors[anchor] = node.node_id
     for info_id, owner_id in graph.claims.items():
-        _position(position, info_id, owner_id)
+        _position(reference_position, info_id, owner_id)
         if info_id in anchors:
             raise ValueError(
                 f"Exchange '{info_id}' is both claimed by '{owner_id}' and anchors "
@@ -1106,3 +1153,23 @@ def _position(position: dict[str, int], info_id: str | None, node_id: str) -> in
     if info_id is None or info_id not in position:
         raise ValueError(f"Context node '{node_id}' references an unknown message: {info_id}")
     return position[info_id]
+
+
+def tool_call_message_ids(messages: Iterable[Any]) -> dict[str, str]:
+    """Map every tool-call id in a transcript onto its assistant message id.
+
+    Accepts stored `MessageRecord`s (tool calls as dicts) and canonical messages
+    (tool calls as records) alike, so validation and the lens share one rule.
+    """
+
+    owners: dict[str, str] = {}
+    for message in messages:
+        for call in getattr(message, "tool_calls", ()) or ():
+            if isinstance(call, Mapping):
+                raw_sys = call.get("sys") or {}
+                call_id = str(raw_sys.get("info_id") or "") if isinstance(raw_sys, Mapping) else ""
+            else:
+                call_id = str(getattr(getattr(call, "sys", None), "info_id", "") or "")
+            if call_id:
+                owners[call_id] = message.sys.info_id
+    return owners

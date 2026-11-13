@@ -94,16 +94,20 @@ def _test_linear_sessions_are_untouched(root: Path) -> None:
     gateway.replies = ["hello there"]
     _run(app, gateway, session.session_id, "first question", "sig_1")
 
-    assert app.session_service.get_context_graph(session.session_id) is None
+    # A linear session runs the degenerate graph policy: one `top_root` topic that
+    # never folds, so its thread is the whole transcript.
+    graph = app.session_service.get_context_graph(session.session_id)
+    assert graph is not None and [node.node_id for node in graph.topics()] == ["top_root"]
     snapshot = gateway.contexts[-1]
+    assert snapshot.focus.node_id == "top_root"
     assert not [
         block for block in snapshot.system_parts() if block.kind.startswith("topic_")
     ]
     # No classifier inference is spent on a linear session.
     assert gateway.internal_prompts == []
-    assert all(
-        "context_graph" not in agent for agent in session.to_dict()["agents"].values()
-    )
+    stored = app.session_service.get_session(session.session_id).to_dict()
+    root_topic = stored["agents"][stored["main_runtime_id"]]["context_graph"]["nodes"]["top_root"]
+    assert root_topic["payload"]["origin"] == "root"
 
 
 def _test_continue_pivot_and_thread_filtering(root: Path) -> None:

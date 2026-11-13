@@ -221,6 +221,9 @@ def build_session_context_snapshots(
                     tools=tools,
                     session_config=agent.config,
                     frame=frame,
+                    # The dump shows the *next* inference: a new turn whose boundary
+                    # lies after every stored message, so everything may fold.
+                    graph=agent.context_graph,
                 )
             )
         return contexts

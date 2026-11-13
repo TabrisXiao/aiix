@@ -11,7 +11,12 @@ from aiix.config.agent_areas import (
     AgentAreaRegistry,
 )
 from aiix.config.prompt_collection import PromptCollection
-from aiix.domain.context_graph import ROOT_TOPIC_ID, PromptPart
+from aiix.domain.context_graph import (
+    ROOT_TOPIC_ID,
+    ContextGraph,
+    PromptPart,
+    effective_tool_names,
+)
 from aiix.domain.context_snapshot import ContextSnapshot, SnapshotNode
 from aiix.domain.inference import (
     CanonicalMessage,
@@ -20,6 +25,7 @@ from aiix.domain.inference import (
     InferenceOrigin,
     InferenceTarget,
 )
+from aiix.runtime.context_lens import apply_lens
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.tool_registry import ToolDefinition
 
@@ -53,6 +59,49 @@ class AgenticContextEngineer:
         self._area_registry = area_registry or AgentAreaRegistry(self._prompt_collection)
         self._memory_service = memory_service
         self._module_manager = module_manager
+
+    @property
+    def memory_service(self) -> SimpleMemoryService | None:
+        """Return the memory service this engineer renders memory from."""
+
+        return self._memory_service
+
+    def _topic_memory_part(
+        self,
+        focus: Any,
+        memory_enabled: bool,
+    ) -> PromptPart | None:
+        """Render the focused topic's attached memory, resolved now (G7).
+
+        References are resolved at render time, so an item evicted from its queue
+        since attachment simply drops out instead of rendering stale text.
+        """
+
+        if focus is None or not memory_enabled or not focus.attachments.memory_refs:
+            return None
+        lines: list[str] = []
+        for ref in focus.attachments.memory_refs:
+            item = next(
+                (
+                    candidate
+                    for candidate in self._memory_service.list_items(ref.memory_class)
+                    if candidate.key() == ref.key
+                ),
+                None,
+            )
+            if item is None:
+                continue
+            body = "; ".join(f"{name}: {value}" for name, value in item.to_dict().items() if value)
+            lines.append(f"- [{ref.memory_class}] {body}")
+        if not lines:
+            return None
+        return PromptPart(
+            kind="topic_memory",
+            source=f"memory:topic:{focus.node_id}",
+            content="TOPIC MEMORY (remembered items relevant to this topic):\n"
+            + "\n".join(lines),
+            section="graph",
+        )
 
     @staticmethod
     def _load_instruction_prompt(
@@ -97,6 +146,8 @@ class AgenticContextEngineer:
         options: InferenceOptions | None = None,
         fallback_system_prompt: str | None = None,
         frame: "TopicContextFrame | None" = None,
+        graph: ContextGraph | None = None,
+        turn_boundary_info_id: str | None = None,
     ) -> ContextSnapshot:
         """Build the context snapshot for one agent inference.
 
@@ -233,6 +284,11 @@ class AgenticContextEngineer:
                 )
             )
 
+        # A focused topic's overlay narrows the area's tool ceiling (G6); the agent
+        # refuses any call outside what is advertised here.
+        graph_focus = graph.focus_node() if graph is not None else None
+        overlay = graph_focus.attachments.tool_overlay if graph_focus is not None else None
+        exposed = set(effective_tool_names((tool.name for tool in tools), overlay))
         canonical_tools = tuple(
             CanonicalToolDefinition(
                 name=tool.name,
@@ -240,23 +296,38 @@ class AgenticContextEngineer:
                 input_schema=tool.input_schema,
             )
             for tool in tools
+            if tool.name in exposed
         )
-        focus = (
-            SnapshotNode(
+        graph_parts = list(frame.parts if frame is not None else ())
+        topic_memory = self._topic_memory_part(graph_focus, memory_enabled)
+        if topic_memory is not None:
+            graph_parts.append(topic_memory)
+        # The lens folds the agent's job and subagent nodes into their anchors;
+        # without a graph it passes the messages through untouched.
+        lens = apply_lens(graph, messages, turn_boundary_info_id=turn_boundary_info_id)
+        if frame is not None:
+            focus = SnapshotNode(
                 node_id=frame.active_topic_id,
                 kind="topic",
                 title=frame.active_topic_title,
-                messages=tuple(messages),
+                messages=lens.messages,
             )
-            if frame is not None
-            else SnapshotNode(node_id=ROOT_TOPIC_ID, kind="topic", messages=tuple(messages))
-        )
+        elif graph_focus is not None:
+            focus = SnapshotNode(
+                node_id=graph_focus.node_id,
+                kind="topic",
+                title=graph_focus.title,
+                messages=lens.messages,
+            )
+        else:
+            focus = SnapshotNode(node_id=ROOT_TOPIC_ID, kind="topic", messages=lens.messages)
         return ContextSnapshot(
             origin=origin,
             target=target,
             prompt=tuple(prompt_parts),
             tools=canonical_tools,
             path=(focus,),
-            graph=frame.parts if frame is not None else (),
+            graph=tuple(graph_parts),
             options=options or InferenceOptions(),
+            view=lens.view,
         )

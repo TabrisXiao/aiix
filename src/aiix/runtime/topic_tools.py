@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from aiix.domain.context_graph import ContextGraph, JobNode, SubagentNode
 from aiix.domain.topics import TopicSummary
 from aiix.orchestration.topic_service import TopicService
 from aiix.runtime.topic_context import TOPIC_FRAME_MARKER
@@ -146,12 +147,52 @@ def _candidates(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 class TopicTools:
-    """Bind the topic graph to the three agent-facing tool handlers."""
+    """Bind the context graph to the three agent-facing tool handlers."""
 
     def __init__(self, topic_service: TopicService) -> None:
         """Store the graph service the handlers operate through."""
 
         self._topics = topic_service
+
+    def _caller_graph(
+        self,
+        session_id: str,
+        context: ToolExecutionContext,
+    ) -> tuple[Any, ContextGraph | None]:
+        """Return the session and the *calling* agent's own context graph."""
+
+        session = self._topics.get_session(session_id)
+        runtime_id = context.source_runtime_id or session.main_runtime_id
+        agent = session.agents.get(runtime_id) or session.agents[session.main_runtime_id]
+        return session, agent.context_graph
+
+    def _transition_refusal(
+        self,
+        tool_name: str,
+        session_id: str,
+        context: ToolExecutionContext,
+    ) -> ToolResult | None:
+        """Refuse a topic transition outside a topic-engine session's main agent.
+
+        Every agent has a graph with a topic now; under the degenerate policy that
+        topic is `top_root`, which must never fold (D6).
+        """
+
+        if not self._topics.is_topic_session(session_id):
+            return ToolResult(
+                tool_name=tool_name,
+                success=False,
+                error=f"{tool_name} is available only in topic context engine sessions.",
+            )
+        session = self._topics.get_session(session_id)
+        source = context.source_runtime_id
+        if source and source != session.main_runtime_id and context.command_call_id is None:
+            return ToolResult(
+                tool_name=tool_name,
+                success=False,
+                error=f"{tool_name} belongs to the main agent; subagents have no topics.",
+            )
+        return None
 
     # -- context_expand --------------------------------------------------------
 
@@ -168,7 +209,7 @@ class TopicTools:
         session_id = _session_id(context, "context_expand")
         topic_id = str(payload.get("node_id", "")).strip()
         reason = str(payload.get("reason", "")).strip()
-        state = self._topics.get_state(session_id)
+        record, state = self._caller_graph(session_id, context)
         target = state.nodes.get(topic_id) if state is not None else None
         if target is None or target.node_id == state.root_id:
             return ToolResult(
@@ -176,21 +217,34 @@ class TopicTools:
                 success=False,
                 error=f"Unknown context node: {topic_id or '(missing)'}",
             )
+        if isinstance(target, JobNode):
+            return ToolResult(
+                tool_name="context_expand",
+                success=True,
+                output=self._expand_job(state, target),
+            )
+        if isinstance(target, SubagentNode):
+            return ToolResult(
+                tool_name="context_expand",
+                success=True,
+                output=self._expand_subagent(record, state, target),
+            )
         node = state.topic(topic_id)
         if node is None:
             return ToolResult(
                 tool_name="context_expand",
                 success=False,
-                error=f"Context node '{topic_id}' is a {target.kind} node; "
-                "only topics can be expanded.",
+                error=f"Context node '{topic_id}' is a {target.kind} node, "
+                "which cannot be expanded.",
             )
-        self._topics.note_expansion(
-            session_id,
-            topic_id=topic_id,
-            reason=reason,
-            turn_signature=context.turn_signature,
-        )
-        record = self._topics.get_session(session_id)
+
+        if record.main_context_graph() is state and self._topics.is_topic_session(session_id):
+            self._topics.note_expansion(
+                session_id,
+                topic_id=topic_id,
+                reason=reason,
+                turn_signature=context.turn_signature,
+            )
         output: dict[str, Any] = {
             "node_id": topic_id,
             "kind": node.kind,
@@ -225,6 +279,64 @@ class TopicTools:
             output["thread"] = self._render_thread(record, topic_id)
         return ToolResult(tool_name="context_expand", success=True, output=output)
 
+    @staticmethod
+    def _expand_job(state: ContextGraph, node: JobNode) -> dict[str, Any]:
+        """Return a job node's folded detail (§4.4).
+
+        The node carries the outcome copied at completion, so this works after
+        retention removed the spool; full logs stay behind `shell_job_read`.
+        """
+
+        output: dict[str, Any] = {
+            "node_id": node.node_id,
+            "kind": node.kind,
+            "title": node.title,
+            "command": node.command,
+            "status": node.status,
+            "container_id": node.container_id,
+            "claimed_exchanges": len(state.claimed_by(node.node_id)),
+            "logs": "read the full stdout/stderr with shell_job_read(signature)",
+        }
+        if node.outcome is not None:
+            output["outcome"] = node.outcome.to_dict()
+        handoffs = [
+            edge.target
+            for edge in state.edges
+            if edge.source == node.node_id and edge.kind == "handed_off_to"
+        ]
+        if handoffs:
+            output["handed_off_to"] = handoffs
+        return output
+
+    @staticmethod
+    def _expand_subagent(record: Any, state: ContextGraph, node: SubagentNode) -> dict[str, Any]:
+        """Return a delegation's folded detail and a glimpse of its inner graph."""
+
+        output: dict[str, Any] = {
+            "node_id": node.node_id,
+            "kind": node.kind,
+            "title": node.title,
+            "task": node.abstract,
+            "agent_area": node.agent_area,
+            "status": node.status,
+        }
+        if node.outcome is not None:
+            output["outcome"] = node.outcome.to_dict()
+        child = record.agents.get(node.node_id)
+        if child is not None:
+            replies = [m for m in child.messages if m.role == "agent" and m.content.strip()]
+            inner = child.context_graph
+            output["inner"] = {
+                "messages": len(child.messages),
+                "jobs": [
+                    {"node_id": job.node_id, "title": job.title, "status": job.status}
+                    for job in (inner.nodes.values() if inner is not None else ())
+                    if isinstance(job, JobNode)
+                ],
+                "last_reply": replies[-1].content.strip()[-1200:] if replies else "",
+            }
+        return output
+
     def _render_thread(self, record: Any, topic_id: str) -> list[dict[str, str]]:
         """Render one topic's thread tail-first, capped by its budget."""
 
@@ -257,6 +369,9 @@ class TopicTools:
         """Fold the ACTIVE topic with an agent-authored summary and open a new one."""
 
         session_id = _session_id(context, "topic_close")
+        refusal = self._transition_refusal("topic_close", session_id, context)
+        if refusal is not None:
+            return refusal
         summary = _summary_from(payload)
         if summary is None:
             return ToolResult(
@@ -311,6 +426,9 @@ class TopicTools:
         """Fold the ACTIVE topic and reactivate the named one."""
 
         session_id = _session_id(context, "topic_return")
+        refusal = self._transition_refusal("topic_return", session_id, context)
+        if refusal is not None:
+            return refusal
         topic_id = str(payload.get("topic_id", "")).strip()
         state = self._topics.get_state(session_id)
         if state is None or state.topic(topic_id) is None:

@@ -1,12 +1,16 @@
 # Context graph — design
 
-Status: **phases 1–3 implemented.** Graph records live in
-`src/aiix/domain/context_graph.py`; `ContextSnapshot` (`domain/context_snapshot.py`)
-has replaced `CanonicalInferenceContext` on every inference path, tested by
-`scripts/test_context_graph.py`. Topic sessions persist their topics in the main
-agent's `AgentRecord.context_graph` (phase 3); normal sessions and subagents carry no
-graph yet, so the engine supplies their snapshot's single `top_root` path node
-directly. Phases 4–7 are proposals. This document designs a *context graph*
+Status: **phases 1–7 implemented.** Graph records live in
+`src/aiix/domain/context_graph.py`, the indexer in `domain/context_indexer.py`, the
+lens in `runtime/context_lens.py`, and `ContextSnapshot` in
+`domain/context_snapshot.py`. Every agent carries a graph: topic sessions their
+topics, normal-engine main agents and every subagent the degenerate `top_root`
+policy, and all of them job and subagent nodes. The live viewer
+(`/debug.context.show`) draws each agent's graph. Tests:
+`test_context_graph.py`, `test_context_lens.py`, `test_topic_attachments.py`.
+§9 marks each gap resolved or still open; §10 records what each phase shipped.
+
+This document designs a *context graph*
 that replaces `CanonicalInferenceContext` as the canonical, provider-neutral
 representation of what an agent knows at an inference. It generalizes the topic
 graph (`domain/topics.py`) into a typed node/edge structure that also covers the
@@ -386,17 +390,20 @@ memory already uses for topics.
 
 ### Correctness gaps
 
-- **G4 — Mixed exchanges.** One assistant message may call a job poll *and* another
-  tool. D5 makes the exchange atomic, so the poll cannot be claimed out of it.
-  Options: claim the call individually and drop that one call/result pair from the
-  assistant message at projection (providers allow it), or leave mixed exchanges
-  unclaimed. Proposed: drop the single pair, never the message.
+- **G4 — Mixed exchanges. Resolved.** A claim names either a whole message or one
+  tool call; the lens drops a claimed call together with its result and keeps the
+  rest of the assistant message, dropping the message only when it is left with
+  neither text nor calls. Call/result pairing therefore always holds.
 - **G5 — Cross-container and cross-graph links.** A job started in topic A and polled
   in topic B; a subagent started in A that completes while B is focused; a job handed
   from a child graph to the parent. Proposed: the node stays in its origin container,
   the later exchange gets a `references` edge, and an arriving completion renders a
   short notice in the focused thread (the agent must react) while the result lands
-  on the node. Needs agreement before §7.1 is coded.
+  on the node. **Resolved as proposed:** a claim is folded only when its owner's
+  anchor is in the same projected message list, so an exchange about a node
+  rendered elsewhere stays in place; a poll or completion arriving while another
+  topic is focused adds a `references` edge; a handed-over job completes in the
+  parent as an anchorless job node and its completion is never folded.
 - **G6 — Per-topic tool exposure.** Tools are an authority boundary (agent areas).
   A topic overlay may only *narrow* the area ceiling, and `RuntimeToolGateway` must
   reject a call outside the focused node's effective list, not just hide it. Open:
@@ -404,41 +411,64 @@ memory already uses for topics.
   that calls a now-hidden tool is accepted by each adapter — verify against OpenAI
   Chat, Responses, and Anthropic before relying on it. Changing the tool list also
   breaks prompt-cache prefixes, so overlays should only change at turn tops (D7).
+  **Resolved in part:** `TopicNode.attachments.tool_overlay` narrows the ceiling
+  (never widening, never removing `context_expand` / `topic_close` /
+  `topic_return`), and the agent refuses a call outside the advertised list before
+  it reaches the gateway. **Still open:** nothing sets an overlay yet except
+  `TopicService.set_tool_overlay`, and history calling a now-hidden tool has not been
+  checked against live providers.
 - **G7 — Topic-related memory has no association today.** Memory items are global
   sliding queues with no topic key; key_info/experience/terms reach the model only by
   search. A topic's `memory_refs` needs a retrieval trigger (on topic create/return,
   query with title+abstract through `memory_search`'s matcher), a staleness rule when
   the item is replaced or evicted, and a split of memory classes into global
   (behavior → prompt node) and topical (key_info, experience, terms → topic nodes).
-  `conversation` stays global.
+  `conversation` stays global. **Resolved:** when a topic becomes ACTIVE the topic
+  engine ranks `key_info`, `experience`, and `terms` items lexically against its
+  title and abstract (no inference) and stores up to `topic_memory_max_items`
+  references; the context engineer resolves them at render time as a
+  `topic_memory` graph part, so an evicted item simply drops out.
 - **G8 — Job outcome vs retention.** Retention may delete a finished job's spool. The
   node must copy its outcome (exit code, error, bounded tail) at completion, and
   `context_expand` must degrade to "logs removed" the way `recall_context` returns
-  `context is removed`.
+  `context is removed`. **Resolved:** the completion copies status, error, and
+  bounded stdout/stderr tails onto the node; `context_expand` answers from the node
+  and points at `shell_job_read` for full logs. Exit codes are not in the completion
+  notice, so `JobOutcome.exit_code` stays empty.
 - **G9 — Job name.** The shell tool has no name argument. Add an optional `name` to
   `mode="job"` (cheap, model-supplied) or derive one from the command. Proposed: add
-  the argument, fall back to the first command token.
+  the argument, fall back to the first command token. **Resolved:** optional `name`
+  on `shell_command`; the fallback is the command's first line.
 - **G10 — Subagent abnormal end.** `failed`/`interrupted`/`lost` subagent nodes need an
   end status, a parent notice, and inspectable inner context — the deferred
   diagnostics work. The node is the natural home; scope it into this work or keep it
-  deferred.
+  deferred. **Resolved in part:** `failed`/`yielded`/`interrupted` come from the
+  completion and startup recovery's `Background work lost:` notice marks a node
+  `lost`; `context_expand` on a subagent node shows the outcome, the child's jobs,
+  and its last reply. Richer abnormal-end diagnostics remain deferred.
 
 ### Engineering gaps
 
-- **G11 — Budget without a tokenizer.** The lens policy needs per-node size estimates
-  at each fold level; only provider-reported prompt tokens exist today. Proposed: a
-  chars/4 estimate per rendering, calibrated against the realized `context_tokens`.
+- **G11 — Budget without a tokenizer. Open.** The lens folds by the fold horizon only;
+  there is no budget-driven demotion yet (§7.3's last rule). The viewer shows chars/4
+  estimates per section.
 - **G12 — Module context contract.** `ModuleContextRequest` passes flat `messages`
   and returns blocks. It must receive a read-only graph view and return either prompt
-  `custom` parts or nodes of its registered kinds.
+  `custom` parts or nodes of its registered kinds. **Open:** modules return
+  `PromptPart`s (filed as `custom`) and may register node classes, but receive no
+  graph view yet.
 - **G13 — Consumers of the old record.** `inference_context.py` dumps,
   `/debug.context.show`, `aiix_test/mock_agent.py` (`_resolve_actor` reads the
   context), `topic_replay.py`, and every gateway `complete_context` signature move to
   `ContextSnapshot`. `ReplayProducer` is unaffected (it records only inputs and final
-  responses).
-- **G14 — Edge budget.** `relates_to` scoring and decay exist for topics only. Decide
-  whether job/subagent nodes participate in ranking or are only reachable through
-  their container.
+  responses). **Resolved** in phase 2.
+- **G14 — Edge budget. Open.** `relates_to` scoring and decay exist for topics only;
+  job and subagent nodes are reachable through their container and `references`
+  edges, and take no part in ranking.
+- **G15 — Subdivision nesting. Open.** Subdivided children are still flat topics
+  under the prompt root, linked by structural `subtask_of` edges, rather than
+  contained by their parent. Topic expansion and archival read those structural
+  edges, so moving to containment is a topic-behavior change of its own.
 
 ### Possible later node kinds (not in scope)
 
@@ -479,9 +509,29 @@ claim/anchor mechanism.
    by containment would put the folded parent on the active path), and normal
    sessions are not seeded with a persisted `top_root` — both move to phase 4, where
    job nodes first need a graph on every agent.
-4. **Job nodes** — creation, claims, outcome copy, folded projection, G4/G8/G9.
-5. **Subagent nodes** — node + child graph, result folding, handoff edges, G5/G10.
-6. **Topic attachments** — memory refs (G7), tool overlays with gateway enforcement
-   (G6).
-7. Docs: `docs/aiix.md` §5/§9, `docs/glossary.md` (context graph, context node,
-   exchange, fold level, lens, anchor, claim, projection), `AGENTS.md` routing table.
+4. **Job nodes** — *done.* Every agent now has a graph: normal-engine main agents
+   and subagents are seeded with `top_root` (origin `root`) at creation; topic
+   sessions seed their own first topic. `domain/context_indexer.py` runs inside
+   `SessionService._save_messages_locked` and turns a committed `shell_command`
+   `mode="job"` call into a `JobNode` (id = signature, anchor = that call), claims
+   `shell_job_*` calls, the start notice, and the completion, and copies the outcome
+   (G8). An indexing failure restores the graph and never fails the save.
+   `runtime/context_lens.py` folds claimed exchanges into the anchor's rewritten tool
+   result, within the fold horizon (D7): the agent loop passes the current turn's
+   first message, and the anchor shows only what was known before it. Claims and
+   anchors may name a tool call, validated through `tool_call_message_ids`.
+   `topic_close`/`topic_return` refuse outside a topic-engine main agent so
+   `top_root` never folds; `context_expand` reads the calling agent's own graph.
+5. **Subagent nodes** — *done.* A committed `start_subagent` creates a
+   `SubagentNode` keyed by the child runtime id; the `Subagent completion:` update
+   (or recovery's `Background work lost:`) sets its status and outcome. A child's
+   `yield_control` handoff records `handed_off_to` edges in the child graph, and the
+   handed job completes in the parent as an anchorless node (G5, G10).
+6. **Topic attachments** — *done.* Topic memory references (G7) and tool overlays
+   with call refusal (G6), described in §9.
+7. **Docs and viewer** — *done.* `docs/aiix.md`, the glossary, and `AGENTS.md` are
+   current. Each snapshot carries a `GraphView` (every node's fold level, edges, the
+   folded ids, the turn boundary) that dumps include and the live viewer draws as
+   an SVG per agent: containment tree, kind colors, fold-level borders, the focus
+   ring, semantic edges, cross-graph stubs, a node inspector, and anchor badges in
+   the conversation.

@@ -54,6 +54,85 @@ class SnapshotNode:
 
 
 @dataclass(frozen=True, slots=True)
+class ViewNode:
+    """One graph node as this inference saw it, with its fold level."""
+
+    node_id: str
+    kind: str
+    title: str
+    status: str
+    container_id: str | None
+    level: str
+    abstract: str = ""
+    details: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.level not in FOLD_LEVELS:
+            raise ValueError(f"Unsupported fold level: {self.level}")
+        object.__setattr__(self, "details", tuple(self.details))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "kind": self.kind,
+            "title": self.title,
+            "status": self.status,
+            "container_id": self.container_id,
+            "level": self.level,
+            "abstract": self.abstract,
+            "details": {key: value for key, value in self.details},
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ViewEdge:
+    """One semantic edge as this inference saw it."""
+
+    source: str
+    target: str
+    kind: str
+    strength: float = 0.0
+    structural: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "target": self.target,
+            "kind": self.kind,
+            "strength": round(self.strength, 4),
+            "structural": self.structural,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class GraphView:
+    """The lens one inference applied: every node's level and what folded away.
+
+    It is diagnostic: the projection never reads it. Dumps and the live viewer do.
+    """
+
+    focus_id: str | None
+    nodes: tuple[ViewNode, ...]
+    edges: tuple[ViewEdge, ...] = ()
+    folded_ids: tuple[str, ...] = ()
+    turn_boundary_info_id: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "nodes", tuple(self.nodes))
+        object.__setattr__(self, "edges", tuple(self.edges))
+        object.__setattr__(self, "folded_ids", tuple(self.folded_ids))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "focus_id": self.focus_id,
+            "turn_boundary_info_id": self.turn_boundary_info_id,
+            "nodes": [node.to_dict() for node in self.nodes],
+            "edges": [edge.to_dict() for edge in self.edges],
+            "folded_ids": list(self.folded_ids),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectedRequest:
     """The linear request every provider adapter translates."""
 
@@ -73,6 +152,9 @@ class ContextSnapshot:
     path: tuple[SnapshotNode, ...]
     graph: tuple[PromptPart, ...] = ()
     options: InferenceOptions = InferenceOptions()
+    # The lens this inference applied to the agent's context graph, when it has
+    # one; the projection never reads it.
+    view: GraphView | None = None
     snapshot_version: int = CONTEXT_SNAPSHOT_VERSION
 
     def __post_init__(self) -> None:
@@ -166,6 +248,7 @@ class ContextSnapshot:
             "graph": [part.to_dict() for part in self.graph],
             "tools": [tool.to_dict() for tool in self.tools],
             "path": [node.to_dict() for node in self.path],
+            "view": None if self.view is None else self.view.to_dict(),
             "options": {
                 "max_output_tokens": self.options.max_output_tokens,
                 "temperature": self.options.temperature,

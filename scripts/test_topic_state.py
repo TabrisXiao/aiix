@@ -86,11 +86,10 @@ def _test_schema_roundtrip(root: Path) -> None:
     assert restored.main_context_graph() is not None
     assert restored.main_context_graph().nodes[first_id].origin == "triage"
 
-    # A linear session never grows the section at all.
+    # A linear session runs the degenerate policy: one never-folding `top_root`.
     linear = sessions.create_session(title="Linear session")
-    assert all(
-        "context_graph" not in agent for agent in linear.to_dict()["agents"].values()
-    )
+    linear_graph = linear.main_context_graph()
+    assert linear_graph is not None and linear_graph.focus_id == "top_root"
 
 
 def _test_membership_is_assigned_on_save(root: Path) -> None:

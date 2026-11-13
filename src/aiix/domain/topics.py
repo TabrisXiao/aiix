@@ -21,7 +21,9 @@ TOPIC_COMPLETIONS = frozenset({"in_progress", "done"})
 # Why the node exists. `triage` seeds a session's first topic, `subdivide` creates
 # the children of an oversized one, and `recovery` marks a node reactivated by
 # hydrate-repair rather than by a classifier decision.
-TOPIC_ORIGINS = frozenset({"triage", "pivot", "return", "recovery", "subdivide"})
+# `root` is the single never-folding topic of the degenerate graph policy (D6):
+# every normal-engine main agent and every subagent runs in it.
+TOPIC_ORIGINS = frozenset({"triage", "pivot", "return", "recovery", "subdivide", "root"})
 # The semantic edge kinds a topic may hold to another topic; the graph accepts more
 # kinds between other node kinds.
 TOPIC_EDGE_KINDS = frozenset({"subtask_of", "relates_to", "blocked_by"})

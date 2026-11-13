@@ -28,6 +28,7 @@ from aiix.runtime.model_gateway import ModelGateway, RequestedToolCall
 from aiix.runtime.runtime_modules import AgentRuntimeModule
 from aiix.runtime.runtime_object import RuntimeInstruction
 from aiix.orchestration.ports import read_package
+from aiix.domain.context_graph import ContextGraph
 from aiix.runtime.agent_update import AgentUpdateType
 from aiix.runtime.runtime_request import (
     TERMINAL_REQUEST_STATUSES,
@@ -662,12 +663,17 @@ class AgentRuntime(AiixUnit):
                 self._run_before_inference(
                     session_id, resolved_runtime_id, turn_signature, active_event_sink
                 )
+                iteration_graph, turn_boundary_info_id = self._graph_for_iteration(
+                    session_id, resolved_runtime_id, turn_start_index
+                )
                 context_snapshot = self._context_engineer.prepare_context(
                     frame=self._frame_for_iteration(
                         session_id=session_id,
                         runtime_id=resolved_runtime_id,
                         turn_signature=turn_signature,
                     ),
+                    graph=iteration_graph,
+                    turn_boundary_info_id=turn_boundary_info_id,
                     origin=InferenceOrigin(
                         session_id=session_id,
                         runtime_id=resolved_runtime_id,
@@ -865,6 +871,9 @@ class AgentRuntime(AiixUnit):
                                 conduit=conduit,
                                 request_graph=request_graph,
                                 agent_area=active_agent.agent_area,
+                                advertised_tools=frozenset(
+                                    tool.name for tool in context_snapshot.tools
+                                ),
                             )
                             for tool_call in ready_calls.values()
                         }
@@ -1123,6 +1132,26 @@ class AgentRuntime(AiixUnit):
                 )
         return user_record
 
+    def _graph_for_iteration(
+        self,
+        session_id: str,
+        runtime_id: str,
+        turn_start_index: int,
+    ) -> tuple[ContextGraph | None, str | None]:
+        """Return this agent's context graph and the current turn's first message.
+
+        Everything before that message may fold (D7); a turn that has persisted
+        nothing yet leaves every earlier exchange foldable.
+        """
+
+        agent = self._session_service.get_agent(session_id, runtime_id)
+        boundary = (
+            agent.messages[turn_start_index].sys.info_id
+            if 0 <= turn_start_index < len(agent.messages)
+            else None
+        )
+        return agent.context_graph, boundary
+
     def _frame_for_iteration(
         self,
         *,
@@ -1316,6 +1345,7 @@ class AgentRuntime(AiixUnit):
         conduit: Any = None,
         request_graph: RuntimeRequestController | None = None,
         agent_area: str = "",
+        advertised_tools: frozenset[str] | None = None,
     ) -> ToolResult:
         """Request execution of one tool through the gateway and normalize failures.
 
@@ -1331,7 +1361,14 @@ class AgentRuntime(AiixUnit):
         allowed_names = {
             definition.name for definition in self.list_tool_definitions(agent_area)
         }
-        if tool_definition is None or tool_name not in allowed_names:
+        # A topic overlay may narrow this inference's tools; a model naming one it
+        # was not shown is refused rather than executed (G6).
+        hidden_by_overlay = (
+            advertised_tools is not None
+            and tool_name in allowed_names
+            and tool_name not in advertised_tools
+        )
+        if tool_definition is None or tool_name not in allowed_names or hidden_by_overlay:
             request = ToolCallRequest(
                 turn_signature=turn_signature,
                 session_id=session_id,
@@ -1345,7 +1382,10 @@ class AgentRuntime(AiixUnit):
                 tool_name=tool_name,
                 success=False,
                 error=(
-                    f"Tool '{tool_name}' is unavailable in agent area "
+                    f"Tool '{tool_name}' is not exposed while the focused topic "
+                    "narrows the available tools."
+                    if hidden_by_overlay
+                    else f"Tool '{tool_name}' is unavailable in agent area "
                     f"'{agent_area}'."
                 ),
             )

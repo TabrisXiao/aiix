@@ -63,6 +63,48 @@ pre { background: var(--code-bg); border: 1px solid var(--line); border-radius: 
 .fresh > summary { background: var(--new); border-radius: 4px; }
 .hidden { display: none; }
 mark { background: var(--new); color: inherit; }
+/* Context graph */
+:root { --k-prompt: #7c3aed; --k-topic: #2563eb; --k-job: #b45309; --k-subagent: #15803d;
+  --k-module: #57534e; --k-external: #a8a29e; --node-bg: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root { --k-prompt: #c4b5fd; --k-topic: #93c5fd; --k-job: #fcd34d; --k-subagent: #86efac;
+    --k-module: #d6d3d1; --k-external: #78716c; --node-bg: #1c1917; }
+}
+.graph-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--code-bg); margin: 4px 0 6px; }
+svg.cgraph { display: block; font: 12px ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+svg.cgraph .node { cursor: pointer; }
+svg.cgraph .node rect.box { fill: var(--node-bg); stroke-width: 1.5; }
+svg.cgraph .node.level-expanded rect.box { stroke-width: 2.6; }
+svg.cgraph .node.level-headline rect.box { stroke-dasharray: 6 3; }
+svg.cgraph .node.level-hidden { opacity: .42; }
+svg.cgraph .node.level-hidden rect.box { stroke-dasharray: 2 3; }
+svg.cgraph .node.selected rect.box { fill: var(--new); }
+svg.cgraph .node rect.focus { fill: none; stroke: var(--accent); stroke-width: 2; opacity: .55; }
+svg.cgraph .node text.title { fill: var(--fg); font-weight: 600; }
+svg.cgraph .node text.sub { fill: var(--muted); font-size: 10.5px;
+  font-family: ui-monospace, Consolas, monospace; }
+svg.cgraph path.contain { fill: none; stroke: var(--line); stroke-width: 1.6; }
+svg.cgraph path.sem { fill: none; stroke-width: 1.4; stroke-dasharray: 5 4; opacity: .85; }
+svg.cgraph text.elabel { font-size: 10px; fill: var(--muted); paint-order: stroke;
+  stroke: var(--code-bg); stroke-width: 3px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11.5px; color: var(--muted);
+  margin: 2px 0 4px; }
+.legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+  margin-right: 4px; vertical-align: -1px; }
+.legend .ln { display: inline-block; width: 18px; height: 0; border-top: 2px solid var(--muted);
+  margin-right: 4px; vertical-align: 3px; }
+.node-detail { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px;
+  margin: 4px 0 8px; background: var(--panel); }
+.node-detail h3 { font-size: 13px; margin: 0 0 4px; }
+.node-detail table { border-collapse: collapse; font-size: 12px; width: 100%; }
+.node-detail td { border-top: 1px solid var(--line); padding: 3px 6px; vertical-align: top;
+  font-family: ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+.node-detail td:first-child { color: var(--muted); width: 140px; white-space: nowrap; }
+.badge { display: inline-block; font-size: 10.5px; border-radius: 9px; padding: 0 7px;
+  margin-left: 6px; border: 1px solid currentColor; }
+.badge.job { color: var(--k-job); } .badge.subagent { color: var(--k-subagent); }
+a.jump { color: var(--accent); cursor: pointer; text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -161,10 +203,216 @@ function renderMessage(rid, m, i, fresh) {
   return d;
 }
 
+// -- Context graph -----------------------------------------------------------------
+const SVGNS = "http://www.w3.org/2000/svg";
+const KINDS = ["prompt", "topic", "job", "subagent"];
+const EDGE_COLORS = {
+  subtask_of: "var(--k-topic)", relates_to: "var(--muted)", blocked_by: "var(--warn-fg)",
+  depends_on: "var(--k-job)", references: "var(--accent)", handed_off_to: "var(--k-subagent)",
+};
+const NODE_W = 196, NODE_H = 46, COL_GAP = 104, ROW_GAP = 14, PAD = 16;
+const selectedNode = new Map();  // runtime_id -> selected node_id, survives redraws
+
+function svg(tag, attrs, text) {
+  const node = document.createElementNS(SVGNS, tag);
+  Object.entries(attrs || {}).forEach(([k, v]) => node.setAttribute(k, v));
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function kindVar(kind) {
+  return `var(--k-${KINDS.includes(kind) ? kind : (kind === "external" ? "external" : "module")})`;
+}
+function clip(text, n) { const s = String(text || ""); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+
+// Containment is a tree (D4): lay it out by depth (columns) and DFS order (rows).
+function layoutGraph(view) {
+  const nodes = view.nodes || [];
+  const byId = new Map(nodes.map(n => [n.node_id, n]));
+  const children = new Map();
+  nodes.forEach(n => {
+    const parent = n.container_id && byId.has(n.container_id) ? n.container_id : null;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(n);
+  });
+  const pos = new Map();
+  let row = 0, maxDepth = 0;
+  const place = (node, depth) => {
+    maxDepth = Math.max(maxDepth, depth);
+    const kids = children.get(node.node_id) || [];
+    const first = row;
+    if (!kids.length) row += 1; else kids.forEach(k => place(k, depth + 1));
+    const last = Math.max(first, row - 1);
+    pos.set(node.node_id, { depth, y: (first + last) / 2 });
+  };
+  (children.get(null) || []).forEach(n => place(n, 0));
+  // Edge targets outside this graph (a handoff to the parent agent) get stubs.
+  const external = [];
+  (view.edges || []).forEach(e => {
+    if (!byId.has(e.target) && !external.includes(e.target)) external.push(e.target);
+  });
+  external.forEach((id, i) => pos.set(id, { depth: maxDepth + 1, y: i, external: true }));
+  const cols = maxDepth + 1 + (external.length ? 1 : 0);
+  const rows = Math.max(row, external.length, 1);
+  const xy = id => {
+    const p = pos.get(id);
+    return { x: PAD + p.depth * (NODE_W + COL_GAP), y: PAD + p.y * (NODE_H + ROW_GAP) };
+  };
+  return { byId, children, pos, external, xy,
+    width: PAD * 2 + cols * NODE_W + (cols - 1) * COL_GAP,
+    height: PAD * 2 + rows * NODE_H + (rows - 1) * ROW_GAP };
+}
+
+function renderGraphSvg(rid, view, onSelect) {
+  const L = layoutGraph(view);
+  const root = svg("svg", { class: "cgraph", width: L.width, height: L.height,
+    viewBox: `0 0 ${L.width} ${L.height}`, role: "img",
+    "aria-label": `context graph of ${rid}` });
+  const defs = svg("defs");
+  Object.entries(EDGE_COLORS).forEach(([kind, color]) => {
+    const m = svg("marker", { id: `arrow-${rid}-${kind}`, viewBox: "0 0 10 10", refX: 9, refY: 5,
+      markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" });
+    m.append(svg("path", { d: "M0,0 L10,5 L0,10 z", style: `fill:${color}` }));
+    defs.append(m);
+  });
+  root.append(defs);
+  // Containment: elbow from a container's right edge to each child's left edge.
+  (view.nodes || []).forEach(n => {
+    if (!n.container_id || !L.pos.has(n.container_id)) return;
+    const a = L.xy(n.container_id), b = L.xy(n.node_id);
+    const x1 = a.x + NODE_W, y1 = a.y + NODE_H / 2, x2 = b.x, y2 = b.y + NODE_H / 2, mx = x1 + COL_GAP / 2;
+    root.append(svg("path", { class: "contain", d: `M${x1},${y1} H${mx} V${y2} H${x2}` }));
+  });
+  // Semantic edges: dashed curves, never part of the layout (D4).
+  (view.edges || []).forEach(e => {
+    if (!L.pos.has(e.source) || !L.pos.has(e.target)) return;
+    const a = L.xy(e.source), b = L.xy(e.target);
+    const sameCol = L.pos.get(e.source).depth === L.pos.get(e.target).depth;
+    const x1 = sameCol ? a.x + NODE_W : a.x + NODE_W, y1 = a.y + NODE_H / 2;
+    const x2 = sameCol ? b.x + NODE_W : b.x, y2 = b.y + NODE_H / 2;
+    const bend = sameCol ? 48 + Math.abs(y2 - y1) * 0.25 : (x2 - x1) / 2;
+    const d = sameCol
+      ? `M${x1},${y1} C${x1 + bend},${y1} ${x2 + bend},${y2} ${x2},${y2}`
+      : `M${x1},${y1} C${x1 + bend},${y1} ${x2 - bend},${y2} ${x2},${y2}`;
+    const color = EDGE_COLORS[e.kind] || "var(--muted)";
+    const path = svg("path", { class: "sem", d, style: `stroke:${color}`,
+      "marker-end": `url(#arrow-${rid}-${e.kind})` });
+    path.append(svg("title", {}, `${e.source} —${e.kind}→ ${e.target}` +
+      (e.structural ? " (structural)" : ` (strength ${e.strength})`)));
+    root.append(path);
+    const lx = sameCol ? Math.max(x1, x2) + bend * 0.75 : (x1 + x2) / 2, ly = (y1 + y2) / 2 + 3;
+    root.append(svg("text", { class: "elabel", x: lx, y: ly, "text-anchor": "middle" }, e.kind));
+  });
+  const selected = selectedNode.get(rid);
+  const drawNode = (id, n) => {
+    const { x, y } = L.xy(id);
+    const kind = n ? n.kind : "external";
+    const level = n ? n.level : "headline";
+    const g = svg("g", { class: `node level-${level}${selected === id ? " selected" : ""}`,
+      transform: `translate(${x},${y})`, tabindex: 0 });
+    if (n && view.focus_id === id) {
+      g.append(svg("rect", { class: "focus", x: -4, y: -4, width: NODE_W + 8, height: NODE_H + 8, rx: 9 }));
+    }
+    g.append(svg("rect", { class: "box", width: NODE_W, height: NODE_H, rx: 6, style: `stroke:${kindVar(kind)}` }));
+    g.append(svg("rect", { x: 0, y: 0, width: 5, height: NODE_H, rx: 2, style: `fill:${kindVar(kind)}` }));
+    const title = n ? (n.title || (kind === "prompt" ? "prompt" : id)) : id;
+    g.append(svg("text", { class: "title", x: 12, y: 18 }, clip(title, 26)));
+    const sub = n ? `${kind} · ${n.status} · ${level}` : "outside this graph";
+    g.append(svg("text", { class: "sub", x: 12, y: 35 }, clip(sub, 31)));
+    g.append(svg("title", {}, n
+      ? `${id}\n${kind} · status ${n.status} · rendered ${level}${view.focus_id === id ? " · FOCUS" : ""}` +
+        (n.abstract ? `\n${n.abstract}` : "")
+      : `${id} (another agent's graph)`));
+    if (n) {
+      const pick = () => onSelect(id);
+      g.addEventListener("click", pick);
+      g.addEventListener("keydown", ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } });
+    }
+    root.append(g);
+  };
+  (view.nodes || []).forEach(n => drawNode(n.node_id, n));
+  L.external.forEach(id => drawNode(id, null));
+  return root;
+}
+
+function graphLegend() {
+  const lg = el("div", "legend");
+  KINDS.forEach(k => {
+    const s = el("span"); const sw = el("span", "sw"); sw.style.background = kindVar(k);
+    s.append(sw, document.createTextNode(k)); lg.append(s);
+  });
+  lg.append(el("span", "", "border: thick = expanded · solid = summary · dashed = headline · faded = hidden"));
+  lg.append(el("span", "", "ring = focus · grey elbows = containment · dashed curves = semantic edges"));
+  return lg;
+}
+
+function renderNodeDetail(rid, view, nodeId, contexts) {
+  const box = el("div", "node-detail");
+  const n = (view.nodes || []).find(x => x.node_id === nodeId);
+  if (!n) { box.append(el("div", "kv", "Click a node to inspect it.")); return box; }
+  box.append(el("h3", "", `${n.title || n.node_id}`));
+  const rows = [["node_id", n.node_id], ["kind", n.kind], ["status", n.status],
+    ["fold level", n.level], ["container", n.container_id || "— (root)"]];
+  if (view.focus_id === n.node_id) rows.push(["focus", "yes: the active path ends here"]);
+  if (n.abstract) rows.push(["abstract", n.abstract]);
+  Object.entries(n.details || {}).forEach(([k, v]) => rows.push([k, v]));
+  const edges = (view.edges || []).filter(e => e.source === n.node_id || e.target === n.node_id);
+  edges.forEach(e => rows.push([`edge ${e.kind}`, e.source === n.node_id ? `→ ${e.target}` : `← ${e.source}`]));
+  const kids = (view.nodes || []).filter(x => x.container_id === n.node_id);
+  if (kids.length) rows.push(["contains", kids.map(k => `${k.node_id} (${k.kind})`).join("\n")]);
+  const table = el("table");
+  rows.forEach(([k, v]) => { const tr = el("tr"); tr.append(el("td", "", k), el("td", "", String(v))); table.append(tr); });
+  box.append(table);
+  if (n.kind === "subagent" && contexts.some(c => (c.origin || {}).runtime_id === n.node_id)) {
+    const a = el("a", "jump", "open this subagent's own context graph ↓");
+    a.onclick = () => {
+      const target = tree.querySelector(`details[data-key="${CSS.escape(n.node_id)}"]`);
+      if (target) { target.open = true; openState.set(n.node_id, true); target.scrollIntoView({ behavior: "smooth" }); }
+    };
+    box.append(a);
+  }
+  return box;
+}
+
+function renderGraphSection(rid, ctx, contexts) {
+  const view = ctx.view;
+  const nodes = (view && view.nodes) || [];
+  const counts = KINDS.map(k => `${nodes.filter(n => n.kind === k).length} ${k}`).join(" · ");
+  const sec = section(`${rid}/cgraph`, "context graph",
+    view ? `${counts} · ${(view.edges || []).length} edges · ${(view.folded_ids || []).length} folded`
+         : "this agent has no graph", true);
+  if (!view) return sec;
+  sec.append(graphLegend());
+  const wrap = el("div", "graph-wrap");
+  const detailHolder = el("div");
+  const redraw = () => {
+    wrap.replaceChildren(renderGraphSvg(rid, view, id => { selectedNode.set(rid, id); redraw(); }));
+    detailHolder.replaceChildren(renderNodeDetail(rid, view, selectedNode.get(rid), contexts));
+  };
+  redraw();
+  sec.append(wrap, detailHolder);
+  if ((view.folded_ids || []).length) {
+    const f = section(`${rid}/cgraph/folded`, "folded out of this inference",
+      `${view.folded_ids.length} items · turn boundary ${view.turn_boundary_info_id || "— (next turn)"}`, false);
+    f.append(pre(view.folded_ids.join("\n")));
+    sec.append(f);
+  }
+  return sec;
+}
+
+// Anchors whose tool result the lens rewrote: call id -> node.
+function anchorIndex(ctx) {
+  const map = new Map();
+  ((ctx.view && ctx.view.nodes) || []).forEach(n => {
+    const anchor = n.details && n.details.anchor;
+    if (anchor && anchor !== "None") map.set(anchor, n);
+  });
+  return map;
+}
+
 // A snapshot's conversation is its active path, outermost node first.
 function pathMessages(ctx) { return (ctx.path || []).flatMap(n => n.messages || []); }
 
-function renderAgent(ctx, index, total) {
+function renderAgent(ctx, index, total, contexts) {
   const o = ctx.origin || {}, t = ctx.target || {};
   const rid = o.runtime_id || `agent_${index}`;
   const isMain = !o.parent_runtime_id;
@@ -186,6 +434,8 @@ function renderAgent(ctx, index, total) {
   const root = section(`${rid}`, title,
     `${o.agent_area || "no area"} · ${t.model || "?"} · ${size(promptChars + toolChars + convChars)}`,
     isMain || total === 1, "agent");
+
+  root.append(renderGraphSection(rid, ctx, contexts || []));
 
   const meta = section(`${rid}/meta`, "target & options", "", false);
   meta.append(pre(JSON.stringify({ origin: o, target: t, options: ctx.options, snapshot_version: ctx.snapshot_version }, null, 2)));
@@ -226,10 +476,18 @@ function renderAgent(ctx, index, total) {
 
   const pathLabel = path.map(n => n.title ? `${n.node_id} "${n.title}"` : n.node_id).join(" › ");
   const conv = section(`${rid}/conversation`, "conversation", `${pathLabel || "no path"} · ${messages.length} messages · ${size(convChars)}`, true);
+  const anchors = anchorIndex(ctx);
   messages.forEach((m, i) => {
     const id = (m.sys && m.sys.info_id) || `${rid}/${i}`;
     const fresh = seenMessages !== null && !seenMessages.has(`${rid}/${id}`);
-    conv.append(renderMessage(rid, m, i, fresh));
+    const item = renderMessage(rid, m, i, fresh);
+    const owner = m.kind === "tool_result" ? anchors.get(m.sys && m.sys.parent_id) : null;
+    if (owner) {
+      const badge = el("span", `badge ${owner.kind}`,
+        `${owner.kind} ${owner.node_id} · ${owner.level === "summary" ? "folded anchor" : "anchor"}`);
+      item.querySelector("summary").append(badge);
+    }
+    conv.append(item);
   });
   root.append(conv);
   return root;
@@ -244,7 +502,7 @@ function render(data) {
   const scrollY = window.scrollY;
   const frag = document.createDocumentFragment();
   if (!ordered.length) frag.append(el("div", "empty", data.error ? "No context to show." : "This session has no agents yet."));
-  ordered.forEach((c, i) => frag.append(renderAgent(c, i, ordered.length)));
+  ordered.forEach((c, i) => frag.append(renderAgent(c, i, ordered.length, ordered)));
   tree.replaceChildren(frag);
   window.scrollTo(0, scrollY);
   const seen = new Set();

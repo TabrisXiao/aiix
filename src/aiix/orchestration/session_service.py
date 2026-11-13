@@ -16,7 +16,13 @@ from aiix.domain.models import (
 )
 from aiix.domain.inference import InformationMetadata
 from aiix.domain.protocol import utc_now_iso
-from aiix.domain.context_graph import ContextGraph, validate_transcript_references
+from aiix.config.session_config import TOPIC_CONTEXT_ENGINE
+from aiix.domain.context_graph import (
+    ContextGraph,
+    tool_call_message_ids,
+    validate_transcript_references,
+)
+from aiix.domain.context_indexer import index_records
 from aiix.domain.topics import TopicSegment
 from aiix.runtime.runtime_environment import (
     collect_runtime_environment_info,
@@ -125,6 +131,9 @@ class SessionService:
             timestamp=timestamp,
             workspace=resolved_workspace,
         )
+        if str(resolved_config.get("engine") or "") != TOPIC_CONTEXT_ENGINE:
+            # The topic context engine seeds its own first topic at triage.
+            main_agent.context_graph = ContextGraph.seeded(at=timestamp, root_topic=True)
         session = SessionRecord(
             session_id=resolved_session_id,
             title=title,
@@ -186,6 +195,9 @@ class SessionService:
         )
         if agent.runtime_id in session.runtime_ids:
             raise ValueError(f"Runtime already exists in session: {agent.runtime_id}")
+        # Every child runs in the degenerate `top_root` policy (D6); its graph is the
+        # inner subgraph of the parent's subagent node, stored here (G3).
+        agent.context_graph = ContextGraph.seeded(at=timestamp, root_topic=True)
         session.agents[agent.runtime_id] = agent
         session.runtime_ids.append(agent.runtime_id)
         session.updated_at = timestamp
@@ -892,13 +904,47 @@ class SessionService:
         # is not merely wrong, it is *invisible*: the repository skips unsupported
         # files, so an invalid graph mutation would silently erase the session from
         # every listing. Failing the mutation instead keeps the last good record.
-        validate_transcript_references(
-            ContextGraph.from_dict(agent.context_graph.to_dict()),
-            [message.sys.info_id for message in agent.messages],
-        )
+        self._validate_graph(agent)
         session.updated_at = utc_now_iso()
         self._storage.sessions.save(session)
         return agent.context_graph
+
+    @staticmethod
+    def _validate_graph(agent: AgentRecord) -> None:
+        """Re-validate one agent's graph exactly as a session load would."""
+
+        if agent.context_graph is None:
+            return
+        validate_transcript_references(
+            ContextGraph.from_dict(agent.context_graph.to_dict()),
+            [message.sys.info_id for message in agent.messages],
+            tool_call_message_ids(agent.messages),
+        )
+
+    def _index_graphs(self, batches: dict[str, tuple[AgentRecord, list[MessageRecord]]]) -> None:
+        """Index each agent's freshly appended records into its context graph.
+
+        Indexing may never fail a save: a graph the indexer would leave invalid is
+        restored to its pre-index state, and the exchange simply stays unindexed.
+        """
+
+        for agent, records in batches.values():
+            graph = agent.context_graph
+            if graph is None:
+                continue
+            before = graph.to_dict()
+            try:
+                changed = index_records(
+                    graph,
+                    agent.messages,
+                    records,
+                    at=utc_now_iso(),
+                    parent_runtime_id=agent.parent_runtime_id,
+                )
+                if changed:
+                    self._validate_graph(agent)
+            except (ValueError, KeyError, TypeError):
+                agent.context_graph = ContextGraph.from_dict(before)
 
     @staticmethod
     def _graph_open_segment(agent: AgentRecord) -> TopicSegment | None:
@@ -937,6 +983,7 @@ class SessionService:
         self._find_agent(session, default_runtime_id)
         known_info_ids = self._collect_information_ids(session)
         records: list[MessageRecord] = []
+        batches: dict[str, tuple[AgentRecord, list[MessageRecord]]] = {}
         for payload in messages:
             raw_tool_calls = payload.get("tool_calls", [])
             tool_calls = (
@@ -996,6 +1043,7 @@ class SessionService:
             )
             records.append(record)
             resolved_agent.messages.append(record)
+            batches.setdefault(resolved_agent.runtime_id, (resolved_agent, []))[1].append(record)
             known_info_ids.update(new_info_ids)
             open_segment = self._graph_open_segment(resolved_agent)
             if open_segment is not None and open_segment.is_empty:
@@ -1003,6 +1051,7 @@ class SessionService:
                 # transcript, so only its *first* message has to be recorded.
                 open_segment.first_info_id = record.sys.info_id
 
+        self._index_graphs(batches)
         session.updated_at = utc_now_iso()
         self._storage.sessions.save(session)
         return records

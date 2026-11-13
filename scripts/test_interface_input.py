@@ -245,6 +245,7 @@ def main() -> int:
                     "required": False,
                     "type": "number",
                 },
+                {"name": "name", "required": False, "type": "string"},
             ]
             assert session_path.read_bytes() == before_discovery
             assert (

@@ -62,6 +62,12 @@ def _topic_updated_payload(session) -> TopicUpdated | None:
     and the agent turn executor need it and neither owns it.
     """
 
+    from aiix.config.session_config import TOPIC_CONTEXT_ENGINE
+    from aiix.orchestration.session_service import SessionService
+
+    # Every agent carries a graph now; only the topic engine has a topic frame.
+    if SessionService.session_agent_engine(session) != TOPIC_CONTEXT_ENGINE:
+        return None
     state = session.main_context_graph()
     if state is None:
         return None

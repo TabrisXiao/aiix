@@ -7,7 +7,11 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from aiix.domain.inference import InformationMetadata
-from aiix.domain.context_graph import ContextGraph, validate_transcript_references
+from aiix.domain.context_graph import (
+    ContextGraph,
+    tool_call_message_ids,
+    validate_transcript_references,
+)
 
 SESSION_SCHEMA_VERSION = 12
 
@@ -303,7 +307,9 @@ class AgentRecord:
             # Graph references are views over *this* agent's transcript; one that
             # names a message it does not hold is corruption, not repairable drift.
             validate_transcript_references(
-                context_graph, [message.sys.info_id for message in messages]
+                context_graph,
+                [message.sys.info_id for message in messages],
+                tool_call_message_ids(messages),
             )
         raw_area = payload.get("area", payload.get("profile"))
         if is_main:

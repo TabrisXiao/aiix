@@ -157,6 +157,12 @@ runtime record, worker, or operation artifact is published.
   only open segment; transitions happen at turn tops or committed tool boundaries;
   and a classifier or summarizer failure degrades to CONTINUE rather than failing a
   turn plain `AgentRuntime` would complete.
+- Every agent owns a context graph (`AgentRecord.context_graph`): a topic session's
+  main agent its topics, every other agent one never-folding `top_root`. Job and
+  subagent nodes are indexed in the message save and fold into their anchor only
+  before the current turn's first message; a claimed tool call always leaves with its
+  result. Indexing never fails a save, and `topic_close`/`topic_return` never fold
+  `top_root`. A topic tool overlay may only narrow the area's tools.
 - Persistence goes through repository protocols. Keep filesystem-specific behavior
   in the filesystem adapter or shell spool.
 - Provider-neutral runtime code uses `ContextSnapshot` (lowered only by its
@@ -185,6 +191,7 @@ runtime record, worker, or operation artifact is published.
 | Sessions/messages/recovery metadata | `orchestration/session_service.py` | `domain/models.py`, storage adapter, replay paths |
 | Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, shared shell execution |
 | Context snapshot/memory | `runtime/agentic_context_engineering.py` | `domain/context_snapshot.py`, `domain/context_graph.py`, `domain/inference.py`, `memory.py`, prompt assets/areas |
+| Context graph (jobs, subagents, folding) | `docs/context-graph-design.md`, `domain/context_graph.py` | `domain/context_indexer.py` (save-time indexing), `runtime/context_lens.py` (folding), `topic_tools.py` (`context_expand`), viewer `page.html` |
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |
 | Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
@@ -305,6 +312,8 @@ Focused architecture checks:
 - output formatting layer (console-unsupported character folds): `test_output_format.py`
 - organization cost (`/cost.today`): `test_org_cost.py`
 - context graph records and snapshot projection: `test_context_graph.py`
+- job/subagent indexing and the folding lens: `test_context_lens.py`
+- topic memory references and tool overlays: `test_topic_attachments.py`
 - topic context frame: `test_topic_state.py`, `test_topic_runtime.py`,
   `test_topic_tools.py`, `test_topic_subdivide.py`, `test_topic_rollback.py`,
   `test_topic_curation.py`

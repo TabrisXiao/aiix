@@ -85,6 +85,9 @@ and add an entry here when you introduce a new one.
 | **Containment / container** | The tree formed by each node's single `container_id`, rooted at the prompt node. It alone decides nesting (subgraphs), order, and fold scope; semantic edges never do. |
 | **Exchange** | The smallest unit a node can claim or fold: one non-tool message, or one assistant message with all its tool results. |
 | **Anchor / claim** | A job or subagent node's *anchor* is the exchange that started it, where it renders in its container's thread; its *claims* are the later exchanges (polls, completions) folded into it. |
+| **Fold horizon** | The current turn's first message. Only exchanges before it fold, and a folded anchor reports only what was known before it, so a turn's earlier context stays byte-stable. |
+| **Root topic (`top_root`)** | The single never-folding topic every `normal_engine` main agent and every subagent runs in: the degenerate graph policy. |
+| **Topic memory / tool overlay** | A topic's attachments: memory items attached when it becomes ACTIVE (rendered as `topic_memory`), and an optional narrowing of the tools exposed while it is focused. |
 | **Fold level** | How a node renders at one inference: `hidden`, `headline`, `summary`, or `expanded`. The per-inference assignment of levels is the *lens*. |
 | **Topic / segment** | In topic mode, a topic is a `TopicNode` in the main agent's context graph: an ordered view over transcript segments; exactly one is ACTIVE (the graph's *focus*). Topics never own messages. Retrieved with `context_expand(node_id)`. |
 | **Focus** | The context graph's ACTIVE leaf (`focus_id`): today the ACTIVE topic. The active path runs from the prompt root to it. |

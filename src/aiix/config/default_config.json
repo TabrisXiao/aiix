@@ -41,6 +41,7 @@
         "subdivide_input_budget_chars": 60000,
         "subdivide_max_children": 6,
         "expand_thread_budget_chars": 24000,
+        "topic_memory_max_items": 3,
         "edge_weights": {
           "explicit": 0.5,
           "functional": 0.3,

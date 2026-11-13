@@ -42,6 +42,14 @@ SHELL_TOOL_DEFINITION = ToolDefinition(
                 "minimum": 0.001,
                 "description": "Optional policy runtime limit; omitted means unlimited.",
             },
+            "name": {
+                "type": "string",
+                "maxLength": 60,
+                "description": (
+                    "Optional short label for a detached job, shown wherever the job "
+                    "is folded in context. Ignored for foreground commands."
+                ),
+            },
         },
         "required": ["command"],
     },

@@ -24,7 +24,7 @@ from aiix.config.session_config import TOPIC_CONTEXT_ENGINE
 from aiix.config.topic_context import TopicContextSettings
 from aiix.domain.models import MessageRecord, SessionRecord
 from aiix.domain.protocol import utc_now_iso
-from aiix.domain.context_graph import ContextEdge, ContextGraph, TopicNode
+from aiix.domain.context_graph import ContextEdge, ContextGraph, MemoryRef, TopicNode
 from aiix.domain.topics import (
     TOPIC_EDGE_KINDS,
     TopicCandidateMemory,
@@ -1327,6 +1327,62 @@ class TopicService:
             for item in node.candidate_memories:
                 if item.status == "candidate" and item.content == content:
                     item.status = status
+
+        self._sessions.mutate_context_graph(session_id, mutate)
+
+    # -- Attachments (G6, G7) ----------------------------------------------------
+
+    def attach_topic_memory(
+        self,
+        session_id: str,
+        topic_id: str,
+        candidates: Iterable[tuple[str, str]],
+    ) -> list[str]:
+        """Replace one topic's memory references with `(class, key)` candidates.
+
+        The caller picks the candidates (lexically, spending no inference); this only
+        records them, so a topic's memory is fixed while it is focused and the prompt
+        stays byte-stable (D7). Returns the stored keys.
+        """
+
+        stored: list[str] = []
+
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            node = state.topic(topic_id)
+            if node is None:
+                raise KeyError(f"Unknown topic: {topic_id}")
+            refs = []
+            for memory_class, key in candidates:
+                try:
+                    refs.append(MemoryRef(memory_class, key))
+                except ValueError:
+                    continue
+            node.attachments.memory_refs = refs[: self._settings.topic_memory_max_items]
+            stored[:] = [ref.key for ref in node.attachments.memory_refs]
+
+        self._sessions.mutate_context_graph(session_id, mutate)
+        return stored
+
+    def set_tool_overlay(
+        self,
+        session_id: str,
+        topic_id: str,
+        tools: Iterable[str] | None,
+    ) -> None:
+        """Narrow the tools a topic exposes while focused, or clear the overlay.
+
+        The overlay is advisory data on the node; the context engineer applies it
+        as a narrowing of the area's ceiling and the agent refuses any call outside
+        what was advertised, so it can never widen what an agent may do.
+        """
+
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            node = state.topic(topic_id)
+            if node is None:
+                raise KeyError(f"Unknown topic: {topic_id}")
+            node.attachments.tool_overlay = (
+                None if tools is None else sorted({str(name) for name in tools if str(name).strip()})
+            )
 
         self._sessions.mutate_context_graph(session_id, mutate)
 

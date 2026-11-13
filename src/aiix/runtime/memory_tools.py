@@ -135,8 +135,12 @@ def _numbered(items: list[MemoryItem]) -> str:
 _TOKEN = re.compile(r"[A-Za-z0-9_]{3,}")
 
 
-def _lexical_matches(query: str, items: list[MemoryItem]) -> list[int]:
-    """Rank items by shared words with the query; used when the model is unavailable."""
+def lexical_matches(query: str, items: list[MemoryItem]) -> list[int]:
+    """Rank items by shared words with the query.
+
+    Used when the model is unavailable, and by topic memory attachment, which must
+    spend no inference.
+    """
 
     wanted = {token.casefold() for token in _TOKEN.findall(query)}
     scored = []
@@ -241,7 +245,7 @@ class MemoryWorker:
         )
         raw_matches = decision.get("matches") if decision is not None else None
         if not isinstance(raw_matches, list):
-            return _lexical_matches(query, items)
+            return lexical_matches(query, items)
         matches: list[int] = []
         for value in raw_matches:
             if isinstance(value, int) and 1 <= value <= len(items):

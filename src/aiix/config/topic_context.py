@@ -89,6 +89,8 @@ class TopicContextSettings:
     subdivide_input_budget_chars: int = 60000
     subdivide_max_children: int = 6
     expand_thread_budget_chars: int = 24000
+    # How many memory items a topic attaches when it becomes ACTIVE (G7).
+    topic_memory_max_items: int = 3
     edge_weights: dict[str, float] = field(
         default_factory=lambda: dict(DEFAULT_EDGE_WEIGHTS)
     )
@@ -150,6 +152,9 @@ class TopicContextSettings:
             expand_thread_budget_chars=_int(
                 values.get("expand_thread_budget_chars"),
                 default.expand_thread_budget_chars,
+            ),
+            topic_memory_max_items=_int(
+                values.get("topic_memory_max_items"), default.topic_memory_max_items
             ),
             edge_weights=weights,
             edge_decay=_float(values.get("edge_decay"), default.edge_decay),
