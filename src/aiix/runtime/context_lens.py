@@ -264,8 +264,6 @@ def _details(graph: ContextGraph, node: ContextNode) -> tuple[tuple[str, str], .
             items.append(
                 ("memory", ", ".join(f"{ref.memory_class}:{ref.key}" for ref in node.attachments.memory_refs))
             )
-        if node.attachments.tool_overlay is not None:
-            items.append(("tool overlay", ", ".join(node.attachments.tool_overlay)))
         return tuple(items)
     if isinstance(node, JobNode):
         items = [("command", node.command), ("anchor", str(node.anchor_info_id)), ("claims", str(claims))]

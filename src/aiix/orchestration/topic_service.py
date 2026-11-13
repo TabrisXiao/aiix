@@ -1363,29 +1363,6 @@ class TopicService:
         self._sessions.mutate_context_graph(session_id, mutate)
         return stored
 
-    def set_tool_overlay(
-        self,
-        session_id: str,
-        topic_id: str,
-        tools: Iterable[str] | None,
-    ) -> None:
-        """Narrow the tools a topic exposes while focused, or clear the overlay.
-
-        The overlay is advisory data on the node; the context engineer applies it
-        as a narrowing of the area's ceiling and the agent refuses any call outside
-        what was advertised, so it can never widen what an agent may do.
-        """
-
-        def mutate(state: ContextGraph, session: SessionRecord) -> None:
-            node = state.topic(topic_id)
-            if node is None:
-                raise KeyError(f"Unknown topic: {topic_id}")
-            node.attachments.tool_overlay = (
-                None if tools is None else sorted({str(name) for name in tools if str(name).strip()})
-            )
-
-        self._sessions.mutate_context_graph(session_id, mutate)
-
     # -- Internals -------------------------------------------------------------
 
     def _new_node(

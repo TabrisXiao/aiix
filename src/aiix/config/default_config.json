@@ -18,6 +18,10 @@
       "enable_memory": true,
       "max_iterations": 500
     },
+    "context": {
+      "limit_ratio": 0.9,
+      "limit_tokens": null
+    },
     "memory": {
       "conversation": {"enabled": true, "capacity": 20},
       "experience": {"enabled": true, "capacity": 50},

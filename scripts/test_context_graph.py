@@ -76,7 +76,6 @@ def _sample_graph() -> ContextGraph:
             "active",
             attachments=NodeAttachments(
                 memory_refs=[MemoryRef("key_info", "build-cmd", 2)],
-                tool_overlay=["shell", "job_status"],
             ),
         ),
         segments=[TopicSegment("m3", None)],
@@ -139,7 +138,7 @@ def _test_roundtrip() -> None:
     assert [node.node_id for node in restored.topics()] == ["top_1", "top_2", "top_3"]
     assert job.outcome.exit_code == 0
     focus = restored.focus_node()
-    assert focus is not None and focus.attachments.tool_overlay == ["shell", "job_status"]
+    assert focus is not None and [ref.key for ref in focus.attachments.memory_refs] == ["build-cmd"]
     validate_transcript_references(restored, TRANSCRIPT)
 
 

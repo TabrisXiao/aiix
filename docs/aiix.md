@@ -739,11 +739,19 @@ delegation's outcome and inner state, from the calling agent's own graph.
 
 **Topic attachments.** When a topic becomes ACTIVE the topic engine attaches up to
 `topic_memory_max_items` lexically matched `key_info`, `experience`, and `terms`
-items; they render, resolved at that moment, as a `topic_memory` graph part. A
-topic's `tool_overlay` narrows the area's tools while it is focused (never widening,
-never hiding `context_expand`/`topic_close`/`topic_return`), and the agent refuses a
-call to any tool the inference did not advertise. `topic_close`/`topic_return`
-refuse outside a topic-engine main agent, so `top_root` never folds.
+items; they render, resolved at that moment, as a `topic_memory` graph part.
+Topics carry no tool list; every inference advertises the agent area's tools, and
+the agent refuses a call to any tool the inference did not advertise, even when
+earlier history called it. `topic_close`/`topic_return` refuse outside a
+topic-engine main agent, so `top_root` never folds.
+
+**Size limit.** `core.context` sets a context size limit: `limit_tokens`, else
+`limit_ratio` (default 0.9) of the model's `context_window`; with neither known there
+is none. Before every model call `ContextCompactor` (`runtime/context_compaction.py`)
+estimates the projected request at four characters per token. Under the limit the
+context is sent as built; over it the only remedy is compaction, never folding by
+size. Compaction is not implemented yet and raises `NotImplementedError`
+(`docs/todos.md`).
 
 A topic owns no messages. It owns ordered, non-overlapping **segments** — views over
 the flat, append-only transcript that already exists. Folding, unfolding, rollback

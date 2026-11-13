@@ -15,7 +15,6 @@ from aiix.domain.context_graph import (
     ROOT_TOPIC_ID,
     ContextGraph,
     PromptPart,
-    effective_tool_names,
 )
 from aiix.domain.context_snapshot import ContextSnapshot, SnapshotNode
 from aiix.domain.inference import (
@@ -284,11 +283,8 @@ class AgenticContextEngineer:
                 )
             )
 
-        # A focused topic's overlay narrows the area's tool ceiling (G6); the agent
-        # refuses any call outside what is advertised here.
+        # The agent refuses any call to a tool not advertised here.
         graph_focus = graph.focus_node() if graph is not None else None
-        overlay = graph_focus.attachments.tool_overlay if graph_focus is not None else None
-        exposed = set(effective_tool_names((tool.name for tool in tools), overlay))
         canonical_tools = tuple(
             CanonicalToolDefinition(
                 name=tool.name,
@@ -296,7 +292,6 @@ class AgenticContextEngineer:
                 input_schema=tool.input_schema,
             )
             for tool in tools
-            if tool.name in exposed
         )
         graph_parts = list(frame.parts if frame is not None else ())
         topic_memory = self._topic_memory_part(graph_focus, memory_enabled)

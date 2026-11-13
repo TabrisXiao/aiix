@@ -1,4 +1,4 @@
-"""Exercise topic attachments: memory references (G7) and tool overlays (G6)."""
+"""Exercise topic attachments: memory references (G7)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,9 @@ import tempfile
 from pathlib import Path
 
 from aiix.bootstrap import build_application
-from aiix.domain.context_graph import GRAPH_CONTROL_TOOLS, effective_tool_names
 from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.domain.memory import KeyInfoMemory, TermMemory
-from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall
+from aiix.runtime.model_gateway import ModelResponse
 from aiix.runtime.tool_gateway import DisabledToolGateway
 
 
@@ -63,14 +62,6 @@ def _topic_session(app) -> tuple[str, str]:
     return session.session_id, topic_id
 
 
-def _test_overlay_narrows_only() -> None:
-    ceiling = ["shell_command", "shell_job_status", "context_expand", "topic_close", "topic_return"]
-    assert effective_tool_names(ceiling, None) == ceiling
-    narrowed = effective_tool_names(ceiling, ["shell_job_status", "apply_patch"])
-    assert "shell_command" not in narrowed and "apply_patch" not in narrowed
-    assert GRAPH_CONTROL_TOOLS <= set(narrowed), "graph-control tools always survive"
-
-
 def _test_topic_memory(root: Path) -> None:
     gateway = ScriptedGateway()
     app = _app(root / "memory", gateway)
@@ -107,43 +98,11 @@ def _test_topic_memory(root: Path) -> None:
     app.stop()
 
 
-def _test_tool_overlay(root: Path) -> None:
-    gateway = ScriptedGateway()
-    app = _app(root / "overlay", gateway)
-    session_id, topic_id = _topic_session(app)
-    app.topic_service.set_tool_overlay(session_id, topic_id, ["shell_job_status"])
-    gateway.turns = [
-        ModelResponse(
-            content="Running it.",
-            tool_calls=[RequestedToolCall(id="sig_hidden", name="shell_command", arguments={"command": "ls"})],
-        ),
-        ModelResponse(content="Understood, that tool is not available here."),
-    ]
-    _run(app, session_id, "list the files", "sig_1")
-
-    advertised = {tool.name for tool in gateway.contexts[0].tools}
-    assert "shell_command" not in advertised
-    assert {"shell_job_status", "context_expand", "topic_close"} <= advertised
-    agent = app.session_service.get_agent(session_id)
-    result = next(m for m in agent.messages if m.kind == "tool_result" and m.name == "shell_command")
-    assert "narrows the available tools" in result.content
-
-    # Clearing the overlay restores the area's full ceiling.
-    app.topic_service.set_tool_overlay(session_id, topic_id, None)
-    _run(app, session_id, "again", "sig_2")
-    assert "shell_command" in {tool.name for tool in gateway.contexts[-1].tools}
-    view = gateway.contexts[-1].view
-    assert view is not None and view.focus_id == topic_id
-    app.stop()
-
-
 def main() -> int:
-    _test_overlay_narrows_only()
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         _test_topic_memory(root)
-        _test_tool_overlay(root)
-    print("topic attachments: memory references and tool overlays: ok")
+    print("topic attachments: memory references: ok")
     return 0
 
 

@@ -22,6 +22,7 @@ from aiix.domain.protocol import new_message_id, utc_now_iso
 from aiix.domain.models import MessageRecord
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.cancellation import CancellationToken, RunCancelled
+from aiix.runtime.context_compaction import ContextCompactor
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
 from aiix.runtime.model_gateway import ModelGateway, RequestedToolCall
@@ -324,6 +325,7 @@ class AgentRuntime(AiixUnit):
         turn_observer: Callable[[str, str, int], None] | None = None,
         before_inference: Callable[[str, str, Callable[..., None]], None] | None = None,
         model_catalog: ModelCatalog | None = None,
+        context_compactor: ContextCompactor | None = None,
     ) -> None:
         """Store the runtime dependencies needed for one loop execution.
 
@@ -340,7 +342,10 @@ class AgentRuntime(AiixUnit):
         the frontend about memory integration it performs.
 
         `model_catalog` supplies each model's context window for the context-usage
-        display; without it the usage is still reported, just without a limit.
+        display and the context size limit; without it the usage is still reported,
+        just without a limit.
+
+        `context_compactor` enforces the context size limit before every model call.
         """
 
         super().__init__()
@@ -359,6 +364,7 @@ class AgentRuntime(AiixUnit):
         self._turn_observer = turn_observer
         self._before_inference = before_inference
         self._model_catalog = model_catalog
+        self._context_compactor = context_compactor or ContextCompactor()
         self.start()
 
     def _run_before_inference(
@@ -693,6 +699,12 @@ class AgentRuntime(AiixUnit):
                     ),
                     session_config=session_config,
                     fallback_system_prompt=self._system_prompt,
+                )
+                # Under the size limit the context is sent as built; over it the
+                # only remedy is compaction, never folding by size.
+                context_snapshot = self._context_compactor.enforce(
+                    context_snapshot,
+                    context_window=self._context_window(active_agent.model),
                 )
                 active_event_sink.on_agent_inference(
                     session_id, resolved_runtime_id, turn_signature, "start"
@@ -1361,14 +1373,14 @@ class AgentRuntime(AiixUnit):
         allowed_names = {
             definition.name for definition in self.list_tool_definitions(agent_area)
         }
-        # A topic overlay may narrow this inference's tools; a model naming one it
-        # was not shown is refused rather than executed (G6).
-        hidden_by_overlay = (
+        # A model naming a tool this inference did not advertise is refused rather
+        # than executed, even when earlier history called it.
+        not_advertised = (
             advertised_tools is not None
             and tool_name in allowed_names
             and tool_name not in advertised_tools
         )
-        if tool_definition is None or tool_name not in allowed_names or hidden_by_overlay:
+        if tool_definition is None or tool_name not in allowed_names or not_advertised:
             request = ToolCallRequest(
                 turn_signature=turn_signature,
                 session_id=session_id,
@@ -1382,9 +1394,8 @@ class AgentRuntime(AiixUnit):
                 tool_name=tool_name,
                 success=False,
                 error=(
-                    f"Tool '{tool_name}' is not exposed while the focused topic "
-                    "narrows the available tools."
-                    if hidden_by_overlay
+                    f"Tool '{tool_name}' was not offered in this request."
+                    if not_advertised
                     else f"Tool '{tool_name}' is unavailable in agent area "
                     f"'{agent_area}'."
                 ),

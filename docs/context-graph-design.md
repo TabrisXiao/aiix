@@ -118,7 +118,7 @@ class ContextNode:
     created_at: str
     updated_at: str
     container_id: str | None      # D4: None only for the root
-    attachments: NodeAttachments  # memory refs, tool overlay, module data (§4)
+    attachments: NodeAttachments  # memory refs (§4)
     payload: dict[str, Any]       # kind-specific durable fields, typed by the kind
 ```
 
@@ -199,8 +199,9 @@ New attachments:
 - `memory_refs`: memory items retrieved for this topic (key_info, terms, experience),
   stored as `(class, key, revision)` references, rendered with the node when it is
   `expanded`.
-- `tool_overlay`: an optional *narrowing* of the prompt node's tool ceiling while this
-  topic is focused (§9 G6 for why it may only narrow).
+
+Topics carry no tool list: every node, `top_root` included, sees the area's tools
+(§9 G6).
 
 ### 4.3 Subagent node (`kind="subagent"`, id = child `runtime_id`)
 
@@ -301,7 +302,7 @@ Projection, in order:
    **graph index** (headline lines for indexed nodes), **recent results** (summary
    renders selected by `depends_on`/fold history), and **guidance** — the same
    placement topic blocks have today, so stable content still leads.
-2. **Tools** = prompt-node ceiling ∩ the focused node's effective overlay.
+2. **Tools** = the prompt node's tool list (the agent area's tools).
 3. **Messages** = depth-first walk of the active path. For each expanded node, its
    own exchanges in transcript order; at each descendant anchor, the descendant's
    rendering at its lens level. Exchange messages become `ModelMessage`s through the
@@ -350,7 +351,7 @@ Per inference, the policy assigns a level to every node:
 - running subagent/job children of the path → `summary` (status changes visible);
 - finished children of the path → `summary`;
 - siblings and other topics → `headline` in the index, ranked by edges and stats;
-- over budget → demote by rank: `summary` → `headline` → `hidden`.
+- never by size: an over-limit context is compacted instead (§9 G11).
 
 The lens is recomputed every iteration (so mid-turn completions update status lines
 in the system text) but D7 forbids changing the level of a node whose rendering sits
@@ -411,12 +412,11 @@ memory already uses for topics.
   that calls a now-hidden tool is accepted by each adapter — verify against OpenAI
   Chat, Responses, and Anthropic before relying on it. Changing the tool list also
   breaks prompt-cache prefixes, so overlays should only change at turn tops (D7).
-  **Resolved in part:** `TopicNode.attachments.tool_overlay` narrows the ceiling
-  (never widening, never removing `context_expand` / `topic_close` /
-  `topic_return`), and the agent refuses a call outside the advertised list before
-  it reaches the gateway. **Still open:** nothing sets an overlay yet except
-  `TopicService.set_tool_overlay`, and history calling a now-hidden tool has not been
-  checked against live providers.
+  **Resolved: no per-topic tool lists.** A normal session is the special case of
+  one topic, so a per-topic list duplicated the area's tool list without a user;
+  the overlay was removed. History may hold a call to a tool the request does not
+  offer; the agent refuses any call outside the advertised list before it reaches
+  the gateway.
 - **G7 — Topic-related memory has no association today.** Memory items are global
   sliding queues with no topic key; key_info/experience/terms reach the model only by
   search. A topic's `memory_refs` needs a retrieval trigger (on topic create/return,
@@ -449,26 +449,29 @@ memory already uses for topics.
 
 ### Engineering gaps
 
-- **G11 — Budget without a tokenizer. Open.** The lens folds by the fold horizon only;
-  there is no budget-driven demotion yet (§7.3's last rule). The viewer shows chars/4
-  estimates per section.
+- **G11 — Size limit. Decided; compaction open.** The lens folds by the fold horizon
+  only and never by size. `core.context` sets a limit (`limit_tokens`, else
+  `limit_ratio` of the model's window); `runtime/context_compaction.py` estimates the
+  projected request at chars/4 before every model call, and over the limit calls
+  compaction, which raises `NotImplementedError` for now. See `docs/todos.md`.
 - **G12 — Module context contract.** `ModuleContextRequest` passes flat `messages`
   and returns blocks. It must receive a read-only graph view and return either prompt
   `custom` parts or nodes of its registered kinds. **Open:** modules return
   `PromptPart`s (filed as `custom`) and may register node classes, but receive no
-  graph view yet.
+  graph view. **Decided:** the graph stays invisible to modules for now.
 - **G13 — Consumers of the old record.** `inference_context.py` dumps,
   `/debug.context.show`, `aiix_test/mock_agent.py` (`_resolve_actor` reads the
   context), `topic_replay.py`, and every gateway `complete_context` signature move to
   `ContextSnapshot`. `ReplayProducer` is unaffected (it records only inputs and final
   responses). **Resolved** in phase 2.
-- **G14 — Edge budget. Open.** `relates_to` scoring and decay exist for topics only;
-  job and subagent nodes are reachable through their container and `references`
-  edges, and take no part in ranking.
+- **G14 — Edge budget. Decided; open.** `relates_to` scoring and decay exist for
+  topics only. Decided: a score is a basic property of every node (`docs/todos.md`).
 - **G15 — Subdivision nesting. Open.** Subdivided children are still flat topics
   under the prompt root, linked by structural `subtask_of` edges, rather than
   contained by their parent. Topic expansion and archival read those structural
-  edges, so moving to containment is a topic-behavior change of its own.
+  edges, so moving to containment is a topic-behavior change of its own. Decided:
+  nest them; a subgraph is folded unless ACTIVE or expanded, and a subagent node
+  links its child's graph as its subgraph (`docs/todos.md`).
 
 ### Possible later node kinds (not in scope)
 
@@ -527,8 +530,8 @@ claim/anchor mechanism.
    (or recovery's `Background work lost:`) sets its status and outcome. A child's
    `yield_control` handoff records `handed_off_to` edges in the child graph, and the
    handed job completes in the parent as an anchorless node (G5, G10).
-6. **Topic attachments** — *done.* Topic memory references (G7) and tool overlays
-   with call refusal (G6), described in §9.
+6. **Topic attachments** — *done.* Topic memory references (G7) and refusal of
+   unadvertised calls (G6), described in §9. Tool overlays were later removed.
 7. **Docs and viewer** — *done.* `docs/aiix.md`, the glossary, and `AGENTS.md` are
    current. Each snapshot carries a `GraphView` (every node's fold level, edges, the
    folded ids, the turn boundary) that dumps include and the live viewer draws as

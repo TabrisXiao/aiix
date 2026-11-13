@@ -60,23 +60,6 @@ PROMPT_PART_SECTIONS = frozenset({"instructions", "custom", "graph"})
 # degenerate graph policy of D6, which never folds.
 ROOT_TOPIC_ID = "top_root"
 MODULE_KIND_PREFIX = "module."
-# Tools that move or read the graph itself. A topic's tool overlay may narrow the
-# area's tools but never these, or an agent could lock itself inside a topic (G6).
-GRAPH_CONTROL_TOOLS = frozenset({"context_expand", "topic_close", "topic_return"})
-
-
-def effective_tool_names(ceiling: Iterable[str], overlay: Iterable[str] | None) -> list[str]:
-    """Return the tools a focused node exposes: the ceiling, narrowed by its overlay.
-
-    An overlay can only *narrow*: names outside the ceiling are ignored, and the
-    graph-control tools always survive. Order follows the ceiling.
-    """
-
-    names = list(ceiling)
-    if overlay is None:
-        return names
-    allowed = set(overlay) | GRAPH_CONTROL_TOOLS
-    return [name for name in names if name in allowed]
 
 
 def _clean(value: Any) -> str:
@@ -205,33 +188,21 @@ class NodeAttachments:
     """Hold what a node carries besides its own content."""
 
     memory_refs: list[MemoryRef] = field(default_factory=list)
-    # `None` means "no overlay": the prompt node's tool ceiling applies. A list may
-    # only *narrow* that ceiling; widening is rejected at projection (G6).
-    tool_overlay: list[str] | None = None
 
     @property
     def is_empty(self) -> bool:
-        return not self.memory_refs and self.tool_overlay is None
+        return not self.memory_refs
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "memory_refs": [ref.to_dict() for ref in self.memory_refs],
-            "tool_overlay": None if self.tool_overlay is None else list(self.tool_overlay),
-        }
+        return {"memory_refs": [ref.to_dict() for ref in self.memory_refs]}
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "NodeAttachments":
-        raw_overlay = payload.get("tool_overlay")
         return cls(
             memory_refs=[
                 MemoryRef.from_dict(item)
                 for item in _dict_list(payload.get("memory_refs"), field_name="memory_refs")
             ],
-            tool_overlay=(
-                None
-                if raw_overlay is None
-                else _string_list(raw_overlay, field_name="tool_overlay")
-            ),
         )
 
 

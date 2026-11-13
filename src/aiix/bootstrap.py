@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from aiix.config.agent_areas import AgentAreaRegistry
+from aiix.config.context_settings import ContextLimitSettings
 from aiix.config.memory_settings import MemorySettings
 from aiix.config.models import ModelCatalog
 from aiix.config.prompt_collection import PromptCollection
@@ -32,6 +33,7 @@ from aiix.storage.base import RuntimeRepository
 from aiix.orchestration.workspace import default_core_config
 from aiix.runtime.agent import AgentRuntime
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
+from aiix.runtime.context_compaction import ContextCompactor
 from aiix.runtime.anthropic_gateway import AnthropicModelGateway
 from aiix.runtime.delegate_tool import build_delegate_tool
 from aiix.runtime.memory import SimpleMemoryService
@@ -294,6 +296,9 @@ def build_application(
         resolved_engine_defaults.get(TOPIC_CONTEXT_ENGINE)
     )
     topic_service = TopicService(session_service, topic_settings)
+    context_compactor = ContextCompactor(
+        ContextLimitSettings.from_dict(bundled_core.get("context"))
+    )
     scheduler_values = dict(resolved_runtime_defaults)
     scheduler_values["max_internet_operations_per_session"] = (
         internet_policy.max_parallel_requests_per_session
@@ -442,6 +447,7 @@ def build_application(
             # result reaches the parent; only the main agent's loop files them.
             turn_observer=experience_sweeper.on_subagent_turn_finished,
             model_catalog=model_catalog,
+            context_compactor=context_compactor,
         )
 
     subagent_service = SubagentService(
@@ -563,6 +569,7 @@ def build_application(
             "turn_observer": experience_sweeper.on_turn_finished,
             "before_inference": file_subagent_lessons,
             "model_catalog": model_catalog,
+            "context_compactor": context_compactor,
         }
         if SessionService.session_agent_engine(session) == TOPIC_CONTEXT_ENGINE:
             return TopicAgentRuntime(
