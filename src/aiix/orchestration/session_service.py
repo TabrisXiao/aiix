@@ -16,11 +16,8 @@ from aiix.domain.models import (
 )
 from aiix.domain.inference import InformationMetadata
 from aiix.domain.protocol import utc_now_iso
-from aiix.domain.topics import (
-    TopicSegment,
-    TopicState,
-    validate_segment_coverage as validate_topic_state,
-)
+from aiix.domain.context_graph import ContextGraph, validate_transcript_references
+from aiix.domain.topics import TopicSegment
 from aiix.runtime.runtime_environment import (
     collect_runtime_environment_info,
     format_runtime_environment_heads_up,
@@ -859,56 +856,63 @@ class SessionService:
 
         return self.session_agent_engine(self.get_session(session_id))
 
-    def get_topic_state(self, session_id: str) -> TopicState | None:
-        """Return a read snapshot of one session's topic graph."""
-
-        return self.get_session(session_id).topics
-
-    @_serialised
-    def mutate_topic_state(
+    def get_context_graph(
         self,
         session_id: str,
-        mutator: "Callable[[TopicState, SessionRecord], None]",
-    ) -> TopicState:
-        """Read-modify-write one session's topic graph under the session lock.
+        runtime_id: str | None = None,
+    ) -> ContextGraph | None:
+        """Return a read snapshot of one agent's context graph (default: main)."""
 
-        Topic mutations are read-modify-writes of the same self-contained session
+        session = self.get_session(session_id)
+        agent = self._find_agent(session, runtime_id or session.main_runtime_id)
+        return agent.context_graph
+
+    @_serialised
+    def mutate_context_graph(
+        self,
+        session_id: str,
+        mutator: "Callable[[ContextGraph, SessionRecord], None]",
+        runtime_id: str | None = None,
+    ) -> ContextGraph:
+        """Read-modify-write one agent's context graph under the session lock.
+
+        Graph mutations are read-modify-writes of the same self-contained session
         record every other writer shares, so they must run under the same lock. This
-        is the *only* primitive that changes the graph; `TopicService` composes it
-        and never holds a lock of its own.
+        is the *only* primitive that changes a graph; `TopicService` composes it and
+        never holds a lock of its own. An agent without a graph is seeded with the
+        prompt root first.
         """
 
         session = self.get_session(session_id)
-        if session.topics is None:
-            session.topics = TopicState()
-        mutator(session.topics, session)
+        agent = self._find_agent(session, runtime_id or session.main_runtime_id)
+        if agent.context_graph is None:
+            agent.context_graph = ContextGraph.seeded(at=utc_now_iso())
+        mutator(agent.context_graph, session)
         # Re-validate before the write. A session whose stored JSON no longer parses
         # is not merely wrong, it is *invisible*: the repository skips unsupported
-        # files, so an invalid topic mutation would silently erase the session from
+        # files, so an invalid graph mutation would silently erase the session from
         # every listing. Failing the mutation instead keeps the last good record.
-        validate_topic_state(
-            TopicState.from_dict(session.topics.to_dict()),
-            [
-                message.sys.info_id
-                for message in session.agents[session.main_runtime_id].messages
-            ],
+        validate_transcript_references(
+            ContextGraph.from_dict(agent.context_graph.to_dict()),
+            [message.sys.info_id for message in agent.messages],
         )
         session.updated_at = utc_now_iso()
         self._storage.sessions.save(session)
-        return session.topics
+        return agent.context_graph
 
     @staticmethod
-    def _topic_open_segment(session: SessionRecord) -> TopicSegment | None:
-        """Return the segment new main-transcript messages join, if any.
+    def _graph_open_segment(agent: AgentRecord) -> TopicSegment | None:
+        """Return the segment new transcript messages of `agent` join, if any.
 
         This is the linchpin of `D2`: membership is assigned by the single writer
         that already owns message persistence, atomically with the append, so a
         message can never exist unassigned except across a crash window.
         """
 
-        if session.topics is None:
+        graph = agent.context_graph
+        if graph is None:
             return None
-        active = session.topics.active_node()
+        active = graph.focus_node()
         if active is None:
             return None
         segment = active.open_segment
@@ -993,12 +997,11 @@ class SessionService:
             records.append(record)
             resolved_agent.messages.append(record)
             known_info_ids.update(new_info_ids)
-            if resolved_runtime_id == session.main_runtime_id:
-                open_segment = self._topic_open_segment(session)
-                if open_segment is not None and open_segment.is_empty:
-                    # An open segment already resolves through the end of the
-                    # transcript, so only its *first* message has to be recorded.
-                    open_segment.first_info_id = record.sys.info_id
+            open_segment = self._graph_open_segment(resolved_agent)
+            if open_segment is not None and open_segment.is_empty:
+                # An open segment already resolves through the end of the
+                # transcript, so only its *first* message has to be recorded.
+                open_segment.first_info_id = record.sys.info_id
 
         session.updated_at = utc_now_iso()
         self._storage.sessions.save(session)

@@ -40,7 +40,7 @@ from aiix.orchestration.ports import (  # noqa: E402
     PortPackage,
 )
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
-from aiix.runtime.model_gateway import canonical_gateway_inputs  # noqa: E402
+from aiix.runtime.model_gateway import projected_gateway_inputs  # noqa: E402
 from aiix_interface import InterfaceInbox  # noqa: E402
 
 # The churn marker the subagent's shell scans emit, and a marker from the
@@ -164,7 +164,7 @@ class RecordingModelGateway:
         )
 
     def complete_context(self, context):
-        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        messages, tools, system_prompt = projected_gateway_inputs(context)
         self._record(system_prompt, messages, tools)
         return self.inner.complete_context(context)
 
@@ -346,7 +346,7 @@ def main() -> int:
         # Topic tools reach the main agent only. A subagent is already an isolated
         # context whose compact completion is the only thing that crosses back, so
         # topic structure inside one would describe nothing.
-        topic_tools = {"topic_expand", "topic_close", "topic_return"}
+        topic_tools = {"context_expand", "topic_close", "topic_return"}
         # Memory tools likewise reach only the main agent.
         memory_tools = {"memory_register", "memory_search", "recall_context"}
         if any(

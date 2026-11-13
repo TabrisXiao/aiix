@@ -23,6 +23,12 @@ from aiix.runtime.mock_gateway import MockModelGateway
 from aiix.runtime.tool_gateway import DisabledToolGateway
 
 
+
+def _path_messages(entry: dict) -> list[dict]:
+    """Flatten a serialized snapshot's active path into its messages."""
+
+    return [message for node in entry["path"] for message in node["messages"]]
+
 def _application(root: Path):
     return build_application(
         data_root=root,
@@ -62,11 +68,11 @@ def _test_linear_dumps(root: Path) -> None:
     )
     canonical = json.loads(canonical_path.read_text(encoding="utf-8"))
     entry = _main_entry(canonical, session)
-    texts = [message["content"] for message in entry["messages"]]
+    texts = [message["content"] for message in _path_messages(entry)]
     # A linear session shows the whole transcript and carries no topic blocks.
     assert "first question" in texts and "second question" in texts
     assert not [
-        block for block in entry["instructions"] if block["kind"].startswith("topic_")
+        block for block in (entry["prompt"] + entry["graph"]) if block["kind"].startswith("topic_")
     ]
 
     model_path = dump_session_model_context(
@@ -114,21 +120,21 @@ def _test_topic_dump_uses_the_active_thread(root: Path) -> None:
     )
     canonical = json.loads(canonical_path.read_text(encoding="utf-8"))
     entry = _main_entry(canonical, session)
-    texts = [message["content"] for message in entry["messages"]]
+    texts = [message["content"] for message in _path_messages(entry)]
 
     # Converted to canonical form through the topic frame: only the active topic's
     # thread is present, and the folded topic arrives as an index line instead.
     assert "which validation library?" in texts
     assert "how should ingestion batch records?" not in texts
-    kinds = [block["kind"] for block in entry["instructions"]]
+    kinds = [block["kind"] for block in (entry["prompt"] + entry["graph"])]
     assert "topic_index" in kinds
     index = next(
-        block["content"] for block in entry["instructions"] if block["kind"] == "topic_index"
+        block["content"] for block in (entry["prompt"] + entry["graph"]) if block["kind"] == "topic_index"
     )
     assert "Data pipeline" in index
     guidance = [
         block["content"]
-        for block in entry["instructions"]
+        for block in (entry["prompt"] + entry["graph"])
         if block["kind"] == "topic_guidance"
     ]
     assert guidance and "pivoted" in guidance[0]
@@ -209,11 +215,11 @@ def _test_topic_context_dump(root: Path) -> None:
     # The frame is what the engine hands the model: only the active topic's
     # thread, with the folded topic reduced to an index line.
     assert payload["replayed_turn_signature"] == "sig_turn_1"
-    kinds = [block["kind"] for block in payload["frame"]["blocks"]]
+    kinds = [block["kind"] for block in payload["frame"]["parts"]]
     assert "topic_index" in kinds and "topic_guidance" in kinds
     index = next(
         block["content"]
-        for block in payload["frame"]["blocks"]
+        for block in payload["frame"]["parts"]
         if block["kind"] == "topic_index"
     )
     assert "Data pipeline" in index
@@ -221,9 +227,13 @@ def _test_topic_context_dump(root: Path) -> None:
     assert threads == ["which validation library?"]
     assert payload["frame"]["thread_message_ids"]
     # The stored graph behind the frame travels with it, both topics included.
-    titles = {node["title"] for node in payload["state"]["nodes"].values()}
+    titles = {
+        node["title"]
+        for node in payload["state"]["nodes"].values()
+        if node["kind"] == "topic"
+    }
     assert titles == {"Data pipeline", "Schema validation"}
-    assert payload["frame"]["active_topic_id"] == payload["state"]["active_topic_id"]
+    assert payload["frame"]["active_topic_id"] == payload["state"]["focus_id"]
 
     # Any other engine has no frame to show, and must leave no file behind.
     refused = root / "out" / "never_written.json"
@@ -348,7 +358,7 @@ def _test_commands_through_the_interface() -> None:
             assert canonical.status["code"] == "CONTEXT_DUMPED"
             assert Path(canonical.data["path"]) == canonical_path.resolve()
             written = json.loads(canonical_path.read_text(encoding="utf-8"))
-            assert written and "instructions" in written[0]
+            assert written and "prompt" in written[0]
 
             model = protocol.handle_input(
                 f'/agent.dump_model_context "{model_path}"'

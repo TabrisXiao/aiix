@@ -16,7 +16,7 @@ open your reply with an explicit statement of it — a plain sentence the user c
 correct, never a question that waits for permission before you do the work. If the
 block says the signal was weak, say so in the same way and carry on.
 
-Folded topics are listed in the OTHER TOPICS index. Expand one with `topic_expand`
+Folded topics are listed in the OTHER TOPICS index. Expand one with `context_expand`
 only when the current work needs its detail; the index line and any recent results
 are usually enough. Close a finished topic with `topic_close` and write its summary
 so someone resuming related work could act on it without the original messages. If

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from aiix.domain.inference import InstructionBlock
+from aiix.domain.context_graph import PromptPart
 
 from .store import WorkflowNotFoundError, WorkflowStore
 
 
-def contribute_workflow_context(store: WorkflowStore, request: Any) -> tuple[InstructionBlock, ...]:
+def contribute_workflow_context(store: WorkflowStore, request: Any) -> tuple[PromptPart, ...]:
     """Inject the active workflow into main-agent canonical context."""
 
     if request.origin.parent_runtime_id is not None:
@@ -22,7 +22,7 @@ def contribute_workflow_context(store: WorkflowStore, request: Any) -> tuple[Ins
     if status in {"cancelled"}:
         return ()
     return (
-        InstructionBlock(
+        PromptPart(
             kind="module_workflow",
             source="module:workflow",
             content=render_context(workflow),

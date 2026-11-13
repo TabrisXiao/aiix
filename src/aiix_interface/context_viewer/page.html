@@ -161,17 +161,22 @@ function renderMessage(rid, m, i, fresh) {
   return d;
 }
 
+// A snapshot's conversation is its active path, outermost node first.
+function pathMessages(ctx) { return (ctx.path || []).flatMap(n => n.messages || []); }
+
 function renderAgent(ctx, index, total) {
   const o = ctx.origin || {}, t = ctx.target || {};
   const rid = o.runtime_id || `agent_${index}`;
   const isMain = !o.parent_runtime_id;
-  const instructions = ctx.instructions || [];
-  const prompt = instructions.filter(b => b.kind !== "tool_instructions");
-  const toolText = instructions.filter(b => b.kind === "tool_instructions");
+  const parts = ctx.prompt || [];
+  const prompt = parts.filter(b => b.kind !== "tool_instructions");
+  const toolText = parts.filter(b => b.kind === "tool_instructions");
+  const graph = ctx.graph || [];
   const tools = ctx.tools || [];
-  const messages = ctx.messages || [];
+  const path = ctx.path || [];
+  const messages = pathMessages(ctx);
 
-  const promptChars = prompt.reduce((n, b) => n + textLen(b.content), 0);
+  const promptChars = prompt.concat(graph).reduce((n, b) => n + textLen(b.content), 0);
   const toolChars = toolText.reduce((n, b) => n + textLen(b.content), 0)
     + tools.reduce((n, d) => n + textLen(d.description) + textLen(d.input_schema), 0);
   const convChars = messages.reduce((n, m) => n + textLen(m.content)
@@ -183,16 +188,26 @@ function renderAgent(ctx, index, total) {
     isMain || total === 1, "agent");
 
   const meta = section(`${rid}/meta`, "target & options", "", false);
-  meta.append(pre(JSON.stringify({ origin: o, target: t, options: ctx.options, schema_version: ctx.schema_version }, null, 2)));
+  meta.append(pre(JSON.stringify({ origin: o, target: t, options: ctx.options, snapshot_version: ctx.snapshot_version }, null, 2)));
   root.append(meta);
 
   const p = section(`${rid}/prompt`, "prompt", `${prompt.length} blocks · ${size(promptChars)}`, true);
   prompt.forEach((b, i) => {
-    const bd = section(`${rid}/prompt/${i}/${b.kind}/${b.source}`, b.kind, `${b.source} · ${size(textLen(b.content))}`, false);
+    const bd = section(`${rid}/prompt/${i}/${b.kind}/${b.source}`, b.kind, `${b.section || "instructions"} · ${b.source} · ${size(textLen(b.content))}`, false);
     bd.append(pre(b.content));
     p.append(bd);
   });
   root.append(p);
+
+  if (graph.length) {
+    const g = section(`${rid}/graph`, "graph", `${graph.length} parts · rendered after the prompt`, true);
+    graph.forEach((b, i) => {
+      const bd = section(`${rid}/graph/${i}/${b.kind}/${b.source}`, b.kind, `${b.source} · ${size(textLen(b.content))}`, false);
+      bd.append(pre(b.content));
+      g.append(bd);
+    });
+    root.append(g);
+  }
 
   const ti = section(`${rid}/tools`, "tool instruction", `${toolText.length} blocks · ${tools.length} tools · ${size(toolChars)}`, true);
   toolText.forEach((b, i) => {
@@ -209,7 +224,8 @@ function renderAgent(ctx, index, total) {
   ti.append(defs);
   root.append(ti);
 
-  const conv = section(`${rid}/conversation`, "conversation", `${messages.length} messages · ${size(convChars)}`, true);
+  const pathLabel = path.map(n => n.title ? `${n.node_id} "${n.title}"` : n.node_id).join(" › ");
+  const conv = section(`${rid}/conversation`, "conversation", `${pathLabel || "no path"} · ${messages.length} messages · ${size(convChars)}`, true);
   messages.forEach((m, i) => {
     const id = (m.sys && m.sys.info_id) || `${rid}/${i}`;
     const fresh = seenMessages !== null && !seenMessages.has(`${rid}/${id}`);
@@ -232,7 +248,7 @@ function render(data) {
   tree.replaceChildren(frag);
   window.scrollTo(0, scrollY);
   const seen = new Set();
-  ordered.forEach(c => (c.messages || []).forEach((m, i) => {
+  ordered.forEach(c => pathMessages(c).forEach((m, i) => {
     const rid = (c.origin || {}).runtime_id;
     seen.add(`${rid}/${(m.sys && m.sys.info_id) || `${rid}/${i}`}`);
   }));

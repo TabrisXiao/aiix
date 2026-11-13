@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import os
 
-from aiix.domain.inference import CanonicalInferenceContext
+from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.runtime.model_gateway import (
     ModelResponse,
     RequestedToolCall,
-    canonical_gateway_inputs,
+    projected_gateway_inputs,
 )
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
 from aiix.unit import AiixUnit
@@ -139,11 +139,11 @@ class MockModelGateway(AiixUnit):
 
     def complete_context(
         self,
-        context: CanonicalInferenceContext,
+        context: ContextSnapshot,
     ) -> ModelResponse:
         """Complete one canonical context through the deterministic mock."""
 
-        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        messages, tools, system_prompt = projected_gateway_inputs(context)
         return self.complete(
             messages=messages,
             tools=tools,

@@ -1,16 +1,14 @@
-"""Durable topic-graph records for the topic context frame.
+"""Leaf records and vocabularies of topic nodes.
 
-Topics partition the *main agent transcript of one session*. A topic never owns
-messages: it owns ordered, non-overlapping **segments** -- views over the flat,
-append-only transcript that already exists (`D1`). Folding, unfolding, rollback,
-and subdivision are therefore metadata operations, and no message is ever
+A topic is a `TopicNode` in the agent's context graph (`aiix.domain.context_graph`).
+It never owns messages: it owns ordered, non-overlapping **segments** -- views over
+the flat, append-only transcript that already exists (`D1`). Folding, unfolding,
+rollback, and subdivision are therefore metadata operations, and no message is ever
 rewritten, re-parented, or deleted.
 
 The records here are pure data plus their JSON projection. Every rule that needs
 the transcript to evaluate (membership, repair, transitions, scoring) lives in
-`aiix.orchestration.topic_service`; every rule that is structural and cheap
-(status vocabularies, one open segment per node) is enforced here so a corrupt
-record cannot enter memory.
+`aiix.orchestration.topic_service`.
 """
 
 from __future__ import annotations
@@ -18,14 +16,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-TOPIC_FRAME_VERSION = 1
-
 TOPIC_STATUSES = frozenset({"active", "folded", "archived"})
 TOPIC_COMPLETIONS = frozenset({"in_progress", "done"})
 # Why the node exists. `triage` seeds a session's first topic, `subdivide` creates
 # the children of an oversized one, and `recovery` marks a node reactivated by
 # hydrate-repair rather than by a classifier decision.
 TOPIC_ORIGINS = frozenset({"triage", "pivot", "return", "recovery", "subdivide"})
+# The semantic edge kinds a topic may hold to another topic; the graph accepts more
+# kinds between other node kinds.
 TOPIC_EDGE_KINDS = frozenset({"subtask_of", "relates_to", "blocked_by"})
 TOPIC_ACTIONS = frozenset({"continue", "pivot", "return", "rollback", "subdivide"})
 TOPIC_USAGE_EVENTS = frozenset({"expand", "return", "mention"})
@@ -236,176 +234,6 @@ class TopicCandidateMemory:
 
 
 @dataclass(slots=True)
-class TopicNode:
-    """Represent one topic: a titled, summarizable view over the transcript."""
-
-    topic_id: str
-    title: str
-    abstract: str
-    status: str
-    created_at: str
-    updated_at: str
-    completion: str = "in_progress"
-    origin: str = "pivot"
-    segments: list[TopicSegment] = field(default_factory=list)
-    summary: TopicSummary = field(default_factory=TopicSummary)
-    stats: TopicStats = field(default_factory=TopicStats)
-    usage_log: list[TopicUsageEntry] = field(default_factory=list)
-    # Set when a direction was rejected; the one-liner that survives pruning.
-    exclusion_note: str | None = None
-    candidate_memories: list[TopicCandidateMemory] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        if not self.topic_id.strip():
-            raise ValueError("Topic node topic_id must not be empty.")
-        if self.status not in TOPIC_STATUSES:
-            raise ValueError(f"Unsupported topic status: {self.status}")
-        if self.completion not in TOPIC_COMPLETIONS:
-            raise ValueError(f"Unsupported topic completion: {self.completion}")
-        if self.origin not in TOPIC_ORIGINS:
-            raise ValueError(f"Unsupported topic origin: {self.origin}")
-        for index, segment in enumerate(self.segments):
-            if segment.is_open and index != len(self.segments) - 1:
-                raise ValueError(
-                    f"Topic '{self.topic_id}' holds an open segment before its last."
-                )
-
-    @property
-    def open_segment(self) -> TopicSegment | None:
-        """Return this node's trailing open segment when it has one."""
-
-        if self.segments and self.segments[-1].is_open:
-            return self.segments[-1]
-        return None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert the node into a plain serializable dictionary."""
-
-        return {
-            "topic_id": self.topic_id,
-            "title": self.title,
-            "abstract": self.abstract,
-            "status": self.status,
-            "completion": self.completion,
-            "origin": self.origin,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "segments": [segment.to_dict() for segment in self.segments],
-            "summary": self.summary.to_dict(),
-            "stats": self.stats.to_dict(),
-            "usage_log": [entry.to_dict() for entry in self.usage_log],
-            "exclusion_note": self.exclusion_note,
-            "candidate_memories": [item.to_dict() for item in self.candidate_memories],
-        }
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any], *, topic_id: str) -> "TopicNode":
-        """Build a topic node from stored JSON data."""
-
-        raw_segments = payload.get("segments", []) or []
-        if not isinstance(raw_segments, list):
-            raise ValueError("Topic segments must be an array.")
-        raw_usage = payload.get("usage_log", []) or []
-        if not isinstance(raw_usage, list):
-            raise ValueError("Topic usage_log must be an array.")
-        raw_candidates = payload.get("candidate_memories", []) or []
-        if not isinstance(raw_candidates, list):
-            raise ValueError("Topic candidate_memories must be an array.")
-        raw_summary = payload.get("summary", {}) or {}
-        raw_stats = payload.get("stats", {}) or {}
-        return cls(
-            topic_id=topic_id,
-            title=str(payload.get("title", "")),
-            abstract=str(payload.get("abstract", "")),
-            status=_clean(payload.get("status")) or "folded",
-            created_at=_clean(payload.get("created_at")),
-            updated_at=_clean(payload.get("updated_at")),
-            completion=_clean(payload.get("completion")) or "in_progress",
-            origin=_clean(payload.get("origin")) or "pivot",
-            segments=[
-                TopicSegment.from_dict(item)
-                for item in raw_segments
-                if isinstance(item, dict)
-            ],
-            summary=TopicSummary.from_dict(
-                raw_summary if isinstance(raw_summary, dict) else {}
-            ),
-            stats=TopicStats.from_dict(raw_stats if isinstance(raw_stats, dict) else {}),
-            usage_log=[
-                TopicUsageEntry.from_dict(item)
-                for item in raw_usage
-                if isinstance(item, dict)
-            ],
-            exclusion_note=_optional(payload.get("exclusion_note")),
-            candidate_memories=[
-                TopicCandidateMemory.from_dict(item)
-                for item in raw_candidates
-                if isinstance(item, dict)
-            ],
-        )
-
-
-@dataclass(slots=True)
-class TopicEdge:
-    """Relate two topics directionally: source --kind--> target."""
-
-    source: str
-    target: str
-    kind: str = "relates_to"
-    strength: float = 0.0
-    signals: dict[str, float] = field(default_factory=dict)
-    updated_at: str = ""
-    # Structural edges are created by subdivision and describe the graph's own
-    # shape rather than an observed relationship, so decay must not erode them.
-    structural: bool = False
-
-    def __post_init__(self) -> None:
-        if self.kind not in TOPIC_EDGE_KINDS:
-            raise ValueError(f"Unsupported topic edge kind: {self.kind}")
-        if self.source == self.target:
-            raise ValueError("A topic edge cannot point at its own source.")
-
-    @property
-    def key(self) -> tuple[str, str, str]:
-        """Return the identity a repeated link must collapse onto."""
-
-        return (self.source, self.target, self.kind)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert the edge into a plain serializable dictionary."""
-
-        return {
-            "source": self.source,
-            "target": self.target,
-            "kind": self.kind,
-            "strength": round(self.strength, 6),
-            "signals": {name: round(value, 6) for name, value in self.signals.items()},
-            "updated_at": self.updated_at,
-            "structural": self.structural,
-        }
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "TopicEdge":
-        """Build a topic edge from stored JSON data."""
-
-        raw_signals = payload.get("signals", {}) or {}
-        return cls(
-            source=_clean(payload.get("source")),
-            target=_clean(payload.get("target")),
-            kind=_clean(payload.get("kind")) or "relates_to",
-            strength=float(payload.get("strength", 0.0) or 0.0),
-            signals={
-                str(name): float(value)
-                for name, value in (
-                    raw_signals.items() if isinstance(raw_signals, dict) else ()
-                )
-            },
-            updated_at=_clean(payload.get("updated_at")),
-            structural=bool(payload.get("structural", False)),
-        )
-
-
-@dataclass(slots=True)
 class TopicDecision:
     """Record one stage-1 outcome so replay never re-runs classifier inference."""
 
@@ -474,171 +302,6 @@ class TopicDecision:
             partition=dict(raw_partition) if isinstance(raw_partition, dict) else None,
             note=str(payload.get("note", "")),
         )
-
-
-@dataclass(slots=True)
-class TopicState:
-    """Hold the whole topic graph for one session's main transcript."""
-
-    active_topic_id: str | None = None
-    nodes: dict[str, TopicNode] = field(default_factory=dict)
-    edges: list[TopicEdge] = field(default_factory=list)
-    decisions: list[TopicDecision] = field(default_factory=list)
-    frame_version: int = TOPIC_FRAME_VERSION
-
-    def active_node(self) -> TopicNode | None:
-        """Return the ACTIVE node, or None when the graph needs repair."""
-
-        if self.active_topic_id is None:
-            return None
-        node = self.nodes.get(self.active_topic_id)
-        return node if node is not None and node.status == "active" else None
-
-    def edge(self, source: str, target: str, kind: str) -> TopicEdge | None:
-        """Return the single edge under one (source, target, kind) identity."""
-
-        for candidate in self.edges:
-            if candidate.key == (source, target, kind):
-                return candidate
-        return None
-
-    def edges_touching(self, topic_id: str) -> list[TopicEdge]:
-        """Return every edge with `topic_id` at either end."""
-
-        return [
-            edge
-            for edge in self.edges
-            if edge.source == topic_id or edge.target == topic_id
-        ]
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert the topic state into a plain serializable dictionary."""
-
-        return {
-            "frame_version": self.frame_version,
-            "active_topic_id": self.active_topic_id,
-            "nodes": {topic_id: node.to_dict() for topic_id, node in self.nodes.items()},
-            "edges": [edge.to_dict() for edge in self.edges],
-            "decisions": [decision.to_dict() for decision in self.decisions],
-        }
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "TopicState":
-        """Build the topic state from stored JSON data.
-
-        Only *structural* corruption raises here. Anything hydrate-repair can fix
-        idempotently -- a missing active node, uncovered transcript messages -- is
-        left for `TopicService.repair_on_hydrate` (§11.5), so a crash mid-transition
-        never makes a session unloadable.
-        """
-
-        frame_version = int(payload.get("frame_version", TOPIC_FRAME_VERSION) or 0)
-        if frame_version != TOPIC_FRAME_VERSION:
-            raise ValueError(
-                f"Unsupported topic frame version: {frame_version}; "
-                f"expected {TOPIC_FRAME_VERSION}."
-            )
-        raw_nodes = payload.get("nodes", {}) or {}
-        if not isinstance(raw_nodes, dict):
-            raise ValueError("Topic nodes must be an object.")
-        nodes = {
-            str(topic_id): TopicNode.from_dict(item, topic_id=str(topic_id))
-            for topic_id, item in raw_nodes.items()
-            if isinstance(item, dict)
-        }
-        if len(nodes) != len(raw_nodes):
-            raise ValueError("Every topic node must be an object.")
-        active_nodes = [node for node in nodes.values() if node.status == "active"]
-        if len(active_nodes) > 1:
-            raise ValueError(
-                "Topic state holds more than one active node: "
-                + ", ".join(sorted(node.topic_id for node in active_nodes))
-            )
-        open_nodes = [node for node in nodes.values() if node.open_segment is not None]
-        if len(open_nodes) > 1:
-            raise ValueError(
-                "Topic state holds more than one open segment: "
-                + ", ".join(sorted(node.topic_id for node in open_nodes))
-            )
-        raw_edges = payload.get("edges", []) or []
-        if not isinstance(raw_edges, list):
-            raise ValueError("Topic edges must be an array.")
-        edges = [TopicEdge.from_dict(item) for item in raw_edges if isinstance(item, dict)]
-        seen_edges: set[tuple[str, str, str]] = set()
-        for edge in edges:
-            if edge.source not in nodes or edge.target not in nodes:
-                raise ValueError(
-                    f"Topic edge references a missing node: {edge.source}->{edge.target}"
-                )
-            if edge.key in seen_edges:
-                raise ValueError(f"Duplicate topic edge: {edge.key}")
-            seen_edges.add(edge.key)
-        raw_decisions = payload.get("decisions", []) or []
-        if not isinstance(raw_decisions, list):
-            raise ValueError("Topic decisions must be an array.")
-        return cls(
-            active_topic_id=_optional(payload.get("active_topic_id")),
-            nodes=nodes,
-            edges=edges,
-            decisions=[
-                TopicDecision.from_dict(item)
-                for item in raw_decisions
-                if isinstance(item, dict)
-            ],
-            frame_version=frame_version,
-        )
-
-
-def validate_segment_coverage(
-    state: TopicState,
-    transcript_info_ids: list[str],
-) -> None:
-    """Reject segments that cannot be resolved against the main transcript.
-
-    Segments are views, so a segment naming an information ID the transcript does
-    not hold, running backwards, or overlapping another node's is genuine
-    corruption rather than something repair can reconcile (`T2`).
-    """
-
-    position = {info_id: index for index, info_id in enumerate(transcript_info_ids)}
-    total = len(transcript_info_ids)
-    spans: list[tuple[int, int, str]] = []
-    for node in state.nodes.values():
-        for segment in node.segments:
-            if segment.is_empty:
-                if not segment.is_open:
-                    raise ValueError(
-                        f"Topic '{node.topic_id}' holds an empty sealed segment."
-                    )
-                continue
-            if segment.first_info_id not in position:
-                raise ValueError(
-                    f"Topic '{node.topic_id}' segment references an unknown message: "
-                    f"{segment.first_info_id}"
-                )
-            start = position[segment.first_info_id]
-            if segment.is_open:
-                end = total - 1
-            else:
-                if segment.last_info_id not in position:
-                    raise ValueError(
-                        f"Topic '{node.topic_id}' segment references an unknown message: "
-                        f"{segment.last_info_id}"
-                    )
-                end = position[segment.last_info_id]
-            if end < start:
-                raise ValueError(
-                    f"Topic '{node.topic_id}' holds a segment that runs backwards."
-                )
-            spans.append((start, end, node.topic_id))
-    spans.sort()
-    for (start, end, topic_id), (next_start, _, next_topic_id) in zip(
-        spans, spans[1:], strict=False
-    ):
-        if next_start <= end:
-            raise ValueError(
-                f"Topic segments overlap between '{topic_id}' and '{next_topic_id}'."
-            )
 
 
 def resolve_segment_indices(

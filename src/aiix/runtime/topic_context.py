@@ -1,8 +1,8 @@
 """Compose the model-facing topic context frame (§5).
 
 The composer never renders a provider prompt. It resolves the ACTIVE topic's
-thread and hands `AgenticContextEngineer` ordered `InstructionBlock`s, so ACE
-stays the single prompt-producing boundary. The block bodies live here rather
+thread and hands `AgenticContextEngineer` the focused topic plus ordered `graph`
+`PromptPart`s, so ACE stays the single prompt-producing boundary. The block bodies live here rather
 than in `config/prompts/` on purpose: they are structured renderings of stored
 data, like the workflow module's `render_context`, not free-form behavioral text.
 """
@@ -12,9 +12,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from aiix.config.topic_context import TopicContextSettings
-from aiix.domain.inference import InstructionBlock
+from aiix.domain.context_graph import PromptPart
 from aiix.domain.models import MessageRecord, SessionRecord
-from aiix.domain.topics import TopicNode, TopicState
+from aiix.domain.context_graph import ContextGraph, TopicNode
 from aiix.orchestration.topic_service import TopicService
 
 TOPIC_FRAME_MARKER = "topic_transition"
@@ -26,7 +26,8 @@ class TopicContextFrame:
 
     active_topic_id: str
     thread_message_ids: tuple[str, ...]
-    blocks: tuple[InstructionBlock, ...]
+    parts: tuple[PromptPart, ...]
+    active_topic_title: str = ""
 
 
 class TopicContextComposer:
@@ -54,45 +55,49 @@ class TopicContextComposer:
     ) -> TopicContextFrame | None:
         """Build the frame for one inference, or `None` for an unseeded graph."""
 
-        state = session.topics
+        state = session.main_context_graph()
         if state is None:
             return None
-        active = state.active_node()
+        active = state.focus_node()
         if active is None:
             return None
         thread = self.thread(session)
-        blocks: list[InstructionBlock] = []
+        parts: list[PromptPart] = []
         index_block = self._render_index(session)
         if index_block:
-            blocks.append(
-                InstructionBlock(
+            parts.append(
+                PromptPart(
                     kind="topic_index",
                     source=f"topics:{session.session_id}",
                     content=index_block,
+                    section="graph",
                 )
             )
         results_block = self._render_results(session)
         if results_block:
-            blocks.append(
-                InstructionBlock(
+            parts.append(
+                PromptPart(
                     kind="topic_results",
                     source=f"topics:{session.session_id}",
                     content=results_block,
+                    section="graph",
                 )
             )
         guidance_block = self._render_guidance(state, turn_signature)
         if guidance_block:
-            blocks.append(
-                InstructionBlock(
+            parts.append(
+                PromptPart(
                     kind="topic_guidance",
                     source=f"topics:{session.session_id}",
                     content=guidance_block,
+                    section="graph",
                 )
             )
         return TopicContextFrame(
-            active_topic_id=active.topic_id,
+            active_topic_id=active.node_id,
             thread_message_ids=tuple(record.sys.info_id for record in thread),
-            blocks=tuple(blocks),
+            parts=tuple(parts),
+            active_topic_title=active.title,
         )
 
     # -- Block bodies ----------------------------------------------------------
@@ -104,11 +109,11 @@ class TopicContextComposer:
         if not entries and not archived:
             return ""
         lines = [
-            "OTHER TOPICS (folded — retrieve with topic_expand(topic_id) only when "
+            "OTHER TOPICS (folded — retrieve with context_expand(node_id) only when "
             "needed):"
         ]
         for node in entries:
-            lines.append(f"[{node.topic_id}] {node.completion} — {self._headline(node)}")
+            lines.append(f"[{node.node_id}] {node.completion} — {self._headline(node)}")
         if archived:
             lines.append(f"(+{archived} archived topics not listed)")
         return "\n".join(lines)
@@ -132,7 +137,7 @@ class TopicContextComposer:
             return ""
         lines = ["RECENT TOPIC RESULTS (work that finished while this topic was folded):"]
         for node in nodes:
-            lines.append(f"[{node.topic_id}] {node.title} ({node.completion})")
+            lines.append(f"[{node.node_id}] {node.title} ({node.completion})")
             if node.summary.goal:
                 lines.append(f"  goal: {node.summary.goal}")
             if node.summary.approach:
@@ -145,7 +150,7 @@ class TopicContextComposer:
 
     def _render_guidance(
         self,
-        state: TopicState,
+        state: ContextGraph,
         turn_signature: str | None,
     ) -> str:
         """Render this turn's transition narration instruction (§5.3).
@@ -168,13 +173,13 @@ class TopicContextComposer:
         )
         if decision is None:
             return ""
-        active = state.nodes.get(str(decision.target)) if decision.target else None
+        active = state.topic(str(decision.target)) if decision.target else None
         active_label = (
-            f'[{active.topic_id}] "{active.title}"' if active is not None else "this topic"
+            f'[{active.node_id}] "{active.title}"' if active is not None else "this topic"
         )
-        previous = state.nodes.get(str(decision.folded)) if decision.folded else None
+        previous = state.topic(str(decision.folded)) if decision.folded else None
         previous_label = (
-            f'[{previous.topic_id}] "{previous.title}"'
+            f'[{previous.node_id}] "{previous.title}"'
             if previous is not None
             else "the previous topic"
         )
@@ -221,6 +226,6 @@ class TopicContextComposer:
                 f"TOPIC CONTEXT: {previous_label} outgrew its budget and was split "
                 f"into subtopics; you are continuing in {active_label}. State the split "
                 "explicitly so the user knows where the earlier work went — it is "
-                "folded, not lost, and topic_expand still reaches it."
+                "folded, not lost, and context_expand still reaches it."
             )
         return ""

@@ -29,7 +29,7 @@ EXTERNAL_MODULE = '''from enum import Enum
 import json
 from pathlib import Path
 
-from aiix.domain.inference import InstructionBlock
+from aiix.domain.context_graph import PromptPart
 from aiix.modules import ToolAudience
 from aiix.orchestration.ports import read_package
 from aiix.runtime.tool_registry import ToolDefinition, ToolResult
@@ -88,7 +88,7 @@ class DemoModule:
 
         registrar.add_context_provider(
             lambda request: (
-                InstructionBlock(
+                PromptPart(
                     kind="module_instruction",
                     source="module:demo",
                     content=f"demo setting={self.host.settings.get('label', 'missing')}",
@@ -124,14 +124,14 @@ def create_module(host):
 '''
 
 
-OFFICIAL_MODULE = '''from aiix.domain.inference import InstructionBlock
+OFFICIAL_MODULE = '''from aiix.domain.context_graph import PromptPart
 
 
 class OfficialModule:
     def register(self, registrar):
         registrar.add_context_provider(
             lambda request: (
-                InstructionBlock(
+                PromptPart(
                     kind="module_instruction",
                     source="module:official_demo",
                     content="official module active",
@@ -289,7 +289,7 @@ requires-aiix = ">=0.1,<1"
                 tools=[],
                 session_config={"agent_area": "general"},
             )
-            assert canonical.instructions[-1].content == "demo setting=configured"
+            assert canonical.system_parts()[-1].content == "demo setting=configured"
             assert "demo" in context.module_manager.loaded_module_ids()
             assert "demo" not in context.module_manager.module_errors()
 

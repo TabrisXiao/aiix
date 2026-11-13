@@ -9,7 +9,8 @@ from pathlib import Path
 
 from aiix.bootstrap import build_application
 from aiix.config.topic_context import TopicContextSettings
-from aiix.domain.topics import TopicState, TopicSummary
+from aiix.domain.context_graph import ContextGraph
+from aiix.domain.topics import TopicSummary
 from aiix.orchestration.topic_service import TopicService
 from aiix.runtime.model_gateway import ModelResponse
 from aiix.runtime.tool_gateway import DisabledToolGateway
@@ -63,7 +64,7 @@ def _test_sweep_archives_only_spent_topics(root: Path) -> None:
     )
     session_id = session.session_id
     topics.ensure_seeded(session_id, title="Live topic", abstract="Ongoing.")
-    live = str(topics.get_state(session_id).active_topic_id)
+    live = str(topics.get_state(session_id).focus_id)
 
     for index in range(4):
         app.session_service.save_message(
@@ -82,12 +83,12 @@ def _test_sweep_archives_only_spent_topics(root: Path) -> None:
         )
     state = topics.get_state(session_id)
     spent = [
-        node.topic_id
-        for node in state.nodes.values()
+        node.node_id
+        for node in state.topics()
         if node.title.startswith("Spent topic")
     ]
 
-    def age(state: TopicState, record) -> None:
+    def age(state: ContextGraph, record) -> None:
         for topic_id in spent:
             state.nodes[topic_id].updated_at = _aged(100)
         # One spent topic keeps a rejected direction; it must survive as a line.
@@ -96,14 +97,14 @@ def _test_sweep_archives_only_spent_topics(root: Path) -> None:
         state.nodes[spent[1]].stats.weighted_reference_score = 5.0
         state.decisions.clear()
 
-    app.session_service.mutate_topic_state(session_id, age)
+    app.session_service.mutate_context_graph(session_id, age)
 
     topics.sweep(session_id)
     state = topics.get_state(session_id)
     assert state.nodes[live].status != "archived", "the active topic is never archived"
     assert state.nodes[spent[1]].status == "folded", "a well-referenced topic is kept"
     archived = [
-        node.topic_id for node in state.nodes.values() if node.status == "archived"
+        node.node_id for node in state.topics() if node.status == "archived"
     ]
     assert spent[0] in archived and spent[2] in archived
 
@@ -112,7 +113,7 @@ def _test_sweep_archives_only_spent_topics(root: Path) -> None:
     record = app.session_service.get_session(session_id)
     entries, archived_count = topics.index_entries(record)
     assert archived_count == len(archived)
-    assert spent[0] not in {node.topic_id for node in entries}
+    assert spent[0] not in {node.node_id for node in entries}
     assert state.nodes[spent[0]].exclusion_note
     assert state.nodes[spent[0]].summary.results == "R"
 
@@ -133,7 +134,7 @@ def _test_candidate_memory_promotion(root: Path) -> None:
     )
     session_id = session.session_id
     topics.ensure_seeded(session_id, title="Preferences", abstract="Work.")
-    folding = str(topics.get_state(session_id).active_topic_id)
+    folding = str(topics.get_state(session_id).focus_id)
 
     topics.apply_pivot(
         session_id,
@@ -187,7 +188,7 @@ def _test_replay_reproduces_transitions(root: Path) -> None:
     app.topic_service.ensure_seeded(
         session_id, title="Data pipeline", abstract="Ingestion."
     )
-    topic_a = str(app.topic_service.get_state(session_id).active_topic_id)
+    topic_a = str(app.topic_service.get_state(session_id).focus_id)
 
     def turn(message: str, signature: str) -> None:
         record = app.session_service.get_session(session_id)
@@ -234,9 +235,9 @@ def _test_replay_reproduces_transitions(root: Path) -> None:
 
     recorded = app.session_service.get_session(session_id)
     case = ReplayProducer.from_session(recorded, "topic-replay")
-    assert "topics" in case
+    assert "context_graph" in case
     assert case["session"]["config"]["engine"] == "topic_context_engine"
-    assert [item["action"] for item in case["topics"]["decisions"]] == [
+    assert [item["action"] for item in case["context_graph"]["decisions"]] == [
         "continue",
         "pivot",
         "return",
@@ -244,7 +245,7 @@ def _test_replay_reproduces_transitions(root: Path) -> None:
 
     # The script answers the internal stages from the recording alone: the router
     # replays the transitions in order, and the fold prompts replay the summaries.
-    script = TopicReplayScript(case["topics"])
+    script = TopicReplayScript(case["context_graph"])
     assert script.enabled
     router = script.stage_for(_prompt("internal/topic_router"))
     assert router == "internal/topic_router"
@@ -290,8 +291,8 @@ def _test_replay_reproduces_transitions(root: Path) -> None:
     linear_case = ReplayProducer.from_session(
         app.session_service.get_session(linear.session_id), "linear-replay"
     )
-    assert "topics" not in linear_case
-    assert not TopicReplayScript(linear_case.get("topics")).enabled
+    assert "context_graph" not in linear_case
+    assert not TopicReplayScript(linear_case.get("context_graph")).enabled
 
 
 def _prompt(name: str) -> str:

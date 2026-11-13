@@ -55,8 +55,15 @@ def _test_server_contract() -> None:
         return [
             {
                 "origin": {"runtime_id": f"rt_{session_id}", "parent_runtime_id": None},
-                "instructions": [],
-                "messages": [{"role": "user", "content": state["content"]}],
+                "prompt": [],
+                "graph": [],
+                "path": [
+                    {
+                        "node_id": "top_root",
+                        "kind": "topic",
+                        "messages": [{"role": "user", "content": state["content"]}],
+                    }
+                ],
                 "tools": [],
             }
         ]
@@ -103,7 +110,7 @@ def _test_server_contract() -> None:
             _get(url, f"/api/context?t={token}&force=1&since={revision}")[1]
         )
         assert changed["revision"] != revision
-        assert changed["contexts"][0]["messages"][0]["content"] == "hello again"
+        assert changed["contexts"][0]["path"][0]["messages"][0]["content"] == "hello again"
 
         # The view follows a session switch on the next poll, even inside the TTL.
         state["session"] = "sess_b"
@@ -165,11 +172,11 @@ def _test_command_end_to_end() -> None:
                 for context in snapshot["contexts"]
                 if context["origin"]["runtime_id"] == session.main_runtime_id
             )
-            kinds = {block["kind"] for block in main["instructions"]}
+            kinds = {block["kind"] for block in main["prompt"]}
             assert "working_area" in kinds and "tool_instructions" in kinds
             assert main["tools"], "the main agent's tool surface must be shown"
             assert "what is in my context?" in [
-                message["content"] for message in main["messages"]
+                message["content"] for node in main["path"] for message in node["messages"]
             ]
 
             stopped = app.protocol.handle_input("/debug.context.stop").to_dict()

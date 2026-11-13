@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aiix.bootstrap import build_application
 from aiix.config.topic_context import TopicContextSettings
-from aiix.domain.inference import CanonicalInferenceContext
+from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.runtime.model_gateway import ModelResponse
 from aiix.runtime.tool_gateway import DisabledToolGateway
 from aiix.runtime.topic_agent import TopicAgentRuntime
@@ -20,7 +20,7 @@ class ScriptedGateway:
     def __init__(self) -> None:
         self.internal: list[dict[str, object]] = []
         self.replies: list[str] = []
-        self.contexts: list[CanonicalInferenceContext] = []
+        self.contexts: list[ContextSnapshot] = []
         self.internal_prompts: list[str] = []
 
     def start(self) -> None:
@@ -35,7 +35,7 @@ class ScriptedGateway:
             content=json.dumps(payload)
         )
 
-    def complete_context(self, context: CanonicalInferenceContext) -> ModelResponse:
+    def complete_context(self, context: ContextSnapshot) -> ModelResponse:
         self.contexts.append(context)
         text = self.replies.pop(0) if self.replies else "acknowledged"
         return ModelResponse(content=text)
@@ -67,7 +67,7 @@ def _run(context, gateway, session_id, message, signature) -> None:
 def _blocks(context_snapshot, kind: str) -> list[str]:
     return [
         block.content
-        for block in context_snapshot.instructions
+        for block in context_snapshot.system_parts()
         if block.kind == kind
     ]
 
@@ -94,14 +94,16 @@ def _test_linear_sessions_are_untouched(root: Path) -> None:
     gateway.replies = ["hello there"]
     _run(app, gateway, session.session_id, "first question", "sig_1")
 
-    assert app.session_service.get_topic_state(session.session_id) is None
+    assert app.session_service.get_context_graph(session.session_id) is None
     snapshot = gateway.contexts[-1]
     assert not [
-        block for block in snapshot.instructions if block.kind.startswith("topic_")
+        block for block in snapshot.system_parts() if block.kind.startswith("topic_")
     ]
     # No classifier inference is spent on a linear session.
     assert gateway.internal_prompts == []
-    assert "topics" not in session.to_dict()
+    assert all(
+        "context_graph" not in agent for agent in session.to_dict()["agents"].values()
+    )
 
 
 def _test_continue_pivot_and_thread_filtering(root: Path) -> None:
@@ -115,7 +117,7 @@ def _test_continue_pivot_and_thread_filtering(root: Path) -> None:
     app.topic_service.ensure_seeded(
         session_id, title="Data pipeline", abstract="Ingestion design."
     )
-    topic_a = str(app.topic_service.get_state(session_id).active_topic_id)
+    topic_a = str(app.topic_service.get_state(session_id).focus_id)
 
     gateway.replies = ["Batching in groups of 500 works well."]
     _run(app, gateway, session_id, "how should ingestion batch records?", "sig_1")
@@ -155,7 +157,7 @@ def _test_continue_pivot_and_thread_filtering(root: Path) -> None:
     )
 
     state = app.topic_service.get_state(session_id)
-    topic_b = str(state.active_topic_id)
+    topic_b = str(state.focus_id)
     assert topic_b != topic_a
     assert state.nodes[topic_a].status == "folded"
     assert state.nodes[topic_a].summary.results == "Chose batches of 500."
@@ -174,7 +176,7 @@ def _test_continue_pivot_and_thread_filtering(root: Path) -> None:
     assert index and topic_a in index[0]
     assert guidance and "pivoted" in guidance[0]
     assert "Open your reply with an explicit statement" in guidance[0]
-    kinds = [block.kind for block in snapshot.instructions]
+    kinds = [block.kind for block in snapshot.system_parts()]
     assert kinds.index("behavior_guide") < kinds.index("topic_index")
     assert kinds.index("topic_index") < kinds.index("topic_guidance")
 
@@ -193,7 +195,7 @@ def _test_continue_pivot_and_thread_filtering(root: Path) -> None:
     _run(app, gateway, session_id, "ok, back to the ingestion work", "sig_3")
 
     state = app.topic_service.get_state(session_id)
-    assert state.active_topic_id == topic_a
+    assert state.focus_id == topic_a
     assert state.nodes[topic_a].stats.revisit_count == 1
 
     snapshot = gateway.contexts[-1]
@@ -218,7 +220,7 @@ def _test_downgrade_and_failure_fallbacks(root: Path) -> None:
     app.topic_service.apply_pivot(
         session_id, title="Second", abstract="Another line of work.", summary=None
     )
-    before = str(app.topic_service.get_state(session_id).active_topic_id)
+    before = str(app.topic_service.get_state(session_id).focus_id)
 
     # Below the confidence floor: downgraded to CONTINUE with an explicit note.
     gateway.internal = [
@@ -232,7 +234,7 @@ def _test_downgrade_and_failure_fallbacks(root: Path) -> None:
     _run(app, gateway, session_id, "a long, ambiguous message " * 8, "sig_1")
 
     state = app.topic_service.get_state(session_id)
-    assert state.active_topic_id == before
+    assert state.focus_id == before
     decision = state.decisions[-1]
     assert decision.action == "continue" and decision.downgraded
     guidance = _blocks(gateway.contexts[-1], "topic_guidance")
@@ -243,7 +245,7 @@ def _test_downgrade_and_failure_fallbacks(root: Path) -> None:
     gateway.replies = ["still here"]
     _run(app, gateway, session_id, "another long ambiguous message " * 8, "sig_2")
     state = app.topic_service.get_state(session_id)
-    assert state.active_topic_id == before
+    assert state.focus_id == before
     assert state.decisions[-1].source == "heuristic"
 
     # An unknown return target is refused rather than applied.
@@ -253,7 +255,7 @@ def _test_downgrade_and_failure_fallbacks(root: Path) -> None:
     gateway.replies = ["carrying on"]
     _run(app, gateway, session_id, "back to the thing we discussed " * 6, "sig_3")
     state = app.topic_service.get_state(session_id)
-    assert state.active_topic_id == before
+    assert state.focus_id == before
     assert state.decisions[-1].action == "continue"
     assert state.decisions[-1].downgraded
 
@@ -271,12 +273,12 @@ def _test_triage_seeds_first_topic(root: Path) -> None:
         session_id, title="Ingestion design", abstract="Seeded by triage.", origin="triage"
     )
     state = app.topic_service.get_state(session_id)
-    node = state.nodes[str(state.active_topic_id)]
+    node = state.nodes[str(state.focus_id)]
     assert node.origin == "triage" and node.title == "Ingestion design"
 
     # Seeding is idempotent: a second call must not create a second topic.
     app.topic_service.ensure_seeded(session_id, title="Ignored")
-    assert len(app.topic_service.get_state(session_id).nodes) == 1
+    assert len(app.topic_service.get_state(session_id).topics()) == 1
 
 
 def _test_settings_come_from_the_workspace(root: Path) -> None:

@@ -1,4 +1,4 @@
-"""Build and dump canonical contexts for persisted session agents."""
+"""Build and dump context snapshots for persisted session agents."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from aiix.bootstrap import ApplicationContext, build_application
 from aiix.config.agent_areas import AgentAreaRegistryError, select_area_tools
 from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
 from aiix.config.prompt_collection import PromptCollection
+from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.domain.inference import (
-    CanonicalInferenceContext,
     CanonicalMessage,
     CanonicalToolCall,
     InformationMetadata,
@@ -113,11 +113,11 @@ def _appended_info_id(runtime_id: str, messages: list[CanonicalMessage]) -> str:
     return candidate
 
 
-def build_session_canonical_contexts(
+def build_session_context_snapshots(
     workspace: Path,
     session_id: str,
-) -> list[CanonicalInferenceContext]:
-    """Build one canonical provider-neutral context for every session agent."""
+) -> list[ContextSnapshot]:
+    """Build one context snapshot for every session agent."""
 
     resolved_workspace = workspace.expanduser().resolve()
     normalized_session_id = session_id.removesuffix(".json").strip()
@@ -170,7 +170,7 @@ def build_session_canonical_contexts(
             memory_service=application.memory_service,
             module_manager=application.module_manager,
         )
-        contexts: list[CanonicalInferenceContext] = []
+        contexts: list[ContextSnapshot] = []
         for agent in session.agents.values():
             frame = None
             source_messages = agent.messages
@@ -183,7 +183,7 @@ def build_session_canonical_contexts(
                 last_turn = next(
                     (
                         decision.turn_signature
-                        for decision in reversed(session.topics.decisions)
+                        for decision in reversed(session.main_context_graph().decisions)
                         if decision.turn_signature
                     ),
                     None,
@@ -232,11 +232,11 @@ def build_session_inference_context(
     workspace: Path,
     session_id: str,
 ) -> list[dict[str, Any]]:
-    """Return serialized canonical contexts for all agents in one session."""
+    """Return serialized context snapshots for all agents in one session."""
 
     return [
         context.to_dict()
-        for context in build_session_canonical_contexts(workspace, session_id)
+        for context in build_session_context_snapshots(workspace, session_id)
     ]
 
 
@@ -245,7 +245,7 @@ def dump_session_inference_context(
     session_id: str,
     destination: Path,
 ) -> Path:
-    """Write only canonical contexts for all agents as formatted JSON."""
+    """Write only context snapshots for all agents as formatted JSON."""
 
     return _write_json(
         destination, build_session_inference_context(workspace, session_id)
@@ -258,7 +258,7 @@ def build_session_model_payloads(
 ) -> list[dict[str, Any]]:
     """Return the provider request body each agent's next inference would send.
 
-    This is one step past the canonical dump: every context is translated by the
+    This is one step past the snapshot dump: every context is translated by the
     adapter its own model selects, so the result is the JSON the API would receive
     rather than the provider-neutral record behind it. Nothing is sent, and a model
     whose adapter cannot be resolved reports that instead of failing the dump.
@@ -266,7 +266,7 @@ def build_session_model_payloads(
 
     secret_store = InMemorySecretStore()
     payloads: list[dict[str, Any]] = []
-    for context in build_session_canonical_contexts(workspace, session_id):
+    for context in build_session_context_snapshots(workspace, session_id):
         entry: dict[str, Any] = {
             "session_id": context.origin.session_id,
             "runtime_id": context.origin.runtime_id,
@@ -332,7 +332,7 @@ def build_session_topic_context(
         composer = TopicContextComposer(application.topic_service)
         # Guidance is written per turn rather than stored, so the dump replays the
         # most recent recorded turn to show the narration the last inference had.
-        state = session.topics
+        state = session.main_context_graph()
         last_turn = next(
             (
                 decision.turn_signature
@@ -355,14 +355,7 @@ def build_session_topic_context(
             "frame": {
                 "active_topic_id": frame.active_topic_id,
                 "thread_message_ids": list(frame.thread_message_ids),
-                "blocks": [
-                    {
-                        "kind": block.kind,
-                        "source": block.source,
-                        "content": block.content,
-                    }
-                    for block in frame.blocks
-                ],
+                "parts": [part.to_dict() for part in frame.parts],
             },
             "thread": [
                 {

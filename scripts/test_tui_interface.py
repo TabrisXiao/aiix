@@ -146,7 +146,7 @@ def _seed_session(
             }
         )
     payload = {
-        "schema_version": 11,
+        "schema_version": 12,
         "session_id": session_id,
         "title": title,
         "status": "idle",

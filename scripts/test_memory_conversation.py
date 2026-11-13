@@ -134,7 +134,7 @@ def _test_topic_fold_records_conversation(root: Path) -> None:
         sid = session.session_id
         topics = app.topic_service
         topics.ensure_seeded(sid, title="Memory design", abstract="Designing memory classes.")
-        first = str(topics.get_state(sid).active_topic_id)
+        first = str(topics.get_state(sid).focus_id)
         _say(app, session, "user", "Let us design the memory classes.")
 
         # Without the write lease nothing is recorded.
@@ -142,7 +142,7 @@ def _test_topic_fold_records_conversation(root: Path) -> None:
         assert app.memory_service.list_items("conversation") == []
 
         assert app.memory_service.claim(sid)
-        second = str(topics.get_state(sid).active_topic_id)
+        second = str(topics.get_state(sid).focus_id)
         _say(app, session, "user", "Now the gateway models.")
         topics.apply_return(sid, target_topic_id=first)
         assert app.memory_service.list_items("conversation") == [
@@ -150,7 +150,7 @@ def _test_topic_fold_records_conversation(root: Path) -> None:
         ]
         # An empty topic folding records nothing.
         topics.apply_pivot(sid, title="Empty", abstract="Never used.")
-        empty = str(topics.get_state(sid).active_topic_id)
+        empty = str(topics.get_state(sid).focus_id)
         topics.apply_return(sid, target_topic_id=first)
         assert all(item.ref != f"{sid}#{empty}" for item in app.memory_service.list_items("conversation"))
 
@@ -451,7 +451,7 @@ def _test_fold_promotes_candidates(root: Path) -> None:
         sid = session.session_id
         topics = app.topic_service
         topics.ensure_seeded(sid, title="Preferences", abstract="Working preferences.")
-        folding = str(topics.get_state(sid).active_topic_id)
+        folding = str(topics.get_state(sid).focus_id)
         _say(app, session, "user", "I prefer short answers; we deploy on Fridays.")
         assert app.memory_service.claim(sid)
         gateway.filings.extend(

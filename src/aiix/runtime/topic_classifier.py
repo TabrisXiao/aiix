@@ -17,7 +17,7 @@ from typing import Any
 from aiix.config.prompt_collection import PromptCollection
 from aiix.config.topic_context import TopicContextSettings
 from aiix.domain.models import MessageRecord
-from aiix.domain.topics import TopicNode, TopicState
+from aiix.domain.context_graph import ContextGraph, TopicNode
 from aiix.runtime.model_gateway import ModelGateway, ModelMessage
 
 # A session with one topic has nothing to return to and nothing to roll back, so the
@@ -89,14 +89,14 @@ def extract_json_object(raw_content: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def render_topic_index(state: TopicState, *, limit: int, abstract_chars: int) -> str:
+def render_topic_index(state: ContextGraph, *, limit: int, abstract_chars: int) -> str:
     """Render the folded index the classifier chooses RETURN targets from."""
 
-    active_id = state.active_topic_id
+    active_id = state.focus_id
     entries = [
         node
-        for node in state.nodes.values()
-        if node.status == "folded" and node.topic_id != active_id
+        for node in state.topics()
+        if node.status == "folded" and node.node_id != active_id
     ]
     entries.sort(
         key=lambda node: (node.stats.weighted_reference_score, node.updated_at),
@@ -105,7 +105,7 @@ def render_topic_index(state: TopicState, *, limit: int, abstract_chars: int) ->
     if not entries:
         return "(no other topics yet)"
     return "\n".join(
-        f"[{node.topic_id}] {node.completion} — {node.title}: "
+        f"[{node.node_id}] {node.completion} — {node.title}: "
         f"{node.abstract.strip()[:abstract_chars]}"
         for node in entries[:limit]
     )
@@ -168,7 +168,7 @@ class TopicClassifier(_InternalInference):
     def classify(
         self,
         *,
-        state: TopicState,
+        state: ContextGraph,
         thread: list[MessageRecord],
         user_message: str,
         session_config: dict[str, Any],
@@ -189,7 +189,7 @@ class TopicClassifier(_InternalInference):
                 action="continue", confidence=1.0, source="policy", note=skip
             )
 
-        active = state.active_node()
+        active = state.focus_node()
         payload = self._complete(
             session_config=session_config,
             prompt_name="internal/topic_router",
@@ -214,7 +214,7 @@ class TopicClassifier(_InternalInference):
     def _skip_reason(
         self,
         *,
-        state: TopicState,
+        state: ContextGraph,
         user_message: str,
         input_role: str,
         input_origin: str,
@@ -225,14 +225,14 @@ class TopicClassifier(_InternalInference):
             # Workflow-driver inputs, subagent reports, and system notes are
             # continuations of the active topic by definition.
             return f"input origin '{input_origin}' continues the active topic"
-        if len(state.nodes) < 2 and len(user_message) < _PIVOT_LENGTH_FLOOR:
+        if len(state.topics()) < 2 and len(user_message) < _PIVOT_LENGTH_FLOOR:
             return "nothing to return to and the message is too short to pivot"
         return None
 
     def _user_prompt(
         self,
         *,
-        state: TopicState,
+        state: ContextGraph,
         active: TopicNode | None,
         thread: list[MessageRecord],
         user_message: str,
@@ -249,7 +249,7 @@ class TopicClassifier(_InternalInference):
         sections = [
             "Active topic:",
             (
-                f"[{active.topic_id}] {active.title}: {active.abstract}"
+                f"[{active.node_id}] {active.title}: {active.abstract}"
                 if active is not None
                 else "(none)"
             ),
@@ -275,7 +275,7 @@ class TopicClassifier(_InternalInference):
     def _validate(
         self,
         payload: dict[str, Any],
-        state: TopicState,
+        state: ContextGraph,
         rollback_candidates: tuple[str, ...],
     ) -> TopicClassification:
         """Turn raw classifier output into a decision the graph can apply."""
@@ -298,7 +298,7 @@ class TopicClassifier(_InternalInference):
         )
 
         if action == "rollback":
-            if target_id not in state.nodes or target_id not in rollback_candidates:
+            if state.topic(target_id) is None or target_id not in rollback_candidates:
                 return TopicClassification(
                     action="continue",
                     confidence=confidence,
@@ -315,7 +315,7 @@ class TopicClassifier(_InternalInference):
             )
 
         if action == "return":
-            if target_id not in state.nodes:
+            if state.topic(target_id) is None:
                 return TopicClassification(
                     action="continue",
                     confidence=confidence,

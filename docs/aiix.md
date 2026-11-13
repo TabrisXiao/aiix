@@ -344,9 +344,13 @@ The normal chat path is:
    runtime's `AgentRuntime` engine.
 6. `AgentRuntime` persists the input, captures eligible memory, rebuilds the
    agent's canonical conversation, and enters the model/tool loop.
-7. `AgenticContextEngineer` assembles ordered prompt blocks, enabled memory blocks,
-   canonical messages, tool definitions, origin, target model, and options into a
-   provider-neutral `CanonicalInferenceContext`.
+7. `AgenticContextEngineer` assembles a provider-neutral `ContextSnapshot`
+   (`domain/context_snapshot.py`): the prompt node's ordered `PromptPart`s
+   (`instructions` and `custom` memory/module content), its tool definitions, the
+   active path (the conversation's topic node with its canonical messages), any
+   `graph` parts rendered from nodes off the path, and origin, target, and options.
+   `ContextSnapshot.project()` lowers it into the one linear request adapters read:
+   system text (prompt parts, then graph parts), messages, and tools.
 8. `RoutingModelGateway` chooses the configured provider adapter. The adapter alone
    translates to OpenAI Chat Completions, OpenAI Responses, or Anthropic messages and
    translates the response back to `ModelResponse`.
@@ -675,7 +679,7 @@ Nested agent JSON is deliberately sparse. It does not repeat its map-key
 alone persist a `profile`. Optional `appended_message`, `parent_runtime_id`, and
 `task_name` keys are omitted when absent. `SessionService` rehydrates the complete
 in-memory `AgentRecord` from the session envelope and current model catalog whenever
-it loads a session, so runtime and canonical inference contexts still receive the
+it loads a session, so runtime and context snapshots still receive the
 resolved identity, workspace, adapter, and credential selector.
 
 The session schema is a hard cutover: unsupported schema versions are ignored rather
@@ -690,10 +694,17 @@ responses, thread state, request graphs, or agent transcripts.
 
 ### Topic state
 
-A session running `topic_context_engine` carries one extra section, `topics`, and
-sessions running the `normal_engine` default do not have it at all. It holds the topic
-nodes, their directed edges, and a bounded decision log for the **main transcript
-only**; child agents never carry topic segments, and the graph never spans sessions.
+Topics live in the main agent's **context graph** (`AgentRecord.context_graph`,
+`domain/context_graph.py`; design in `docs/context-graph-design.md`). A session
+running `topic_context_engine` seeds it on its first topic; `normal_engine` sessions
+and child agents do not carry one yet, and the graph never spans sessions. The graph
+holds the prompt root, `TopicNode`s contained by it, their directed semantic edges
+(`subtask_of`, `relates_to`, `blocked_by` between topics; subdivision's are
+`structural`), the focus (the ACTIVE topic), and a bounded decision log. Its
+references are views over the agent's own transcript, and both are validated
+together when a session loads. Session schema 12 introduced it with no converter:
+sessions saved under schema 11 (with a session-level `topics` section) are ignored
+as unsupported.
 
 A topic owns no messages. It owns ordered, non-overlapping **segments** — views over
 the flat, append-only transcript that already exists. Folding, unfolding, rollback
@@ -711,7 +722,8 @@ keep an empty open segment, and absorb uncovered messages into the active topic.
 
 Topic mutations are read-modify-writes of the same self-contained record, so they run
 under the same `SessionService` lock as every other session write, through one
-primitive: `mutate_topic_state`. That primitive re-validates the graph before saving,
+primitive: `mutate_context_graph` (read with `get_context_graph`). That primitive
+seeds a missing graph with its prompt root and re-validates it before saving,
 because a session whose stored JSON no longer parses is not merely wrong — the
 repository skips unsupported files, so an invalid write would erase the session from
 every listing.
@@ -785,18 +797,25 @@ ends with the frontend process.
 
 `PromptCollection` resolves safe nested Markdown assets under `config/prompts`.
 `AgenticContextEngineer` is the single prompt-producing boundary. For each inference
-it emits canonical instruction blocks in this order:
+it emits the prompt node's parts in this order:
 
 1. the selected working-area prompt from `prompts/areas/`;
 2. the main-agent or subagent behavior guide from `prompts/behaviors/`;
 3. dynamic injection notes such as user instructions, memory, and module context;
 4. audience-specific tool-call instructions from `prompts/tools/`.
 
+Remembered behavior, other sessions' conversation memory, and module context are the
+`custom` section; everything else is `instructions`. Topic index, results, and
+guidance are `graph` parts and are projected *after* every prompt part, so the stable
+prompt prefix does not change when the topic graph does.
+
 The prompt assets define behavior and working direction without persona declarations.
 Tool names, descriptions, and JSON schemas remain structured `ToolDefinition` values
-and are not duplicated in Markdown. `CanonicalInferenceContext` preserves each
-instruction block's kind and source before provider adapters render the final system
-prompt.
+and are not duplicated in Markdown. `ContextSnapshot` preserves each prompt part's
+kind, source, and section before its projection renders the final system prompt.
+The snapshot is the per-inference view of the context graph designed in
+`docs/context-graph-design.md`; until sessions persist that graph, the engine
+supplies the single path node (`top_root`, or the ACTIVE topic) directly.
 
 Configured model adapters are strict:
 
@@ -836,7 +855,7 @@ OS vault right before the request, since startup seeds only the model's key. A
 provider without an admin key, or whose query fails, is reported in
 `info.cost.report` rather than failing the request.
 
-Context usage is measured, not estimated. The canonical context is translated into
+Context usage is measured, not estimated. The context snapshot is translated into
 a different provider request per adapter, so the only faithful size is the one the
 provider reports: each main-agent model call's prompt tokens (its usage snapshot's
 `input_tokens`, cache reads and writes included). `AgentRuntime` sends it on the
@@ -1116,7 +1135,7 @@ Topic-mode sessions add:
 | Agent loop | `src/aiix/runtime/agent.py` |
 | Topic context frame | `src/aiix/domain/topics.py`, `src/aiix/orchestration/topic_service.py` |
 | Topic engine and stages | `src/aiix/runtime/topic_agent.py`, `topic_classifier.py`, `topic_context.py`, `topic_tools.py`, `topic_replay.py` |
-| Canonical context | `src/aiix/runtime/agentic_context_engineering.py`, `src/aiix/domain/inference.py` |
+| Context snapshot | `src/aiix/runtime/agentic_context_engineering.py`, `src/aiix/domain/context_snapshot.py`, `src/aiix/domain/context_graph.py`, `src/aiix/domain/inference.py` |
 | Model routing | `src/aiix/runtime/model_gateway.py`, `anthropic_gateway.py` |
 | Tools | `src/aiix/runtime/tool_registry.py`, `tool_gateway.py`, `tool_policy.py` |
 | Feature modules | `src/aiix/modules/`, official modules in `src/modules/`, `docs/modules.md` |
@@ -1145,7 +1164,8 @@ library suite; checked-in repository cases live under `tests/replays/`.
   agent. Every response preserves its exact message plus the names, arguments, and
   signatures of its tool calls;
 - `session`: the behavior configuration used to create the isolated replay session;
-- `topics`: for a topic-mode recording, the topic graph and its decision log. Because
+- `context_graph`: for a topic-mode recording, the main agent's context graph and its
+  decision log. Because
   every stage-1 outcome was persisted when it happened, replay reads the transitions
   back instead of re-running classification, and `MockAgent.complete_for_session`
   answers the `internal/topic_*` stages from that section alone. An internal call the

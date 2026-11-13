@@ -8,11 +8,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from aiix.domain.context_graph import PromptPart
 from aiix.domain.inference import (
     CanonicalMessage,
     InferenceOrigin,
     InferenceTarget,
-    InstructionBlock,
 )
 from aiix.runtime.runtime_object import RuntimeInstruction, RuntimeModule, RuntimeObject
 from aiix.runtime.tool_registry import (
@@ -53,10 +53,14 @@ class ModuleContextRequest:
 
 @runtime_checkable
 class ContextProvider(Protocol):
-    """Contribute provider-neutral instruction blocks to one model inference."""
+    """Contribute prompt parts to one model inference.
 
-    def contribute(self, request: ModuleContextRequest) -> Iterable[InstructionBlock]:
-        """Return zero or more canonical instruction blocks."""
+    Parts are filed as the prompt node's `custom` content whatever section they
+    were built with.
+    """
+
+    def contribute(self, request: ModuleContextRequest) -> Iterable[PromptPart]:
+        """Return zero or more prompt parts."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -121,7 +125,7 @@ class ToolContribution:
 @dataclass(slots=True, frozen=True)
 class ContextContribution:
     module_id: str
-    provider: ContextProvider | Callable[[ModuleContextRequest], Iterable[InstructionBlock]]
+    provider: ContextProvider | Callable[[ModuleContextRequest], Iterable[PromptPart]]
     priority: int
 
 
@@ -186,7 +190,7 @@ class ModuleRegistrar:
 
     def add_context_provider(
         self,
-        provider: ContextProvider | Callable[[ModuleContextRequest], Iterable[InstructionBlock]],
+        provider: ContextProvider | Callable[[ModuleContextRequest], Iterable[PromptPart]],
         *,
         priority: int = 100,
     ) -> None:

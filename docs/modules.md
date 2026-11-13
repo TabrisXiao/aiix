@@ -13,7 +13,7 @@ installed into a user's AIIX workspace.
 A module may contribute:
 
 - model-visible or directly callable tools;
-- provider-neutral `InstructionBlock` values added to agent context;
+- provider-neutral `PromptPart` values added to the prompt node's custom context;
 - lifecycle and health units;
 - custom runtime implementations wrapped in real AIIX `RuntimeObject` instances.
 
@@ -30,7 +30,7 @@ maintenance boundary, not a security sandbox.
 Create `src/modules/hello/module.py`:
 
 ```python
-from aiix.domain.inference import InstructionBlock
+from aiix.domain.context_graph import PromptPart
 
 
 class HelloModule:
@@ -40,7 +40,7 @@ class HelloModule:
     def register(self, registrar):
         registrar.add_context_provider(
             lambda request: (
-                InstructionBlock(
+                PromptPart(
                     kind="module_instruction",
                     source="module:hello",
                     content=str(
@@ -198,17 +198,18 @@ Handlers receive `ToolExecutionContext`. Useful fields include `signature`,
 
 A context provider is a callable or an object implementing `contribute(request)`. It
 receives a `ModuleContextRequest` containing canonical origin, target, messages, and
-a copy of session configuration. It returns `InstructionBlock` values:
+a copy of session configuration. It returns `PromptPart` values, which are filed as
+the prompt node's `custom` section:
 
 ```python
-from aiix.domain.inference import InstructionBlock
+from aiix.domain.context_graph import PromptPart
 
 
 def contribute_memory(request):
     if request.origin.parent_runtime_id is not None:
         return ()
     return (
-        InstructionBlock(
+        PromptPart(
             kind="module_memory",
             source="module:memory",
             content="Relevant stored facts...",

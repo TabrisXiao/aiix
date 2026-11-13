@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
-from aiix.domain.inference import InstructionBlock
+from aiix.domain.context_graph import PromptPart
 from aiix.domain.protocol import new_message_id
 from aiix.modules.contracts import (
     ContextContribution,
@@ -252,10 +252,10 @@ class ModuleManager(AiixUnit):
     def contribute_context(
         self,
         request: ModuleContextRequest,
-    ) -> tuple[InstructionBlock, ...]:
+    ) -> tuple[PromptPart, ...]:
         """Invoke enabled providers and validate their canonical output."""
 
-        blocks: list[InstructionBlock] = []
+        blocks: list[PromptPart] = []
         for contribution in self.context_contributions():
             provider = contribution.provider
             try:
@@ -270,13 +270,13 @@ class ModuleManager(AiixUnit):
                 raise ModuleError(
                     f"Module '{contribution.module_id}' context contribution failed: {exc}"
                 ) from exc
-            if not all(isinstance(item, InstructionBlock) for item in items):
+            if not all(isinstance(item, PromptPart) for item in items):
                 self._errors[contribution.module_id] = (
-                    "Context provider returned a non-InstructionBlock value."
+                    "Context provider returned a non-PromptPart value."
                 )
                 raise ModuleError(
                     f"Module '{contribution.module_id}' context providers must return "
-                    "InstructionBlock values."
+                    "PromptPart values."
                 )
             blocks.extend(items)
         return tuple(blocks)

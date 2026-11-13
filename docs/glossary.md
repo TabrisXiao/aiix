@@ -70,15 +70,24 @@ and add an entry here when you introduce a new one.
 
 | Term | Meaning |
 | --- | --- |
-| **Canonical context** | `CanonicalInferenceContext`: the provider-neutral request (blocks, messages, tools, target) built by `AgenticContextEngineer`. |
+| **Context snapshot** | `ContextSnapshot` (`aiix/domain/context_snapshot.py`): the frozen, provider-neutral view of one inference built by `AgenticContextEngineer` — prompt parts, tools, the active path with its messages, graph parts, target. |
+| **Projection** | `ContextSnapshot.project()`: the single lowering of a snapshot into the linear request adapters translate (system text, messages, tools). |
+| **Prompt part** | `PromptPart`: one ordered piece of system text with kind, source, and section (`instructions`, `custom`, or `graph`). |
 | **Adapter** | A provider translation layer: `openai_chat_completion`, `openai_response`, or `anthropic`. |
-| **Realized context** | The prompt a provider actually received for one model call, after the adapter translated the canonical context. Its size is the provider-reported prompt tokens (`context_tokens`), not a local count. |
+| **Realized context** | The prompt a provider actually received for one model call, after the adapter translated the context snapshot. Its size is the provider-reported prompt tokens (`context_tokens`), not a local count. |
 | **Context window** | A model's total context limit in tokens, from `core.models.<model>.context_window`. Only sizes the `ctx` display. |
 | **Usage snapshot** | Normalized token counts and estimated cost for one model call (`UsageSnapshot`). |
 | **Estimated cost** | Local cost computed from response usage and the bundled price tables; it covers only this agent's own calls. Shown as `round ~$…` / `session ~$…`. |
 | **Organization cost** | Billed spend for the whole provider organization (every key, project, and user) for one UTC day, read from the provider's admin cost API by `OrgCostService`. Shown by `/cost.today`; never mixed with estimated cost. |
 | **Admin key** | A provider organization admin credential (`openai_admin_api_key`, `claude_admin_api_key`), used only to read organization cost. A regular API key cannot read cost. |
-| **Topic / segment** | In topic mode, a topic is an ordered view over transcript segments; exactly one is ACTIVE. Topics never own messages. |
+| **Context graph** | `ContextGraph` (`aiix/domain/context_graph.py`): one agent's typed node/edge index of its context. Nodes reference content (transcript spans, child records, job spools) and never copy it. Its per-inference view is the context snapshot; design in `docs/context-graph-design.md`. |
+| **Context node** | One graph node: a `kind` (`prompt`, `topic`, `subagent`, `job`, or `module.<id>.<kind>`), title, abstract, status, one `container_id`, a kind-typed payload, and attachments. Ids are reused: `prompt`, `top_N`, the child `runtime_id`, the job `signature`. |
+| **Containment / container** | The tree formed by each node's single `container_id`, rooted at the prompt node. It alone decides nesting (subgraphs), order, and fold scope; semantic edges never do. |
+| **Exchange** | The smallest unit a node can claim or fold: one non-tool message, or one assistant message with all its tool results. |
+| **Anchor / claim** | A job or subagent node's *anchor* is the exchange that started it, where it renders in its container's thread; its *claims* are the later exchanges (polls, completions) folded into it. |
+| **Fold level** | How a node renders at one inference: `hidden`, `headline`, `summary`, or `expanded`. The per-inference assignment of levels is the *lens*. |
+| **Topic / segment** | In topic mode, a topic is a `TopicNode` in the main agent's context graph: an ordered view over transcript segments; exactly one is ACTIVE (the graph's *focus*). Topics never own messages. Retrieved with `context_expand(node_id)`. |
+| **Focus** | The context graph's ACTIVE leaf (`focus_id`): today the ACTIVE topic. The active path runs from the prompt root to it. |
 | **Fold** | Closing a topic into a summary when the conversation pivots away; lossless. |
 | **Stage 1** | Topic classification at a turn top: CONTINUE, PIVOT, RETURN, or ROLLBACK. |
 | **Memory classes** | `conversation`, `experience`, `key_info`, `terms`, `behavior`: sliding queues in the shared memory file. |

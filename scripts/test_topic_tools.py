@@ -1,4 +1,4 @@
-"""Exercise topic_expand / topic_close / topic_return and the mid-turn rebuild."""
+"""Exercise context_expand / topic_close / topic_return and the mid-turn rebuild."""
 
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ def _test_tool_surface(root: Path) -> None:
     gateway = ScriptedGateway()
     app = _application(root / "surface", gateway)
     names = {definition.name for definition in app.exec_tool_registry.list_definitions()}
-    assert {"topic_expand", "topic_close", "topic_return"} <= names
+    assert {"context_expand", "topic_close", "topic_return"} <= names
     for definition, _ in build_topic_tools(app.topic_service):
         assert definition.runtime_kind == "shell_execution"
         assert definition.tool_group == "local"
@@ -120,7 +120,7 @@ def _test_tool_surface(root: Path) -> None:
         definition.name
         for definition in app.agent_tool_registries[0].list_definitions()
     }
-    assert {"topic_expand", "topic_close", "topic_return"} <= main_names
+    assert {"context_expand", "topic_close", "topic_return"} <= main_names
 
 
 def _test_expand_returns_summary_and_thread(root: Path) -> None:
@@ -136,7 +136,7 @@ def _test_expand_returns_summary_and_thread(root: Path) -> None:
         origin="user",
         content="the folded question",
     )
-    folded = str(app.topic_service.get_state(session_id).active_topic_id)
+    folded = str(app.topic_service.get_state(session_id).focus_id)
     app.topic_service.apply_pivot(
         session_id,
         title="Second",
@@ -147,8 +147,8 @@ def _test_expand_returns_summary_and_thread(root: Path) -> None:
 
     registry = app.exec_tool_registry
     result = registry.call(
-        "topic_expand",
-        {"topic_id": folded, "reason": "need the earlier decision"},
+        "context_expand",
+        {"node_id": folded, "reason": "need the earlier decision"},
         _context(session_id),
     )
     assert result.success
@@ -164,16 +164,20 @@ def _test_expand_returns_summary_and_thread(root: Path) -> None:
     assert entry.used is None
 
     missing = registry.call(
-        "topic_expand", {"topic_id": "top_nope", "reason": "x"}, _context(session_id)
+        "context_expand", {"node_id": "top_nope", "reason": "x"}, _context(session_id)
     )
-    assert not missing.success and "Unknown topic" in str(missing.error)
+    assert not missing.success and "Unknown context node" in str(missing.error)
+    root_node = registry.call(
+        "context_expand", {"node_id": "prompt", "reason": "x"}, _context(session_id)
+    )
+    assert not root_node.success, "the prompt root is not an expandable node"
 
 
 def _test_close_and_return_move_the_frame(root: Path) -> None:
     gateway = ScriptedGateway()
     app = _application(root / "move", gateway)
     session_id = _topic_session(app)
-    first = str(app.topic_service.get_state(session_id).active_topic_id)
+    first = str(app.topic_service.get_state(session_id).focus_id)
     registry = app.exec_tool_registry
 
     closed = registry.call(
@@ -199,7 +203,7 @@ def _test_close_and_return_move_the_frame(root: Path) -> None:
     assert state.nodes[first].completion == "done"
     assert state.nodes[first].exclusion_note == "Rejected the queue-based design."
     assert state.nodes[first].candidate_memories[0].content == "Wants short summaries."
-    fresh = str(state.active_topic_id)
+    fresh = str(state.focus_id)
     assert fresh != first
 
     resumed = registry.call(
@@ -208,7 +212,7 @@ def _test_close_and_return_move_the_frame(root: Path) -> None:
     assert resumed.success
     assert resumed.output[TOPIC_FRAME_MARKER]["action"] == "return"
     state = app.topic_service.get_state(session_id)
-    assert state.active_topic_id == first
+    assert state.focus_id == first
     assert state.nodes[fresh].status == "folded"
 
     rejected = registry.call("topic_close", {}, _context(session_id, direct=True))
@@ -216,14 +220,14 @@ def _test_close_and_return_move_the_frame(root: Path) -> None:
 
     # Inside a turn the handler only stages: the engine applies it after the tool
     # batch commits, so a call with no command_call_id must not move the graph.
-    before = str(app.topic_service.get_state(session_id).active_topic_id)
+    before = str(app.topic_service.get_state(session_id).focus_id)
     staged = registry.call(
         "topic_close",
         {"summary": {"goal": "G", "approach": "A", "results": "R"}},
         _context(session_id),
     )
     assert staged.success
-    assert app.topic_service.get_state(session_id).active_topic_id == before
+    assert app.topic_service.get_state(session_id).focus_id == before
 
 
 def _test_midturn_transition_rebuilds_the_thread(root: Path) -> None:
@@ -231,7 +235,7 @@ def _test_midturn_transition_rebuilds_the_thread(root: Path) -> None:
     app = _application(root / "midturn", gateway)
     session_id = _topic_session(app, "Original topic")
     session = app.session_service.get_session(session_id)
-    first = str(app.topic_service.get_state(session_id).active_topic_id)
+    first = str(app.topic_service.get_state(session_id).focus_id)
 
     gateway.turns = [
         ModelResponse(
@@ -264,7 +268,7 @@ def _test_midturn_transition_rebuilds_the_thread(root: Path) -> None:
 
     state = app.topic_service.get_state(session_id)
     assert state.nodes[first].status == "folded"
-    assert state.active_topic_id != first
+    assert state.focus_id != first
 
     # The second inference must see the *new* topic's thread: the tool call and its
     # result stayed, complete, in the folded segment.
@@ -286,7 +290,7 @@ def _test_use_attribution(root: Path) -> None:
     app = _application(root / "attribution", gateway)
     session_id = _topic_session(app, "Schema validation")
     session = app.session_service.get_session(session_id)
-    folded = str(app.topic_service.get_state(session_id).active_topic_id)
+    folded = str(app.topic_service.get_state(session_id).focus_id)
     app.topic_service.apply_pivot(
         session_id,
         title="Deployment",
@@ -300,8 +304,8 @@ def _test_use_attribution(root: Path) -> None:
             tool_calls=[
                 RequestedToolCall(
                     id="sig_expand",
-                    name="topic_expand",
-                    arguments={"topic_id": folded, "reason": "need the library choice"},
+                    name="context_expand",
+                    arguments={"node_id": folded, "reason": "need the library choice"},
                 )
             ],
         ),
@@ -321,7 +325,7 @@ def _test_use_attribution(root: Path) -> None:
     entry = next(item for item in node.usage_log if item.event == "expand")
     assert entry.used is True
     assert node.stats.weighted_reference_score > 0.0
-    active_id = str(state.active_topic_id)
+    active_id = str(state.focus_id)
     assert state.edge(active_id, folded, "relates_to") is not None
 
 

@@ -148,8 +148,8 @@ class TopicAgentRuntime(AgentRuntime):
         """Classify one incoming message and apply the resulting transition."""
 
         session = self._session_service.get_session(session_id)
-        state = session.topics
-        if state is None or state.active_node() is None:
+        state = session.main_context_graph()
+        if state is None or state.focus_node() is None:
             return
         decision = self._classifier.classify(
             state=state,
@@ -301,7 +301,7 @@ class TopicAgentRuntime(AgentRuntime):
         if not partition:
             return target_id
         resume_id = str(partition.get("resume_child_id") or "")
-        return resume_id if resume_id in state.nodes else target_id
+        return resume_id if state.topic(resume_id) is not None else target_id
 
     def _close_summary(
         self,
@@ -311,20 +311,20 @@ class TopicAgentRuntime(AgentRuntime):
         """Summarize the topic that is about to fold, or return `None` (§6.6)."""
 
         session = self._session_service.get_session(session_id)
-        state = session.topics
-        active = state.active_node() if state is not None else None
+        state = session.main_context_graph()
+        active = state.focus_node() if state is not None else None
         if active is None:
             return None
         if not active.summary.is_empty and not active.summary.stale:
             # Re-folding a revisited node re-summarizes only when it is stale or
             # gained content, which is what makes summaries versioned rather than
             # rewritten on every pass.
-            covered = self._topics.thread_indices(session, active.topic_id)
+            covered = self._topics.thread_indices(session, active.node_id)
             if not covered:
                 return None
         return self._summarizer.summarize(
             node=active,
-            thread=self._topics.thread_records(session, active.topic_id),
+            thread=self._topics.thread_records(session, active.node_id),
             session_config=dict(session_config),
         )
 
@@ -341,11 +341,11 @@ class TopicAgentRuntime(AgentRuntime):
         """Subdivide one oversized topic, or leave it be on any failure (`T4`)."""
 
         session = self._session_service.get_session(session_id)
-        state = session.topics
+        state = session.main_context_graph()
         if state is None:
             return
-        target_id = topic_id or state.active_topic_id
-        if not target_id or target_id not in state.nodes:
+        target_id = topic_id or state.focus_id
+        if not target_id or state.topic(target_id) is None:
             return
         if not self._topics.is_oversized(session, target_id):
             return
@@ -392,7 +392,7 @@ class TopicAgentRuntime(AgentRuntime):
         """Build the ACTIVE topic's thread instead of the whole transcript (§5.2)."""
 
         session = self._session_service.get_session(session_id)
-        if runtime_id != session.main_runtime_id or session.topics is None:
+        if runtime_id != session.main_runtime_id or session.main_context_graph() is None:
             return super()._build_conversation(session_id, runtime_id)
         records = self._composer.thread(session)
         return [self._message_record_to_model_message(record) for record in records]
@@ -490,13 +490,13 @@ class TopicAgentRuntime(AgentRuntime):
 
         parts = [str(getattr(result, "response_text", "") or "")]
         session = self._session_service.get_session(session_id)
-        state = session.topics
+        state = session.main_context_graph()
         if state is None:
             return "\n".join(parts)
-        active = state.active_node()
+        active = state.focus_node()
         if active is None:
             return "\n".join(parts)
-        for record in self._topics.thread_records(session, active.topic_id)[-12:]:
+        for record in self._topics.thread_records(session, active.node_id)[-12:]:
             if record.role == "agent":
                 parts.append(record.content)
             for tool_call in record.tool_calls:

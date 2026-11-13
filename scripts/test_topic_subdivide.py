@@ -135,7 +135,7 @@ def _test_turn_start_trigger(root: Path) -> None:
     session = _topic_session(app)
     session_id = session.session_id
     topics = TopicService(app.session_service, SETTINGS)
-    parent = str(topics.get_state(session_id).active_topic_id)
+    parent = str(topics.get_state(session_id).focus_id)
     info_ids = _grow(app, session_id, 6)
     head = app.session_service.get_session(session_id).agents[
         session.main_runtime_id
@@ -157,13 +157,13 @@ def _test_turn_start_trigger(root: Path) -> None:
     assert state.nodes[parent].segments == []
     assert state.nodes[parent].abstract.startswith("The umbrella topic")
     children = [
-        node for node in state.nodes.values() if node.origin == "subdivide"
+        node for node in state.topics() if node.origin == "subdivide"
     ]
     assert len(children) == 2
-    active = str(state.active_topic_id)
-    assert active in {node.topic_id for node in children}
+    active = str(state.focus_id)
+    assert active in {node.node_id for node in children}
     for child in children:
-        edge = state.edge(child.topic_id, parent, "subtask_of")
+        edge = state.edge(child.node_id, parent, "subtask_of")
         assert edge is not None and edge.structural
 
     record = app.session_service.get_session(session_id)
@@ -202,7 +202,7 @@ def _test_return_trigger_lands_on_the_resume_child(root: Path) -> None:
     session = _topic_session(app, "Oversized target")
     session_id = session.session_id
     topics = TopicService(app.session_service, SETTINGS)
-    target = str(topics.get_state(session_id).active_topic_id)
+    target = str(topics.get_state(session_id).focus_id)
     info_ids = _grow(app, session_id, 6)
     head = app.session_service.get_session(session_id).agents[
         session.main_runtime_id
@@ -238,13 +238,13 @@ def _test_return_trigger_lands_on_the_resume_child(root: Path) -> None:
     engine.stop()
 
     state = topics.get_state(session_id)
-    assert target not in [state.active_topic_id]
+    assert target not in [state.focus_id]
     assert state.nodes[target].status == "folded"
-    active = state.nodes[str(state.active_topic_id)]
+    active = state.nodes[str(state.focus_id)]
     assert active.origin == "subdivide"
     assert active.title == "Earlier work"
     subdivide = next(item for item in state.decisions if item.action == "subdivide")
-    assert subdivide.partition["resume_child_id"] == active.topic_id
+    assert subdivide.partition["resume_child_id"] == active.node_id
 
 
 def _test_bad_partition_leaves_the_topic_alone(root: Path) -> None:
@@ -253,7 +253,7 @@ def _test_bad_partition_leaves_the_topic_alone(root: Path) -> None:
     session = _topic_session(app)
     session_id = session.session_id
     topics = TopicService(app.session_service, SETTINGS)
-    parent = str(topics.get_state(session_id).active_topic_id)
+    parent = str(topics.get_state(session_id).focus_id)
     info_ids = _grow(app, session_id, 6)
 
     # A partition that skips the head does not cover the parent's span.
@@ -290,7 +290,7 @@ def _test_bad_partition_leaves_the_topic_alone(root: Path) -> None:
     engine.stop()
 
     state = topics.get_state(session_id)
-    assert state.active_topic_id == parent
+    assert state.focus_id == parent
     assert state.nodes[parent].status == "active"
     assert not [item for item in state.decisions if item.action == "subdivide"]
 
@@ -305,7 +305,7 @@ def _test_bad_partition_leaves_the_topic_alone(root: Path) -> None:
         turn_signature="sig_2",
     )
     engine.stop()
-    assert topics.get_state(session_id).active_topic_id == parent
+    assert topics.get_state(session_id).focus_id == parent
 
 
 def _test_recursive_subdivision_and_replay(root: Path) -> None:
@@ -314,7 +314,7 @@ def _test_recursive_subdivision_and_replay(root: Path) -> None:
     session = _topic_session(app)
     session_id = session.session_id
     topics = TopicService(app.session_service, SETTINGS)
-    parent = str(topics.get_state(session_id).active_topic_id)
+    parent = str(topics.get_state(session_id).focus_id)
     info_ids = _grow(app, session_id, 8)
     head = app.session_service.get_session(session_id).agents[
         session.main_runtime_id
@@ -392,11 +392,12 @@ def _test_recursive_subdivision_and_replay(root: Path) -> None:
     head = recorded["children"][0]["first_info_id"]
 
     def seed(state, record) -> None:
-        from aiix.domain.topics import TopicNode, TopicSegment
+        from aiix.domain.context_graph import TopicNode
+        from aiix.domain.topics import TopicSegment
         from aiix.domain.protocol import utc_now_iso
 
         state.nodes[parent] = TopicNode(
-            topic_id=parent,
+            node_id=parent,
             title="Long topic",
             abstract="",
             status="active",
@@ -404,9 +405,9 @@ def _test_recursive_subdivision_and_replay(root: Path) -> None:
             updated_at=utc_now_iso(),
             segments=[TopicSegment(first_info_id=head)],
         )
-        state.active_topic_id = parent
+        state.focus_id = parent
 
-    replayed_app.session_service.mutate_topic_state(replayed.session_id, seed)
+    replayed_app.session_service.mutate_context_graph(replayed.session_id, seed)
 
     result = replay_topics.replay_subdivision(replayed.session_id, recorded)
     replay_state = replay_topics.get_state(replayed.session_id)

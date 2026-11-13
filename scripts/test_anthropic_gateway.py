@@ -8,8 +8,8 @@ import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+from aiix.domain.context_snapshot import ContextSnapshot, SnapshotNode
 from aiix.domain.inference import (
-    CanonicalInferenceContext,
     CanonicalMessage,
     CanonicalToolCall,
     CanonicalToolDefinition,
@@ -24,7 +24,7 @@ from aiix.runtime.anthropic_gateway import (
 from aiix.runtime.model_gateway import (
     ModelMessage,
     RequestedToolCall,
-    canonical_gateway_inputs,
+    projected_gateway_inputs,
 )
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.security.secret_store import InMemorySecretStore
@@ -175,7 +175,7 @@ def _test_background_completion_merges_after_tool_result() -> None:
 def _test_canonical_schema_is_json_serializable() -> None:
     """Thaw recursively frozen canonical schemas before provider encoding."""
 
-    context = CanonicalInferenceContext(
+    context = ContextSnapshot(
         origin=InferenceOrigin(
             session_id="sess_serialization",
             runtime_id="agent_coding",
@@ -187,12 +187,18 @@ def _test_canonical_schema_is_json_serializable() -> None:
             adapter_type="anthropic",
             credential_name="claude_api_key",
         ),
-        instructions=(),
-        messages=(
-            CanonicalMessage(
-                sys=InformationMetadata(info_id="info_user"),
-                role="user",
-                content="Use the nested tool schema.",
+        prompt=(),
+        path=(
+            SnapshotNode(
+                node_id="top_root",
+                kind="topic",
+                messages=(
+                    CanonicalMessage(
+                        sys=InformationMetadata(info_id="info_user"),
+                        role="user",
+                        content="Use the nested tool schema.",
+                    ),
+                ),
             ),
         ),
         tools=(
@@ -211,7 +217,7 @@ def _test_canonical_schema_is_json_serializable() -> None:
             ),
         ),
     )
-    messages, tools, system_prompt = canonical_gateway_inputs(context)
+    messages, tools, system_prompt = projected_gateway_inputs(context)
     gateway = AnthropicModelGateway(InMemorySecretStore())
     payload = gateway.build_request_payload(messages, tools, system_prompt)
     json.dumps(payload)
@@ -306,8 +312,8 @@ def _test_latest_model_request_options() -> None:
     print("latest-model request options: ok")
 
 
-def _loop_context(messages: tuple[CanonicalMessage, ...]) -> CanonicalInferenceContext:
-    return CanonicalInferenceContext(
+def _loop_context(messages: tuple[CanonicalMessage, ...]) -> ContextSnapshot:
+    return ContextSnapshot(
         origin=InferenceOrigin(
             session_id="sess_thinking",
             runtime_id="agent_main",
@@ -319,8 +325,8 @@ def _loop_context(messages: tuple[CanonicalMessage, ...]) -> CanonicalInferenceC
             adapter_type="anthropic",
             credential_name="claude_api_key",
         ),
-        instructions=(),
-        messages=messages,
+        prompt=(),
+        path=(SnapshotNode(node_id="top_root", kind="topic", messages=messages),),
         tools=(
             CanonicalToolDefinition(
                 name="lookup",

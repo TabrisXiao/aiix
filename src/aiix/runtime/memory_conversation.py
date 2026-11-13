@@ -27,7 +27,7 @@ from typing import Any, Callable
 from aiix.domain.memory import CONVERSATION, ConversationMemory
 from aiix.domain.models import MessageRecord, SessionRecord
 from aiix.domain.protocol import utc_now_iso
-from aiix.domain.topics import TopicNode
+from aiix.domain.context_graph import TopicNode
 from aiix.orchestration.session_service import SessionService
 from aiix.orchestration.topic_service import FoldedTopic, TopicService
 from aiix.runtime.memory import HISTORICAL_NOTE, SimpleMemoryService, candidate_class
@@ -200,9 +200,9 @@ class ConversationMemoryRecorder:
             self._record_stretch(session)
 
     def _record_active_topic(self, session: SessionRecord) -> None:
-        state = session.topics
-        node = state.active_node() if state is not None else None
-        if node is None or not self._topics.thread_indices(session, node.topic_id):
+        state = session.main_context_graph()
+        node = state.focus_node() if state is not None else None
+        if node is None or not self._topics.thread_indices(session, node.node_id):
             return
         abstract = node.abstract.strip() or node.summary.goal.strip()
         if not abstract:
@@ -211,7 +211,7 @@ class ConversationMemoryRecorder:
             ConversationMemory(
                 title=node.title.strip(),
                 abstract=abstract,
-                ref=f"{session.session_id}#{node.topic_id}",
+                ref=f"{session.session_id}#{node.node_id}",
             )
         )
 
@@ -234,7 +234,7 @@ class ConversationMemoryRecorder:
         if len(user_messages) < _MIN_USER_MESSAGES:
             return
         node = TopicNode(
-            topic_id="session",
+            node_id="session",
             title=session.title,
             abstract="",
             status="folded",
@@ -330,8 +330,8 @@ class ConversationMemoryRecorder:
         except Exception:  # noqa: BLE001
             return None
         if topic_id is not None:
-            state = session.topics
-            if state is None or topic_id not in state.nodes:
+            state = session.main_context_graph()
+            if state is None or state.topic(topic_id) is None:
                 return None
             records = self._topics.thread_records(session, topic_id)
             return records or None

@@ -181,8 +181,8 @@ class ReplayProducer:
             # re-running classification: `session_config` already carries
             # `engine`, and this is the decision log that reproduces it.
             **(
-                {"topics": session.topics.to_dict()}
-                if session.topics is not None
+                {"context_graph": session.main_context_graph().to_dict()}
+                if session.main_context_graph() is not None
                 else {}
             ),
             "runtime": dict(runtime_config or {}),

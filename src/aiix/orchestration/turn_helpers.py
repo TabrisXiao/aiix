@@ -62,25 +62,25 @@ def _topic_updated_payload(session) -> TopicUpdated | None:
     and the agent turn executor need it and neither owns it.
     """
 
-    state = getattr(session, "topics", None)
+    state = session.main_context_graph()
     if state is None:
         return None
-    active = state.active_node()
+    active = state.focus_node()
     if active is None:
         return None
-    folded = [node for node in state.nodes.values() if node.status == "folded"]
+    folded = [node for node in state.topics() if node.status == "folded"]
     folded.sort(
         key=lambda node: (node.stats.weighted_reference_score, node.updated_at),
         reverse=True,
     )
     last_action = state.decisions[-1].action if state.decisions else ""
     return TopicUpdated(
-        active_topic_id=active.topic_id,
+        active_topic_id=active.node_id,
         title=active.title,
         completion=active.completion,
         folded_count=len(folded),
         archived_count=sum(
-            1 for node in state.nodes.values() if node.status == "archived"
+            1 for node in state.topics() if node.status == "archived"
         ),
         last_action=last_action,
         folded_titles=tuple(node.title for node in folded[:4]),

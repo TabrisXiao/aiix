@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 
 from aiix.config.models import ModelCatalog
+from aiix.domain.context_graph import PromptPart
+from aiix.domain.context_snapshot import ContextSnapshot, SnapshotNode
 from aiix.domain.inference import (
-    CanonicalInferenceContext,
     CanonicalMessage,
     CanonicalToolCall,
     CanonicalToolDefinition,
     InferenceOrigin,
     InferenceTarget,
     InformationMetadata,
-    InstructionBlock,
 )
 from aiix.runtime.model_gateway import (
     ModelMessage,
@@ -88,9 +88,9 @@ def _tool_definition() -> ToolDefinition:
 
 def _canonical_context(
     messages: tuple[CanonicalMessage, ...],
-) -> CanonicalInferenceContext:
+) -> ContextSnapshot:
     tool = _tool_definition()
-    return CanonicalInferenceContext(
+    return ContextSnapshot(
         origin=InferenceOrigin(
             session_id="sess_response_test",
             runtime_id="agent_main",
@@ -102,14 +102,14 @@ def _canonical_context(
             adapter_type="openai_response",
             credential_name="openai_api_key",
         ),
-        instructions=(
-            InstructionBlock(
+        prompt=(
+            PromptPart(
                 kind="internal_instruction",
                 source="test",
                 content="You are a test assistant.",
             ),
         ),
-        messages=messages,
+        path=(SnapshotNode(node_id="top_root", kind="topic", messages=messages),),
         tools=(
             CanonicalToolDefinition(
                 name=tool.name,

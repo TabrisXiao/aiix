@@ -7,13 +7,13 @@ import threading
 from dataclasses import dataclass, replace
 from typing import Any
 
-from aiix.domain.inference import CanonicalInferenceContext
+from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.runtime.model_gateway import (
     ModelConfigurationError,
     ModelMessage,
     ModelResponse,
     RequestedToolCall,
-    canonical_gateway_inputs,
+    projected_gateway_inputs,
 )
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.runtime.usage_cost_plugin import (
@@ -115,11 +115,11 @@ class AnthropicModelGateway(AiixUnit):
 
     def complete_context(
         self,
-        context: CanonicalInferenceContext,
+        context: ContextSnapshot,
     ) -> ModelResponse:
         """Complete canonical context and replay active tool-loop thinking."""
 
-        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        messages, tools, system_prompt = projected_gateway_inputs(context)
         request_payload = self.build_request_payload(
             messages=messages,
             tools=tools,

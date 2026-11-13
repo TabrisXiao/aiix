@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from aiix.config.models import ModelCatalog
-from aiix.domain.inference import CanonicalInferenceContext
+from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.runtime.tool_registry import ToolDefinition
 from aiix.security.secret_store import SecretStore, load_secret_from_environment
 from aiix.runtime.usage_cost_plugin import OpenAIUsageCostPlugin, UsageCostPlugin, UsageSnapshot
@@ -72,7 +72,7 @@ def project_message_content(content: str, *, origin: str, kind: str) -> str:
 
 
 def build_provider_request_payload(
-    context: CanonicalInferenceContext,
+    context: ContextSnapshot,
     secret_store: "SecretStore",
 ) -> dict[str, Any]:
     """Return the request body the provider adapter would send for one context.
@@ -105,7 +105,7 @@ def build_provider_request_payload(
             f"'{adapter_type}'."
         )
     adapter = builder(secret_store=secret_store)
-    messages, tools, system_prompt = canonical_gateway_inputs(context)
+    messages, tools, system_prompt = projected_gateway_inputs(context)
     try:
         return adapter.build_request_payload(
             messages=messages,
@@ -117,12 +117,16 @@ def build_provider_request_payload(
         adapter.stop()
 
 
-def canonical_gateway_inputs(
-    context: CanonicalInferenceContext,
+def projected_gateway_inputs(
+    context: ContextSnapshot,
 ) -> tuple[list[ModelMessage], list[ToolDefinition], str]:
-    """Convert canonical context into provider-neutral gateway inputs."""
+    """Lower a context snapshot into provider-neutral gateway inputs.
 
-    serialized_messages = [message.to_dict() for message in context.messages]
+    The snapshot's `project()` is the single graph-to-linear step; this only maps
+    its records onto the gateway's message and tool types.
+    """
+
+    request = context.project()
     messages = [
         ModelMessage(
             role=(
@@ -147,20 +151,12 @@ def canonical_gateway_inputs(
                 RequestedToolCall(
                     id=tool_call.sys.info_id,
                     name=tool_call.name,
-                    arguments=dict(serialized_tool_call["arguments"]),
+                    arguments=tool_call.to_dict()["arguments"],
                 )
-                for tool_call, serialized_tool_call in zip(
-                    message.tool_calls,
-                    serialized_message["tool_calls"],
-                    strict=True,
-                )
+                for tool_call in message.tool_calls
             ],
         )
-        for message, serialized_message in zip(
-            context.messages,
-            serialized_messages,
-            strict=True,
-        )
+        for message in request.messages
     ]
     tools = [
         ToolDefinition(
@@ -168,9 +164,9 @@ def canonical_gateway_inputs(
             description=tool.description,
             input_schema=dict(tool.to_dict()["input_schema"]),
         )
-        for tool in context.tools
+        for tool in request.tools
     ]
-    return messages, tools, context.render_system_prompt()
+    return messages, tools, request.system_prompt
 
 
 class ModelGateway(Protocol):
@@ -187,7 +183,7 @@ class ModelGateway(Protocol):
 
     def complete_context(
         self,
-        context: CanonicalInferenceContext,
+        context: ContextSnapshot,
     ) -> ModelResponse:
         """Convert and complete one canonical inference context."""
 
@@ -295,7 +291,7 @@ class RoutingModelGateway(AiixUnit):
 
     def complete_context(
         self,
-        context: CanonicalInferenceContext,
+        context: ContextSnapshot,
     ) -> ModelResponse:
         """Route one canonical context to its selected provider adapter."""
 
@@ -309,7 +305,7 @@ class RoutingModelGateway(AiixUnit):
         complete_context = getattr(adapter, "complete_context", None)
         if callable(complete_context):
             return complete_context(context)
-        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        messages, tools, system_prompt = projected_gateway_inputs(context)
         return adapter.complete(
             messages=messages,
             tools=tools,
@@ -370,11 +366,11 @@ class _OpenAIModelGatewayBase(AiixUnit):
 
     def complete_context(
         self,
-        context: CanonicalInferenceContext,
+        context: ContextSnapshot,
     ) -> ModelResponse:
         """Convert canonical context through this OpenAI adapter."""
 
-        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        messages, tools, system_prompt = projected_gateway_inputs(context)
         return self.complete(
             messages=messages,
             tools=tools,
@@ -622,11 +618,11 @@ class OpenAIResponseModelGateway(_OpenAIModelGatewayBase):
 
     def complete_context(
         self,
-        context: CanonicalInferenceContext,
+        context: ContextSnapshot,
     ) -> ModelResponse:
         """Complete canonical context and preserve active Responses tool state."""
 
-        messages, tools, system_prompt = canonical_gateway_inputs(context)
+        messages, tools, system_prompt = projected_gateway_inputs(context)
         request_payload = self.build_request_payload(
             messages=messages,
             tools=tools,

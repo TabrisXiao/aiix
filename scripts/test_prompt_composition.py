@@ -11,12 +11,12 @@ from aiix.config.agent_areas import (
     AgentAreaRegistry,
 )
 from aiix.config.prompt_collection import PromptCollection, PromptCollectionError
+from aiix.domain.context_graph import PromptPart
 from aiix.domain.inference import (
     CanonicalMessage,
     InformationMetadata,
     InferenceOrigin,
     InferenceTarget,
-    InstructionBlock,
 )
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.tool_registry import ToolDefinition
@@ -34,7 +34,7 @@ class _Modules:
     def contribute_context(self, request):
         _ = request
         return (
-            InstructionBlock(
+            PromptPart(
                 kind="module_policy",
                 source="module:demo",
                 content="Module regulation.",
@@ -119,7 +119,22 @@ def main() -> int:
             "enable_memory": True,
         },
     )
-    assert [block.kind for block in main_context.instructions] == [
+    # The prompt node's three parts: instructions, custom content, and the tool
+    # ceiling. Memory and module context are custom; nothing is graph-rendered.
+    assert [part.section for part in main_context.prompt] == [
+        "instructions",
+        "instructions",
+        "instructions",
+        "custom",
+        "instructions",
+        "custom",
+        "custom",
+        "instructions",
+    ]
+    assert main_context.graph == ()
+    assert [tool.name for tool in main_context.tools] == ["example_tool"]
+    assert [node.node_id for node in main_context.path] == ["top_root"]
+    assert [block.kind for block in main_context.system_parts()] == [
         "working_area",
         "behavior_guide",
         "behavior_guide",
@@ -129,7 +144,7 @@ def main() -> int:
         "injection_note",
         "tool_instructions",
     ]
-    assert [block.source for block in main_context.instructions] == [
+    assert [block.source for block in main_context.system_parts()] == [
         "prompt:areas/code_review",
         "prompt:behaviors/main_agent",
         "prompt:behaviors/memory",
@@ -139,7 +154,7 @@ def main() -> int:
         "module:demo",
         "prompt:tools/main_agent",
     ]
-    assert "static analysis" in main_context.render_system_prompt().casefold()
+    assert "static analysis" in main_context.project().system_prompt.casefold()
 
     subagent_context = engineer.prepare_context(
         origin=InferenceOrigin(
@@ -157,12 +172,12 @@ def main() -> int:
             "enable_memory": False,
         },
     )
-    assert subagent_context.instructions[0].source == (
+    assert subagent_context.system_parts()[0].source == (
         "prompt:areas/software_engineering"
     )
-    assert subagent_context.instructions[1].source == "prompt:behaviors/subagent"
-    assert subagent_context.instructions[-1].source == "prompt:tools/subagent"
-    assert "CRITICAL STEPS:" in subagent_context.render_system_prompt()
+    assert subagent_context.system_parts()[1].source == "prompt:behaviors/subagent"
+    assert subagent_context.system_parts()[-1].source == "prompt:tools/subagent"
+    assert "CRITICAL STEPS:" in subagent_context.project().system_prompt
 
     print("nested prompt assets and traversal validation: ok")
     print("area, behavior, injection, and tool ordering: ok")

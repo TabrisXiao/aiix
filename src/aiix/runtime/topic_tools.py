@@ -50,20 +50,20 @@ _CANDIDATE_SCHEMA: dict[str, object] = {
     },
 }
 
-TOPIC_EXPAND_DEFINITION = ToolDefinition(
-    name="topic_expand",
+CONTEXT_EXPAND_DEFINITION = ToolDefinition(
+    name="context_expand",
     description=(
-        "Retrieve one folded topic: its summary and, when it has one, its full "
-        "thread. Use it only when the current work actually needs that topic's "
-        "detail; the index line is usually enough."
+        "Retrieve one folded context node by its id: for a topic, its summary and, "
+        "when it has one, its full thread. Use it only when the current work "
+        "actually needs that node's detail; the index line is usually enough."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            "topic_id": {"type": "string"},
+            "node_id": {"type": "string"},
             "reason": {"type": "string"},
         },
-        "required": ["topic_id", "reason"],
+        "required": ["node_id", "reason"],
     },
     concurrency_class="parallel",
 )
@@ -153,26 +153,37 @@ class TopicTools:
 
         self._topics = topic_service
 
-    # -- topic_expand ----------------------------------------------------------
+    # -- context_expand --------------------------------------------------------
 
     def expand(
         self,
         payload: dict[str, Any],
         context: ToolExecutionContext,
     ) -> ToolResult:
-        """Return one folded topic's summary and thread (read-only)."""
+        """Return one folded node's detail (read-only), routed by its kind.
 
-        session_id = _session_id(context, "topic_expand")
-        topic_id = str(payload.get("topic_id", "")).strip()
+        Only topics expand today; job and subagent nodes join with their phases.
+        """
+
+        session_id = _session_id(context, "context_expand")
+        topic_id = str(payload.get("node_id", "")).strip()
         reason = str(payload.get("reason", "")).strip()
         state = self._topics.get_state(session_id)
-        if state is None or topic_id not in state.nodes:
+        target = state.nodes.get(topic_id) if state is not None else None
+        if target is None or target.node_id == state.root_id:
             return ToolResult(
-                tool_name="topic_expand",
+                tool_name="context_expand",
                 success=False,
-                error=f"Unknown topic: {topic_id or '(missing)'}",
+                error=f"Unknown context node: {topic_id or '(missing)'}",
             )
-        node = state.nodes[topic_id]
+        node = state.topic(topic_id)
+        if node is None:
+            return ToolResult(
+                tool_name="context_expand",
+                success=False,
+                error=f"Context node '{topic_id}' is a {target.kind} node; "
+                "only topics can be expanded.",
+            )
         self._topics.note_expansion(
             session_id,
             topic_id=topic_id,
@@ -181,7 +192,8 @@ class TopicTools:
         )
         record = self._topics.get_session(session_id)
         output: dict[str, Any] = {
-            "topic_id": topic_id,
+            "node_id": topic_id,
+            "kind": node.kind,
             "title": node.title,
             "abstract": node.abstract,
             "status": node.status,
@@ -195,14 +207,14 @@ class TopicTools:
             for edge in state.edges
             if edge.structural
             and edge.target == topic_id
-            and edge.source in state.nodes
+            and state.topic(edge.source) is not None
         ]
         if children:
             # A subdivision parent is an umbrella, not a giant thread: hand back its
             # children's index lines so the agent can expand the one it needs.
             output["subtopics"] = [
                 {
-                    "topic_id": child.topic_id,
+                    "node_id": child.node_id,
                     "title": child.title,
                     "abstract": child.abstract,
                     "completion": child.completion,
@@ -211,7 +223,7 @@ class TopicTools:
             ]
         else:
             output["thread"] = self._render_thread(record, topic_id)
-        return ToolResult(tool_name="topic_expand", success=True, output=output)
+        return ToolResult(tool_name="context_expand", success=True, output=output)
 
     def _render_thread(self, record: Any, topic_id: str) -> list[dict[str, str]]:
         """Render one topic's thread tail-first, capped by its budget."""
@@ -254,13 +266,13 @@ class TopicTools:
             )
         completion = str(payload.get("completion", "done")).strip()
         state = self._topics.get_state(session_id)
-        if state is None or state.active_node() is None:
+        if state is None or state.focus_node() is None:
             return ToolResult(
                 tool_name="topic_close",
                 success=False,
                 error="This session has no active topic to close.",
             )
-        previous_id = str(state.active_topic_id)
+        previous_id = str(state.focus_id)
         marker = {
             "action": "close",
             "closed_topic_id": previous_id,
@@ -301,13 +313,13 @@ class TopicTools:
         session_id = _session_id(context, "topic_return")
         topic_id = str(payload.get("topic_id", "")).strip()
         state = self._topics.get_state(session_id)
-        if state is None or topic_id not in state.nodes:
+        if state is None or state.topic(topic_id) is None:
             return ToolResult(
                 tool_name="topic_return",
                 success=False,
                 error=f"Unknown topic: {topic_id or '(missing)'}",
             )
-        previous_id = state.active_topic_id
+        previous_id = state.focus_id
         summary = _summary_from(payload)
         marker = {
             "action": "return",
@@ -420,7 +432,7 @@ def _definitions_for(
     """Pair each definition with its bound handler."""
 
     return [
-        (TOPIC_EXPAND_DEFINITION, tools.expand),
+        (CONTEXT_EXPAND_DEFINITION, tools.expand),
         (TOPIC_CLOSE_DEFINITION, tools.close),
         (TOPIC_RETURN_DEFINITION, tools.resume),
     ]

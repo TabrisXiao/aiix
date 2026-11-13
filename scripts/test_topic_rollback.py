@@ -58,7 +58,7 @@ def _visible(gateway) -> list[str]:
 def _block(gateway, kind: str) -> str:
     return "\n".join(
         block.content
-        for block in gateway.contexts[-1].instructions
+        for block in gateway.contexts[-1].system_parts()
         if block.kind == kind
     )
 
@@ -80,7 +80,7 @@ def _worked_example(root: Path) -> None:
         title="Data pipeline",
         abstract="Designing ingestion for the analytics pipeline.",
     )
-    topic_a = str(app.topic_service.get_state(session_id).active_topic_id)
+    topic_a = str(app.topic_service.get_state(session_id).focus_id)
 
     # --- Topic A opens -------------------------------------------------------
     gateway.replies = ["Batches of 500 records fit the ingest limit."]
@@ -114,7 +114,7 @@ def _worked_example(root: Path) -> None:
         "sig_2",
     )
     state = app.topic_service.get_state(session_id)
-    topic_b = str(state.active_topic_id)
+    topic_b = str(state.focus_id)
     assert state.nodes[topic_a].status == "folded"
     assert state.edge(topic_b, topic_a, "subtask_of") is not None
     assert "how should the pipeline batch records?" not in _visible(gateway)
@@ -138,7 +138,7 @@ def _worked_example(root: Path) -> None:
     _turn(app, gateway, session_id, "ok, back to the batching work", "sig_4")
 
     state = app.topic_service.get_state(session_id)
-    assert state.active_topic_id == topic_a
+    assert state.focus_id == topic_a
     assert state.nodes[topic_b].completion == "done"
     assert state.nodes[topic_b].exclusion_note.startswith("jsonschema was rejected")
 
@@ -173,7 +173,7 @@ def _worked_example(root: Path) -> None:
         "sig_5",
     )
     state = app.topic_service.get_state(session_id)
-    mistaken = str(state.active_topic_id)
+    mistaken = str(state.focus_id)
     assert mistaken not in {topic_a, topic_b}
     assert mistaken in app.topic_service.rollback_candidates(state)
 
@@ -191,8 +191,8 @@ def _worked_example(root: Path) -> None:
     )
 
     state = app.topic_service.get_state(session_id)
-    assert mistaken not in state.nodes
-    assert state.active_topic_id == topic_a
+    assert state.topic(mistaken) is None
+    assert state.focus_id == topic_a
     assert not [
         edge for edge in state.edges if mistaken in {edge.source, edge.target}
     ]

@@ -159,7 +159,8 @@ runtime record, worker, or operation artifact is published.
   turn plain `AgentRuntime` would complete.
 - Persistence goes through repository protocols. Keep filesystem-specific behavior
   in the filesystem adapter or shell spool.
-- Provider-neutral runtime code uses `CanonicalInferenceContext`; provider-specific
+- Provider-neutral runtime code uses `ContextSnapshot` (lowered only by its
+  `project()`); provider-specific
   translation stays in model gateway adapters.
 - The frontend may persist secrets in an OS vault. The backend stores raw provider
   credentials only in `InMemorySecretStore`; do not write or emit them.
@@ -183,7 +184,7 @@ runtime record, worker, or operation artifact is published.
 | Runtime request/update semantics | `runtime/runtime_request.py` | agent instruction handling, shell/subagent result reporting, router |
 | Sessions/messages/recovery metadata | `orchestration/session_service.py` | `domain/models.py`, storage adapter, replay paths |
 | Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, shared shell execution |
-| Canonical context/memory | `runtime/agentic_context_engineering.py` | `domain/inference.py`, `memory.py`, prompt assets/areas |
+| Context snapshot/memory | `runtime/agentic_context_engineering.py` | `domain/context_snapshot.py`, `domain/context_graph.py`, `domain/inference.py`, `memory.py`, prompt assets/areas |
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |
 | Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
@@ -238,14 +239,18 @@ manager recovery/cancellation/retention.
   `src/aiix/domain/memory.py`, one shared memory file per workspace (`memory.json`,
   or `--load_memory <path>`) with an exclusive write lease, `core.memory` settings
   in `src/aiix/config/memory_settings.py`; design and status in `docs/memory.md`
-- Canonical model-facing records: `src/aiix/domain/inference.py`
+- Model-facing records: `src/aiix/domain/context_snapshot.py` (per-inference
+  snapshot), `src/aiix/domain/context_graph.py` (graph records, `PromptPart`),
+  `src/aiix/domain/inference.py` (canonical messages, tool calls, tool definitions)
 - Filesystem repositories and layout: `src/aiix/storage/filesystem.py`
 - Feature-module framework and guide: `src/aiix/modules/`, `docs/modules.md`
 - Backend defaults: `src/aiix/config/default_config.json`
 - Interface defaults: `src/aiix_interface/default_config.json`
 - Agent working areas: `src/aiix/config/agent_areas.json`
 - Area, behavior, tool, and internal prompts: `src/aiix/config/prompts/`
-- Topic frame records and engine settings: `src/aiix/domain/topics.py`,
+- Topic records and engine settings: `TopicNode` in `src/aiix/domain/context_graph.py`
+  (stored on the main agent's `AgentRecord.context_graph`), leaf records in
+  `src/aiix/domain/topics.py`,
   `src/aiix/config/topic_context.py` (reads `core.engine.topic_context_engine`)
 - Workspace architecture reference: `docs/aiix.md`
 
@@ -299,6 +304,7 @@ Focused architecture checks:
 - realized context usage (`ctx` status, `/status`): `test_context_usage.py`
 - output formatting layer (console-unsupported character folds): `test_output_format.py`
 - organization cost (`/cost.today`): `test_org_cost.py`
+- context graph records and snapshot projection: `test_context_graph.py`
 - topic context frame: `test_topic_state.py`, `test_topic_runtime.py`,
   `test_topic_tools.py`, `test_topic_subdivide.py`, `test_topic_rollback.py`,
   `test_topic_curation.py`

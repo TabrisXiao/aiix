@@ -7,9 +7,9 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from aiix.domain.inference import InformationMetadata
-from aiix.domain.topics import TopicState, validate_segment_coverage
+from aiix.domain.context_graph import ContextGraph, validate_transcript_references
 
-SESSION_SCHEMA_VERSION = 11
+SESSION_SCHEMA_VERSION = 12
 
 # Session-lifetime hosts: exactly one per session. Asking for one by kind returns the
 # session's own, creating it if the session has none yet.
@@ -251,6 +251,10 @@ class AgentRecord:
     config: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     messages: list["MessageRecord"] = field(default_factory=list)
+    # The agent's context graph: an index over `messages`, never a copy of them.
+    # Absent until the agent's engine seeds it (today: the topic context engine's
+    # main agent).
+    context_graph: ContextGraph | None = None
 
     def to_dict(self, *, is_main: bool = False) -> dict[str, Any]:
         """Convert the record into its compact nested session representation."""
@@ -271,6 +275,8 @@ class AgentRecord:
             payload["parent_runtime_id"] = self.parent_runtime_id
         if self.task_name is not None:
             payload["task_name"] = self.task_name
+        if self.context_graph is not None:
+            payload["context_graph"] = self.context_graph.to_dict()
         return payload
 
     @classmethod
@@ -285,6 +291,20 @@ class AgentRecord:
         """Build an unresolved in-memory agent from compact stored JSON data."""
 
         config = dict(payload.get("config", {}))
+        raw_graph = payload.get("context_graph")
+        if raw_graph is not None and not isinstance(raw_graph, dict):
+            raise ValueError("An agent context_graph must be an object or absent.")
+        messages = [
+            MessageRecord.from_dict(item) for item in payload.get("messages", []) or []
+        ]
+        context_graph = None
+        if isinstance(raw_graph, dict):
+            context_graph = ContextGraph.from_dict(raw_graph)
+            # Graph references are views over *this* agent's transcript; one that
+            # names a message it does not hold is corruption, not repairable drift.
+            validate_transcript_references(
+                context_graph, [message.sys.info_id for message in messages]
+            )
         raw_area = payload.get("area", payload.get("profile"))
         if is_main:
             if raw_area is not None:
@@ -323,10 +343,8 @@ class AgentRecord:
             ),
             config=config,
             metadata=dict(payload.get("metadata", {})),
-            messages=[
-                MessageRecord.from_dict(item)
-                for item in payload.get("messages", []) or []
-            ],
+            messages=messages,
+            context_graph=context_graph,
         )
 
 
@@ -351,10 +369,15 @@ class SessionRecord:
     # Present only for sessions running the topic context engine. Topic structure is
     # the *internal* shape of the main conversation, so it is absent for the linear
     # default and never spans sessions.
-    topics: TopicState | None = None
     session_metadata: dict[str, Any] = field(default_factory=dict)
     recovery_payload: dict[str, Any] = field(default_factory=dict)
     schema_version: int = SESSION_SCHEMA_VERSION
+
+    def main_context_graph(self) -> ContextGraph | None:
+        """Return the main agent's context graph, if it has one."""
+
+        main = self.agents.get(self.main_runtime_id)
+        return main.context_graph if main is not None else None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert the record into a plain serializable dictionary."""
@@ -375,7 +398,6 @@ class SessionRecord:
             "command_tool_calls": [
                 command_call.to_dict() for command_call in self.command_tool_calls
             ],
-            **({"topics": self.topics.to_dict()} if self.topics is not None else {}),
             "session_metadata": dict(self.session_metadata),
             "recovery_payload": dict(self.recovery_payload),
         }
@@ -467,18 +489,6 @@ class SessionRecord:
             for spawned_runtime_id in call.spawned_runtime_ids
         ):
             raise ValueError("Command tool calls reference missing spawned runtimes.")
-        raw_topics = payload.get("topics")
-        if raw_topics is not None and not isinstance(raw_topics, dict):
-            raise ValueError("Session topics must be an object or absent.")
-        topics = TopicState.from_dict(raw_topics) if isinstance(raw_topics, dict) else None
-        if topics is not None:
-            # Segments are views over the *main* transcript only; child agents never
-            # carry them. Referential integrity is checked here (fail-fast, like the
-            # agent/parent checks above); anything repairable is left to hydrate.
-            validate_segment_coverage(
-                topics,
-                [message.sys.info_id for message in agents[main_runtime_id].messages],
-            )
         raw_runtime_ids = payload.get("runtime_ids", []) or []
         if not isinstance(raw_runtime_ids, list):
             raise ValueError("Session runtime_ids must be an array.")
@@ -504,7 +514,6 @@ class SessionRecord:
             runtime_ids=runtime_ids,
             agents=agents,
             command_tool_calls=command_tool_calls,
-            topics=topics,
             session_metadata=dict(payload.get("session_metadata", {})),
             recovery_payload=dict(payload.get("recovery_payload", {})),
             schema_version=SESSION_SCHEMA_VERSION,

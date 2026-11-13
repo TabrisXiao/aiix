@@ -9,7 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
 
-from aiix.domain.inference import CanonicalInferenceContext
+from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall
 from aiix.runtime.topic_replay import TopicReplayScript
 from aiix.unit import AiixUnit
@@ -74,7 +74,7 @@ class MockAgent(AiixUnit):
         self._checkpoint = threading.Condition(self._lock)
         self._response_limits: dict[str, int] | None = None
         self._checkpoint_stopped = False
-        self._topic_script = TopicReplayScript(self.replay.get("topics"))
+        self._topic_script = TopicReplayScript(self.replay.get("context_graph"))
         self.start()
 
     def enable_checkpoints(self) -> None:
@@ -141,7 +141,7 @@ class MockAgent(AiixUnit):
         """Serve one internal stage-1/fold call from the recorded topic graph.
 
         The agent loop never reaches this method; only the internal topic stages
-        do. Answering them from `topics.decisions` is what keeps a topic-mode
+        do. Answering them from `context_graph.decisions` is what keeps a topic-mode
         replay deterministic without a per-turn script (§11.6). Anything else that
         arrives here is a stage this replay did not record, and it is refused
         rather than answered with a fabricated payload.
@@ -161,7 +161,7 @@ class MockAgent(AiixUnit):
         with self._lock:
             return ModelResponse(content=self._topic_script.respond(stage, user_prompt))
 
-    def complete_context(self, context: CanonicalInferenceContext) -> ModelResponse:
+    def complete_context(self, context: ContextSnapshot) -> ModelResponse:
         """Return the next response for the runtime bound to this context."""
 
         with self._lock:
@@ -206,7 +206,7 @@ class MockAgent(AiixUnit):
     def _resolve_workflow_identifiers(
         cls,
         response: Mapping[str, Any],
-        context: CanonicalInferenceContext,
+        context: ContextSnapshot,
     ) -> dict[str, Any]:
         """Rebind runtime-generated workflow IDs in scripted tool arguments."""
 
@@ -265,7 +265,7 @@ class MockAgent(AiixUnit):
                     return found
         return ""
 
-    def _resolve_actor(self, context: CanonicalInferenceContext) -> str:
+    def _resolve_actor(self, context: ContextSnapshot) -> str:
         runtime_id = context.origin.runtime_id
         existing = self._runtime_bindings.get(runtime_id)
         if existing is not None:

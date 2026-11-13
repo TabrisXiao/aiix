@@ -102,11 +102,11 @@ def main() -> int:
             assert set(contexts_by_agent) == {main_runtime_id, nested_agent.runtime_id}
             for canonical in contexts_by_agent.values():
                 assert canonical["origin"]["session_id"] == client.session_id
-                assert "instructions" in canonical
-                assert "messages" in canonical
+                assert "prompt" in canonical
+                assert "path" in canonical
                 assert "tools" in canonical
                 assert "provider_request" not in canonical
-                assert all("sys" in message for message in canonical["messages"])
+                assert all("sys" in message for node in canonical["path"] for message in node["messages"])
             assert {
                 tool["name"]
                 for tool in contexts_by_agent[main_runtime_id]["tools"]
@@ -118,7 +118,7 @@ def main() -> int:
                 "shell_job_status",
                 "shell_job_wait",
                 "topic_close",
-                "topic_expand",
+                "context_expand",
                 "topic_return",
                 "memory_register",
                 "memory_search",
@@ -222,6 +222,7 @@ def main() -> int:
             assert listed_tools.status["code"] == "TOOL_CALLS_LISTED"
             assert [tool["name"] for tool in listed_tools.data["tools"]] == [
                 "apply_patch",
+                "context_expand",
                 "shell_command",
                 "shell_job_cancel",
                 "shell_job_read",
@@ -229,10 +230,9 @@ def main() -> int:
                 "shell_job_wait",
                 "start_subagent",
                 "topic_close",
-                "topic_expand",
                 "topic_return",
             ]
-            assert listed_tools.data["tools"][1]["positional_arguments"] == [
+            assert listed_tools.data["tools"][2]["positional_arguments"] == [
                 {"name": "command", "required": True, "type": "string"},
                 {
                     "name": "working_directory",
@@ -344,8 +344,8 @@ def main() -> int:
             }
             assert direct_subagent_runtime_id in after_contexts_by_agent
             assert (
-                after_contexts_by_agent[main_runtime_id]["messages"]
-                == contexts_by_agent[main_runtime_id]["messages"]
+                after_contexts_by_agent[main_runtime_id]["path"]
+                == contexts_by_agent[main_runtime_id]["path"]
             )
             assert "command_tool_calls" not in json.dumps(after_contexts)
 

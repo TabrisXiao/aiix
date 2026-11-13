@@ -1,4 +1,4 @@
-"""Build provider-neutral canonical inference contexts."""
+"""Build the per-inference context snapshot for one agent."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ from aiix.config.agent_areas import (
     AgentAreaRegistry,
 )
 from aiix.config.prompt_collection import PromptCollection
+from aiix.domain.context_graph import ROOT_TOPIC_ID, PromptPart
+from aiix.domain.context_snapshot import ContextSnapshot, SnapshotNode
 from aiix.domain.inference import (
-    CanonicalInferenceContext,
     CanonicalMessage,
     CanonicalToolDefinition,
     InferenceOptions,
     InferenceOrigin,
     InferenceTarget,
-    InstructionBlock,
 )
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.tool_registry import ToolDefinition
@@ -97,13 +97,17 @@ class AgenticContextEngineer:
         options: InferenceOptions | None = None,
         fallback_system_prompt: str | None = None,
         frame: "TopicContextFrame | None" = None,
-    ) -> CanonicalInferenceContext:
-        """Build the canonical context for one agent inference.
+    ) -> ContextSnapshot:
+        """Build the context snapshot for one agent inference.
 
-        `frame` is the topic context frame for a session running
-        the topic context engine. It contributes ordered instruction blocks only;
-        the *messages* it selects are resolved by the engine, so this stays the
-        single prompt-producing boundary either way.
+        The prompt node's parts are assembled here: `instructions` (area, behavior,
+        memory rules, the user's instruction file, fallback, tool instructions) and
+        `custom` content (behavior and conversation memory, module context). The
+        conversation becomes the single path node: the session's root topic, or
+        under the topic context engine the ACTIVE topic `frame` names, whose
+        index/results/guidance become the snapshot's graph section. The *messages*
+        a frame selects are resolved by the engine, so this stays the single
+        prompt-producing boundary either way.
         """
 
         audience = (
@@ -123,13 +127,13 @@ class AgenticContextEngineer:
         )
 
 
-        instruction_blocks: list[InstructionBlock] = [
-            InstructionBlock(
+        prompt_parts: list[PromptPart] = [
+            PromptPart(
                 kind="working_area",
                 source=f"prompt:{area.prompt_name}",
                 content=self._prompt_collection.load_prompt(area.prompt_name),
             ),
-            InstructionBlock(
+            PromptPart(
                 kind="behavior_guide",
                 source=f"prompt:behaviors/{audience_prompt}",
                 content=self._prompt_collection.load_prompt(
@@ -143,8 +147,8 @@ class AgenticContextEngineer:
             session_config.get("enable_memory", True)
         )
         if memory_enabled:
-            instruction_blocks.append(
-                InstructionBlock(
+            prompt_parts.append(
+                PromptPart(
                     kind="behavior_guide",
                     source="prompt:behaviors/memory",
                     content=self._prompt_collection.load_prompt("behaviors/memory"),
@@ -152,11 +156,12 @@ class AgenticContextEngineer:
             )
             behavior_block = self._memory_service.behavior_block(origin.session_id)
             if behavior_block:
-                instruction_blocks.append(
-                    InstructionBlock(
+                prompt_parts.append(
+                    PromptPart(
                         kind="behavior_guide",
                         source="memory:behavior",
                         content=behavior_block,
+                        section="custom",
                     )
                 )
         instruction_file = self._load_instruction_prompt(
@@ -165,8 +170,8 @@ class AgenticContextEngineer:
         )
         if instruction_file is not None:
             source_path, content = instruction_file
-            instruction_blocks.append(
-                InstructionBlock(
+            prompt_parts.append(
+                PromptPart(
                     kind="injection_note",
                     source=f"file:{source_path}",
                     content=content,
@@ -174,29 +179,25 @@ class AgenticContextEngineer:
             )
 
         if fallback_system_prompt and fallback_system_prompt.strip():
-            instruction_blocks.append(
-                InstructionBlock(
+            prompt_parts.append(
+                PromptPart(
                     kind="injection_note",
                     source="runtime:fallback_system_prompt",
                     content=fallback_system_prompt.strip(),
                 )
             )
 
-        # The topic frame sits between the user's own injections and memory: it
-        # describes the shape of the conversation the messages below arrive from.
-        if frame is not None:
-            instruction_blocks.extend(frame.blocks)
-
         if memory_enabled:
             conversation_block = self._memory_service.conversation_block(
                 origin.session_id
             )
             if conversation_block:
-                instruction_blocks.append(
-                    InstructionBlock(
+                prompt_parts.append(
+                    PromptPart(
                         kind="injection_note",
                         source="memory:conversation",
                         content=conversation_block,
+                        section="custom",
                     )
                 )
 
@@ -211,18 +212,19 @@ class AgenticContextEngineer:
                     session_config=dict(session_config),
                 )
             )
-            instruction_blocks.extend(
-                InstructionBlock(
+            prompt_parts.extend(
+                PromptPart(
                     kind="injection_note",
                     source=block.source,
                     content=block.content,
+                    section="custom",
                 )
                 for block in module_blocks
             )
 
         if tools:
-            instruction_blocks.append(
-                InstructionBlock(
+            prompt_parts.append(
+                PromptPart(
                     kind="tool_instructions",
                     source=f"prompt:tools/{audience_prompt}",
                     content=self._prompt_collection.load_prompt(
@@ -239,11 +241,22 @@ class AgenticContextEngineer:
             )
             for tool in tools
         )
-        return CanonicalInferenceContext(
+        focus = (
+            SnapshotNode(
+                node_id=frame.active_topic_id,
+                kind="topic",
+                title=frame.active_topic_title,
+                messages=tuple(messages),
+            )
+            if frame is not None
+            else SnapshotNode(node_id=ROOT_TOPIC_ID, kind="topic", messages=tuple(messages))
+        )
+        return ContextSnapshot(
             origin=origin,
             target=target,
-            instructions=tuple(instruction_blocks),
-            messages=tuple(messages),
+            prompt=tuple(prompt_parts),
             tools=canonical_tools,
+            path=(focus,),
+            graph=frame.parts if frame is not None else (),
             options=options or InferenceOptions(),
         )

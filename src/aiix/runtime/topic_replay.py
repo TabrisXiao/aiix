@@ -3,7 +3,7 @@
 Classifier, summarizer, and subdivider calls all route through
 `complete_for_session`, so a replay gateway already intercepts them — but
 scripting them per turn would make every topic-mode replay case brittle. `D6` pays
-off instead: `topics.decisions` *is* the transcript of stage 1, so replay reads it
+off instead: `context_graph.decisions` *is* the transcript of stage 1, so replay reads it
 back rather than re-running inference, and a recorded session's transitions
 reproduce exactly with no extra actor queues.
 
@@ -20,18 +20,19 @@ import re
 from typing import Any
 
 from aiix.config.prompt_collection import PromptCollection
-from aiix.domain.topics import TopicDecision, TopicNode, TopicState
+from aiix.domain.context_graph import ContextGraph, TopicNode
+from aiix.domain.topics import TopicDecision
 
 _TOPIC_PROMPTS = ("internal/topic_router", "internal/topic_close", "internal/topic_subdivide")
 _TITLE_PATTERN = re.compile(r"^Topic:\s*(.+)$", re.MULTILINE)
 
 
 class TopicReplayScript:
-    """Answer the internal topic stages from one recorded `topics` section."""
+    """Answer the internal topic stages from one recorded `context_graph` section."""
 
     def __init__(
         self,
-        topics: dict[str, Any] | None,
+        context_graph: dict[str, Any] | None,
         prompt_collection: PromptCollection | None = None,
     ) -> None:
         """Index the recorded graph and load the prompts that identify each stage."""
@@ -41,7 +42,9 @@ class TopicReplayScript:
             name: prompts.load_prompt(name).strip() for name in _TOPIC_PROMPTS
         }
         self._state = (
-            TopicState.from_dict(topics) if isinstance(topics, dict) and topics else None
+            ContextGraph.from_dict(context_graph)
+            if isinstance(context_graph, dict) and context_graph
+            else None
         )
         self._turn_decisions: list[TopicDecision] = []
         self._partitions: dict[str, dict[str, Any]] = {}
@@ -149,7 +152,7 @@ class TopicReplayScript:
         """Return the recorded partition for the topic named in the prompt."""
 
         node = self._node_by_title(user_prompt)
-        partition = self._partitions.get(node.topic_id) if node is not None else None
+        partition = self._partitions.get(node.node_id) if node is not None else None
         if not partition:
             return {"children": [], "resume_child_id": "", "parent_abstract": ""}
         return {
@@ -175,7 +178,7 @@ class TopicReplayScript:
 
         if self._state is None or not topic_id:
             return None
-        return self._state.nodes.get(topic_id)
+        return self._state.topic(topic_id)
 
     def _node_by_title(self, user_prompt: str) -> TopicNode | None:
         """Return the recorded node whose title heads this stage's prompt.
@@ -191,7 +194,7 @@ class TopicReplayScript:
         if not match:
             return None
         title = match.group(1).strip()
-        for node in self._state.nodes.values():
+        for node in self._state.topics():
             if node.title == title:
                 return node
         return None

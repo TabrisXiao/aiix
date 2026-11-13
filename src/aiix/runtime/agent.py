@@ -662,7 +662,7 @@ class AgentRuntime(AiixUnit):
                 self._run_before_inference(
                     session_id, resolved_runtime_id, turn_signature, active_event_sink
                 )
-                canonical_context = self._context_engineer.prepare_context(
+                context_snapshot = self._context_engineer.prepare_context(
                     frame=self._frame_for_iteration(
                         session_id=session_id,
                         runtime_id=resolved_runtime_id,
@@ -691,7 +691,7 @@ class AgentRuntime(AiixUnit):
                 active_event_sink.on_agent_inference(
                     session_id, resolved_runtime_id, turn_signature, "start"
                 )
-                model_response = self._model_gateway.complete_context(canonical_context)
+                model_response = self._model_gateway.complete_context(context_snapshot)
                 if model_response.usage is not None:
                     usage_snapshots.append(model_response.usage)
                 inference_outcome = "tool_call" if model_response.tool_calls else "response"
@@ -1494,7 +1494,7 @@ class AgentRuntime(AiixUnit):
             existing_status.get("total_estimated_cost_usd")
         )
         # The realized context is what the provider counted for the last call: the
-        # canonical context after adapter translation, tool definitions included. A
+        # context snapshot after adapter translation, tool definitions included. A
         # run with no model call leaves the last measurement standing.
         if usage_snapshots:
             context_tokens: int | None = usage_snapshots[-1].input_tokens

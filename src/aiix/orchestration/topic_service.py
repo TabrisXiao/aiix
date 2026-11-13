@@ -1,7 +1,7 @@
-"""Topic graph behavior over the durable frame.
+"""Topic behavior over the main agent's context graph.
 
-`SessionService` owns the two primitives that touch storage (`get_topic_state`,
-`mutate_topic_state`) plus the save-hook that assigns membership. Everything
+`SessionService` owns the two primitives that touch storage (`get_context_graph`,
+`mutate_context_graph`) plus the save-hook that assigns membership. Everything
 *above* those — transitions, rollback salvage, subdivision, repair, scoring, edge
 weighting, and the curation sweep — lives here, composed from those primitives and
 holding no lock of its own.
@@ -24,13 +24,12 @@ from aiix.config.session_config import TOPIC_CONTEXT_ENGINE
 from aiix.config.topic_context import TopicContextSettings
 from aiix.domain.models import MessageRecord, SessionRecord
 from aiix.domain.protocol import utc_now_iso
+from aiix.domain.context_graph import ContextEdge, ContextGraph, TopicNode
 from aiix.domain.topics import (
+    TOPIC_EDGE_KINDS,
     TopicCandidateMemory,
     TopicDecision,
-    TopicEdge,
-    TopicNode,
     TopicSegment,
-    TopicState,
     TopicSummary,
     TopicUsageEntry,
     resolve_segment_indices,
@@ -160,7 +159,7 @@ class TopicService:
             return None
         return FoldedTopic(
             session_id=session.session_id,
-            topic_id=node.topic_id,
+            topic_id=node.node_id,
             title=node.title,
             abstract=node.abstract,
             goal=node.summary.goal,
@@ -179,10 +178,10 @@ class TopicService:
 
         return self._sessions.get_agent_engine(session_id) == TOPIC_CONTEXT_ENGINE
 
-    def get_state(self, session_id: str) -> TopicState | None:
+    def get_state(self, session_id: str) -> ContextGraph | None:
         """Return a read snapshot of one session's topic graph."""
 
-        return self._sessions.get_topic_state(session_id)
+        return self._sessions.get_context_graph(session_id)
 
     def get_session(self, session_id: str) -> SessionRecord:
         """Return the session record the graph is a view over."""
@@ -203,8 +202,8 @@ class TopicService:
     def thread_indices(self, session: SessionRecord, topic_id: str) -> list[int]:
         """Return the transcript indices one topic covers, in transcript order."""
 
-        state = session.topics
-        node = state.nodes.get(topic_id) if state is not None else None
+        state = session.main_context_graph()
+        node = state.topic(topic_id) if state is not None else None
         if node is None:
             return []
         messages = self.main_messages(session)
@@ -230,13 +229,13 @@ class TopicService:
         its message save.
         """
 
-        state = session.topics
+        state = session.main_context_graph()
         messages = self.main_messages(session)
         if state is None:
             return list(range(len(messages)))
         position = self._positions(messages)
         covered: set[int] = set()
-        for node in state.nodes.values():
+        for node in state.topics():
             covered.update(
                 resolve_segment_indices(node.segments, position, len(messages))
             )
@@ -245,13 +244,13 @@ class TopicService:
     def active_thread_records(self, session: SessionRecord) -> list[MessageRecord]:
         """Return the ACTIVE topic's thread plus any not-yet-covered tail (§5.2)."""
 
-        state = session.topics
+        state = session.main_context_graph()
         messages = self.main_messages(session)
         if state is None:
             return messages
-        active = state.active_node()
+        active = state.focus_node()
         indices = (
-            set(self.thread_indices(session, active.topic_id))
+            set(self.thread_indices(session, active.node_id))
             if active is not None
             else set()
         )
@@ -273,10 +272,10 @@ class TopicService:
         contributes its full three-part summary to the next prompt.
         """
 
-        state = session.topics
+        state = session.main_context_graph()
         if state is None:
             return []
-        active = state.active_node()
+        active = state.focus_node()
         if active is None:
             return []
         window = self._settings.results_window_turns
@@ -294,18 +293,18 @@ class TopicService:
                 folded_ids.append(decision.folded)
         results: list[TopicNode] = []
         for topic_id in folded_ids:
-            node = state.nodes.get(topic_id)
-            if node is None or node.topic_id == active.topic_id:
+            node = state.topic(topic_id)
+            if node is None or node.node_id == active.node_id:
                 continue
             if node.status == "archived" or node.summary.is_empty:
                 continue
-            if not self._related(state, node.topic_id, active.topic_id):
+            if not self._related(state, node.node_id, active.node_id):
                 continue
             results.append(node)
         return results
 
     @staticmethod
-    def _related(state: TopicState, first: str, second: str) -> bool:
+    def _related(state: ContextGraph, first: str, second: str) -> bool:
         """Return whether two topics are joined by an edge in either direction."""
 
         return any(
@@ -315,17 +314,17 @@ class TopicService:
     def index_entries(self, session: SessionRecord) -> tuple[list[TopicNode], int]:
         """Return the folded-topic index entries and the archived-topic count."""
 
-        state = session.topics
+        state = session.main_context_graph()
         if state is None:
             return [], 0
-        active_id = state.active_topic_id
+        active_id = state.focus_id
         archived = sum(
-            1 for node in state.nodes.values() if node.status == "archived"
+            1 for node in state.topics() if node.status == "archived"
         )
         candidates = [
             node
-            for node in state.nodes.values()
-            if node.status == "folded" and node.topic_id != active_id
+            for node in state.topics()
+            if node.status == "folded" and node.node_id != active_id
         ]
         candidates.sort(
             key=lambda node: (-node.stats.weighted_reference_score, node.updated_at),
@@ -355,8 +354,8 @@ class TopicService:
 
         created: list[str] = []
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
-            if state.nodes:
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            if state.topics():
                 return
             node = self._new_node(
                 state,
@@ -372,14 +371,14 @@ class TopicService:
                     last_info_id=None,
                 )
             )
-            state.nodes[node.topic_id] = node
-            state.active_topic_id = node.topic_id
-            created.append(node.topic_id)
+            state.nodes[node.node_id] = node
+            state.focus_id = node.node_id
+            created.append(node.node_id)
 
-        state = self._sessions.mutate_topic_state(session_id, mutate)
-        return created[0] if created else str(state.active_topic_id or "")
+        state = self._sessions.mutate_context_graph(session_id, mutate)
+        return created[0] if created else str(state.focus_id or "")
 
-    def repair_on_hydrate(self, session_id: str) -> TopicState:
+    def repair_on_hydrate(self, session_id: str) -> ContextGraph:
         """Apply the three idempotent repair rules of §11.5.
 
         Repair is a *write*, so it deliberately does not run inside `get_session`.
@@ -387,9 +386,9 @@ class TopicService:
         consistent graph and the only path that can observe an inconsistent one.
         """
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
             messages = self.main_messages(session)
-            if not state.nodes:
+            if not state.topics():
                 if not messages:
                     return
                 node = self._new_node(
@@ -402,36 +401,36 @@ class TopicService:
                 node.segments.append(
                     TopicSegment(first_info_id=messages[0].sys.info_id)
                 )
-                state.nodes[node.topic_id] = node
-                state.active_topic_id = node.topic_id
+                state.nodes[node.node_id] = node
+                state.focus_id = node.node_id
                 self._append_decision(
                     state,
                     TopicDecision(
                         at=utc_now_iso(),
                         action="continue",
-                        target=node.topic_id,
+                        target=node.node_id,
                         source="policy",
                         note="seeded topic #1 on hydrate",
                     ),
                 )
             # Rule 1: no ACTIVE node after a crash mid-transition. Reactivate the
             # most recently updated folded node with a fresh open segment.
-            if state.active_node() is None:
+            if state.focus_node() is None:
                 revivable = [
-                    node for node in state.nodes.values() if node.status != "archived"
-                ] or list(state.nodes.values())
+                    node for node in state.topics() if node.status != "archived"
+                ] or state.topics()
                 target = max(revivable, key=lambda node: node.updated_at)
                 target.status = "active"
                 target.updated_at = utc_now_iso()
                 if target.open_segment is None:
                     target.segments.append(TopicSegment())
-                state.active_topic_id = target.topic_id
+                state.focus_id = target.node_id
                 self._append_decision(
                     state,
                     TopicDecision(
                         at=utc_now_iso(),
                         action="return",
-                        target=target.topic_id,
+                        target=target.node_id,
                         source="policy",
                         note="reactivated on hydrate after an interrupted transition",
                     ),
@@ -443,13 +442,13 @@ class TopicService:
             # Rule 3: messages no segment covers join the ACTIVE node.
             uncovered = self.uncovered_indices(session)
             if uncovered:
-                active = state.active_node()
+                active = state.focus_node()
                 if active is not None:
                     self._absorb_indices(active, messages, uncovered)
                     active.summary.stale = not active.summary.is_empty
                     active.updated_at = utc_now_iso()
 
-        return self._sessions.mutate_topic_state(session_id, mutate)
+        return self._sessions.mutate_context_graph(session_id, mutate)
 
     @staticmethod
     def _absorb_indices(
@@ -504,9 +503,9 @@ class TopicService:
 
         outcome: list[TopicTransition] = []
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
-            active = state.active_node()
-            active_id = active.topic_id if active is not None else ""
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            active = state.focus_node()
+            active_id = active.node_id if active is not None else ""
             self._append_decision(
                 state,
                 TopicDecision(
@@ -530,7 +529,7 @@ class TopicService:
                 )
             )
 
-        self._sessions.mutate_topic_state(session_id, mutate)
+        self._sessions.mutate_context_graph(session_id, mutate)
         return outcome[0]
 
     def apply_pivot(
@@ -555,11 +554,11 @@ class TopicService:
         outcome: list[TopicTransition] = []
         folded: list[FoldedTopic] = []
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
             folded.clear()
             messages = self.main_messages(session)
-            previous = state.active_node()
-            previous_id = previous.topic_id if previous is not None else None
+            previous = state.focus_node()
+            previous_id = previous.node_id if previous is not None else None
             if previous is not None:
                 self._fold_node(
                     previous,
@@ -580,16 +579,16 @@ class TopicService:
                 status="active",
             )
             node.segments.append(TopicSegment())
-            state.nodes[node.topic_id] = node
-            state.active_topic_id = node.topic_id
-            applied = self._apply_related(state, node.topic_id, related)
+            state.nodes[node.node_id] = node
+            state.focus_id = node.node_id
+            applied = self._apply_related(state, node.node_id, related)
             self._append_decision(
                 state,
                 TopicDecision(
                     at=utc_now_iso(),
                     action="pivot",
                     turn_signature=turn_signature,
-                    target=node.topic_id,
+                    target=node.node_id,
                     folded=previous_id,
                     related=applied,
                     confidence=confidence,
@@ -599,15 +598,15 @@ class TopicService:
             outcome.append(
                 TopicTransition(
                     action="pivot",
-                    active_topic_id=node.topic_id,
+                    active_topic_id=node.node_id,
                     previous_topic_id=previous_id,
-                    created_topic_id=node.topic_id,
+                    created_topic_id=node.node_id,
                     confidence=confidence,
                     related=tuple(applied),
                 )
             )
 
-        self._sessions.mutate_topic_state(session_id, mutate)
+        self._sessions.mutate_context_graph(session_id, mutate)
         self._notify_folded(folded)
         return outcome[0]
 
@@ -630,15 +629,15 @@ class TopicService:
         outcome: list[TopicTransition] = []
         folded: list[FoldedTopic] = []
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
             folded.clear()
-            target = state.nodes.get(target_topic_id)
+            target = state.topic(target_topic_id)
             if target is None:
                 raise KeyError(f"Unknown topic: {target_topic_id}")
             messages = self.main_messages(session)
-            previous = state.active_node()
-            previous_id = previous.topic_id if previous is not None else None
-            if previous is not None and previous.topic_id != target_topic_id:
+            previous = state.focus_node()
+            previous_id = previous.node_id if previous is not None else None
+            if previous is not None and previous.node_id != target_topic_id:
                 self._fold_node(
                     previous,
                     messages,
@@ -666,7 +665,7 @@ class TopicService:
             self._trim_usage(target)
             if target.open_segment is None:
                 target.segments.append(TopicSegment())
-            state.active_topic_id = target.topic_id
+            state.focus_id = target.node_id
             if previous_id is not None and previous_id != target_topic_id:
                 # B's results are about to be consumed by A.
                 self._touch_edge(
@@ -693,7 +692,7 @@ class TopicService:
                 )
             )
 
-        self._sessions.mutate_topic_state(session_id, mutate)
+        self._sessions.mutate_context_graph(session_id, mutate)
         self._notify_folded(folded)
         return outcome[0]
 
@@ -716,8 +715,8 @@ class TopicService:
 
         outcome: list[TopicTransition] = []
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
-            mistaken = state.nodes.get(mistaken_topic_id)
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            mistaken = state.topic(mistaken_topic_id)
             if mistaken is None:
                 raise KeyError(f"Unknown topic: {mistaken_topic_id}")
             correct_id = self._rollback_correct_target(state, mistaken_topic_id)
@@ -753,7 +752,7 @@ class TopicService:
             self._absorb_indices(correct, messages, self.uncovered_indices(session))
             if correct.open_segment is None:
                 correct.segments.append(TopicSegment())
-            state.active_topic_id = correct_id
+            state.focus_id = correct_id
             self._append_decision(
                 state,
                 TopicDecision(
@@ -775,23 +774,23 @@ class TopicService:
                 )
             )
 
-        self._sessions.mutate_topic_state(session_id, mutate)
+        self._sessions.mutate_context_graph(session_id, mutate)
         return outcome[0]
 
-    def rollback_candidates(self, state: TopicState) -> list[str]:
+    def rollback_candidates(self, state: ContextGraph) -> list[str]:
         """Return topic ids a ROLLBACK may target (`rollback_horizon`, §6.2)."""
 
         horizon = max(1, self._settings.rollback_horizon)
         candidates: list[str] = []
         for decision in reversed(state.decisions[-horizon:]):
             if decision.action in {"pivot", "return"} and decision.target:
-                if decision.target in state.nodes and decision.target not in candidates:
+                if state.topic(decision.target) is not None and decision.target not in candidates:
                     candidates.append(decision.target)
         return candidates
 
     def _rollback_correct_target(
         self,
-        state: TopicState,
+        state: ContextGraph,
         mistaken_topic_id: str,
     ) -> str | None:
         """Return the topic a mistaken node's content should have joined."""
@@ -799,12 +798,12 @@ class TopicService:
         for decision in reversed(state.decisions):
             if decision.target != mistaken_topic_id:
                 continue
-            if decision.folded and decision.folded in state.nodes:
+            if state.topic(decision.folded) is not None:
                 return decision.folded
         remaining = [
             node
-            for node in state.nodes.values()
-            if node.topic_id != mistaken_topic_id and node.status != "archived"
+            for node in state.topics()
+            if node.node_id != mistaken_topic_id and node.status != "archived"
         ]
         if not remaining:
             return None
@@ -845,10 +844,10 @@ class TopicService:
         reason: str,
         turn_signature: str | None = None,
     ) -> None:
-        """Log one `topic_expand` retrieval against the expanded node (§8.1)."""
+        """Log one `context_expand` retrieval against the expanded topic (§8.1)."""
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
-            node = state.nodes.get(topic_id)
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            node = state.topic(topic_id)
             if node is None:
                 raise KeyError(f"Unknown topic: {topic_id}")
             node.stats.expansion_count += 1
@@ -863,7 +862,7 @@ class TopicService:
             self._trim_usage(node)
             node.updated_at = utc_now_iso()
 
-        self._sessions.mutate_topic_state(session_id, mutate)
+        self._sessions.mutate_context_graph(session_id, mutate)
 
     def attribute_expansions(
         self,
@@ -883,32 +882,32 @@ class TopicService:
         haystack = evidence.lower()
         haystack_tokens = _tokens(evidence)
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
-            for node in state.nodes.values():
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            for node in state.topics():
                 title_tokens = _tokens(node.title)
                 for entry in node.usage_log:
                     if entry.event != "expand" or entry.used is not None:
                         continue
                     if entry.turn_signature != turn_signature:
                         continue
-                    used = node.topic_id.lower() in haystack or bool(
+                    used = node.node_id.lower() in haystack or bool(
                         title_tokens and title_tokens <= haystack_tokens
                     )
                     entry.used = used
                     node.stats.weighted_reference_score += 0.6 if used else 0.2
                     if used:
-                        active = state.active_node()
-                        if active is not None and active.topic_id != node.topic_id:
+                        active = state.focus_node()
+                        if active is not None and active.node_id != node.node_id:
                             self._touch_edge(
                                 state,
-                                active.topic_id,
-                                node.topic_id,
+                                active.node_id,
+                                node.node_id,
                                 "relates_to",
                                 "functional",
                                 1.0,
                             )
 
-        self._sessions.mutate_topic_state(session_id, mutate)
+        self._sessions.mutate_context_graph(session_id, mutate)
 
     # -- Subdivision (§6.7) ----------------------------------------------------
 
@@ -954,8 +953,8 @@ class TopicService:
             )
         outcome: list[SubdivisionResult] = []
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
-            parent = state.nodes.get(parent_id)
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            parent = state.topic(parent_id)
             if parent is None:
                 raise KeyError(f"Unknown topic: {parent_id}")
             messages = self.main_messages(session)
@@ -1016,19 +1015,19 @@ class TopicService:
                 )
                 node.segments = self._segments_for(covered, messages)
                 node.summary.stale = True
-                state.nodes[node.topic_id] = node
-                created.append(node.topic_id)
-                label_to_id[child.label] = node.topic_id
+                state.nodes[node.node_id] = node
+                created.append(node.node_id)
+                label_to_id[child.label] = node.node_id
                 # Structural edges describe the graph's shape, so decay must never
                 # erode them and pruning must never drop them.
                 edge = self._touch_edge(
-                    state, node.topic_id, parent_id, "subtask_of", "explicit", 1.0
+                    state, node.node_id, parent_id, "subtask_of", "explicit", 1.0
                 )
                 edge.structural = True
                 edge.strength = 1.0
                 partition_children.append(
                     {
-                        "topic_id": node.topic_id,
+                        "topic_id": node.node_id,
                         "label": child.label,
                         "title": child.title,
                         "abstract": child.abstract,
@@ -1065,7 +1064,7 @@ class TopicService:
                     activated.segments[-1].last_info_id = None
                 if activated.open_segment is None:
                     activated.segments.append(TopicSegment())
-                state.active_topic_id = activate_id
+                state.focus_id = activate_id
 
             partition = {
                 "parent": parent_id,
@@ -1096,7 +1095,7 @@ class TopicService:
                 )
             )
 
-        self._sessions.mutate_topic_state(session_id, mutate)
+        self._sessions.mutate_context_graph(session_id, mutate)
         return outcome[0]
 
     def replay_subdivision(
@@ -1168,13 +1167,13 @@ class TopicService:
 
     # -- Curation (§10.4) ------------------------------------------------------
 
-    def sweep(self, session_id: str) -> TopicState:
+    def sweep(self, session_id: str) -> ContextGraph:
         """Decay scores and edges, drop weak edges, and archive spent topics."""
 
         settings = self._settings
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
-            for node in state.nodes.values():
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            for node in state.topics():
                 node.stats.weighted_reference_score *= settings.score_decay
             for edge in state.edges:
                 if edge.structural:
@@ -1191,15 +1190,15 @@ class TopicService:
             ]
             self._archive_spent(state, session)
 
-        return self._sessions.mutate_topic_state(session_id, mutate)
+        return self._sessions.mutate_context_graph(session_id, mutate)
 
-    def _archive_spent(self, state: TopicState, session: SessionRecord) -> None:
+    def _archive_spent(self, state: ContextGraph, session: SessionRecord) -> None:
         """Apply the archival rules of §10.4 in their stated order."""
 
         settings = self._settings
-        protected = {node.topic_id for node in self.recent_result_topics(session)}
-        if state.active_topic_id:
-            protected.add(state.active_topic_id)
+        protected = {node.node_id for node in self.recent_result_topics(session)}
+        if state.focus_id:
+            protected.add(state.focus_id)
         now = datetime.now().astimezone()
         parents = {edge.target for edge in state.edges if edge.structural}
         children_of: dict[str, list[str]] = {}
@@ -1211,12 +1210,12 @@ class TopicService:
             touching = state.edges_touching(topic_id)
             return max((edge.strength for edge in touching), default=0.0)
 
-        for node in sorted(state.nodes.values(), key=lambda item: item.updated_at):
-            if node.status != "folded" or node.topic_id in protected:
+        for node in sorted(state.topics(), key=lambda item: item.updated_at):
+            if node.status != "folded" or node.node_id in protected:
                 continue
             live = [
                 candidate
-                for candidate in state.nodes.values()
+                for candidate in state.topics()
                 if candidate.status != "archived"
             ]
             if len(live) <= settings.prune.keep_min_topics:
@@ -1225,17 +1224,17 @@ class TopicService:
                 continue
             if node.stats.weighted_reference_score >= settings.prune.min_score:
                 continue
-            if strongest_edge(node.topic_id) > settings.prune.min_edge:
+            if strongest_edge(node.node_id) > settings.prune.min_edge:
                 continue
             updated = _parse_timestamp(node.updated_at)
             if updated is not None:
                 age_hours = (now - updated).total_seconds() / 3600.0
                 if age_hours < settings.prune.min_age_hours:
                     continue
-            if node.topic_id in parents and any(
+            if node.node_id in parents and any(
                 state.nodes[child].status != "archived"
-                for child in children_of.get(node.topic_id, [])
-                if child in state.nodes
+                for child in children_of.get(node.node_id, [])
+                if state.topic(child) is not None
             ):
                 # A subdivision parent outlives its children: it is the umbrella
                 # entry that makes them findable.
@@ -1253,8 +1252,8 @@ class TopicService:
         if state is None:
             return []
         return [
-            (node.topic_id, candidate)
-            for node in state.nodes.values()
+            (node.node_id, candidate)
+            for node in state.topics()
             for candidate in node.candidate_memories
             if candidate.status == "candidate"
         ]
@@ -1268,15 +1267,15 @@ class TopicService:
     ) -> None:
         """Record the outcome of validating one topic's candidate memories."""
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
-            node = state.nodes.get(topic_id)
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            node = state.topic(topic_id)
             if node is None:
                 raise KeyError(f"Unknown topic: {topic_id}")
             for candidate in node.candidate_memories:
                 if candidate.status == "candidate":
                     candidate.status = status
 
-        self._sessions.mutate_topic_state(session_id, mutate)
+        self._sessions.mutate_context_graph(session_id, mutate)
 
     def promote_candidate_memories(
         self,
@@ -1321,21 +1320,21 @@ class TopicService:
     ) -> None:
         """Record the outcome of one still-pending candidate memory."""
 
-        def mutate(state: TopicState, session: SessionRecord) -> None:
-            node = state.nodes.get(topic_id)
+        def mutate(state: ContextGraph, session: SessionRecord) -> None:
+            node = state.topic(topic_id)
             if node is None:
                 return
             for item in node.candidate_memories:
                 if item.status == "candidate" and item.content == content:
                     item.status = status
 
-        self._sessions.mutate_topic_state(session_id, mutate)
+        self._sessions.mutate_context_graph(session_id, mutate)
 
     # -- Internals -------------------------------------------------------------
 
     def _new_node(
         self,
-        state: TopicState,
+        state: ContextGraph,
         *,
         title: str,
         abstract: str,
@@ -1350,7 +1349,7 @@ class TopicService:
             resolved_id = f"top_{uuid4().hex[:6]}"
         timestamp = utc_now_iso()
         return TopicNode(
-            topic_id=resolved_id,
+            node_id=resolved_id,
             title=(title or "Untitled topic").strip()[:120],
             abstract=abstract.strip()[: self._settings.abstract_max_chars],
             status=status,
@@ -1412,7 +1411,7 @@ class TopicService:
 
     def _apply_related(
         self,
-        state: TopicState,
+        state: ContextGraph,
         source_id: str,
         related: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
@@ -1421,7 +1420,7 @@ class TopicService:
         applied: list[dict[str, Any]] = []
         for item in related:
             target_id = str(item.get("topic_id", "")).strip()
-            if not target_id or target_id == source_id or target_id not in state.nodes:
+            if not target_id or target_id == source_id or state.topic(target_id) is None:
                 continue
             kind = str(item.get("kind", "relates_to")).strip() or "relates_to"
             try:
@@ -1447,23 +1446,27 @@ class TopicService:
 
     def _touch_edge(
         self,
-        state: TopicState,
+        state: ContextGraph,
         source: str,
         target: str,
         kind: str,
         signal: str,
         amount: float,
-    ) -> TopicEdge:
+    ) -> ContextEdge:
         """Increment one signal on an edge and re-derive its strength."""
 
+        if kind not in TOPIC_EDGE_KINDS:
+            # The graph accepts more edge kinds between other node kinds; between
+            # two topics only these mean anything, so reject before the write.
+            raise ValueError(f"Unsupported topic edge kind: {kind}")
         edge = state.edge(source, target, kind)
         if edge is None:
-            edge = TopicEdge(source=source, target=target, kind=kind)
+            edge = ContextEdge(source=source, target=target, kind=kind)
             state.edges.append(edge)
         edge.signals[signal] = edge.signals.get(signal, 0.0) + amount
         edge.signals.setdefault("lexical", 0.0)
-        source_node = state.nodes.get(source)
-        target_node = state.nodes.get(target)
+        source_node = state.topic(source)
+        target_node = state.topic(target)
         if source_node is not None and target_node is not None:
             edge.signals["lexical"] = self._lexical_similarity(
                 f"{source_node.title} {source_node.abstract}",
@@ -1501,7 +1504,7 @@ class TopicService:
             return 0.0
         return overlap / math.sqrt(len(left_tokens) * len(right_tokens))
 
-    def _append_decision(self, state: TopicState, decision: TopicDecision) -> None:
+    def _append_decision(self, state: ContextGraph, decision: TopicDecision) -> None:
         """Append one decision to the bounded ring (`T5`)."""
 
         state.decisions.append(decision)
