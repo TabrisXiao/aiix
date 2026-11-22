@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 from uuid import uuid4
 
@@ -22,6 +22,14 @@ from aiix.domain.protocol import new_message_id, utc_now_iso
 from aiix.domain.models import MessageRecord
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.cancellation import CancellationToken, RunCancelled
+from aiix.runtime.iteration_limit import (
+    REQUEST_MORE_ITERATIONS_DEFINITION,
+    REQUEST_MORE_ITERATIONS_NAME,
+    IterationLimitReport,
+    ToolTraceEntry,
+    build_iteration_limit_report,
+    iteration_self_check_prompt,
+)
 from aiix.runtime.context_compaction import ContextCompactor
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
@@ -37,7 +45,11 @@ from aiix.runtime.runtime_request import (
     RuntimeRequestController,
 )
 from aiix.runtime.tool_gateway import ToolExecRequest, ToolGateway
-from aiix.runtime.tool_policy import AllowAllToolCallPolicy, ToolCallPolicy
+from aiix.runtime.tool_policy import (
+    AllowAllToolCallPolicy,
+    ToolCallPolicy,
+    ToolCallPolicyDecision,
+)
 from aiix.runtime.tool_registry import ToolDefinition, ToolRegistry, ToolResult
 from aiix.runtime.usage_cost_plugin import UsageSnapshot
 from aiix.unit import AiixUnit
@@ -58,6 +70,8 @@ class AgentRunResult:
     status: str
     session_metadata: dict[str, object] = field(default_factory=dict)
     after_yield: tuple[Callable[[], None], ...] = field(default_factory=tuple, repr=False)
+    # Set when `status == "iteration_limit"`: the evidence the turn ended with.
+    iteration_limit: "IterationLimitReport | None" = None
 
 
 @dataclass(slots=True)
@@ -160,6 +174,9 @@ class RuntimeEventSink(Protocol):
     def on_subagent_yielded(self, info: "SubagentEventInfo") -> None:
         """Receive notice that a delegated subagent explicitly yielded."""
 
+    def on_subagent_iteration_limit(self, info: "SubagentEventInfo") -> None:
+        """Receive notice that a delegated subagent stopped at its iteration limit."""
+
     def on_subagent_failed(self, info: "SubagentEventInfo") -> None:
         """Receive notice that a delegated subagent run failed."""
 
@@ -186,6 +203,8 @@ class SubagentEventInfo:
     error: str | None = None
     summary: str | None = None
     handoff_job_signatures: tuple[str, ...] = ()
+    # Iteration-limit events: whether the child stopped because it looked stuck.
+    looks_stuck: bool = False
 
 
 class NullRuntimeEventSink:
@@ -290,6 +309,11 @@ class NullRuntimeEventSink:
 
     def on_subagent_yielded(self, info: "SubagentEventInfo") -> None:
         """Ignore a subagent yield event."""
+
+        _ = info
+
+    def on_subagent_iteration_limit(self, info: "SubagentEventInfo") -> None:
+        """Ignore a subagent iteration-limit event."""
 
         _ = info
 
@@ -414,7 +438,13 @@ class AgentRuntime(AiixUnit):
         A session with memory turned off is not shown the memory tools.
         """
 
-        definitions = self._tool_registry.list_definitions()
+        # The budget request belongs to the self-check at the iteration limit, never
+        # to an ordinary inference.
+        definitions = [
+            definition
+            for definition in self._tool_registry.list_definitions()
+            if definition.name != REQUEST_MORE_ITERATIONS_NAME
+        ]
         if not memory_enabled:
             definitions = [
                 definition
@@ -445,6 +475,7 @@ class AgentRuntime(AiixUnit):
         input_role: str = "user",
         input_origin: str = "user",
         input_info_id: str | None = None,
+        allow_budget_request: bool = True,
     ) -> AgentRunResult:
         """Run the iterative model/tool loop for one trusted session input.
 
@@ -457,6 +488,13 @@ class AgentRuntime(AiixUnit):
         any function calls, or earlier if `cancellation` is signalled. Cancellation
         is cooperative: the loop only checks the token at safe checkpoints between
         a model call and a tool call, so storage never stops mid-write.
+
+        Reaching `max_iterations` is not a failure (see `iteration_limit`). A
+        subagent whose evidence looks stuck ends as `iteration_limit` so its parent
+        takes over. Otherwise one self-check inference lets the agent finish or call
+        `request_more_iterations`, which the user approves or rejects. Pass
+        `allow_budget_request=False` for a run whose prompts cannot reach the user
+        (a quarantined child); it then ends at its limit.
         """
 
         if not self.started:
@@ -520,6 +558,9 @@ class AgentRuntime(AiixUnit):
             )
         tool_call_count = 0
         max_iterations = int(session_config.get("max_iterations", self._max_iterations))
+        # This turn's tool calls, reduced to what iteration-limit evidence needs.
+        tool_trace: list[ToolTraceEntry] = []
+        last_agent_text = ""
         usage_snapshots: list[UsageSnapshot] = []
         # Requests whose tool only acknowledged background work. They stay open past
         # this turn, so they must survive the per-turn cancel-and-forget sweep.
@@ -663,7 +704,50 @@ class AgentRuntime(AiixUnit):
                         ),
                     )
 
-            for _ in range(max_iterations):
+            iterations_used = 0
+            iteration_budget = max_iterations
+            is_subagent = active_agent.parent_runtime_id is not None
+            # Set while the turn is at its limit and its self-check is unresolved.
+            self_check: IterationLimitReport | None = None
+
+            def end_at_limit(report: IterationLimitReport) -> AgentRunResult:
+                return self._end_at_iteration_limit(
+                    session_id=session_id,
+                    runtime_id=resolved_runtime_id,
+                    turn_signature=turn_signature,
+                    report=report,
+                    conversation=conversation,
+                    tool_call_count=tool_call_count,
+                    event_sink=active_event_sink,
+                    session_config=session_config,
+                    usage_snapshots=usage_snapshots,
+                    starts_round=user_message is not None,
+                    turn_start_index=turn_start_index,
+                )
+
+            while True:
+                if self_check is None and iterations_used >= iteration_budget:
+                    report = build_iteration_limit_report(
+                        tool_trace,
+                        iterations=iterations_used,
+                        last_agent_text=last_agent_text,
+                    )
+                    # A stuck subagent is not asked: its parent takes over. A run
+                    # that cannot reach the user (a quarantined child) stops too.
+                    if not allow_budget_request or (is_subagent and report.looks_stuck):
+                        return end_at_limit(report)
+                    self_check = report
+                    note = self._session_service.save_message(
+                        session_id=session_id,
+                        runtime_id=resolved_runtime_id,
+                        role="user",
+                        origin="system",
+                        content=iteration_self_check_prompt(report, max_iterations),
+                        parent_id=(conversation[-1].sys.info_id if conversation else None),
+                    )
+                    conversation.append(self._message_record_to_model_message(note))
+                elif self_check is None:
+                    iterations_used += 1
                 self._raise_if_cancelled(cancellation)
                 apply_pending_instructions()
                 self._run_before_inference(
@@ -693,9 +777,15 @@ class AgentRuntime(AiixUnit):
                         credential_name=active_agent.credential_name,
                     ),
                     messages=conversation,
-                    tools=self.list_tool_definitions(
-                        active_agent.agent_area,
-                        memory_enabled=bool(session_config.get("enable_memory", True)),
+                    # The self-check offers exactly one decision; no other work runs
+                    # outside the budget.
+                    tools=(
+                        [self._budget_request_definition()]
+                        if self_check is not None
+                        else self.list_tool_definitions(
+                            active_agent.agent_area,
+                            memory_enabled=bool(session_config.get("enable_memory", True)),
+                        )
                     ),
                     session_config=session_config,
                     fallback_system_prompt=self._system_prompt,
@@ -792,6 +882,22 @@ class AgentRuntime(AiixUnit):
                     )
                     for tool_call in model_response.tool_calls
                 ]
+                if self_check is not None:
+                    # The user decides on the agent's reason *and* the system's
+                    # evidence, so the evidence rides in the confirmed arguments.
+                    normalized_tool_calls = [
+                        replace(
+                            call,
+                            arguments={
+                                **dict(call.arguments),
+                                "extra_iterations": max_iterations,
+                                "evidence": self_check.render_text(),
+                            },
+                        )
+                        if call.name == REQUEST_MORE_ITERATIONS_NAME
+                        else call
+                        for call in normalized_tool_calls
+                    ]
                 assistant_info_id = f"info_{uuid4().hex[:12]}"
                 assistant_tool_message = CanonicalMessage(
                     sys=InformationMetadata(
@@ -816,6 +922,8 @@ class AgentRuntime(AiixUnit):
                     ),
                 )
                 conversation.append(assistant_tool_message)
+                if assistant_tool_message.content.strip():
+                    last_agent_text = assistant_tool_message.content
                 if assistant_tool_message.content:
                     active_event_sink.on_agent_message(
                         session_id,
@@ -929,6 +1037,16 @@ class AgentRuntime(AiixUnit):
                     tool_results,
                     strict=True,
                 ):
+                    # The budget request is a decision about the work, not part of it.
+                    if tool_call.name != REQUEST_MORE_ITERATIONS_NAME:
+                        tool_trace.append(
+                            ToolTraceEntry.from_call(
+                                tool_call.name,
+                                tool_call.arguments,
+                                success=tool_result.success,
+                                error=tool_result.error,
+                            )
+                        )
                     serialized_tool_result = json.dumps(
                         tool_result.to_agent_dict(),
                         ensure_ascii=True,
@@ -1003,6 +1121,19 @@ class AgentRuntime(AiixUnit):
                 )
                 if rebuilt is not None:
                     conversation = rebuilt
+                if self_check is not None:
+                    # The self-check resolved: an approved request raises the budget
+                    # by the configured cap; anything else ends the turn at its limit.
+                    approved = any(
+                        call.name == REQUEST_MORE_ITERATIONS_NAME and result.success
+                        for call, result in zip(
+                            normalized_tool_calls, tool_results, strict=True
+                        )
+                    )
+                    if not approved:
+                        return end_at_limit(self_check)
+                    self_check = None
+                    iteration_budget += max_iterations
                 yielding = any(result.yield_after_append for result in tool_results)
                 if yielding:
                     # A background runtime may have reported while this tool turn was
@@ -1050,10 +1181,6 @@ class AgentRuntime(AiixUnit):
                 active_event_sink.on_run_status(
                     session_id, resolved_runtime_id, turn_signature, "running"
                 )
-
-            raise RuntimeError(
-                f"Agent runtime exceeded the maximum iteration count of {max_iterations}."
-            )
         except RunCancelled:
             if instruction_source is not None and instruction_rejected is not None:
                 for instruction in instruction_source():
@@ -1094,6 +1221,74 @@ class AgentRuntime(AiixUnit):
                 starts_round=user_message is not None,
             )
             raise
+
+    def _budget_request_definition(self) -> ToolDefinition:
+        """Return the registered budget-request tool, or its canonical definition."""
+
+        return (
+            self._tool_registry.get_definition(REQUEST_MORE_ITERATIONS_NAME)
+            or REQUEST_MORE_ITERATIONS_DEFINITION
+        )
+
+    def _end_at_iteration_limit(
+        self,
+        *,
+        session_id: str,
+        runtime_id: str,
+        turn_signature: str,
+        report: IterationLimitReport,
+        conversation: list[CanonicalMessage],
+        tool_call_count: int,
+        event_sink: RuntimeEventSink,
+        session_config: dict[str, object],
+        usage_snapshots: list[UsageSnapshot],
+        starts_round: bool,
+        turn_start_index: int,
+    ) -> AgentRunResult:
+        """End a turn that reached its iteration limit, without failing it.
+
+        Reached when a stuck subagent stops, or the self-check did not get more
+        budget. The reply is the evidence, written for whoever manages this agent:
+        the user for a main agent (who continues by asking again), the parent for a
+        subagent (which takes over).
+        It is committed like any final reply, so the transcript stays well formed.
+        """
+
+        notice = (
+            f"I reached this turn's iteration limit ({report.iterations} iterations) "
+            "before finishing, so I stopped here.\n\n"
+            f"{report.render_text()}\n\n"
+            "Reply to continue from here with a fresh iteration budget, or give me "
+            "a corrected direction."
+        )
+        self._session_service.save_message(
+            session_id=session_id,
+            runtime_id=runtime_id,
+            role="agent",
+            origin="agent",
+            content=notice,
+            parent_id=(conversation[-1].sys.info_id if conversation else None),
+        )
+        event_sink.on_run_status(session_id, runtime_id, turn_signature, "completed")
+        updated_metadata = self._update_conversation_status(
+            session_id=session_id,
+            runtime_id=runtime_id,
+            run_status="iteration_limit",
+            session_config=session_config,
+            usage_snapshots=usage_snapshots,
+            starts_round=starts_round,
+        )
+        self._notify_turn_finished(session_id, runtime_id, turn_start_index)
+        return AgentRunResult(
+            turn_signature=turn_signature,
+            session_id=session_id,
+            runtime_id=runtime_id,
+            response_text=notice,
+            tool_call_count=tool_call_count,
+            status="iteration_limit",
+            session_metadata=updated_metadata,
+            iteration_limit=report,
+        )
 
     @staticmethod
     def _raise_if_cancelled(cancellation: CancellationToken | None) -> None:
@@ -1373,6 +1568,9 @@ class AgentRuntime(AiixUnit):
         allowed_names = {
             definition.name for definition in self.list_tool_definitions(agent_area)
         }
+        if tool_definition is not None and tool_name == REQUEST_MORE_ITERATIONS_NAME:
+            # Allowed only where advertised, which is the self-check inference.
+            allowed_names.add(tool_name)
         # A model naming a tool this inference did not advertise is refused rather
         # than executed, even when earlier history called it.
         not_advertised = (
@@ -1409,6 +1607,18 @@ class AgentRuntime(AiixUnit):
             tool_definition=tool_definition,
             session_id=session_id,
         )
+        if (
+            tool_definition is not None
+            and tool_definition.requires_confirmation
+            and not policy_decision.requires_confirmation
+        ):
+            # A definition that always asks (such as `request_more_iterations`) asks
+            # whatever the policy decided for its arguments.
+            policy_decision = ToolCallPolicyDecision(
+                requires_confirmation=True,
+                confirmation_options=["approve", "reject"],
+                reason=policy_decision.reason,
+            )
         confirmation_options = list(policy_decision.confirmation_options)
         if policy_decision.requires_confirmation and not confirmation_options:
             confirmation_options = ["approve", "reject"]

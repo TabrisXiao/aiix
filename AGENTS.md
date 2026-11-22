@@ -144,6 +144,13 @@ runtime record, worker, or operation artifact is published.
   `yield_control` lifecycle tool, but no recursive delegation. Starting a detached
   job never implicitly yields a subagent: its completion targets the child until that
   tool durably hands selected jobs to the parent. `yielded` is not failure.
+- Reaching `max_iterations` is never a failure (`runtime/iteration_limit.py`). A
+  subagent whose evidence looks stuck stops at once as `iteration_limit`, and the
+  main agent takes over. Otherwise the agent gets one self-check inference that
+  offers only `request_more_iterations`. That tool is always user-confirmed and is
+  never advertised in ordinary inferences. Approval adds the cap and the same turn
+  continues, with no limit on asks; rejection ends the turn as `iteration_limit`.
+  The parent main agent is not asked in between.
 - A second message during an active agent turn is queued as a safe-checkpoint
   instruction. A stale model response that omitted it is discarded.
 - Runtime `UPDATE` data types explicitly state `stage=update|close`; only `close`
@@ -203,6 +210,7 @@ runtime record, worker, or operation artifact is published.
 | Context graph (jobs, subagents, folding) | `docs/context-graph-design.md`, `domain/context_graph.py` | `domain/context_indexer.py` (save-time indexing), `runtime/context_lens.py` (folding), `topic_tools.py` (`context_expand`), viewer `viewers/context.html` |
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |
+| Iteration limit | `runtime/iteration_limit.py` | self-check in the `agent.py` loop, `iteration_limit` result in `subagent.py`, `test_iteration_limit.py` |
 | Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
 | Internet access | `runtime/internet_access.py` | runtime modules, tool routing, agent areas, retention, privacy/security tests |
 | Memory | `docs/memory.md`, `runtime/memory.py`, `runtime/memory_tools.py`, `runtime/memory_conversation.py`, `runtime/memory_experience.py` | `domain/memory.py`, storage lease, memory runtime in `orchestrator.py`, ACE placement, memory tests |
@@ -305,6 +313,8 @@ Focused architecture checks:
   `test_tool_confirmation.py`, `test_apply_patch_tool.py`
 - delegation: `test_subagent_context.py`, `test_subagent_runtime.py`,
   `test_subagent_yield.py`, `test_multi_agent_session.py`
+- iteration limit (evidence, self-check, user-approved extension, stuck
+  hand-back): `test_iteration_limit.py`
 - shell/background work: `test_shell_jobs.py`, `test_async_runtime_inputs.py`
 - providers: `test_model_selection.py`, `test_openai_gateways.py`,
   `test_anthropic_gateway.py`

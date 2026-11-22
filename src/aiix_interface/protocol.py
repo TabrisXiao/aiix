@@ -35,6 +35,7 @@ from aiix.orchestration.event_contract import (
     SubagentCompleted,
     SubagentFailed,
     SubagentStarted,
+    SubagentIterationLimit,
     SubagentYielded,
     ToolCallRequested,
     ToolCompleted,
@@ -807,6 +808,16 @@ class InterfaceProtocol:
                     parent_tool_signature=parent_tool_signature,
                     summary=summary,
                     handoff_job_signatures=handoff_job_signatures,
+                    tool_calls=_agent_tool_call_count(raw_agent),
+                )
+            elif status == "iteration_limit":
+                data_type = InterfaceEndpoint.PortDataType.SUBAGENT_ITERATION_LIMIT
+                payload = SubagentIterationLimit(
+                    subagent_area=subagent_area,
+                    subagent_runtime_id=resolved_runtime_id,
+                    parent_signature="",
+                    parent_tool_signature=parent_tool_signature,
+                    summary="stopped at its iteration limit",
                     tool_calls=_agent_tool_call_count(raw_agent),
                 )
             elif status == "completed" or (

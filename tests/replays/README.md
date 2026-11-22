@@ -14,3 +14,15 @@ Run it from the repository root with:
 ```powershell
 aiix --replay tests/replays/user-interaction.json
 ```
+
+`iteration-limit.json` exercises the self-checked iteration limit. A coding
+subagent runs 20 distinct `echo step N` commands and reaches its area cap. Its
+evidence shows no loop, so it gets a self-check and calls
+`request_more_iterations`. That confirmation is `manual`: the picker shows its
+reason and the system's evidence. Approve it, and the same subagent counts to
+step 22 and reports back. Rejecting it is not scripted, so the replay would
+stall.
+
+```powershell
+aiix --replay tests/replays/iteration-limit.json
+```

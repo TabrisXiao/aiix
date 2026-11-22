@@ -89,6 +89,8 @@ class SubagentResult:
     error: str | None = None
     status: str = "completed"
     handoff_job_signatures: tuple[str, ...] = ()
+    # For `status == "iteration_limit"`: whether it stopped because it looked stuck.
+    looks_stuck: bool = False
 
 
 @dataclass(slots=True)
@@ -398,7 +400,15 @@ class SubagentService:
             """Submit the terminal result as a fresh main-agent request."""
 
             try:
-                if result.status == "yielded":
+                if result.status == "iteration_limit":
+                    sink.on_subagent_iteration_limit(
+                        event_info(
+                            tool_calls=result.tool_calls,
+                            summary=result.result,
+                            looks_stuck=result.looks_stuck,
+                        )
+                    )
+                elif result.status == "yielded":
                     sink.on_subagent_yielded(
                         event_info(
                             tool_calls=result.tool_calls,
@@ -533,6 +543,7 @@ class SubagentService:
             if area.name == "internet_research"
             else sink
         )
+
         run_result = engine.run_message(
             session_id=parent_session_id,
             user_message=self._compose_task(
@@ -552,7 +563,32 @@ class SubagentService:
             conduit=runtime_context.conduit,
             instruction_source=runtime_context.drain_instructions,
             receiver_update_data_type=SubagentRuntimeModule.PortDataType.UPDATE,
+            # A quarantined child's prompts cannot reach the user, so it never
+            # asks for more budget; at its limit it stops and its parent takes over.
+            allow_budget_request=area.name != "internet_research",
         )
+        if run_result.status == "iteration_limit":
+            # Stopped at its limit: it looked stuck, or more budget was not granted.
+            # Not a failure: the evidence goes back and the parent takes over.
+            report = run_result.iteration_limit
+            if report is not None and report.looks_stuck:
+                why = "It looked stuck, so it stopped without asking for more budget."
+            else:
+                why = "More iterations were not granted."
+            return SubagentResult(
+                subagent_area=area.name,
+                success=True,
+                result=(
+                    f"Stopped at its iteration limit. {why} Take the work over: "
+                    "diagnose the problem and either start a new subagent with a "
+                    "corrected, more specific task or handle it yourself.\n"
+                    + (report.render_text() if report is not None else "")
+                )[: int(area.summary_budget or 2000)],
+                runtime_id=runtime_id,
+                tool_calls=run_result.tool_call_count,
+                status="iteration_limit",
+                looks_stuck=bool(report is not None and report.looks_stuck),
+            )
         if run_result.status == "yielded":
             for callback in run_result.after_yield:
                 callback()

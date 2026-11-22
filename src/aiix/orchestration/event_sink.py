@@ -30,6 +30,7 @@ from aiix.orchestration.event_contract import (
     SubagentCompleted,
     SubagentFailed,
     SubagentStarted,
+    SubagentIterationLimit,
     SubagentYielded,
     ToolCallRequested,
     ToolCompleted,
@@ -315,6 +316,23 @@ class GatewayEventSink(RuntimeEventSink):
                 parent_tool_signature=info.parent_tool_signature,
                 summary=info.summary or "Subagent yielded to its parent.",
                 handoff_job_signatures=info.handoff_job_signatures,
+                tool_calls=info.tool_calls,
+            ),
+            info.parent_session_id,
+            source=Source.SUBAGENT,
+        )
+    def on_subagent_iteration_limit(self, info: SubagentEventInfo) -> None:
+        """Emit one indicator for a subagent that stopped at its iteration limit."""
+
+        self.emit(
+            InterfaceEndpoint.PortDataType.SUBAGENT_ITERATION_LIMIT,
+            SubagentIterationLimit(
+                subagent_area=info.subagent_area,
+                subagent_runtime_id=info.subagent_runtime_id,
+                parent_signature=info.parent_signature,
+                parent_tool_signature=info.parent_tool_signature,
+                summary=info.summary or "",
+                looks_stuck=info.looks_stuck,
                 tool_calls=info.tool_calls,
             ),
             info.parent_session_id,

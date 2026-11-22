@@ -448,7 +448,7 @@ class SubagentNode(ContextNode):
 
     KIND: ClassVar[str] = "subagent"
     STATUSES: ClassVar[frozenset[str]] = frozenset(
-        {"running", "completed", "yielded", "failed", "interrupted", "lost"}
+        {"running", "completed", "yielded", "iteration_limit", "failed", "interrupted", "lost"}
     )
 
     anchor_info_id: str | None = None

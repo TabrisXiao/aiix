@@ -8,6 +8,7 @@ from typing import Any
 
 from aiix.bootstrap import ApplicationContext, build_application
 from aiix.config.agent_areas import AgentAreaRegistryError, select_area_tools
+from aiix.runtime.iteration_limit import REQUEST_MORE_ITERATIONS_NAME
 from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
 from aiix.config.prompt_collection import PromptCollection
 from aiix.domain.context_snapshot import ContextSnapshot
@@ -49,7 +50,12 @@ def _advertised_tools(
         if agent.runtime_id == session.main_runtime_id
         else application.subagent_tool_registry
     )
-    definitions = registry.list_definitions()
+    # The budget request is offered only in the self-check at the iteration limit.
+    definitions = [
+        definition
+        for definition in registry.list_definitions()
+        if definition.name != REQUEST_MORE_ITERATIONS_NAME
+    ]
     if not bool((agent.config or {}).get("enable_memory", True)):
         definitions = [
             definition

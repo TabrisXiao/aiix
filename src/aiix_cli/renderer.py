@@ -440,6 +440,7 @@ class CliRenderer:
         InterfaceEndpoint.PortDataType.SUBAGENT_STARTED: "subagent_area",
         InterfaceEndpoint.PortDataType.SUBAGENT_COMPLETED: "subagent_area",
         InterfaceEndpoint.PortDataType.SUBAGENT_YIELDED: "subagent_area",
+        InterfaceEndpoint.PortDataType.SUBAGENT_ITERATION_LIMIT: "subagent_area",
         InterfaceEndpoint.PortDataType.SUBAGENT_FAILED: "subagent_area",
     }
 
@@ -725,6 +726,15 @@ class CliRenderer:
             )
             self._write_system_message(
                 f"sys> {subagent_area} subagent yielded: {summary}"
+            )
+            return
+
+        if event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_ITERATION_LIMIT:
+            subagent_area = str(getattr(payload, "subagent_area", "subagent"))
+            stuck = " (looked stuck)" if getattr(payload, "looks_stuck", False) else ""
+            self._write_system_message(
+                f"sys> {subagent_area} subagent stopped at its iteration limit{stuck}; "
+                "the main agent takes over."
             )
             return
 

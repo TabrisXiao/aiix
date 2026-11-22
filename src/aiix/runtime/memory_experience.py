@@ -33,7 +33,7 @@ _USER_REJECTION = "User rejected the tool call request."
 # Where a subagent's extracted, not yet filed lessons live: its own agent record.
 PENDING_LESSONS_KEY = "memory_pending_lessons"
 # A subagent whose last turn ended in one of these is done for good.
-_FINAL_TURN_STATUSES = frozenset({"completed", "failed", "interrupted"})
+_FINAL_TURN_STATUSES = frozenset({"completed", "iteration_limit", "failed", "interrupted"})
 
 _TRACE_BUDGET_CHARS = 12000
 _USER_CHARS = 1000

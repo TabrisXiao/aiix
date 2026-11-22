@@ -206,7 +206,7 @@ are:
 | `ShellExecutionRuntime` | `TOOL_EXEC`, `UPDATE` |
 | `InternetAccessRuntime` | `TOOL_EXEC`, `UPDATE` |
 | `MemoryRuntime` | `TOOL_EXEC`, `UPDATE` |
-| `SubagentRuntimeModule` | `TASK`, `PROCEED` |
+| `SubagentRuntimeModule` | `TASK`, `PROCEED`, `UPDATE` |
 
 The string values, such as `agent.session.input` and `shell_execution.tool.exec`, are
 stable descriptions for logging and a future wire adapter. The present topology
@@ -491,6 +491,38 @@ child as `yielded`. That tool may name active job signatures; after its tool res
 committed, `handoff.json` files durably redirect those completions to the parent. A
 yield produces `signal.subagent.yielded` and a compact parent result whose outcome is
 `yielded`; it is never projected as failure.
+
+### Iteration limit
+
+Reaching `max_iterations` never fails a turn (`runtime/iteration_limit.py`). The agent
+loop records each tool call of the turn. At the cap it builds an `IterationLimitReport`
+from them: the most recent calls with their outcomes, identical calls repeated within
+that window, the current failure streak, the latest assistant text, and a
+`looks_stuck` hint. Then:
+
+- **A stuck subagent stops at once.** It ends with a non-failure `iteration_limit`
+  completion carrying the evidence, and its `SubagentNode` gets the same status.
+  Frontends see `signal.subagent.iteration_limit` with `looks_stuck`. The main agent
+  takes the work over: it starts a corrected subagent or handles the problem itself.
+- **Otherwise the agent gets a self-check.** A system note with the evidence opens
+  one extra inference that offers only `request_more_iterations`; ordinary
+  inferences never see that tool. The agent either finishes now (a normal reply,
+  possibly partial) or asks for more budget with a reason and the remaining work.
+  This applies to main agents and subagents alike.
+- **The request always asks the user.** Its definition sets `requires_confirmation`,
+  which the agent loop honours for any tool. The loop adds `extra_iterations` and
+  the system `evidence` to the confirmed arguments, so the prompt shows both the
+  agent's reason and the objective record. A subagent's prompt comes from its own
+  tool call; its parent is not involved.
+  - On approval the budget grows by the configured cap (the area's `max_iterations`
+    for a subagent, the session's for a main agent), and the same turn continues.
+    There is no limit on how many times it may ask.
+  - On rejection, or any answer other than the request, the turn ends as
+    `iteration_limit`. A main agent's reply is then the evidence plus "reply to
+    continue". A subagent's completion goes to its parent, which takes over.
+
+The quarantined `internet_research` child runs with `allow_budget_request=False`: its
+prompts must not reach the frontend, so it stops at its cap and its parent takes over.
 
 Only the compact completion crosses into the parent transcript. The detailed
 subagent transcript remains isolated in the nested `AgentRecord`. In the parent's

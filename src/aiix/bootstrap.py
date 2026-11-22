@@ -36,6 +36,10 @@ from aiix.runtime.agentic_context_engineering import AgenticContextEngineer
 from aiix.runtime.context_compaction import ContextCompactor
 from aiix.runtime.anthropic_gateway import AnthropicModelGateway
 from aiix.runtime.delegate_tool import build_delegate_tool
+from aiix.runtime.iteration_limit import (
+    REQUEST_MORE_ITERATIONS_DEFINITION,
+    execute_request_more_iterations,
+)
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.memory_conversation import (
     RECALL_CONTEXT_DEFINITION,
@@ -484,6 +488,12 @@ def build_application(
         shell_execution=shell_execution,
     )
     main_tool_registry.register(delegate_definition, delegate_handler)
+    # The budget request at the iteration limit. Every agent may ask; the loop
+    # offers it only in its self-check inference.
+    for registry in (main_tool_registry, exec_tool_registry, subagent_tool_registry):
+        registry.register(
+            REQUEST_MORE_ITERATIONS_DEFINITION, execute_request_more_iterations
+        )
     for definition, handler in build_topic_tools(topic_service):
         main_tool_registry.register(definition, handler)
         exec_tool_registry.register(definition, handler)

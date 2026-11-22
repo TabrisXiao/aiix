@@ -1,0 +1,402 @@
+{
+  "schema_version": 1,
+  "kind": "mock_replay_session",
+  "test_name": "iteration-limit",
+  "source": {
+    "session_id": "sess_iteration_limit_source",
+    "title": "Subagent iteration limit: self-check, approve, continue",
+    "workspace": "."
+  },
+  "session": {
+    "title": "Replay: iteration limit",
+    "config": {
+      "agent_area": "software_engineering",
+      "enable_session_memory": false,
+      "max_iterations": 8,
+      "user_system_prompt": "",
+      "enable_long_term_memory": false,
+      "enable_user_profile_memory": false,
+      "model": "gpt-5.6-luna"
+    }
+  },
+  "runtime": {
+    "shell": {
+      "confirm_side_effecting": false
+    }
+  },
+  "actions": [
+    {
+      "kind": "message",
+      "content": "Have a subagent count steps; it will hit its iteration limit.",
+      "source_info_id": "info_iteration_limit_request",
+      "created_at": "2026-11-22T00:00:00Z",
+      "wait_for_main_responses": 2
+    }
+  ],
+  "actors": [
+    {
+      "actor_id": "main",
+      "selector": {
+        "role": "main"
+      },
+      "responses": [
+        {
+          "message": "Delegating the counting task to a coding subagent.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_delegate",
+              "name": "start_subagent",
+              "arguments": {
+                "area": "software_engineering",
+                "task_name": "count steps",
+                "task": "Count from step 1 upward by running one `echo step N` shell command per iteration, then report the last step reached."
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "The subagent counted to step 22. It reached its iteration limit at step 20, judged itself healthy, and continued after you approved more budget.",
+          "tool_calls": []
+        }
+      ]
+    },
+    {
+      "actor_id": "software_engineering_1",
+      "selector": {
+        "role": "child",
+        "agent_area": "software_engineering",
+        "initial_message": "Count from step 1 upward by running one `echo step N` shell command per iteration, then report the last step reached.",
+        "task_name": "count steps"
+      },
+      "responses": [
+        {
+          "message": "Starting the count.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_1",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 1"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 1 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_2",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 2"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 2 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_3",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 3"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 3 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_4",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 4"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 4 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_5",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 5"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 5 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_6",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 6"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 6 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_7",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 7"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 7 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_8",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 8"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 8 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_9",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 9"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 9 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_10",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 10"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 10 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_11",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 11"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 11 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_12",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 12"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 12 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_13",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 13"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 13 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_14",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 14"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 14 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_15",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 15"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 15 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_16",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 16"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 16 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_17",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 17"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 17 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_18",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 18"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 18 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_19",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 19"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 19 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_20",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 20"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Self-check: every step so far was a distinct, successful command and the count is advancing, so a little more budget will finish it.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_request",
+              "name": "request_more_iterations",
+              "arguments": {
+                "reason": "Each iteration advances the count with a new successful step; nothing repeats or fails.",
+                "remaining_work": "Two more echo steps, then the final report."
+              },
+              "confirmation": "manual"
+            }
+          ]
+        },
+        {
+          "message": "Step 20 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_21",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 21"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "Step 21 done, moving on.",
+          "tool_calls": [
+            {
+              "signature": "sig_iterlimit_child_22",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "echo step 22"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "CRITICAL STEPS:\n- reached the iteration limit at step 20\n- self-check judged the run healthy and asked the user for more budget\n- resumed after approval in the same transcript\n\nRESULT:\nCounted to step 22.\n\nREFERENCES:\n- None (conceptual task)\n\nCONFIDENCE: 0.95",
+          "tool_calls": []
+        }
+      ]
+    }
+  ]
+}

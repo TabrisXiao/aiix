@@ -465,6 +465,20 @@ class BaseView(InterfaceView):
                 runtime_id, f"{subject} yielded: {summary}", style="#79C0FF"
             )
             return
+        if message_type == "signal.subagent.iteration_limit":
+            subagent = str(data.get("subagent_area", "subagent"))
+            runtime_id = str(data.get("subagent_runtime_id") or "unknown")
+            subject = self._settled_subagent_subject(runtime_id, subagent)
+            self._active_subagents.discard(runtime_id)
+            self.host.refresh_status()
+            self._progress_indent = max(0, self._progress_indent - 1)
+            stuck = " (looked stuck)" if data.get("looks_stuck") else ""
+            self._set_subagent_status(
+                runtime_id,
+                f"{subject} stopped at iteration limit{stuck}",
+                style="#D29922",
+            )
+            return
         if message_type == "signal.subagent.failed":
             subagent = str(data.get("subagent_area", "subagent"))
             runtime_id = str(data.get("subagent_runtime_id") or "unknown")

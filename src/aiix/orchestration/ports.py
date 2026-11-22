@@ -222,6 +222,7 @@ class InterfaceEndpoint:
         SUBAGENT_STARTED = "signal.subagent.started"
         SUBAGENT_COMPLETED = "signal.subagent.completed"
         SUBAGENT_YIELDED = "signal.subagent.yielded"
+        SUBAGENT_ITERATION_LIMIT = "signal.subagent.iteration_limit"
         SUBAGENT_FAILED = "signal.subagent.failed"
         RUNTIME_CONTROL = "signal.runtime.control"
         RUNTIME_SUBSCRIPTION = "signal.runtime.subscription"

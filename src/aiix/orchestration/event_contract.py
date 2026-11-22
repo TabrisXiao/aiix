@@ -501,6 +501,23 @@ class SubagentYielded(Payload):
 
 
 @dataclass(slots=True, frozen=True)
+class SubagentIterationLimit(Payload):
+    """A delegated subagent stopped at its iteration limit.
+
+    It looked stuck (`looks_stuck`), or more budget was not granted. Not a
+    failure: the parent main agent takes the work over.
+    """
+
+    subagent_area: str
+    subagent_runtime_id: str
+    parent_signature: str
+    parent_tool_signature: str
+    summary: str = ""
+    looks_stuck: bool = False
+    tool_calls: int = 0
+
+
+@dataclass(slots=True, frozen=True)
 class SubagentFailed(Payload):
     """A delegated subagent run failed."""
 

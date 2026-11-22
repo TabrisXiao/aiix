@@ -63,7 +63,9 @@ _JOB_STATUS = {
     "cancelled": "cancelled",
     "lost": "lost",
 }
-_SUBAGENT_STATUS = frozenset({"completed", "yielded", "failed", "interrupted", "lost"})
+_SUBAGENT_STATUS = frozenset(
+    {"completed", "yielded", "iteration_limit", "failed", "interrupted", "lost"}
+)
 _TAIL_LIMIT = 2000
 _COMMAND_LIMIT = 500
 _TITLE_LIMIT = 60
