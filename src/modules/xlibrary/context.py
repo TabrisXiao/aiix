@@ -79,7 +79,10 @@ class LibraryContext:
                 "The library keeps the user's documents across sessions. To file, find, "
                 "retrieve, reorganize, or remove a user document, delegate to the "
                 f"`{AREA}` subagent area with a self-contained task. Include file paths, "
-                "the intent, and any filing instruction the user gave. Ask it to export "
+                "the intent, any filing instruction the user gave, and what the user "
+                "said a file is and how sensitive it is. If the librarian reports that it "
+                "needs to know what a file is, ask the user, then delegate again with the "
+                "answer. Ask it to export "
                 "a file when you need to read or attach it. You have no library tools "
                 "yourself, so every library lookup is a delegation.",
             ]

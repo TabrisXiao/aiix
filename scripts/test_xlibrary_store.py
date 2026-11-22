@@ -290,13 +290,56 @@ def check_settings(root: Path) -> None:
     moved.stop()
 
 
+def check_unknown_formats(root: Path) -> None:
+    """An unknown format is filed byte for byte, with its extension, and no text."""
+
+    store = LibraryStore(root / "lib", {})
+    store.start()
+    exports = root / "out"
+    cases = [
+        ("drawing.DWG", ".dwg"),
+        ("archive.backup_old", ".backup_old"),
+        ("model.v2-final", ".v2-final"),
+        ("odd.we!rd", ".bin"),
+        ("noext", ".bin"),
+        ("long.abcdefghijklmnopq", ".bin"),
+    ]
+    for index, (name, suffix) in enumerate(cases):
+        source = root / name
+        source.write_bytes(b"\x00\x9f binary payload " + bytes([index]))
+        filed = store.import_file(
+            source,
+            session_id=SESSION,
+            fields=fields(
+                title=f"Unknown {index}",
+                path=f"/misc/unknown-{index}",
+                kind="file",
+                summary="Content unknown; filed as the user asked.",
+                sensitivity="confidential",
+            ),
+        )
+        assert filed["status"] == "created", filed
+        assert filed["file"] == f"v1{suffix}", (name, filed["file"])
+        assert filed["text_extracted"] is False and filed["text_note"] == "unsupported_format"
+        document = store.get(filed["doc_id"])
+        assert document["versions"][0]["source"]["original_name"] == name
+        assert document["versions"][0]["media_type"] == "application/octet-stream"
+        expect_error(lambda: store.read(filed["doc_id"]), "no extracted text")
+        exported = store.export(filed["doc_id"], exports)
+        assert Path(exported["path"]).suffix == suffix
+        assert Path(exported["path"]).read_bytes() == source.read_bytes()
+    store.stop()
+
+
 def main() -> int:
     check_paths()
     with tempfile.TemporaryDirectory() as temp_dir:
         check_store(Path(temp_dir))
     with tempfile.TemporaryDirectory() as temp_dir:
         check_settings(Path(temp_dir))
-    print("xlibrary store layout, versions, dedup, trash, recovery, lease, verify: ok")
+    with tempfile.TemporaryDirectory() as temp_dir:
+        check_unknown_formats(Path(temp_dir))
+    print("xlibrary store layout, versions, dedup, trash, recovery, lease, verify, unknown formats: ok")
     return 0
 
 

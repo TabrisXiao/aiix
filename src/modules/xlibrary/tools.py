@@ -51,7 +51,7 @@ _METADATA_PROPERTIES: dict[str, object] = {
     "tags": {"type": "array", "items": {"type": "string"}},
     "summary": {
         "type": "string",
-        "description": "Factual summary written from the content, at most 600 characters.",
+        "description": "Factual summary of what the document is and holds, at most 600 characters.",
     },
     "sensitivity": {"type": "string", "enum": list(SENSITIVITIES)},
     "relations": _RELATIONS_SCHEMA,

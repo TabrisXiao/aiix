@@ -663,7 +663,9 @@ factory, which returns an object with `model_id` and `embed(texts)`. Vectors are
 cached in the library's `vectors.json`, computed at search time (at most
 `embedding.max_per_search` per search), and fused with the lexical ranking.
 Confidential documents are not embedded unless `embedding.include_confidential`.
-`xlibrary_export` with `path_prefix` writes one zip of the documents under it, with
+The librarian reads a file's content only when the task and the user's words are not
+enough, never runs a user or library file, and asks (through the main agent) what an
+unknown file is instead of guessing. `xlibrary_export` with `path_prefix` writes one zip of the documents under it, with
 a `manifest.json`. `/debug.xlibrary.show` opens a live, read-only view of the
 library. Design and status: `docs/xlibrary-design.md`.
 

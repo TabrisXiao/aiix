@@ -75,7 +75,7 @@ DEFAULT_BUNDLE_MAX_FILES = 500
 DEFAULT_READ_LIMIT = 8_000
 MAX_READ_LIMIT = 40_000
 _HASH_CHUNK = 1024 * 1024
-_SUFFIX = re.compile(r"^\.[a-z0-9]{1,12}$")
+_SUFFIX = re.compile(r"^\.[a-z0-9][a-z0-9_-]{0,15}$")
 
 
 class LibraryStore:
