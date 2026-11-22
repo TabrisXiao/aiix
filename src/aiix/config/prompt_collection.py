@@ -6,6 +6,9 @@ from importlib import resources
 from typing import Iterable
 
 
+MODULE_PROMPT_PREFIX = "module:"
+
+
 class PromptCollectionError(ValueError):
     """Raised when prompt collection input is invalid or missing."""
 
@@ -17,6 +20,23 @@ class PromptCollection:
     reference prompts by stable names rather than embedding the full backend
     instruction text directly.
     """
+
+    def __init__(self) -> None:
+        # Prompts registered at composition by feature modules, keyed by their
+        # `module:<module_id>/<path>` name. Bundled prompts never use that prefix.
+        self._registered: dict[str, str] = {}
+
+    def register_prompt(self, name: str, text: str) -> None:
+        """Register one module-supplied prompt under a `module:` name."""
+
+        normalized = self._normalize_module_name(name)
+        content = str(text).strip()
+        if not content:
+            raise PromptCollectionError(f"Prompt instruction is empty: {normalized}")
+        existing = self._registered.get(normalized)
+        if existing is not None and existing != content:
+            raise PromptCollectionError(f"Duplicate prompt instruction: {normalized}")
+        self._registered[normalized] = content
 
     def list_prompt_names(self) -> list[str]:
         """Return recursive bundled prompt names in stable order."""
@@ -35,8 +55,16 @@ class PromptCollection:
         return sorted(names)
 
     def load_prompt(self, name: str) -> str:
-        """Load one bundled markdown instruction by name."""
+        """Load one bundled or module-registered markdown instruction by name."""
 
+        if str(name).strip().startswith(MODULE_PROMPT_PREFIX):
+            normalized = self._normalize_module_name(name)
+            try:
+                return self._registered[normalized]
+            except KeyError:
+                raise PromptCollectionError(
+                    f"Unknown prompt instruction: {normalized}"
+                ) from None
         normalized_name = self._normalize_name(name)
         resource = resources.files("aiix.config.prompts").joinpath(
             *normalized_name.split("/")[:-1],
@@ -67,6 +95,16 @@ class PromptCollection:
         if user_system_prompt and user_system_prompt.strip():
             sections.append(user_system_prompt.strip())
         return "\n\n".join(section for section in sections if section.strip())
+
+    def _normalize_module_name(self, name: str) -> str:
+        text = str(name).strip()
+        if not text.startswith(MODULE_PROMPT_PREFIX):
+            raise PromptCollectionError(
+                f"Module prompt names must start with '{MODULE_PROMPT_PREFIX}'."
+            )
+        return MODULE_PROMPT_PREFIX + self._normalize_name(
+            text[len(MODULE_PROMPT_PREFIX) :]
+        )
 
     def _normalize_name(self, name: str) -> str:
         """Validate and normalize a prompt instruction name."""

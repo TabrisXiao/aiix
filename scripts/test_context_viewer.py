@@ -21,9 +21,10 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from aiix_interface import InMemorySecretStore, InterfaceConfig  # noqa: E402
-from aiix_interface.context_viewer import (  # noqa: E402
+from aiix_interface.viewers import (  # noqa: E402
+    CONTEXT_PAGE,
     ContextSnapshotSource,
-    ContextViewer,
+    LoopbackViewer,
 )
 from inproc_harness import InProcApp  # noqa: E402
 
@@ -68,8 +69,9 @@ def _test_server_contract() -> None:
             }
         ]
 
-    viewer = ContextViewer(
-        ContextSnapshotSource(Path("."), lambda: state["session"], builder)
+    viewer = LoopbackViewer(
+        ContextSnapshotSource(Path("."), lambda: state["session"], builder),
+        CONTEXT_PAGE,
     )
     url, started = viewer.start()
     try:
@@ -85,19 +87,19 @@ def _test_server_contract() -> None:
         assert _get(url, f"/missing?t={token}")[0] == 404
 
         # No session yet: an error payload, not a failure, and no build attempted.
-        status, body = _get(url, f"/api/context?t={token}&force=1")
+        status, body = _get(url, f"/api/snapshot?t={token}&force=1")
         payload = json.loads(body)
         assert status == 200 and payload["contexts"] == [] and payload["error"]
         assert calls == []
 
         state["session"] = "sess_a"
-        payload = json.loads(_get(url, f"/api/context?t={token}&force=1")[1])
+        payload = json.loads(_get(url, f"/api/snapshot?t={token}&force=1")[1])
         assert payload["session_id"] == "sess_a" and payload["error"] is None
         assert payload["contexts"][0]["origin"]["runtime_id"] == "rt_sess_a"
         revision = payload["revision"]
 
         unchanged = json.loads(
-            _get(url, f"/api/context?t={token}&force=1&since={revision}")[1]
+            _get(url, f"/api/snapshot?t={token}&force=1&since={revision}")[1]
         )
         assert unchanged == {
             "unchanged": True,
@@ -107,18 +109,18 @@ def _test_server_contract() -> None:
 
         state["content"] = "hello again"
         changed = json.loads(
-            _get(url, f"/api/context?t={token}&force=1&since={revision}")[1]
+            _get(url, f"/api/snapshot?t={token}&force=1&since={revision}")[1]
         )
         assert changed["revision"] != revision
         assert changed["contexts"][0]["path"][0]["messages"][0]["content"] == "hello again"
 
         # The view follows a session switch on the next poll, even inside the TTL.
         state["session"] = "sess_b"
-        payload = json.loads(_get(url, f"/api/context?t={token}")[1])
+        payload = json.loads(_get(url, f"/api/snapshot?t={token}")[1])
         assert payload["session_id"] == "sess_b"
 
         state["fail"] = True
-        payload = json.loads(_get(url, f"/api/context?t={token}&force=1")[1])
+        payload = json.loads(_get(url, f"/api/snapshot?t={token}&force=1")[1])
         assert payload["contexts"] == []
         assert "session file is unreadable" in payload["error"]
     finally:
@@ -164,7 +166,7 @@ def _test_command_end_to_end() -> None:
             assert again["data"]["url"] == url and again["data"]["started"] is False
 
             snapshot = json.loads(
-                _get(url, f"/api/context?t={_token(url)}&force=1")[1]
+                _get(url, f"/api/snapshot?t={_token(url)}&force=1")[1]
             )
             assert snapshot["session_id"] == session_id and snapshot["error"] is None
             main = next(
@@ -189,7 +191,7 @@ def _test_command_end_to_end() -> None:
                 is False
             )
         finally:
-            app.protocol.stop_context_viewer()
+            app.protocol.stop_viewers()
             app.stop()
     print("debug.context.show end to end: ok")
 

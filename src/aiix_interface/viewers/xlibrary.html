@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIIX Library Viewer</title>
+<style>
+:root {
+  --bg: #fafaf9; --panel: #ffffff; --fg: #1c1917; --muted: #78716c; --line: #e7e5e4;
+  --accent: #2563eb; --warn-bg: #fef2f2; --warn-fg: #991b1b; --new: #fef9c3;
+  --ok: #15803d; --code-bg: #f5f5f4; --meter: #2563eb; --full: #b45309;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c0a09; --panel: #1c1917; --fg: #e7e5e4; --muted: #a8a29e; --line: #292524;
+    --accent: #60a5fa; --warn-bg: #450a0a; --warn-fg: #fecaca; --new: #3f3a12;
+    --ok: #86efac; --code-bg: #0f0d0c; --meter: #60a5fa; --full: #fcd34d;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 14px/1.45 ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+header { position: sticky; top: 0; z-index: 2; background: var(--panel);
+  border-bottom: 1px solid var(--line); padding: 10px 16px;
+  display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+header h1 { font-size: 15px; margin: 0; }
+.meta { color: var(--muted); font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; align-items: center; }
+button, input { font: inherit; font-size: 12px; color: var(--fg); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+input[type=search] { width: 180px; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--ok); margin-right: 4px; }
+.dot.paused { background: var(--muted); }
+.dot.err { background: var(--warn-fg); }
+main { padding: 12px 16px 48px; max-width: 1200px; margin: 0 auto; }
+.banner { background: var(--warn-bg); color: var(--warn-fg); border-radius: 6px;
+  padding: 8px 12px; margin-bottom: 12px; white-space: pre-wrap; }
+.info { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px;
+  font-size: 12.5px; margin: 0 0 12px; padding: 8px 12px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 8px; }
+.info dt { color: var(--muted); }
+.info dd { margin: 0; font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+.empty { color: var(--muted); padding: 6px 0 6px 6px; font-size: 12.5px; }
+details { border-left: 1px solid var(--line); margin: 2px 0 2px 6px; padding-left: 10px; }
+details.cls { border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+  margin: 0 0 12px; padding: 4px 12px 8px; }
+details.cls.off { opacity: .6; }
+summary { cursor: pointer; padding: 3px 0; list-style-position: outside; }
+summary:hover .label { color: var(--accent); }
+.label { font-weight: 600; }
+.cls > summary .label { font-size: 15px; }
+.tag { font-size: 11px; color: var(--muted); margin-left: 8px;
+  font-family: ui-monospace, Consolas, monospace; }
+.badge { display: inline-block; font-size: 10.5px; border-radius: 9px; padding: 0 7px;
+  margin-left: 6px; border: 1px solid currentColor; color: var(--muted); }
+.badge.warn { color: var(--warn-fg); }
+.badge.up { color: var(--ok); }
+.meter { display: inline-block; width: 90px; height: 6px; border-radius: 3px; margin-left: 10px;
+  background: var(--line); vertical-align: 2px; overflow: hidden; }
+.meter > span { display: block; height: 100%; background: var(--meter); }
+.meter.full > span { background: var(--full); }
+.idx { display: inline-block; min-width: 28px; color: var(--muted);
+  font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.head { font-weight: 500; }
+.preview { color: var(--muted); margin-left: 6px; }
+table.fields { border-collapse: collapse; font-size: 12.5px; width: 100%; margin: 4px 0 8px; }
+table.fields td { border-top: 1px solid var(--line); padding: 4px 8px; vertical-align: top;
+  white-space: pre-wrap; word-break: break-word; }
+table.fields td:first-child { color: var(--muted); width: 110px; white-space: nowrap;
+  font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+pre { background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px;
+  padding: 8px 10px; margin: 4px 0 8px; white-space: pre-wrap; word-break: break-word;
+  font: 12.5px/1.45 ui-monospace, Consolas, monospace; max-height: 70vh; overflow: auto; }
+.fresh > summary { background: var(--new); border-radius: 4px; }
+.hidden { display: none; }
+.warns { margin: 0 0 12px; padding: 0 0 0 18px; color: var(--warn-fg); font-size: 12.5px; }
+.files { border-collapse: collapse; font-size: 12px; width: 100%; margin: 2px 0 8px; }
+.files th, .files td { border-top: 1px solid var(--line); padding: 3px 8px; text-align: left;
+  font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+.files th { color: var(--muted); font-weight: 500; }
+.badge.ok { color: var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1>AIIX library</h1>
+  <span class="meta" id="status"><span class="dot paused"></span>connecting…</span>
+  <div class="controls">
+    <input type="search" id="filter" placeholder="Filter text…" aria-label="Filter text">
+    <button id="expand">Expand all</button>
+    <button id="collapse">Collapse all</button>
+    <button id="pause">Pause</button>
+    <button id="refresh">Refresh</button>
+  </div>
+</header>
+<main>
+  <div id="error" class="banner hidden"></div>
+  <dl id="info" class="info hidden"></dl>
+  <div id="tree"><div class="empty">Waiting for the first snapshot…</div></div>
+</main>
+<script>
+"use strict";
+const TOKEN = new URLSearchParams(location.search).get("t") || "";
+const POLL_MS = 2000;
+const tree = document.getElementById("tree");
+const infoEl = document.getElementById("info");
+const statusEl = document.getElementById("status");
+const errorEl = document.getElementById("error");
+const filterEl = document.getElementById("filter");
+let revision = "";
+let paused = false;
+let polling = false;
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+function preview(text, n = 90) {
+  const flat = String(text || "").replace(/\s+/g, " ").trim();
+  return flat.length > n ? flat.slice(0, n) + "…" : flat;
+}
+function bytes(n) {
+  if (n === null || n === undefined) return "—";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = Number(n), i = 0;
+  while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
+  return `${value.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+
+const openState = new Map();
+function section(key, label, tag, open, cls) {
+  const d = el("details", cls || "");
+  d.dataset.key = key;
+  d.open = openState.has(key) ? openState.get(key) : !!open;
+  const s = el("summary");
+  if (typeof label === "string") s.append(el("span", "label", label)); else s.append(label);
+  if (tag) s.append(el("span", "tag", tag));
+  d.append(s);
+  d.addEventListener("toggle", () => openState.set(key, d.open));
+  return d;
+}
+function fieldTable(rows) {
+  const table = el("table", "fields");
+  for (const [k, v] of rows) {
+    if (v === undefined || v === null || v === "") continue;
+    const tr = el("tr");
+    tr.append(el("td", "", k), el("td", "", typeof v === "object" ? JSON.stringify(v) : String(v)));
+    table.append(tr);
+  }
+  return table;
+}
+
+function renderDocument(doc) {
+  const head = el("span");
+  head.append(el("span", "head", doc.title || doc.doc_id), el("span", "tag", doc.path));
+  if (doc.status !== "active") head.append(el("span", `badge${doc.status === "trashed" ? " warn" : ""}`, doc.status));
+  if (doc.sensitivity === "confidential") head.append(el("span", "badge warn", "confidential"));
+  head.append(el("span", "badge", `v${doc.current_version}`));
+  const files = (doc.versions || []).flatMap(v => v.files || []);
+  const current = (doc.versions || []).find(v => v.current);
+  if (current && !(current.files || []).some(f => f.text)) head.append(el("span", "badge", "no text"));
+  if (files.some(f => f.integrity)) head.append(el("span", "badge warn", "flagged"));
+  if (files.some(f => !f.present)) head.append(el("span", "badge warn", "file missing"));
+  const d = section(`doc/${doc.doc_id}`, head, "", false);
+  d.append(fieldTable([
+    ["doc_id", doc.doc_id], ["kind", doc.kind], ["tags", (doc.tags || []).join(", ")],
+    ["summary", doc.summary], ["created", doc.created_at], ["updated", doc.updated_at],
+    ["last read", doc.last_accessed_at], ["trashed", doc.trashed_at],
+    ["relations", (doc.relations || []).map(r => `${r.type} ${r.doc_id}`).join(", ")],
+  ]));
+  for (const version of doc.versions || []) {
+    const label = el("span");
+    label.append(el("span", "label", `v${version.version}`));
+    if (version.current) label.append(el("span", "badge ok", "current"));
+    if (version.source && version.source.kind) label.append(el("span", "tag", version.source.kind));
+    const v = section(`doc/${doc.doc_id}/v${version.version}`, label, "", version.current);
+    const table = el("table", "files");
+    const hr = el("tr");
+    ["file", "type", "size", "text", "integrity", "on disk", "sha256"].forEach(h => hr.append(el("th", "", h)));
+    table.append(hr);
+    for (const f of version.files || []) {
+      const tr = el("tr");
+      [f.file + (f.rendition ? " (rendition)" : ""), f.media_type, bytes(f.bytes), f.text ? "yes" : "no",
+       f.integrity || "ok", f.present ? "yes" : "MISSING", (f.sha256 || "").slice(0, 16)]
+        .forEach(c => tr.append(el("td", "", c)));
+      table.append(tr);
+    }
+    v.append(table);
+    if (version.source && Object.keys(version.source).length) v.append(fieldTable(Object.entries(version.source)));
+    d.append(v);
+  }
+  return d;
+}
+
+function renderDocuments(data) {
+  const docs = data.documents || [];
+  const counts = data.counts || {};
+  const tag = `${counts.documents || 0} live · ${counts.archived || 0} archived · ${counts.trashed || 0} trashed`;
+  const d = section("documents", "documents", tag, true, "cls");
+  if (!docs.length) d.append(el("div", "empty", "no documents yet"));
+  docs.forEach(doc => d.append(renderDocument(doc)));
+  return d;
+}
+
+function renderFolders(data) {
+  const folders = data.folders || [];
+  const d = section("folders", "folders", `${folders.length}`, false, "cls");
+  if (!folders.length) d.append(el("div", "empty", "no folders"));
+  else d.append(fieldTable(folders.map(f => [f.path, `${f.documents} document(s)`])));
+  return d;
+}
+
+function renderDesks(data) {
+  const desks = data.desks || [];
+  const d = section("desks", "desks", `${desks.length}`, desks.length > 0, "cls");
+  if (!desks.length) d.append(el("div", "empty", "no desks: no librarian is working"));
+  for (const desk of desks) {
+    const head = el("span");
+    head.append(el("span", "head", desk.runtime_id), el("span", "tag", `${desk.files} file(s), ${bytes(desk.bytes)}`));
+    const owner = desk.owner || {};
+    if (owner.ended) head.append(el("span", "badge", "kept for handed-off jobs"));
+    if (!desk.process_alive) head.append(el("span", "badge warn", "owner process gone"));
+    const item = section(`desk/${desk.runtime_id}`, head, "", false);
+    item.append(fieldTable(Object.entries(owner)));
+    d.append(item);
+  }
+  return d;
+}
+
+function renderMemory(data) {
+  const classes = data.memory || [];
+  const total = classes.reduce((n, c) => n + (c.items || []).length, 0);
+  const d = section("memory", "library memory", `${total} item(s)`, total > 0, "cls");
+  for (const c of classes) {
+    const items = c.items || [];
+    const label = el("span");
+    label.append(el("span", "label", c.name), el("span", "tag", `${items.length} / ${c.capacity}`));
+    const meter = el("span", `meter${items.length >= c.capacity ? " full" : ""}`);
+    const fill = el("span");
+    fill.style.width = `${Math.min(100, (100 * items.length) / Math.max(c.capacity, 1))}%`;
+    meter.append(fill);
+    label.append(meter);
+    const sub = section(`memory/${c.name}`, label, "", items.length > 0);
+    if (!items.length) sub.append(el("div", "empty", "empty"));
+    items.forEach((item, i) => {
+      const head = el("span");
+      const keys = c.key_fields || [];
+      head.append(el("span", "idx", String(i + 1)), el("span", "head", preview(item[keys[0]], 70)));
+      if (keys[1] && item[keys[1]]) head.append(el("span", "preview", `— ${preview(item[keys[1]], 80)}`));
+      const row = section(`memory/${c.name}/${i}/${item[keys[0]]}`, head, "", false);
+      row.append(fieldTable(Object.entries(item)));
+      sub.append(row);
+    });
+    d.append(sub);
+  }
+  return d;
+}
+
+function renderInfo(data) {
+  const caps = data.capabilities || {};
+  const ocr = caps.ocr || {};
+  const emb = caps.embedding || {};
+  const lease = data.lease;
+  const rows = [
+    ["library", data.location || "—"],
+    ["library id", data.library_id || (data.exists ? "—" : "not created yet: the module creates it at start")],
+    ["write lease", lease ? `${lease.session_id || "(no session)"} (pid ${lease.pid}${lease.alive ? "" : ", process gone: stale"})` : "free"],
+    ["PDF text", caps.pdf ? "pypdf installed" : "not installed: aiix[xlibrary]"],
+    ["Word text", caps.docx ? "python-docx installed" : "not installed: aiix[xlibrary]"],
+    ["OCR", ocr.available ? "available (tesseract)" : `off: ${ocr.reason || "unknown"}`],
+    ["semantic search", emb.provider ? `provider ${emb.provider}; ${emb.vectors} cached vector(s)${emb.model_id ? ` for ${emb.model_id}` : ""}` : "off: no embedding provider configured"],
+    ["staging leftovers", String(data.staging || 0)],
+    ["orphans in trash", String(data.orphans || 0)],
+  ];
+  infoEl.replaceChildren(...rows.flatMap(([k, v]) => [el("dt", "", k), el("dd", "", v)]));
+  infoEl.classList.remove("hidden");
+}
+
+function render(data) {
+  const scrollY = window.scrollY;
+  const frag = document.createDocumentFragment();
+  if (data.enabled === false) {
+    infoEl.classList.add("hidden");
+    frag.append(el("div", "empty", data.hint || "The xlibrary module is not enabled."));
+    tree.replaceChildren(frag);
+    return;
+  }
+  renderInfo(data);
+  if ((data.warnings || []).length) {
+    const list = el("ul", "warns");
+    data.warnings.forEach(w => list.append(el("li", "", w)));
+    frag.append(list);
+  }
+  frag.append(renderDocuments(data), renderFolders(data), renderDesks(data), renderMemory(data));
+  const settings = section("settings", "settings", "core.modules.xlibrary.settings", false, "cls");
+  settings.append(fieldTable(Object.entries(data.settings || {})));
+  frag.append(settings);
+  tree.replaceChildren(frag);
+  window.scrollTo(0, scrollY);
+  applyFilter();
+}
+
+function applyFilter() {
+  const q = filterEl.value.trim().toLowerCase();
+  const all = tree.querySelectorAll("details");
+  if (!q) { all.forEach(d => d.classList.remove("hidden")); return; }
+  all.forEach(d => d.classList.toggle("hidden", !d.textContent.toLowerCase().includes(q)));
+}
+
+function setStatus(kind, text) {
+  statusEl.replaceChildren(el("span", `dot ${kind}`), document.createTextNode(text));
+}
+
+async function poll(force) {
+  if (polling) return;
+  polling = true;
+  try {
+    const params = new URLSearchParams({ t: TOKEN });
+    if (revision && !force) params.set("since", revision);
+    if (force) params.set("force", "1");
+    const res = await fetch(`api/snapshot?${params}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const time = new Date(data.generated_at).toLocaleTimeString();
+    if (!data.unchanged) {
+      revision = data.revision;
+      errorEl.classList.toggle("hidden", !data.error);
+      errorEl.textContent = data.error || "";
+      render(data);
+    }
+    setStatus(paused ? "paused" : "", `rev ${revision} · ${time}${paused ? " · paused" : ""}`);
+  } catch (err) {
+    setStatus("err", `disconnected (${err.message}) — is the frontend still running?`);
+  } finally {
+    polling = false;
+  }
+}
+
+function setAll(open) {
+  tree.querySelectorAll("details").forEach(d => { d.open = open; openState.set(d.dataset.key, open); });
+}
+
+document.getElementById("expand").onclick = () => setAll(true);
+document.getElementById("collapse").onclick = () => setAll(false);
+document.getElementById("refresh").onclick = () => poll(true);
+document.getElementById("pause").onclick = (e) => {
+  paused = !paused;
+  e.target.textContent = paused ? "Resume" : "Pause";
+  if (!paused) poll(false); else setStatus("paused", statusEl.textContent.replace(/ · paused$/, "") + " · paused");
+};
+filterEl.addEventListener("input", applyFilter);
+
+setInterval(() => { if (!paused && document.visibilityState === "visible") poll(false); }, POLL_MS);
+document.addEventListener("visibilitychange", () => { if (!paused && document.visibilityState === "visible") poll(false); });
+poll(true);
+</script>
+</body>
+</html>

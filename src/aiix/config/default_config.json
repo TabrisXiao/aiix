@@ -9,6 +9,34 @@
           "max_nodes": 100,
           "max_audit_events": 500
         }
+      },
+      "xlibrary": {
+        "enabled": false,
+        "settings": {
+          "root": "",
+          "max_file_bytes": 52428800,
+          "max_import_files": 50,
+          "extract_max_chars": 400000,
+          "extract_timeout_seconds": 30,
+          "bundle_max_files": 500,
+          "ocr": {"enabled": true, "languages": "eng", "tesseract_cmd": ""},
+          "embedding": {
+            "provider": "",
+            "options": {},
+            "batch_size": 32,
+            "max_per_search": 256,
+            "input_chars": 2000,
+            "min_similarity": 0.25,
+            "include_confidential": false
+          },
+          "export_dir": "xlibrary_exports",
+          "desk_max_bytes": 1073741824,
+          "memory": {
+            "conventions": {"capacity": 40},
+            "preferences": {"capacity": 30},
+            "lessons": {"capacity": 50}
+          }
+        }
       }
     },
     "agent": {

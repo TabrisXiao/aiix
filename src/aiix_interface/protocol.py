@@ -56,7 +56,15 @@ from aiix_interface.commands import (
     run_terminal_command,
 )
 from aiix_interface.config import InterfaceConfig
-from aiix_interface.context_viewer import ContextSnapshotSource, ContextViewer
+from aiix_interface.viewers import (
+    CONTEXT_PAGE,
+    MEMORY_PAGE,
+    ContextSnapshotSource,
+    XLIBRARY_PAGE,
+    LoopbackViewer,
+    MemorySnapshotSource,
+    XlibrarySnapshotSource,
+)
 from aiix_interface.gateway_client import GatewayClient, InterfaceError
 from aiix_interface.interaction import confirmation_interaction
 
@@ -362,6 +370,7 @@ class InterfaceProtocol:
         terminal_runner: TerminalRunner = run_terminal_command,
         history_provider: HistoryProvider | None = None,
         browser_opener: Callable[[str], Any] | None = webbrowser.open,
+        memory_path: Path | None = None,
     ) -> None:
         """Compose parsing, commands, local execution, and backend dispatch."""
 
@@ -373,7 +382,10 @@ class InterfaceProtocol:
         self._awaiting_model_selection = False
         self._pending_confirmations: dict[str, _PendingConfirmation] = {}
         self._browser_opener = browser_opener
-        self._context_viewer: ContextViewer | None = None
+        # The memory file the frontend loaded with `--load_memory`; `None` is the
+        # workspace's own `memory.json`, exactly as for the orchestrator.
+        self._memory_path = memory_path
+        self._viewers: dict[str, LoopbackViewer] = {}
 
     @property
     def client(self) -> GatewayClient:
@@ -1086,14 +1098,55 @@ class InterfaceProtocol:
         starts even before a session exists and fills in once one does.
         """
 
-        if self._context_viewer is None:
-            self._context_viewer = ContextViewer(
-                ContextSnapshotSource(self.config.workspace, lambda: self.session_id)
-            )
+        return self._show_viewer(
+            "context",
+            lambda: LoopbackViewer(
+                ContextSnapshotSource(self.config.workspace, lambda: self.session_id),
+                CONTEXT_PAGE,
+            ),
+        )
+
+    def show_memory_viewer(self) -> dict[str, Any]:
+        """Start (or reuse) the live memory-file viewer and open it in a browser."""
+
+        return self._show_viewer(
+            "memory",
+            lambda: LoopbackViewer(
+                MemorySnapshotSource(self.config.workspace, self._memory_path),
+                MEMORY_PAGE,
+            ),
+        )
+
+    def show_xlibrary_viewer(self) -> dict[str, Any]:
+        """Start (or reuse) the live xlibrary library viewer and open it in a browser."""
+
+        return self._show_viewer(
+            "xlibrary",
+            lambda: LoopbackViewer(XlibrarySnapshotSource(self.config.workspace), XLIBRARY_PAGE),
+        )
+
+    def stop_viewer(self, name: str) -> bool:
+        """Stop one live viewer (`context`, `memory`, or `xlibrary`); return whether it ran."""
+
+        viewer = self._viewers.get(name)
+        return viewer.stop() if viewer is not None else False
+
+    def stop_viewers(self) -> None:
+        """Stop every live viewer this frontend started."""
+
+        for viewer in self._viewers.values():
+            viewer.stop()
+
+    def _show_viewer(
+        self, name: str, create: Callable[[], LoopbackViewer]
+    ) -> dict[str, Any]:
+        viewer = self._viewers.get(name)
+        if viewer is None:
+            viewer = self._viewers[name] = create()
         try:
-            url, started = self._context_viewer.start()
+            url, started = viewer.start()
         except OSError as exc:
-            raise InterfaceError(f"Could not start the context viewer: {exc}") from exc
+            raise InterfaceError(f"Could not start the {name} viewer: {exc}") from exc
         opened = False
         if self._browser_opener is not None:
             try:
@@ -1101,13 +1154,6 @@ class InterfaceProtocol:
             except Exception:  # noqa: BLE001 - the URL is still printed
                 opened = False
         return {"url": url, "started": started, "opened": opened}
-
-    def stop_context_viewer(self) -> bool:
-        """Stop the live context viewer; return whether one was running."""
-
-        if self._context_viewer is None:
-            return False
-        return self._context_viewer.stop()
 
     def dump_model_context(self, destination: Path) -> Path:
         """Write the provider request body each agent's next inference would send.

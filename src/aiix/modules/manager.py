@@ -20,7 +20,12 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from aiix.domain.context_graph import PromptPart
 from aiix.domain.protocol import new_message_id
 from aiix.modules.contracts import (
+    AreaAgentContext,
+    AreaContribution,
     ContextContribution,
+    ShellGuardContext,
+    ToolConfirmationRequest,
+    ToolContribution,
     FeatureModule,
     ModuleContextRequest,
     ModuleContributions,
@@ -129,7 +134,10 @@ class ModuleManager(AiixUnit):
         self._available: dict[str, ModuleDescriptor] = {}
         self._loaded: dict[str, _LoadedModule] = {}
         self._runtime_contributions: dict[str, RuntimeContribution] = {}
+        self._area_contributions: dict[str, AreaContribution] = {}
+        self._tool_contributions: dict[str, tuple[str, ToolContribution]] = {}
         self._errors: dict[str, str] = {}
+        self._shell_job_status: Callable[[str], str | None] | None = None
         self._started_units: list[Any] = []
         self._task_flow_unsubscribers: list[Callable[[], None]] = []
 
@@ -140,6 +148,30 @@ class ModuleManager(AiixUnit):
     @property
     def runtime_kinds(self) -> tuple[str, ...]:
         return tuple(sorted(self._runtime_contributions))
+
+    def bind_shell_job_status(self, reader: Callable[[str], str | None]) -> None:
+        """Bind the reader of a shell job's durable status (None: no such job)."""
+
+        self._shell_job_status = reader
+
+    def shell_job_active(self, signature: str) -> bool | None:
+        """Tell a module whether one shell job is still queued or running.
+
+        None means it cannot be told: no reader is bound yet, or reading failed.
+        """
+
+        from aiix.runtime.shell_job_store import SHELL_JOB_TERMINAL_STATUSES
+
+        reader = self._shell_job_status
+        if reader is None:
+            return None
+        try:
+            status = reader(signature)
+        except Exception:  # noqa: BLE001
+            return None
+        if status is None:
+            return False
+        return status not in SHELL_JOB_TERMINAL_STATUSES
 
     def discover(self) -> dict[str, ModuleDescriptor]:
         """Scan trusted official conventions and installed external records."""
@@ -187,6 +219,7 @@ class ModuleManager(AiixUnit):
                 data_dir=self.data_root / module_id,
                 settings=dict(item["settings"]),
                 source=descriptor.source,
+                shell_job_active=self.shell_job_active,
             )
             host.data_dir.mkdir(parents=True, exist_ok=True)
             factory = _load_symbol(descriptor)
@@ -216,6 +249,142 @@ class ModuleManager(AiixUnit):
                         f"Duplicate module runtime kind: {runtime.runtime_kind}"
                     )
                 self._runtime_contributions[runtime.runtime_kind] = runtime
+            for area in registrar.contributions.areas:
+                if area.name in self._area_contributions:
+                    raise ModuleError(f"Duplicate module area: {area.name}")
+                self._area_contributions[area.name] = area
+
+    def agent_areas(self) -> tuple[AreaContribution, ...]:
+        """Return every enabled module's agent areas in stable module order."""
+
+        return tuple(
+            area
+            for module_id in sorted(self._loaded)
+            for area in self._loaded[module_id].contributions.areas
+        )
+
+    def area_workspace(
+        self,
+        area_name: str,
+        *,
+        session_id: str,
+        runtime_id: str,
+        parent_runtime_id: str,
+        session_workspace: str,
+    ) -> str | None:
+        """Ask a module area for one new agent's workspace, or None for the session's.
+
+        The path must lie inside the module's own data directory; the directory is
+        created. A provider failure fails the agent's creation rather than letting it
+        run somewhere its module did not choose.
+        """
+
+        area = self._area_contributions.get(area_name)
+        if area is None or area.workspace is None:
+            return None
+        data_dir = (self.data_root / area.module_id).resolve()
+        context = AreaAgentContext(
+            module_id=area.module_id,
+            area=area.name,
+            session_id=session_id,
+            runtime_id=runtime_id,
+            parent_runtime_id=parent_runtime_id,
+            session_workspace=session_workspace,
+            data_dir=data_dir,
+        )
+        try:
+            raw = area.workspace(context)
+        except Exception as exc:  # noqa: BLE001
+            self._errors[area.module_id] = str(exc)
+            raise ModuleError(
+                f"Module area '{area.name}' workspace provider failed: {exc}"
+            ) from exc
+        path = Path(raw).expanduser().resolve()
+        if path == data_dir or data_dir not in path.parents:
+            raise ModuleError(
+                f"Module area '{area.name}' workspace must be inside {data_dir}."
+            )
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    def area_agent_ended(
+        self,
+        area_name: str,
+        end_state: str,
+        *,
+        session_id: str,
+        runtime_id: str,
+        parent_runtime_id: str,
+        session_workspace: str,
+        handoff_job_signatures: tuple[str, ...] = (),
+    ) -> None:
+        """Tell a module area that one of its agents' runtimes ended.
+
+        Best-effort: a failing hook is recorded as module health, never raised into
+        the subagent's completion path.
+        """
+
+        area = self._area_contributions.get(area_name)
+        if area is None or area.on_end is None:
+            return
+        context = AreaAgentContext(
+            module_id=area.module_id,
+            area=area.name,
+            session_id=session_id,
+            runtime_id=runtime_id,
+            parent_runtime_id=parent_runtime_id,
+            session_workspace=session_workspace,
+            data_dir=(self.data_root / area.module_id).resolve(),
+            handoff_job_signatures=tuple(handoff_job_signatures),
+        )
+        try:
+            area.on_end(context, end_state)
+        except Exception as exc:  # noqa: BLE001
+            self._errors[area.module_id] = f"Area end hook failed: {exc}"
+
+    def check_shell_command(self, context: ShellGuardContext) -> str | None:
+        """Run the shell guards of the caller's area; return the first refusal."""
+
+        for module_id in sorted(self._loaded):
+            for item in self._loaded[module_id].contributions.shell_guards:
+                if item.area != context.area:
+                    continue
+                try:
+                    refusal = item.guard(context)
+                except Exception as exc:  # noqa: BLE001
+                    # A guard that cannot decide refuses: it exists to stop commands.
+                    self._errors[module_id] = f"Shell guard failed: {exc}"
+                    return f"The {module_id} shell guard failed: {exc}"
+                if refusal:
+                    return str(refusal)
+        return None
+
+    def confirmation_for(self, request: ToolConfirmationRequest) -> str | None:
+        """Return the reason to ask the user before a module tool call, or None.
+
+        Only module tools are decided here; every other call returns None and is
+        left to the core policy.
+        """
+
+        entry = self._tool_contributions.get(request.tool_name)
+        if entry is None:
+            return None
+        module_id, contribution = entry
+        if contribution.definition.requires_confirmation:
+            return f"{request.tool_name} requires confirmation"
+        if contribution.confirmation is None:
+            return None
+        try:
+            decision = contribution.confirmation(request)
+        except Exception as exc:  # noqa: BLE001
+            # Asking is the safe failure of a hook that decides whether to ask.
+            self._errors[module_id] = f"Confirmation hook failed: {exc}"
+            return f"{request.tool_name} confirmation check failed; please review"
+        if decision is None or decision is False:
+            return None
+        if decision is True:
+            return f"{request.tool_name} requires confirmation"
+        return str(decision)
 
     def install_tool_contributions(
         self,
@@ -228,6 +397,10 @@ class ModuleManager(AiixUnit):
 
         for module_id in sorted(self._loaded):
             for contribution in self._loaded[module_id].contributions.tools:
+                self._tool_contributions[contribution.definition.name] = (
+                    module_id,
+                    contribution,
+                )
                 direct = ToolAudience.DIRECT in contribution.audiences
                 definition = replace(contribution.definition, direct_callable=direct)
                 execution.register(definition, contribution.handler)
@@ -771,3 +944,56 @@ def _modules_disabled_by_environment() -> bool:
         "yes",
         "on",
     }
+
+
+class ModuleToolConfirmationPolicy:
+    """Ask the user before a module tool call when its module says to.
+
+    Wraps the core policy. A module tool asks when its definition sets
+    `requires_confirmation` or its confirmation hook returns a reason; every other
+    call, and every module call the hook lets through, is decided by `inner`.
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        modules: ModuleManager,
+        session_workspace: Callable[[str], str | None],
+    ) -> None:
+        self._inner = inner
+        self._modules = modules
+        self._session_workspace = session_workspace
+
+    def evaluate(
+        self,
+        tool_name: str,
+        arguments: dict[str, object],
+        tool_definition: Any,
+        *,
+        session_id: str | None = None,
+    ) -> Any:
+        from aiix.runtime.tool_policy import ToolCallPolicyDecision
+
+        workspace: str | None = None
+        if session_id:
+            try:
+                workspace = self._session_workspace(session_id)
+            except Exception:  # noqa: BLE001
+                workspace = None
+        reason = self._modules.confirmation_for(
+            ToolConfirmationRequest(
+                tool_name=tool_name,
+                arguments=dict(arguments),
+                session_id=session_id,
+                session_workspace=workspace,
+            )
+        )
+        if reason is not None:
+            return ToolCallPolicyDecision(
+                requires_confirmation=True,
+                confirmation_options=["approve", "reject"],
+                reason=reason,
+            )
+        return self._inner.evaluate(
+            tool_name, arguments, tool_definition, session_id=session_id
+        )

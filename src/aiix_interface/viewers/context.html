@@ -533,7 +533,7 @@ async function poll(force) {
     const params = new URLSearchParams({ t: TOKEN });
     if (revision && !force) params.set("since", revision);
     if (force) params.set("force", "1");
-    const res = await fetch(`api/context?${params}`, { cache: "no-store" });
+    const res = await fetch(`api/snapshot?${params}`, { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const time = new Date(data.generated_at).toLocaleTimeString();

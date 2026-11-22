@@ -171,10 +171,17 @@ class SessionService:
         appended_message: str | None = None,
         runtime_id: str | None = None,
         metadata: dict[str, object] | None = None,
+        workspace: str | None = None,
     ) -> AgentRecord:
-        """Create one independently configured agent inside an existing session."""
+        """Create one independently configured agent inside an existing session.
+
+        `workspace` gives a child agent its own workspace instead of the session's;
+        only a module area's workspace provider supplies one.
+        """
 
         session = self.get_session(session_id)
+        if workspace is not None and parent_runtime_id is None:
+            raise ValueError("Only a child agent may have its own workspace.")
         if parent_runtime_id is not None:
             self._find_agent(session, parent_runtime_id)
         config_override = dict(agent_config or {})
@@ -191,8 +198,9 @@ class SessionService:
             appended_message=appended_message,
             timestamp=timestamp,
             metadata=metadata,
-            workspace=session.workspace,
+            workspace=workspace or session.workspace,
         )
+        agent.workspace_override = workspace or None
         if agent.runtime_id in session.runtime_ids:
             raise ValueError(f"Runtime already exists in session: {agent.runtime_id}")
         # Every child runs in the degenerate `top_root` policy (D6); its graph is the
@@ -1163,7 +1171,7 @@ class SessionService:
         """Resolve non-persisted agent properties for runtime consumers."""
 
         for agent in session.agents.values():
-            agent.workspace = session.workspace
+            agent.workspace = agent.workspace_override or session.workspace
             try:
                 base_config = self._effective_agent_config(agent)
                 if not base_config.get("agent_area") and agent.agent_area:

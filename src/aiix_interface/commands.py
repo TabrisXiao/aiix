@@ -436,6 +436,26 @@ def build_default_registry() -> CommandRegistry:
         "Stop the live context viewer started by /debug.context.show.",
     )
     registry.register(
+        "debug.memory.show",
+        _cmd_debug_memory_show,
+        "Open a live, foldable browser view of the shared memory file.",
+    )
+    registry.register(
+        "debug.memory.stop",
+        _cmd_debug_memory_stop,
+        "Stop the live memory viewer started by /debug.memory.show.",
+    )
+    registry.register(
+        "debug.xlibrary.show",
+        _cmd_debug_xlibrary_show,
+        "Open a live, foldable browser view of the xlibrary document library.",
+    )
+    registry.register(
+        "debug.xlibrary.stop",
+        _cmd_debug_xlibrary_stop,
+        "Stop the live library viewer started by /debug.xlibrary.show.",
+    )
+    registry.register(
         "agent.dump_context",
         _cmd_agent_dump_context,
         "Dump each agent's canonical context: /agent.dump_context <path>.",
@@ -1264,11 +1284,69 @@ def _cmd_debug_context_show(ctx: CommandContext) -> InterfaceResponse:
 def _cmd_debug_context_stop(ctx: CommandContext) -> InterfaceResponse:
     """Stop the live context viewer."""
 
-    stopped = ctx.protocol.stop_context_viewer()
+    stopped = ctx.protocol.stop_viewer("context")
     return command_response(
         ctx.raw_input,
         "Context viewer stopped." if stopped else "Context viewer is not running.",
         code="CONTEXT_VIEWER_STOPPED",
+        data={"stopped": stopped},
+    )
+
+
+def _cmd_debug_memory_show(ctx: CommandContext) -> InterfaceResponse:
+    """Start the live memory-file viewer and point a browser at it."""
+
+    info = ctx.protocol.show_memory_viewer()
+    lines = [
+        f"Memory viewer {'started' if info['started'] else 'running'} at: {info['url']}"
+    ]
+    if not info["opened"]:
+        lines.append("Open the URL in a browser; it refreshes as the memory file changes.")
+    return command_response(
+        ctx.raw_input,
+        "\n".join(lines),
+        code="MEMORY_VIEWER_STARTED",
+        data=info,
+    )
+
+
+def _cmd_debug_memory_stop(ctx: CommandContext) -> InterfaceResponse:
+    """Stop the live memory-file viewer."""
+
+    stopped = ctx.protocol.stop_viewer("memory")
+    return command_response(
+        ctx.raw_input,
+        "Memory viewer stopped." if stopped else "Memory viewer is not running.",
+        code="MEMORY_VIEWER_STOPPED",
+        data={"stopped": stopped},
+    )
+
+
+def _cmd_debug_xlibrary_show(ctx: CommandContext) -> InterfaceResponse:
+    """Start the live xlibrary library viewer and point a browser at it."""
+
+    info = ctx.protocol.show_xlibrary_viewer()
+    lines = [
+        f"Library viewer {'started' if info['started'] else 'running'} at: {info['url']}"
+    ]
+    if not info["opened"]:
+        lines.append("Open the URL in a browser; it refreshes as the library changes.")
+    return command_response(
+        ctx.raw_input,
+        "\n".join(lines),
+        code="XLIBRARY_VIEWER_STARTED",
+        data=info,
+    )
+
+
+def _cmd_debug_xlibrary_stop(ctx: CommandContext) -> InterfaceResponse:
+    """Stop the live xlibrary library viewer."""
+
+    stopped = ctx.protocol.stop_viewer("xlibrary")
+    return command_response(
+        ctx.raw_input,
+        "Library viewer stopped." if stopped else "Library viewer is not running.",
+        code="XLIBRARY_VIEWER_STOPPED",
         data={"stopped": stopped},
     )
 

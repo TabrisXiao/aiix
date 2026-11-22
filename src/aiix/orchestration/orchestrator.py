@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlsplit
 
+from aiix.config.agent_areas import AgentArea
+from aiix.modules.contracts import ShellGuardContext
 from aiix.config.session_config import SessionConfigurationError
 from aiix.domain.models import (
     PER_REQUEST_RUNTIME_KINDS,
@@ -141,6 +143,8 @@ from aiix.runtime.runtime_router import (
     RuntimeResult,
     RuntimeRouter,
 )
+from aiix.runtime.internet_access import INTERNET_TOOL_GROUP
+from aiix.runtime.shell_tool import SHELL_TOOL_NAME
 from aiix.runtime.tool_gateway import ToolExecRequest
 from aiix.runtime.tool_registry import ToolExecutionContext, ToolRegistry, ToolResult
 from aiix.security.secret_store import DEFAULT_SECRET_NAME, load_secret_from_environment
@@ -2816,6 +2820,20 @@ class Orchestrator(AiixUnit):
         self._ensure_session_runtimes(request.session_id)
         tool_runtime = self._ensure_tool_runtime()
         source_runtime_id = payload.source_runtime_id
+        refusal = self._tool_group_refusal(request.session_id, payload)
+        if refusal is not None:
+            self._deliver_runtime_response(
+                tool_runtime.runtime_id,
+                source_runtime_id,
+                request.session_id,
+                payload.signature,
+                ToolResult(
+                    tool_name=payload.tool_name or "tool",
+                    success=False,
+                    error=refusal,
+                ),
+            )
+            return True
         key = RuntimeOperationKey(
             source_runtime_id=source_runtime_id,
             signature=payload.signature,
@@ -2960,6 +2978,46 @@ class Orchestrator(AiixUnit):
                 pass
         return True
 
+    def _source_agent_area(self, session_id: str, runtime_id: str) -> AgentArea | None:
+        """Resolve the persisted working area of the agent that sent a tool call."""
+
+        if self._ctx is None:
+            return None
+        try:
+            agent = self._ctx.session_service.get_agent(session_id, runtime_id)
+            return self._ctx.area_registry.get_area(agent.agent_area)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _area_grants_group(self, session_id: str, runtime_id: str, group: str) -> bool:
+        """Whether the sender's persisted area opts into one tool group."""
+
+        area = self._source_agent_area(session_id, runtime_id)
+        return area is not None and group in area.tool_groups
+
+    def _tool_group_refusal(self, session_id: str, payload: ToolExec) -> str | None:
+        """Refuse a grouped tool the sending agent's area was never given.
+
+        The agent already refuses tools it did not advertise; this is the server-side
+        re-check, so a forged package from another agent cannot reach a module's
+        tools. `local` tools are every area's, and a direct call is the user's own
+        request, made as the main agent.
+        """
+
+        if self._exec_tools is None or payload.command_call_id:
+            return None
+        definition = self._exec_tools.get_definition(payload.tool_name)
+        if definition is None or definition.tool_group == "local":
+            return None
+        if self._area_grants_group(
+            session_id, payload.source_runtime_id, definition.tool_group
+        ):
+            return None
+        return (
+            f"Tool '{payload.tool_name}' belongs to tool group "
+            f"'{definition.tool_group}', which the calling agent's area does not have."
+        )
+
     def _handle_internet_exec(self, request: PortPackage) -> bool:
         """Admit one internet tool call only for the quarantined research area."""
 
@@ -2968,14 +3026,9 @@ class Orchestrator(AiixUnit):
             return True
         if not payload.source_runtime_id or not payload.signature:
             return True
-        try:
-            source_agent = self._ctx.session_service.get_agent(
-                request.session_id,
-                payload.source_runtime_id,
-            )
-        except Exception:  # noqa: BLE001
-            source_agent = None
-        if source_agent is None or source_agent.agent_area != "internet_research":
+        if not self._area_grants_group(
+            request.session_id, payload.source_runtime_id, INTERNET_TOOL_GROUP
+        ):
             self._deliver_runtime_response(
                 self._ensure_internet_runtime().runtime_id,
                 payload.source_runtime_id,
@@ -3148,6 +3201,21 @@ class Orchestrator(AiixUnit):
         except Exception:  # noqa: BLE001
             session_config = None
 
+        session_workspace: str | None = None
+        try:
+            session_workspace = self._ctx.session_service.get_session(session_id).workspace
+        except Exception:  # noqa: BLE001
+            session_workspace = None
+        refusal = self._shell_guard_refusal(
+            session_id, payload, session_workspace or ""
+        )
+        if refusal is not None:
+            return ToolResult(
+                tool_name=payload.tool_name or "tool",
+                success=False,
+                error=refusal,
+            )
+
         exec_ref = ToolExecRequest(
             tool_name=payload.tool_name,
             source_runtime_id=payload.source_runtime_id,
@@ -3180,6 +3248,7 @@ class Orchestrator(AiixUnit):
             # Its own request controller, so a tool that queries another runtime files
             # a request and awaits the answer instead of calling into that runtime.
             requests=runtime_context.requests,
+            session_workspace=session_workspace,
         )
         try:
             return self._exec_tools.call(payload.tool_name, payload.arguments, context)
@@ -3189,6 +3258,46 @@ class Orchestrator(AiixUnit):
                 success=False,
                 error=str(exc),
             )
+
+    def _shell_guard_refusal(
+        self,
+        session_id: str,
+        payload: ToolExec,
+        session_workspace: str,
+    ) -> str | None:
+        """Let the sender's module area vet a shell command before it runs.
+
+        Only agents of module areas have guards. A direct call is the user's own and
+        is never vetted. The working directory is resolved as the shell tool resolves
+        it: relative to the agent's workspace, which is the default.
+        """
+
+        if payload.tool_name != SHELL_TOOL_NAME or payload.command_call_id:
+            return None
+        area = self._source_agent_area(session_id, payload.source_runtime_id)
+        if area is None or area.module_id is None:
+            return None
+        arguments = payload.arguments if isinstance(payload.arguments, dict) else {}
+        workspace = payload.workspace or session_workspace
+        raw_directory = arguments.get("working_directory")
+        directory = Path(
+            str(raw_directory) if isinstance(raw_directory, str) and raw_directory.strip()
+            else workspace or "."
+        ).expanduser()
+        if not directory.is_absolute() and workspace:
+            directory = Path(workspace) / directory
+        command = arguments.get("command")
+        return self._ctx.module_manager.check_shell_command(
+            ShellGuardContext(
+                session_id=session_id,
+                runtime_id=payload.source_runtime_id,
+                area=area.name,
+                command=command if isinstance(command, str) else "",
+                working_directory=directory.resolve(),
+                workspace=workspace,
+                session_workspace=session_workspace,
+            )
+        )
 
     def _execute_memory_runtime_operation(
         self,

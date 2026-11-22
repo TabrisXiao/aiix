@@ -25,7 +25,7 @@ import json
 import re
 import threading
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Protocol
 
 from aiix.orchestration.session_service import SessionService
 from aiix.config.agent_areas import SUBAGENT_AUDIENCE, AgentArea, AgentAreaRegistry
@@ -45,6 +45,34 @@ from aiix.runtime.runtime_scheduler import RuntimeAdmissionError, RuntimeResourc
 _DEFAULT_CONFIDENCE = 0.5
 _INHERITED_CONFIG_KEYS = ("model", "credential_name")
 
+
+
+class SubagentAreaHooks(Protocol):
+    """What a module-area agent needs from the module that contributed its area."""
+
+    def area_workspace(
+        self,
+        area_name: str,
+        *,
+        session_id: str,
+        runtime_id: str,
+        parent_runtime_id: str,
+        session_workspace: str,
+    ) -> str | None:
+        """Return the agent's own workspace, or None for the session's."""
+
+    def area_agent_ended(
+        self,
+        area_name: str,
+        end_state: str,
+        *,
+        session_id: str,
+        runtime_id: str,
+        parent_runtime_id: str,
+        session_workspace: str,
+        handoff_job_signatures: tuple[str, ...] = (),
+    ) -> None:
+        """Report that the agent's runtime ended in `end_state`."""
 
 @dataclass(slots=True)
 class SubagentResult:
@@ -91,9 +119,15 @@ class SubagentService:
         session_service: SessionService,
         area_registry: AgentAreaRegistry,
         runtime_registry: RuntimeRegistry,
+        area_hooks: "SubagentAreaHooks | None" = None,
     ) -> None:
-        """Store the runtime and services used to run subagents."""
+        """Store the runtime and services used to run subagents.
 
+        `area_hooks` (the module manager) gives an agent of a module area its own
+        workspace and is told when its runtime ends.
+        """
+
+        self._area_hooks = area_hooks
         self._runtime_factory = runtime_factory
         self._session_service = session_service
         self._area_registry = area_registry
@@ -288,6 +322,40 @@ class SubagentService:
 
         session_config = spec.get("session_config")
         origin_command_call_id = spec.get("origin_command_call_id")
+        source_runtime_id = str(spec.get("source_runtime_id") or "")
+        session_workspace = ""
+        agent_workspace: str | None = None
+        if area.module_id is not None and self._area_hooks is not None:
+            try:
+                session_workspace = self._session_service.get_session(
+                    parent_session_id
+                ).workspace
+                agent_workspace = self._area_hooks.area_workspace(
+                    area.name,
+                    session_id=parent_session_id,
+                    runtime_id=runtime_id,
+                    parent_runtime_id=source_runtime_id,
+                    session_workspace=session_workspace,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                report_failure(f"Subagent workspace setup failed: {exc}")
+                return
+
+        def ended(end_state: str, handoffs: tuple[str, ...] = ()) -> None:
+            """Tell the area's module this agent's runtime ended."""
+
+            if area.module_id is None or self._area_hooks is None:
+                return
+            self._area_hooks.area_agent_ended(
+                area.name,
+                end_state,
+                session_id=parent_session_id,
+                runtime_id=runtime_id,
+                parent_runtime_id=source_runtime_id,
+                session_workspace=session_workspace,
+                handoff_job_signatures=handoffs,
+            )
+
         try:
             agent = self._session_service.create_agent(
                 parent_session_id,
@@ -296,9 +364,10 @@ class SubagentService:
                     area,
                     session_config if isinstance(session_config, dict) else None,
                 ),
-                parent_runtime_id=str(spec.get("source_runtime_id") or ""),
+                parent_runtime_id=source_runtime_id,
                 task_name=task_name,
                 runtime_id=runtime_id,
+                workspace=agent_workspace,
                 metadata=(
                     {
                         "created_by": {
@@ -312,6 +381,7 @@ class SubagentService:
             )
         except BaseException as exc:  # noqa: BLE001
             report_failure(f"Subagent agent creation failed: {exc}")
+            ended("failed")
             return
 
         # The gate the operation waits behind. Created here rather than at `create`
@@ -354,6 +424,10 @@ class SubagentService:
                 result,
                 parent_tool_signature,
             )
+            ended(
+                result.status if result.success else "failed",
+                tuple(result.handoff_job_signatures or ()),
+            )
 
         def fail(exc: BaseException) -> None:
             """Dispatch a transient failure without storing it in RuntimeRecord."""
@@ -378,6 +452,7 @@ class SubagentService:
                 result,
                 parent_tool_signature,
             )
+            ended("failed")
 
         try:
             started = runtime.start_operation(
@@ -404,11 +479,13 @@ class SubagentService:
         except Exception as exc:  # noqa: BLE001
             runtime.request_cancel("subagent start failed")
             report_failure(str(exc))
+            ended("failed")
             return
         if not started:
             report_failure(
                 getattr(started, "message", None) or "Subagent start failed."
             )
+            ended("failed")
             return
 
         def remove_when_terminal() -> None:

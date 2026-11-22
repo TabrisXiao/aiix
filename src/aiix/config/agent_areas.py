@@ -26,6 +26,8 @@ class AgentArea:
     tool_groups: frozenset[str]
     max_iterations: int | None = None
     summary_budget: int | None = None
+    # The feature module that contributed this area; None for core areas.
+    module_id: str | None = None
 
 
 class AgentAreaRegistryError(ValueError):
@@ -53,9 +55,49 @@ class AgentAreaRegistry:
 
     def __init__(self, prompt_collection: PromptCollection | None = None) -> None:
         self._prompt_collection = prompt_collection or PromptCollection()
+        self._module_areas: list[AgentArea] = []
+
+    def register_module_areas(self, contributions: Iterable[Any]) -> None:
+        """Add areas declared by enabled feature modules after core areas.
+
+        Each contribution supplies its prompt text, which is registered under the
+        area's `module:` prompt name. A module area cannot shadow a core area.
+        """
+
+        core_names = {area.name for area in self._load_core_areas()}
+        added: list[AgentArea] = []
+        seen = {area.name for area in self._module_areas}
+        for item in contributions:
+            name = str(item.name)
+            if name in core_names or name in seen:
+                raise AgentAreaRegistryError(
+                    f"Module area '{name}' duplicates an existing area."
+                )
+            self._prompt_collection.register_prompt(item.prompt_name, item.prompt)
+            audiences = frozenset(item.audiences)
+            subagent = SUBAGENT_AUDIENCE in audiences
+            added.append(
+                AgentArea(
+                    name=name,
+                    description=str(item.description),
+                    prompt_name=item.prompt_name,
+                    audiences=audiences,
+                    tool_groups=frozenset(item.tool_groups),
+                    max_iterations=int(item.max_iterations) if subagent else None,
+                    summary_budget=int(item.summary_budget) if subagent else None,
+                    module_id=str(item.module_id),
+                )
+            )
+            seen.add(name)
+        self._module_areas.extend(added)
 
     def load_areas(self) -> list[AgentArea]:
-        """Load every configured area in stable file order."""
+        """Return core areas in file order, then module areas in module order."""
+
+        return [*self._load_core_areas(), *self._module_areas]
+
+    def _load_core_areas(self) -> list[AgentArea]:
+        """Load every bundled core area in stable file order."""
 
         resource = resources.files("aiix.config").joinpath("agent_areas.json")
         with resource.open("r", encoding="utf-8") as handle:

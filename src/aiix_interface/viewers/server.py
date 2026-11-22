@@ -1,16 +1,14 @@
-"""Live browser view of the active session's canonical contexts.
+"""Loopback HTTP server shared by the live developer viewers.
 
-`/debug.context.show` starts one loopback HTTP server per frontend. The page it
-serves polls `/api/context` and redraws a foldable tree -- prompt, tool
-instructions, conversation -- for every agent in the session. Each poll rebuilds
-the contexts through the same `build_session_inference_context` the dump commands
-use, so the view shows exactly what the next inference would carry, not a
-frontend-side approximation.
+Each `/debug.<subject>.show` command starts one `LoopbackViewer` per frontend.
+The page it serves polls `/api/snapshot`; the server answers from a
+`SnapshotSource`, which builds the subject's payload, caches it briefly, and
+fingerprints it so an unchanged poll costs one `{"unchanged": true}` reply.
 
-The server is a developer aid, not a backend participant: it reads persisted
-session state through the existing read-only builder and never sends a
-`PortPackage`. It binds 127.0.0.1 only, and every request must carry the random
-token minted at start, so another local page cannot read the transcript.
+A viewer is a developer aid, not a backend participant: its source reads
+persisted state and never sends a `PortPackage`. The server binds 127.0.0.1
+only, rejects any other `Host` header (DNS rebinding), and every request must
+carry the random token minted at start, so another local page cannot read it.
 """
 
 from __future__ import annotations
@@ -20,93 +18,66 @@ import json
 import secrets
 import threading
 import time
-from collections.abc import Callable
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
-from pathlib import Path
-from typing import Any
+from typing import Any, Hashable
 from urllib.parse import parse_qs, urlsplit
 
-ContextBuilder = Callable[[Path, str], list[dict[str, Any]]]
-
-# Polls inside this window reuse the last build; the page polls more slowly than
+# Polls inside this window reuse the last build; the pages poll more slowly than
 # this, so the cache only absorbs a second tab or a quick manual refresh.
 _SNAPSHOT_TTL_SECONDS = 0.75
 
 
-def _default_builder(workspace: Path, session_id: str) -> list[dict[str, Any]]:
-    from aiix.inference_context import build_session_inference_context
+class SnapshotSource:
+    """Build, cache, and fingerprint one viewer's payload.
 
-    return build_session_inference_context(workspace, session_id)
+    Subclasses implement `cache_key()` -- a change in it bypasses the cache, as a
+    session switch must -- and `build()`, which returns the payload body. A build
+    is expected to report its own failures in an `error` field; anything it lets
+    escape is caught here, so the page keeps polling.
+    """
 
-
-class ContextSnapshotSource:
-    """Build, cache, and fingerprint the active session's canonical contexts."""
-
-    def __init__(
-        self,
-        workspace: Path,
-        session_id: Callable[[], str | None],
-        builder: ContextBuilder = _default_builder,
-    ) -> None:
-        self._workspace = workspace
-        self._session_id = session_id
-        self._builder = builder
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._cached: tuple[str | None, float, dict[str, Any]] | None = None
+        self._cached: tuple[Hashable, float, dict[str, Any]] | None = None
+
+    def cache_key(self) -> Hashable:
+        return None
+
+    def build(self) -> dict[str, Any]:
+        raise NotImplementedError
 
     def snapshot(self, *, force: bool = False) -> dict[str, Any]:
-        """Return `{session_id, revision, generated_at, contexts, error}`.
+        """Return the payload body plus `revision` and `generated_at`."""
 
-        The session id is read per call, so the view follows `/session` switches.
-        A build failure is reported in the payload rather than raised: the page
-        keeps its last good tree and shows the error beside it.
-        """
-
-        session_id = self._session_id()
+        key = self.cache_key()
         with self._lock:
             now = time.monotonic()
             if (
                 not force
                 and self._cached is not None
-                and self._cached[0] == session_id
+                and self._cached[0] == key
                 and now - self._cached[1] < _SNAPSHOT_TTL_SECONDS
             ):
                 return self._cached[2]
-            contexts: list[dict[str, Any]] = []
-            error: str | None = None
-            if not session_id:
-                error = "No active session exists."
-            else:
-                try:
-                    contexts = self._builder(self._workspace, session_id)
-                except Exception as exc:  # noqa: BLE001 - report, never kill the view
-                    error = f"{type(exc).__name__}: {exc}"
-            body = json.dumps(
-                {"session_id": session_id, "contexts": contexts, "error": error},
-                sort_keys=True,
-                ensure_ascii=False,
-                default=str,
-            )
+            try:
+                body = self.build()
+            except Exception as exc:  # noqa: BLE001 - report, never kill the view
+                body = {"error": f"{type(exc).__name__}: {exc}"}
+            encoded = json.dumps(body, sort_keys=True, ensure_ascii=False, default=str)
             payload = {
-                "session_id": session_id,
-                "revision": hashlib.sha1(body.encode("utf-8")).hexdigest()[:16],
+                **body,
+                "revision": hashlib.sha1(encoded.encode("utf-8")).hexdigest()[:16],
                 "generated_at": datetime.now(timezone.utc).isoformat(),
-                "contexts": contexts,
-                "error": error,
             }
-            self._cached = (session_id, now, payload)
+            self._cached = (key, now, payload)
             return payload
 
 
-def _page_html() -> bytes:
-    return (
-        resources.files("aiix_interface.context_viewer")
-        .joinpath("page.html")
-        .read_bytes()
-    )
+def _page_html(page: str) -> bytes:
+    return resources.files("aiix_interface.viewers").joinpath(page).read_bytes()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -121,7 +92,7 @@ class _Handler(BaseHTTPRequestHandler):
         if parts.path in {"/", "/index.html"}:
             self._send(HTTPStatus.OK, self.server.page, "text/html; charset=utf-8")
             return
-        if parts.path == "/api/context":
+        if parts.path == "/api/snapshot":
             snapshot = self.server.source.snapshot(force="force" in query)
             since = (query.get("since") or [""])[0]
             if since and since == snapshot["revision"]:
@@ -166,18 +137,19 @@ class _Handler(BaseHTTPRequestHandler):
 class _ViewerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, source: ContextSnapshotSource, token: str) -> None:
+    def __init__(self, source: SnapshotSource, token: str, page: bytes) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.source = source
         self.token = token
-        self.page = _page_html()
+        self.page = page
 
 
-class ContextViewer:
-    """Own one frontend's loopback context-viewer server."""
+class LoopbackViewer:
+    """Own one frontend's loopback server for one viewer page."""
 
-    def __init__(self, source: ContextSnapshotSource) -> None:
+    def __init__(self, source: SnapshotSource, page: str) -> None:
         self._source = source
+        self._page = page
         self._lock = threading.Lock()
         self._server: _ViewerHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -199,11 +171,13 @@ class ContextViewer:
         with self._lock:
             if self._server is not None:
                 return self.url or "", False
-            server = _ViewerHTTPServer(self._source, secrets.token_urlsafe(18))
+            server = _ViewerHTTPServer(
+                self._source, secrets.token_urlsafe(18), _page_html(self._page)
+            )
             thread = threading.Thread(
                 target=server.serve_forever,
                 kwargs={"poll_interval": 0.25},
-                name="aiix-context-viewer",
+                name=f"aiix-viewer-{self._page}",
                 daemon=True,
             )
             thread.start()

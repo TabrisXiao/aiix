@@ -232,6 +232,7 @@ The lease is recorded beside the memory file in `<memory file>.lock` as
 | Phase 2: shared memory runtime, `memory_register`, `memory_search` (experience, key info, terms) | Done |
 | Phase 3: conversation registration at topic close / session end, `recall_context` | Done |
 | Phase 4: turn-end failure sweep | Done |
+| Live memory-file viewer (`/debug.memory.show`) | Done |
 
 Code: `src/aiix/domain/memory.py` (items and queues), `src/aiix/config/memory_settings.py`
 (`core.memory`), `src/aiix/storage/filesystem.py` (`FilesystemMemoryRepository`,
@@ -246,5 +247,7 @@ in `src/aiix/runtime/memory_conversation.py`, with the fold listener on
 `internal/memory_experience_sweep.md`, fed by `AgentRuntime`'s `turn_observer`
 (main and subagent engines) and `before_inference` (main engine), and
 `internal/memory_experience_file.md` for filing subagent lessons.
+The developer viewer is `src/aiix_interface/viewers/memory.py` and `memory.html`.
 Tests: `scripts/test_memory_store.py`, `scripts/test_memory_tools.py`,
-`scripts/test_memory_conversation.py`, `scripts/test_memory_experience.py`.
+`scripts/test_memory_conversation.py`, `scripts/test_memory_experience.py`,
+`scripts/test_memory_viewer.py`.

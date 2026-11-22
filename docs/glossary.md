@@ -29,6 +29,13 @@ and add an entry here when you introduce a new one.
 | **Parent** | The agent that delegated to a subagent and receives its compact completion. |
 | **Agent area** | The working area (`software_engineering`, `code_review`, `internet_research`, …) that selects the area prompt and allowed tool groups (`config/agent_areas.json`). Chosen by triage for main agents. |
 | **Engine** | The `AgentRuntime` implementation a session uses (`agent.engine`, fixed at creation): `normal_engine` or `topic_context_engine`. Not a runtime kind. |
+| **Library (xlibrary)** | The optional `xlibrary` module's store of the user's own documents: one per workspace, versioned documents keyed by `doc_id` at a logical path, with `meta.json` as the authority (`src/modules/xlibrary/`). |
+| **Librarian** | An agent of the xlibrary module's subagent-only `xlibrary` area: the only agent that can change the library. Main agents delegate every library task to it. |
+| **Desk** | A librarian's private scratch folder, `module_data/xlibrary/desk/<runtime_id>/`, used as its agent workspace. It is removed when the librarian ends, unless jobs it yielded to the parent still run. Nothing on it is in the library until imported. |
+| **Embedder** | The pluggable xlibrary provider that turns text into vectors for semantic search: an object with `model_id` and `embed(texts)`, registered in the `aiix.xlibrary.embedders` entry-point group. None ships with aiix; without one, library search is lexical. |
+| **Library memory** | The xlibrary library's own memory (`memory.json` in the library root): `conventions`, `preferences`, and `lessons` queues that only the librarian writes and every later librarian sees. Separate from user memory. |
+| **Rendition** | A derived format of one library document version, such as the PDF of a markdown resume. It is stored beside that version, not as a new version. |
+| **Module area** | An agent area contributed by a feature module (`ModuleRegistrar.add_agent_area`). It lists core and `module.<id>*` tool groups, and as a subagent-only area it may give each agent its own workspace (for example the xlibrary librarian's *desk*), an end hook, and shell guards. |
 | **Triage** | The first-message classification that picks the session title and agent area. |
 | **Transcript** | An agent's ordered, append-only `MessageRecord` list. |
 | **Conversation status** | Usage/cost summary in an agent's `metadata.conversation_status`: session totals (`total_*`), the latest round's tokens and cost, and the latest turn's status. Estimates come from response usage times the bundled price tables, not from provider billing. |

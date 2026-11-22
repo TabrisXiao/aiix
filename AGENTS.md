@@ -101,9 +101,14 @@ runtime record, worker, or operation artifact is published.
 
 - The orchestrator is the only routing and runtime-creation authority.
 - Optional modules contribute tools, context, lifecycle units, task-flow sources,
-  and custom runtimes through `ModuleRegistrar`. Their custom runtime kinds
-  use `module.<module_id>.<kind>` and are wrapped/admitted by the orchestrator-owned
-  registry; disabled modules are not imported.
+  custom runtimes, and agent areas through `ModuleRegistrar`. Their custom runtime
+  kinds use `module.<module_id>.<kind>` and are wrapped/admitted by the
+  orchestrator-owned registry; disabled modules are not imported. A module tool's
+  group is `local` or its own `module.<module_id>[.<name>]`; the orchestrator
+  re-checks the sender's persisted area for every non-`local` tool. A subagent-only
+  module area may give its agents a workspace inside the module data directory
+  (the child record's sparse `workspace`), an end hook, and shell guards; module
+  areas can never opt into `internet`.
 - Frontends and runtimes communicate only through addressed `PortPackage` objects;
   do not add a parallel envelope or direct cross-runtime object calls.
 - A port send reports mailbox admission, not work completion.
@@ -195,7 +200,7 @@ runtime record, worker, or operation artifact is published.
 | Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, shared shell execution |
 | Context snapshot/memory | `runtime/agentic_context_engineering.py` | `domain/context_snapshot.py`, `domain/context_graph.py`, `domain/inference.py`, `memory.py`, prompt assets/areas |
 | Context size limit/compaction | `runtime/context_compaction.py`, `docs/todos.md` | `config/context_settings.py`, `core.context` in `default_config.json`, agent loop |
-| Context graph (jobs, subagents, folding) | `docs/context-graph-design.md`, `domain/context_graph.py` | `domain/context_indexer.py` (save-time indexing), `runtime/context_lens.py` (folding), `topic_tools.py` (`context_expand`), viewer `page.html` |
+| Context graph (jobs, subagents, folding) | `docs/context-graph-design.md`, `domain/context_graph.py` | `domain/context_indexer.py` (save-time indexing), `runtime/context_lens.py` (folding), `topic_tools.py` (`context_expand`), viewer `viewers/context.html` |
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |
 | Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
@@ -203,10 +208,11 @@ runtime record, worker, or operation artifact is published.
 | Memory | `docs/memory.md`, `runtime/memory.py`, `runtime/memory_tools.py`, `runtime/memory_conversation.py`, `runtime/memory_experience.py` | `domain/memory.py`, storage lease, memory runtime in `orchestrator.py`, ACE placement, memory tests |
 | Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
 | Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
-| Live context viewer | `aiix_interface/context_viewer/` | `inference_context.py`, `commands.py`, `test_context_viewer.py` |
+| Live context, memory, and library viewers | `aiix_interface/viewers/` (`server.py`, `context.py`, `memory.py`, `xlibrary.py`) | `inference_context.py`, `commands.py`, `modules/xlibrary/view.py`, `test_context_viewer.py`, `test_memory_viewer.py`, `test_xlibrary_viewer.py` |
 | Display formatting of agent text | `aiix_interface/output_format.py` | CLI `renderer.py`, TUI `views/base.py`, `test_output_format.py` |
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
 | Optional feature modules | `src/aiix/modules/`, `src/modules/` | `bootstrap.py`, tool/context registries, module runtime and installer tests |
+| xlibrary document store and librarian | `docs/xlibrary-design.md`, `src/modules/xlibrary/store.py`, `module.py` | `model.py`, `search.py`, `extract.py`, `embedding.py`, `view.py`, `tools.py`, `desk.py`, `memory.py`, `context.py`, `resources/areas/xlibrary.md`, xlibrary tests |
 | CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
 | TUI shell (composer, interactions, status) | `aiix_tui/app.py` | `test_tui_interface.py` |
 | TUI output presentation | `aiix_tui/views/` (`contract.py`, `base.py`), `aiix_tui/transcript.py` | engine registry in `views/__init__.py`, `test_tui_interface.py` |
@@ -276,6 +282,7 @@ Install from the repository root:
 ```powershell
 python -m pip install -e .
 python -m pip install -e ".[tui]"
+python -m pip install -e ".[xlibrary]"   # optional: PDF/Word text for xlibrary
 ```
 
 Run without a provider call:
@@ -304,13 +311,22 @@ Focused architecture checks:
 - frontends: `test_cli_mock_stream.py`, `test_cli_interrupt.py`,
   `test_tui_interface.py`
 - mock-agent workflow replay: `test_replay_module.py`
-- optional feature modules: `test_module_system.py`
+- optional feature modules: `test_module_system.py`; module areas, tool groups,
+  agent workspaces, shell guards, and confirmation hooks: `test_module_areas.py`
+- xlibrary store, search, and tools: `test_xlibrary_store.py`,
+  `test_xlibrary_search.py`, `test_xlibrary_tools.py`; desks, shell guard, library
+  memory, and context blocks: `test_xlibrary_desk.py`; live librarian delegation:
+  `test_xlibrary_module.py`; PDF/Word/OCR extraction and import text notes:
+  `test_xlibrary_extract.py`; semantic search and zip bundles:
+  `test_xlibrary_semantic.py`
 - memory store and `--load_memory`: `test_memory_store.py`
 - memory tools, worker, and memory runtime: `test_memory_tools.py`
 - conversation memory and `recall_context`: `test_memory_conversation.py`
 - turn-end failure sweep: `test_memory_experience.py`
 - agent context dumps: `test_agent_context_dump.py`
 - live context viewer (`/debug.context.show`): `test_context_viewer.py`
+- live memory viewer (`/debug.memory.show`): `test_memory_viewer.py`
+- live library viewer (`/debug.xlibrary.show`): `test_xlibrary_viewer.py`
 - round/session cost estimate: `test_round_cost_status.py`
 - realized context usage (`ctx` status, `/status`): `test_context_usage.py`
 - output formatting layer (console-unsupported character folds): `test_output_format.py`

@@ -22,6 +22,14 @@ dependencies = [
 tui = [
   "textual>=0.60",
 ]
+# Text extraction for the optional xlibrary module: PDF and Word documents, and
+# OCR of images and scans (OCR also needs the separate tesseract program).
+xlibrary = [
+  "pypdf>=4.0",
+  "python-docx>=1.1",
+  "pytesseract>=0.3.10",
+  "Pillow>=10.0",
+]
 
 [project.scripts]
 aiix = "aiix_tui.app:main"
@@ -42,5 +50,5 @@ aiix = [
   "config/prompts/internal/*.md",
   "config/prompts/tools/*.md",
 ]
-aiix_interface = ["*.json", "context_viewer/*.html"]
-modules = ["*/module.py", "*/resources/*"]
+aiix_interface = ["*.json", "viewers/*.html"]
+modules = ["*/module.py", "*/resources/*", "*/resources/*/*"]

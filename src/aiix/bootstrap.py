@@ -19,7 +19,7 @@ from aiix.config.session_config import (
     SessionConfigManager,
 )
 from aiix.config.topic_context import TopicContextSettings
-from aiix.modules.manager import ModuleManager
+from aiix.modules.manager import ModuleManager, ModuleToolConfirmationPolicy
 from aiix.domain.models import SessionRecord
 from aiix.orchestration.session_service import SessionService
 from aiix.orchestration.topic_service import TopicService
@@ -322,6 +322,9 @@ def build_application(
         event_publisher=event_publisher,
     )
     module_manager.load_enabled()
+    # Module areas join the catalog before anything reads it: the delegate schema,
+    # triage, and session config all resolve areas through this one registry.
+    area_registry.register_module_areas(module_manager.agent_areas())
     shell_execution = ShellJobManager(
         storage.layout.temp_artifact_root,
         storage.layout.iter_temp_artifact_roots,
@@ -349,6 +352,9 @@ def build_application(
             resolved_shell_defaults.get("cancel_grace_seconds"),
             5.0,
         ),
+    )
+    module_manager.bind_shell_job_status(
+        lambda signature: _shell_job_status(shell_execution, signature)
     )
     internet_access = InternetAccessService(
         storage.layout.temp_artifact_root,
@@ -407,10 +413,16 @@ def build_application(
 
     # One shell policy is shared by the major runtime and the subagent runtime so
     # read-only commands execute directly in both contexts.
-    shell_policy = ShellCommandPolicy(
-        confirm_side_effecting=bool(
-            resolved_shell_defaults.get("confirm_side_effecting", False)
-        )
+    # Module tools may ask the user first; the module decides per call and the
+    # wrapper hands every other call to the shell policy.
+    shell_policy = ModuleToolConfirmationPolicy(
+        ShellCommandPolicy(
+            confirm_side_effecting=bool(
+                resolved_shell_defaults.get("confirm_side_effecting", False)
+            )
+        ),
+        module_manager,
+        lambda session_id: session_service.get_session(session_id).workspace,
     )
 
     # The subagent reuses a full AgentRuntime with shell and structured patch
@@ -455,6 +467,7 @@ def build_application(
         session_service=session_service,
         area_registry=area_registry,
         runtime_registry=runtime_registry,
+        area_hooks=module_manager,
     )
 
     # The execution registry is a superset because it handles inverted calls for
@@ -865,3 +878,14 @@ def _optional_positive_float(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return resolved if resolved > 0 else None
+
+
+def _shell_job_status(shell_execution: "ShellJobManager", signature: str) -> str | None:
+    """Return one shell job's durable status, or None when no such job exists."""
+
+    from aiix.runtime.shell_job_store import ShellJobError
+
+    try:
+        return str(shell_execution.store.load_manifest(signature).get("status") or "")
+    except ShellJobError:
+        return None

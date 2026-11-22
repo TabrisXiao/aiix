@@ -1,6 +1,7 @@
 """Public contracts and management helpers for optional AIIX feature modules."""
 
 from aiix.modules.contracts import (
+    AreaAgentContext,
     ContextProvider,
     FeatureModule,
     ModuleContextRequest,
@@ -9,12 +10,15 @@ from aiix.modules.contracts import (
     ModuleRuntimeCreateContext,
     ModuleTaskFlowNode,
     ModuleTaskFlowSnapshot,
+    ShellGuardContext,
     TaskFlowSource,
     ToolAudience,
+    ToolConfirmationRequest,
 )
 from aiix.modules.manager import ModuleError, ModuleManager
 
 __all__ = [
+    "AreaAgentContext",
     "ContextProvider",
     "FeatureModule",
     "ModuleContextRequest",
@@ -25,6 +29,8 @@ __all__ = [
     "ModuleRuntimeCreateContext",
     "ModuleTaskFlowNode",
     "ModuleTaskFlowSnapshot",
+    "ShellGuardContext",
     "TaskFlowSource",
     "ToolAudience",
+    "ToolConfirmationRequest",
 ]

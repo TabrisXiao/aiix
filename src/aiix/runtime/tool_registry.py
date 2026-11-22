@@ -73,6 +73,9 @@ class ToolExecutionContext:
     # request/update path as every other cross-runtime exchange rather than reaching
     # into the other runtime's object. Typed loosely for the same reason as `conduit`.
     requests: Any | None = None
+    # The session's own workspace. It differs from `workspace` only for an agent
+    # whose module area gave it a workspace of its own (a librarian's desk).
+    session_workspace: str | None = None
 
 
 @dataclass(slots=True)

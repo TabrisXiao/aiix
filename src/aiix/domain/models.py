@@ -259,6 +259,9 @@ class AgentRecord:
     # Absent until the agent's engine seeds it (today: the topic context engine's
     # main agent).
     context_graph: ContextGraph | None = None
+    # A child agent's own workspace, when its module area gave it one; `workspace`
+    # then holds this instead of the session's. Persisted only when set.
+    workspace_override: str | None = None
 
     def to_dict(self, *, is_main: bool = False) -> dict[str, Any]:
         """Convert the record into its compact nested session representation."""
@@ -281,6 +284,8 @@ class AgentRecord:
             payload["task_name"] = self.task_name
         if self.context_graph is not None:
             payload["context_graph"] = self.context_graph.to_dict()
+        if not is_main and self.workspace_override:
+            payload["workspace"] = self.workspace_override
         return payload
 
     @classmethod
@@ -322,11 +327,19 @@ class AgentRecord:
             agent_area = str(raw_area or "").strip()
             if not agent_area:
                 raise ValueError("Every child agent must declare an area.")
+        raw_override = payload.get("workspace")
+        if raw_override is not None and (
+            is_main or not isinstance(raw_override, str) or not raw_override.strip()
+        ):
+            raise ValueError(
+                "Only a child agent may declare its own workspace, as a non-empty string."
+            )
+        workspace_override = raw_override.strip() if raw_override else None
 
         return cls(
             runtime_id=runtime_id,
             agent_area=agent_area,
-            workspace=workspace,
+            workspace=workspace_override or workspace,
             model=str(payload["model"]),
             adapter_type="",
             credential_name="",
@@ -351,6 +364,7 @@ class AgentRecord:
             metadata=dict(payload.get("metadata", {})),
             messages=messages,
             context_graph=context_graph,
+            workspace_override=workspace_override,
         )
 
 

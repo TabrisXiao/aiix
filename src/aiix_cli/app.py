@@ -139,7 +139,7 @@ def run_cli(
     bus = EventBus()
     orchestrator, _ = build_orchestrator(bus=bus, memory_path=memory_path)
     client = GatewayClient(config, bus, core_tool_service=orchestrator)
-    protocol = InterfaceProtocol(client)
+    protocol = InterfaceProtocol(client, memory_path=memory_path)
 
     interactive = (not raw) and sys.stdin.isatty() and sys.stdout.isatty()
     if interactive:

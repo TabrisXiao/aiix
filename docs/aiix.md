@@ -829,7 +829,7 @@ the active thread, and the stored graph those were derived from. It defaults to
 frame to show, so the command reports the engine mismatch and writes nothing.
 
 `/debug.context.show` is the live counterpart of those dumps. It starts one
-loopback HTTP server per frontend (`aiix_interface/context_viewer/`), opens the
+loopback HTTP server per frontend (`aiix_interface/viewers/`), opens the
 page in the default browser, and prints the URL. The page polls the server, which
 rebuilds the contexts through the same `build_session_inference_context` the dump
 uses and returns them only when their revision hash changed. Each agent renders
@@ -848,6 +848,26 @@ follows the active session per poll, reads only persisted state, and never sends
 a `PortPackage`. It binds 127.0.0.1, rejects other `Host` headers, and requires
 the random token in the URL. `/debug.context.stop` shuts it down; it otherwise
 ends with the frontend process.
+
+`/debug.memory.show` does the same for the shared memory file (`memory.html`).
+It reads the file through `FilesystemMemoryRepository` -- the file the frontend
+loaded with `--load_memory`, or the workspace's `memory.json` -- and shows the five
+queues most recent first, each against its `core.memory` capacity and switch,
+with every item's fields and key. Between polls it marks new items and items a
+recall moved up. It also reports what the loader would drop (malformed or
+duplicate items, unknown classes), the raw file as stored, and the live write
+lease holder. `/debug.memory.stop` shuts it down.
+
+`/debug.xlibrary.show` shows the xlibrary module's library (`xlibrary.html`), or
+says the module is off. It resolves the module's settings from the workspace
+config and reads the library through the module's read-only
+`modules.xlibrary.view`, which never starts a store, takes the lease, or creates
+a file: documents and versions from the catalog, each file's text, integrity flag,
+and presence on disk, folders, desks and their owners, library memory, the write
+lease, staging and orphan leftovers, and which PDF, Word, OCR, and embedding
+support is available. `/debug.xlibrary.stop` shuts it down. All three viewers
+share `LoopbackViewer` and its `SnapshotSource` cache; each runs its own server,
+so they can be open side by side.
 
 `PromptCollection` resolves safe nested Markdown assets under `config/prompts`.
 `AgenticContextEngineer` is the single prompt-producing boundary. For each inference
@@ -932,8 +952,20 @@ off by default and disabled modules are never imported.
 
 `ModuleManager` loads enabled modules at composition time and gives them a restricted
 registrar rather than the application context. Modules may contribute namespaced
-tools, canonical context providers, lifecycle units, and custom runtime factories.
-Tools still execute through the shared shell execution runtime. Custom runtime kinds
+tools, canonical context providers, lifecycle units, custom runtime factories, and
+agent working areas. Tools still execute through the shared shell execution runtime.
+A module tool's `tool_group` is `local` or the module's own `module.<id>[.<name>]`
+group, and only areas that list that group advertise it. The orchestrator re-checks
+the sender's persisted area before admitting any non-`local` tool (and any internet
+tool), so a forged package from another agent is refused; direct user calls are
+exempt. A module area (`add_agent_area`) joins the area catalog after the core
+areas, with its prompt registered as `module:<id>/areas/<name>`, so it appears in
+the `start_subagent` schema. A subagent-only module area may give each of its agents
+its own workspace inside the module's data directory (persisted as the child
+`AgentRecord`'s sparse `workspace`), run an end hook when that agent's runtime
+ends, and register shell guards that vet that area's `shell_command` working
+directories before they run. Module tools can also ask the user first per call
+through a confirmation hook (`ModuleToolConfirmationPolicy`). Custom runtime kinds
 use `module.<id>.<kind>` and are created by the orchestrator as real `RuntimeObject`
 wrappers; their implementation receives the ordinary operation context and bound
 runtime conduit. No module receives routing or runtime-creation authority.
@@ -950,6 +982,24 @@ canonical guardrail block, namespaced graph/control tools, and the serial
 to the existing main agent. Module runtimes are not restart-reattachable, so startup
 marks an executing workflow node interrupted and pauses the durable workflow for an
 explicit retry and resume. See `docs/modules.md` for its tool and graph contracts.
+
+The optional official `xlibrary` module keeps the user's own documents in one
+versioned, agent-managed library per workspace (`module_data/xlibrary/`). Its store
+owns the layout, a cross-process write lease, atomic publishing, start-time
+recovery, lexical search, and a manual integrity check. Its `xlibrary_*` tools are
+in the `module.xlibrary` group, which only the module's subagent-only `xlibrary`
+area (the librarian) lists. The main agent has no library tools: a context card
+tells it to delegate every library task. Each librarian's agent workspace is its
+own desk in the module data directory, guarded by a module shell guard and removed
+by the area end hook. Library memory (`memory.json` in the library root) reaches
+only librarians, through the module's context provider. Modules can ask whether a
+shell job is still active through the read-only `ModuleHostContext.shell_job_active`.
+PDF and Word text extraction, and OCR of images and scans, need the optional
+`aiix[xlibrary]` extra (OCR also needs the tesseract program); without them those
+files are filed with no text and the import result says why. Semantic search is a
+pluggable embedder (entry-point group `aiix.xlibrary.embedders`, none built in)
+fused with the lexical ranking, and `xlibrary_export` can zip a whole path prefix.
+See `docs/xlibrary-design.md`.
 
 ## 11. Recovery and retention
 

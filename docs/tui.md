@@ -209,6 +209,10 @@ The current shared command set includes:
 /debug.context.dump [file_path]
 /debug.context.show
 /debug.context.stop
+/debug.memory.show
+/debug.memory.stop
+/debug.xlibrary.show
+/debug.xlibrary.stop
 /debug.history.dump [file_path]
 /debug.dump [folder_path]
 /secret

@@ -15,7 +15,9 @@ A module may contribute:
 - model-visible or directly callable tools;
 - provider-neutral `PromptPart` values added to the prompt node's custom context;
 - lifecycle and health units;
-- custom runtime implementations wrapped in real AIIX `RuntimeObject` instances.
+- custom runtime implementations wrapped in real AIIX `RuntimeObject` instances;
+- agent working areas, with their own prompt, tool groups, and (for subagent areas)
+  an agent workspace, end hook, and shell guards.
 
 A module does not receive the orchestrator, runtime registry, session repositories,
 frontend endpoints, or provider-specific model requests. Runtime communication uses
@@ -131,6 +133,7 @@ def create_module(host):
 | `workspace_root` | Active AIIX workspace root |
 | `data_dir` | Persistent private directory for this module |
 | `settings` | Copy of `core.modules.<id>.settings` |
+| `shell_job_active` | Read-only `signature -> bool \| None`: whether a shell job is still queued or running (`None` when it cannot be told yet, before the shell job manager is bound at composition) |
 
 The data directory exists before `create_module()` runs. Validate settings during
 creation or registration so invalid configuration fails with a useful startup error.
@@ -188,11 +191,95 @@ Tool audiences control exposure:
 
 Every contributed tool is placed in the core execution registry because agent tool
 execution is inverted through the shared shell execution runtime. Audiences do not
-create an alternate execution route.
+create an alternate execution route, and a module tool must keep the default
+`runtime_kind="shell_execution"`.
+
+### Tool groups
+
+A working area advertises only the tool groups it lists. A module tool's
+`tool_group` is either `local` (every area that lists `local` sees it, which is
+every core area except `internet_research`) or one of the module's own groups:
+`module.<module_id>` or `module.<module_id>.<name>`. Use a module group when only
+your own area should see a tool:
+
+```python
+ToolDefinition(name="vault_get", ..., tool_group="module.vault")
+```
+
+The orchestrator re-checks the sender's persisted area before admitting any tool
+whose group is not `local`, so a package forged by an agent of another area is
+refused. Direct user calls (`/core.tool_call.<name>`) are the user's own request and
+are not area-checked.
+
+### Conditional confirmation
+
+`requires_confirmation=True` on a module tool's definition always asks the user
+first, through the normal tool confirmation flow. To decide per call, pass a hook:
+
+```python
+def confirm(request):  # ToolConfirmationRequest
+    target = Path(str(request.arguments.get("destination", "")))
+    inside = Path(request.session_workspace or "") in target.parents
+    return None if inside else "export outside the session workspace"
+
+registrar.add_tool(definition, handler, audiences=..., confirmation=confirm)
+```
+
+The hook returns `None` or `False` to run the call directly, `True` to ask with a
+generic reason, or a string to ask with that reason. A hook that raises asks, and
+records the error as module health. Calls the hook lets through are still decided by
+the core policy (`ShellCommandPolicy`).
 
 Handlers receive `ToolExecutionContext`. Useful fields include `signature`,
 `session_id`, `workspace`, `cancellation`, `emit_stream`, `conduit`, `requests`, and
 `source_runtime_id`. Always return `ToolResult`; never write directly to a frontend.
+
+## Contributing an agent area
+
+A module can declare its own working area. A subagent area appears in the
+`start_subagent` schema, so the main agent can delegate to it like any core area:
+
+```python
+registrar.add_agent_area(
+    "vault",                                   # the module ID, or "<module_id>_..."
+    description="Store and retrieve the user's files.",
+    prompt=area_prompt_text,                   # the area prompt's text
+    audiences=("subagent",),
+    tool_groups=("local", "module.vault"),
+    max_iterations=16,
+    summary_budget=4000,
+    workspace=lambda ctx: self.host.data_dir / "desk" / ctx.runtime_id,
+    on_end=lambda ctx, end_state: self.release_desk(ctx),
+)
+registrar.add_shell_guard("vault", self.guard)
+```
+
+Rules:
+
+- The name is the module ID or starts with `<module_id>_`. It cannot shadow a core
+  area or another module's area. Module areas follow the core areas in the catalog.
+- `audiences` are `main` and/or `subagent`. A main-audience module area also joins
+  triage.
+- `tool_groups` may contain `local`, the module's own `module.<id>*` groups, and
+  `memory` for a main-only area. `internet` is never grantable.
+- The prompt is registered as `module:<module_id>/areas/<name>`.
+- `workspace` and `on_end` are for subagent-only areas. `workspace` returns the new
+  agent's own workspace instead of the session's. It must be a directory inside the
+  module's data directory (AIIX checks this and creates it), and a failing provider
+  fails the delegation. The agent's shell commands, `apply_patch`, and runtime
+  environment facts then use it, and the child `AgentRecord` stores it as its sparse
+  `workspace`. Tools that agent calls receive the session's own workspace as
+  `ToolExecutionContext.session_workspace`.
+- `on_end(ctx, end_state)` runs once the agent's runtime ended, with `end_state`
+  `completed`, `failed`, `interrupted`, or `yielded`; a yield passes the handed-off
+  job signatures in `ctx.handoff_job_signatures`. It is best effort: a failure is
+  recorded as module health. It is not called for a subagent that a restart marked
+  lost, so clean up such leftovers in your unit's `start()`.
+- `add_shell_guard(area, guard)` vets every `shell_command` an agent of that area
+  runs, before it runs. The guard receives a `ShellGuardContext` with the command,
+  the resolved working directory, and both workspaces, and returns a refusal reason
+  or `None`. A guard that raises refuses. Guards see the working directory, not
+  every path a command names, so they stop mistakes rather than sandbox the shell.
 
 ## Contributing agent context
 
@@ -532,6 +619,67 @@ The focused executable coverage is:
 python scripts/test_workflow_module.py
 ```
 
+## Official xlibrary module
+
+The optional official `xlibrary` module (`src/modules/xlibrary/`) keeps the user's
+own documents in an agent-managed library inside the workspace, under
+`module_data/xlibrary/` or the folder named by its `root` setting. Each workspace
+loads exactly one library. Documents are versioned, keyed by a stable `doc_id`,
+and placed at a logical path such as `/career/resumes/acme-2026`. Their `meta.json`
+is the authority and `catalog.json` is a rebuildable index. A cross-process write
+lease (`library.lock`) makes one process the writer.
+
+Its tools are all in the `module.xlibrary` group: `xlibrary_search`,
+`xlibrary_tree`, `xlibrary_get`, `xlibrary_read`, `xlibrary_checkout`,
+`xlibrary_import`, `xlibrary_write`, `xlibrary_update`, `xlibrary_export`,
+`xlibrary_remove`, `xlibrary_purge`, `xlibrary_verify`, and
+`xlibrary_memory_note`. `xlibrary_export` outside the session workspace and every
+`xlibrary_purge` ask the user first. The read tools and `xlibrary_verify` are also
+direct user commands (`/core.tool_call.xlibrary_search ...`).
+
+Only the module's subagent-only `xlibrary` area, the *librarian*, lists the group.
+Main agents get no library tools; a short context card gives them document counts
+and the rule to delegate every library task to that area. Each librarian works on
+its own *desk*, `module_data/xlibrary/desk/<runtime_id>/`, as its agent workspace,
+with the local shell, job, `apply_patch`, and `yield_control` tools. A shell guard
+refuses its commands that run inside the library outside its desk or that name the
+library's internal files. The end hook removes the desk, or keeps it while jobs it
+yielded to the parent still run (checked with `host.shell_job_active`). The
+librarian's context block carries its desk and export locations, the library card,
+and *library memory* (`memory.json` in the library root: conventions, preferences,
+lessons), which only the librarian writes.
+
+Plain-text formats are always searchable. PDF and Word text needs the optional
+`aiix[xlibrary]` extra (`pypdf`, `python-docx`); OCR of images and scanned PDFs
+needs its `pytesseract` and `Pillow` plus the separate tesseract program (`ocr`
+settings). Without them those files are filed with no text, and each import result
+says so (`text_extracted`, `text_note`). Extraction is bounded by
+`extract_max_chars` and `extract_timeout_seconds`.
+
+Search is lexical unless an embedding provider is configured. A provider is a
+package that registers a factory in the `aiix.xlibrary.embedders` entry-point
+group; `embedding.provider` names it and `embedding.options` is passed to the
+factory, which returns an object with `model_id` and `embed(texts)`. Vectors are
+cached in the library's `vectors.json`, computed at search time (at most
+`embedding.max_per_search` per search), and fused with the lexical ranking.
+Confidential documents are not embedded unless `embedding.include_confidential`.
+`xlibrary_export` with `path_prefix` writes one zip of the documents under it, with
+a `manifest.json`. `/debug.xlibrary.show` opens a live, read-only view of the
+library. Design and status: `docs/xlibrary-design.md`.
+
+```powershell
+python -m pip install -e ".[xlibrary]"
+aiix-module enable xlibrary
+python scripts/test_xlibrary_store.py
+python scripts/test_xlibrary_search.py
+python scripts/test_xlibrary_tools.py
+python scripts/test_xlibrary_desk.py
+python scripts/test_xlibrary_module.py
+python scripts/test_xlibrary_extract.py
+python scripts/test_xlibrary_semantic.py
+python scripts/test_xlibrary_viewer.py
+```
+
 ## External folder module
 
 A lightweight folder module contains:
@@ -640,6 +788,7 @@ through a bound conduit. The repository's executable reference is:
 
 ```powershell
 python scripts/test_module_system.py
+python scripts/test_module_areas.py
 ```
 
 Before submitting an official module, run the focused tests for every surface it
@@ -672,7 +821,8 @@ AIIX. Confirm the command and AIIX use the same workspace.
 ### A tool is missing from an agent
 
 Check the required tool-name prefix and `ToolAudience`. `DIRECT` only affects the
-`/core.tool_call.*` surface; it does not advertise a tool to an agent.
+`/core.tool_call.*` surface; it does not advertise a tool to an agent. A tool in a
+module group (`module.<id>*`) is advertised only to areas that list that group.
 
 ### A runtime cannot reach an agent
 

@@ -673,6 +673,7 @@ class AiixApp(App[None], inherit_bindings=False):
         self._protocol = InterfaceProtocol(
             self._client,
             history_provider=self._conversation_history,
+            memory_path=Path(memory_path) if memory_path is not None else None,
         )
         self._orchestrator_thread: threading.Thread | None = None
         self._stop_output = threading.Event()
