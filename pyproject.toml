@@ -35,6 +35,7 @@ xlibrary = [
 aiix = "aiix_tui.app:main"
 aiixc = "aiix_cli.app:main"
 aiix-module = "aiix.modules.cli:main"
+aiix-xlibrary = "modules.xlibrary.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

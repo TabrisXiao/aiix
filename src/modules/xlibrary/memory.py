@@ -140,6 +140,46 @@ class LibraryMemory:
             "count": len(queues[memory_class]),
         }
 
+    def absorb(self, payload: object, *, replace: bool) -> dict[str, Any]:
+        """Take in another library's memory, from an archive (§20).
+
+        `replace` (a restore) makes the archive's queues the library's own. Otherwise
+        (a merge) this library's items keep their place on top and the archive's
+        new keys go below them, so a full queue drops the archive's oldest items
+        first. Invalid items and items that look like credentials are skipped. The
+        caller holds the store lock and the write lease.
+        """
+
+        incoming = payload if isinstance(payload, dict) else {}
+        queues = {name: [] for name in MEMORY_CLASSES} if replace else self.load()
+        report: dict[str, Any] = {"added": 0, "skipped": 0, "dropped": 0}
+        for name in MEMORY_CLASSES:
+            raw_items = incoming.get(name)
+            if not isinstance(raw_items, list):
+                continue
+            queue = queues[name]
+            seen = {_key(name, item) for item in queue}
+            for raw in raw_items:
+                try:
+                    item = _parse(name, raw)
+                    _refuse_secret(" ".join(item.values()), "memory note")
+                except LibraryError:
+                    report["skipped"] += 1
+                    continue
+                key = _key(name, item)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if isinstance(raw, dict) and raw.get("noted_at"):
+                    item["noted_at"] = str(raw["noted_at"])
+                queue.append(item)
+                report["added"] += 1
+            capacity = self.capacity[name]
+            report["dropped"] += max(0, len(queue) - capacity)
+            del queue[capacity:]
+        self._save(queues)
+        return report
+
     def _save(self, queues: dict[str, list[dict[str, str]]]) -> None:
         payload: dict[str, Any] = {"schema": MEMORY_SCHEMA_VERSION}
         payload.update({name: queues[name] for name in MEMORY_CLASSES if queues[name]})

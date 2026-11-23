@@ -128,6 +128,10 @@ class LibraryStore:
         self._embedder_error = ""
         # doc_id -> (hash of the embedded input, unit vector), for `_embedder` only.
         self._vectors: dict[str, tuple[str, list[float]]] = {}
+        # (mtime_ns, size) of the catalog this process last wrote or loaded; a
+        # different stamp means another process changed the library (§20).
+        self._catalog_stamp: tuple[int, int] | None = None
+        self._recover = True
 
     # -- layout ---------------------------------------------------------------
 
@@ -165,25 +169,28 @@ class LibraryStore:
 
     # -- lifecycle ------------------------------------------------------------
 
-    def start(self) -> None:
-        """Create the layout, clear staging, recover orphans, and build the index."""
+    def start(self, *, recover: bool = True) -> None:
+        """Create the layout, clear staging, recover orphans, and build the index.
+
+        `recover=False` opens the library beside a possibly running AIIX process (the
+        archive command line): staging, orphans, and the catalog are left alone, so
+        another process's in-flight import is never swept.
+        """
 
         with self._lock:
             if self._started:
                 return
             self._last_error = ""
+            self._recover = recover
             try:
                 for directory in (self.docs_dir, self.trash_dir, self.staging_dir):
                     directory.mkdir(parents=True, exist_ok=True)
                 self._load_manifest()
-                for leftover in self.staging_dir.iterdir():
-                    _remove(leftover)
-                self._documents.clear()
-                for base in (self.docs_dir, self.trash_dir):
-                    for folder in sorted(base.iterdir()):
-                        if folder.is_dir() and folder.name != "orphans":
-                            self._load_folder(folder)
-                self._rebuild_derived()
+                if recover:
+                    for leftover in self.staging_dir.iterdir():
+                        _remove(leftover)
+                self._load_documents()
+                self._rebuild_derived(save=recover)
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
                 raise
@@ -218,11 +225,19 @@ class LibraryStore:
             },
         )
 
+    def _load_documents(self) -> None:
+        self._documents.clear()
+        for base in (self.docs_dir, self.trash_dir):
+            for folder in sorted(base.iterdir()):
+                if folder.is_dir() and folder.name != "orphans":
+                    self._load_folder(folder)
+
     def _load_folder(self, folder: Path) -> None:
         payload = _read_json(folder / "meta.json")
         if payload is None:
             # A new document whose meta never landed, or a folder made by hand.
-            self._orphan(folder, folder.name)
+            if self._recover:
+                self._orphan(folder, folder.name)
             return
         try:
             document = Document.from_dict(payload)
@@ -239,7 +254,7 @@ class LibraryStore:
             document.status = "active"
         listed = self._listed_files(document)
         for item in folder.iterdir():
-            if item.name == "meta.json" or item.name in listed:
+            if item.name == "meta.json" or item.name in listed or not self._recover:
                 continue
             if item.name.endswith(".tmp"):
                 _remove(item)
@@ -262,12 +277,33 @@ class LibraryStore:
                     names.add(stored.text)
         return names
 
-    def _rebuild_derived(self) -> None:
+    def _rebuild_derived(self, *, save: bool = True) -> None:
         self._index.clear()
         self._hashes.clear()
         for document in self._documents.values():
             self._index_document(document)
-        self._save_catalog()
+        if save:
+            self._save_catalog()
+        else:
+            self._catalog_stamp = _stamp(self.catalog_path)
+
+    def _refresh_if_changed(self) -> None:
+        """Reload every document when another process rewrote the catalog.
+
+        Every writer saves the catalog after its meta files, so a changed catalog
+        stamp means documents were added, changed, or removed elsewhere: an archive
+        import from the command line, or another workspace sharing `root`.
+        """
+
+        if not self._started or _stamp(self.catalog_path) == self._catalog_stamp:
+            return
+        recover, self._recover = self._recover, False
+        try:
+            self._load_manifest()
+            self._load_documents()
+        finally:
+            self._recover = recover
+        self._rebuild_derived(save=False)
 
     def _index_document(self, document: Document) -> None:
         for version in document.versions:
@@ -304,6 +340,7 @@ class LibraryStore:
                 },
             },
         )
+        self._catalog_stamp = _stamp(self.catalog_path)
 
     def _commit(self, document: Document) -> None:
         """Write one document's meta, then the catalog, then refresh its index entry."""
@@ -343,6 +380,8 @@ class LibraryStore:
                 "read-only here."
             )
         if holder is None:
+            # Whoever held the lease before may have changed the library.
+            self._refresh_if_changed()
             record = {"pid": os.getpid(), "session_id": session_id or ""}
             try:
                 descriptor = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -371,6 +410,7 @@ class LibraryStore:
 
     def get(self, doc_id: str) -> dict[str, Any]:
         with self._lock:
+            self._refresh_if_changed()
             return self._document(doc_id).to_dict()
 
     def search(self, query: str, **filters: Any) -> list[dict[str, object]]:
@@ -407,6 +447,7 @@ class LibraryStore:
         query = str(query or "")
         limit = max(1, min(int(limit), 50))
         with self._lock:
+            self._refresh_if_changed()
             lexical = self._index.rank(query, filters)
             embedder = self._embedder
             if embedder is None or not query.strip():
@@ -581,6 +622,7 @@ class LibraryStore:
         folders: dict[str, int] = {}
         documents: list[dict[str, Any]] = []
         with self._lock:
+            self._refresh_if_changed()
             for document in self._documents.values():
                 if document.status == "trashed" or not path_in_prefix(document.path, prefix):
                     continue
@@ -618,6 +660,7 @@ class LibraryStore:
         offset = max(0, int(offset))
         limit = max(1, min(int(limit), MAX_READ_LIMIT))
         with self._lock:
+            self._refresh_if_changed()
             document = self._document(doc_id)
             selected_version, stored = self._select(document, version, rendition)
             if not stored.text:
@@ -1424,6 +1467,7 @@ class LibraryStore:
         """Return the most recently changed or read live documents, newest first."""
 
         with self._lock:
+            self._refresh_if_changed()
             live = [item for item in self._documents.values() if item.status != "trashed"]
             live.sort(
                 key=lambda item: max(item.updated_at, item.last_accessed_at or ""),
@@ -1443,6 +1487,7 @@ class LibraryStore:
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
+            self._refresh_if_changed()
             live = [item for item in self._documents.values() if item.status != "trashed"]
             top: dict[str, int] = {}
             for item in live:
@@ -1492,6 +1537,14 @@ def _is_within(path: Path, root: Path) -> bool:
     except OSError:
         return False
     return path == resolved_root or resolved_root in path.parents
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_size
 
 
 def _sha256(path: Path) -> str:

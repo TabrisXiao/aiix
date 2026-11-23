@@ -9,8 +9,9 @@ its area, prompt, desk, library memory, and context blocks
 `aiix[xlibrary]` extra for PDF and Word text (`scripts/test_xlibrary_extract.py`).
 Phase 5 is the library viewer, pluggable semantic search, OCR, and zip bundle
 export (`scripts/test_xlibrary_viewer.py`, `test_xlibrary_semantic.py`,
-`test_xlibrary_extract.py`). §15 to §18 list where the build differs from this
-design. This
+`test_xlibrary_extract.py`). Library archives, for moving or backing up a whole
+library, came after (§20, `scripts/test_xlibrary_archive.py`). §15 to §18 list
+where the build differs from this design. This
 document designs an
 optional official module, `xlibrary`, that gives AIIX an agent-managed store for the
 user's own documents. It also lists the module-framework changes the module needs
@@ -121,7 +122,8 @@ Design choices:
   text is a sibling file used only for search and `xlibrary_read`.
 - **Portable.** The folder is self-contained, so the user can copy or back it up as a
   unit. A `settings.root` override (§10) can point it at another folder, such as a
-  synced drive.
+  synced drive. A library archive (§20) is the verified way to move, back up, or
+  merge a library.
 
 `doc_id` is `doc_<12 base32 chars>`, random and stable for the life of the document.
 
@@ -912,3 +914,70 @@ above:
   digit); anything else is stored as `.bin`. The original name is always in
   `source.original_name`.
 
+## 20. Library archives
+
+A library archive (`*.xlib`) is the whole library, or one branch of it, as a single
+zip made to be loaded back. It differs from the zip bundle of `xlibrary_export`
+(§18), which gives the user readable files. Code: `src/modules/xlibrary/archive.py`
+and the `aiix-xlibrary` command (`cli.py`).
+
+```text
+archive.json             format "aiix.xlibrary.archive", format_version, schema,
+                         library_id, library_created_at, exported_at, path_prefix,
+                         include_trash, exclude_confidential, documents, and the
+                         sha256 and size of every other entry
+memory.json              library memory; whole-library exports only
+docs/<doc_id>/meta.json  each document's record (trashed ones say so in status)
+docs/<doc_id>/v<N>...    its payloads, renditions, and extracted text
+```
+
+- **Left out.** The write lease, desks, staging, and the derived `catalog.json` and
+  `vectors.json`. They belong to one process, machine, or embedding model, and they
+  are rebuilt. Extracted text is kept, since OCR is slow to redo.
+- **Export** (`export [DEST] [--prefix P] [--include-trash]
+  [--exclude-confidential]`) holds the store lock for a consistent snapshot. It
+  writes beside the target under a temporary name and then renames. It never
+  overwrites a file and refuses to write inside the library. A document whose
+  payload is missing is skipped and reported. A file whose bytes no longer match
+  its recorded hash is exported as found and reported as `modified`; the import
+  carries that integrity flag over.
+- **Import** (`import ARCHIVE [--mode merge|restore] [--under P] [--dry-run]`)
+  treats the archive as untrusted:
+  - It accepts only the entry names above. They must be the names the store
+    writes, `v<N>[.<ext>][.text.txt]`.
+  - It refuses encrypted entries and duplicate names.
+  - The manifest and the zip must list the same files. Every entry must match its
+    recorded size and hash; all hashes are checked before anything is written, and
+    again while copying.
+  - Totals are capped: 20 GiB and 200,000 files.
+  - Entries are never extracted by their zip path, and nothing in the archive is
+    run.
+  - Each `meta.json` is held to the same rules as a filing: normalized title, path,
+    kind, tags and summary, no credential-like summary, consistent versions, and
+    no files it does not list. A document that fails is rejected and reported, and
+    the rest still load.
+  - Each document is unpacked into `staging/`, its folder is moved into place, and
+    `meta.json` is written last, so a crash leaves only an orphan for the next
+    start to move aside.
+- **`restore`** needs an empty library. It keeps every `doc_id` and path, takes the
+  archive's `library_id`, and replaces library memory.
+- **`merge`** adds to an existing library:
+  - A document whose files are all already filed is skipped as a duplicate.
+  - A colliding `doc_id` is re-keyed, and a live path that is already taken gets
+    `-imported` (then `-imported-2`, and so on).
+  - `--under` puts every path below a prefix.
+  - Relations follow re-keyed and duplicate documents. A relation to a document
+    outside the archive is dropped and reported.
+  - The library's own memory items stay on top; new archive items go below them.
+- **Who runs it.** Moving a library is the user's decision, so it is a command
+  line, not an agent tool.
+  - The command opens the library with `start(recover=False)`: no staging sweep, no
+    orphan moves, and no catalog write. A running AIIX may have imports in flight.
+  - Import takes the write lease. While another live process holds it, the command
+    refuses and asks the user to close that process. A process claims the lease on
+    its first library read or write.
+- **Seeing another process's changes.** The store remembers the stamp (mtime and
+  size) of the catalog it last wrote or loaded. Its public reads, and any fresh
+  lease claim, reload every document when the catalog on disk has a different
+  stamp. So a running AIIX sees an archive import, or the writes of another
+  workspace that shares `root`, without a restart.

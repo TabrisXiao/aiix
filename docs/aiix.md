@@ -1031,7 +1031,9 @@ PDF and Word text extraction, and OCR of images and scans, need the optional
 files are filed with no text and the import result says why. Semantic search is a
 pluggable embedder (entry-point group `aiix.xlibrary.embedders`, none built in)
 fused with the lexical ranking, and `xlibrary_export` can zip a whole path prefix.
-See `docs/xlibrary-design.md`.
+The user-run `aiix-xlibrary export|import` command moves or merges a whole library
+as a verified `.xlib` archive. A store reloads its documents when another process
+has changed the catalog. See `docs/xlibrary-design.md`.
 
 ## 11. Recovery and retention
 

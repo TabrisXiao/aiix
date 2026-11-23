@@ -637,6 +637,15 @@ Its tools are all in the `module.xlibrary` group: `xlibrary_search`,
 `xlibrary_purge` ask the user first. The read tools and `xlibrary_verify` are also
 direct user commands (`/core.tool_call.xlibrary_search ...`).
 
+The user moves, backs up, or merges a whole library with the `aiix-xlibrary`
+command, not an agent tool. `aiix-xlibrary export` writes a verified `.xlib`
+archive (documents, their text, and library memory; never the lease, desks,
+staging, or derived caches). `aiix-xlibrary import` loads one with `--mode
+restore` (into an empty library, keeping identities) or `--mode merge` (skipping
+duplicates and renaming collisions, optionally `--under` a prefix), and
+`--dry-run` only validates and plans. The importer treats an archive as untrusted.
+See `docs/xlibrary-design.md` §20.
+
 Only the module's subagent-only `xlibrary` area, the *librarian*, lists the group.
 Main agents get no library tools; a short context card gives them document counts
 and the rule to delegate every library task to that area. Each librarian works on

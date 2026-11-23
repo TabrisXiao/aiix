@@ -220,7 +220,7 @@ runtime record, worker, or operation artifact is published.
 | Display formatting of agent text | `aiix_interface/output_format.py` | CLI `renderer.py`, TUI `views/base.py`, `test_output_format.py` |
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
 | Optional feature modules | `src/aiix/modules/`, `src/modules/` | `bootstrap.py`, tool/context registries, module runtime and installer tests |
-| xlibrary document store and librarian | `docs/xlibrary-design.md`, `src/modules/xlibrary/store.py`, `module.py` | `model.py`, `search.py`, `extract.py`, `embedding.py`, `view.py`, `tools.py`, `desk.py`, `memory.py`, `context.py`, `resources/areas/xlibrary.md`, xlibrary tests |
+| xlibrary document store and librarian | `docs/xlibrary-design.md`, `src/modules/xlibrary/store.py`, `module.py` | `model.py`, `search.py`, `extract.py`, `embedding.py`, `view.py`, `tools.py`, `desk.py`, `memory.py`, `context.py`, `archive.py`, `cli.py`, `resources/areas/xlibrary.md`, xlibrary tests |
 | CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
 | TUI shell (composer, interactions, status) | `aiix_tui/app.py` | `test_tui_interface.py` |
 | TUI output presentation | `aiix_tui/views/` (`contract.py`, `base.py`), `aiix_tui/transcript.py` | engine registry in `views/__init__.py`, `test_tui_interface.py` |
@@ -328,7 +328,8 @@ Focused architecture checks:
   memory, and context blocks: `test_xlibrary_desk.py`; live librarian delegation:
   `test_xlibrary_module.py`; PDF/Word/OCR extraction and import text notes:
   `test_xlibrary_extract.py`; semantic search and zip bundles:
-  `test_xlibrary_semantic.py`
+  `test_xlibrary_semantic.py`; library archives (`aiix-xlibrary export|import`):
+  `test_xlibrary_archive.py`
 - memory store and `--load_memory`: `test_memory_store.py`
 - memory tools, worker, and memory runtime: `test_memory_tools.py`
 - conversation memory and `recall_context`: `test_memory_conversation.py`
