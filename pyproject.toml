@@ -46,6 +46,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 aiix = [
   "config/*.json",
+  "config/guide/*.md",
   "config/prompts/areas/*.md",
   "config/prompts/behaviors/*.md",
   "config/prompts/internal/*.md",

@@ -82,6 +82,7 @@ and add an entry here when you introduce a new one.
 | --- | --- |
 | **Context snapshot** | `ContextSnapshot` (`aiix/domain/context_snapshot.py`): the frozen, provider-neutral view of one inference built by `AgenticContextEngineer` — prompt parts, tools, the active path with its messages, graph parts, target. |
 | **Projection** | `ContextSnapshot.project()`: the single lowering of a snapshot into the linear request adapters translate (system text, messages, tools). |
+| **AIIX guide** | AIIX's own two-level user guide for the main agent (`aiix/config/guide/`): `index.md` is a table of topic ids with one-line scopes, and each `<topic>.md` holds that topic's details. Loaded only on demand through the read-only `aiix_guide` tool (no topic returns the index); never part of the prompt. |
 | **Prompt part** | `PromptPart`: one ordered piece of system text with kind, source, and section (`instructions`, `custom`, or `graph`). |
 | **Adapter** | A provider translation layer: `openai_chat_completion`, `openai_response`, or `anthropic`. |
 | **Realized context** | The prompt a provider actually received for one model call, after the adapter translated the context snapshot. Its size is the provider-reported prompt tokens (`context_tokens`), not a local count. |

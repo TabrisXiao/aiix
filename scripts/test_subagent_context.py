@@ -351,7 +351,14 @@ def main() -> int:
         memory_tools = {"memory_register", "memory_search", "recall_context"}
         if any(
             set(call.tool_names)
-            != {"start_subagent", "shell_command", *job_tools, *topic_tools, *memory_tools}
+            != {
+                "start_subagent",
+                "shell_command",
+                "aiix_guide",
+                *job_tools,
+                *topic_tools,
+                *memory_tools,
+            }
             for call in major_calls
         ):
             failures.append("major agent received the wrong tool surface")

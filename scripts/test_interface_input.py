@@ -123,6 +123,7 @@ def main() -> int:
                 "memory_register",
                 "memory_search",
                 "recall_context",
+                "aiix_guide",
             }
             assert {
                 tool["name"]
@@ -221,6 +222,7 @@ def main() -> int:
             listed_tools = protocol.handle_input("/core.list_tool_call")
             assert listed_tools.status["code"] == "TOOL_CALLS_LISTED"
             assert [tool["name"] for tool in listed_tools.data["tools"]] == [
+                "aiix_guide",
                 "apply_patch",
                 "context_expand",
                 "shell_command",
@@ -232,7 +234,7 @@ def main() -> int:
                 "topic_close",
                 "topic_return",
             ]
-            assert listed_tools.data["tools"][2]["positional_arguments"] == [
+            assert listed_tools.data["tools"][3]["positional_arguments"] == [
                 {"name": "command", "required": True, "type": "string"},
                 {
                     "name": "working_directory",

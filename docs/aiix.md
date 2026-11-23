@@ -923,6 +923,17 @@ The snapshot is the per-inference view of the context graph designed in
 `docs/context-graph-design.md`; until sessions persist that graph, the engine
 supplies the single path node (`top_root`, or the ACTIVE topic) directly.
 
+The main agent also has an on-demand self-description: the **AIIX guide** under
+`config/guide/`. It is a two-level set of Markdown pages: `index.md` is one table row
+per topic id with a one-line scope, and `<topic>.md` holds that topic's details
+(configuration keys, commands, when a change takes effect, how to make it). None of
+it is in the prompt. The read-only `aiix_guide` tool (`runtime/guide_tool.py`, tool
+group `local`, main agent only) returns the index when called without a topic and
+one page for a listed topic id; the main-agent tool instructions say when to use it.
+Keep the guide in step with user-visible behavior: a new setting, command, or
+capability belongs in its topic page, and a new topic needs an index row
+(`scripts/test_aiix_guide.py` checks that index and pages agree).
+
 Configured model adapters are strict:
 
 - `openai_chat_completion`;

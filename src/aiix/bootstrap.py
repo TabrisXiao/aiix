@@ -76,6 +76,7 @@ from aiix.runtime.topic_classifier import (
 )
 from aiix.runtime.topic_context import TopicContextComposer
 from aiix.runtime.topic_tools import build_topic_tools
+from aiix.runtime.guide_tool import AIIX_GUIDE_DEFINITION, execute_aiix_guide
 from aiix.runtime.tool_gateway import ToolGateway
 from aiix.runtime.tool_policy import ShellCommandPolicy
 from aiix.runtime.tool_registry import ToolRegistry
@@ -497,6 +498,10 @@ def build_application(
     for definition, handler in build_topic_tools(topic_service):
         main_tool_registry.register(definition, handler)
         exec_tool_registry.register(definition, handler)
+    # AIIX's own guide is for the main agent, which answers the user about AIIX and
+    # changes its configuration; subagents work on a delegated task instead.
+    main_tool_registry.register(AIIX_GUIDE_DEFINITION, execute_aiix_guide)
+    exec_tool_registry.register(AIIX_GUIDE_DEFINITION, execute_aiix_guide)
     # Memory tools are advertised to main agents only; the memory runtime executes
     # them from its own registry.
     memory_worker = MemoryWorker(resolved_model_gateway, prompt_collection)

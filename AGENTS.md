@@ -41,6 +41,12 @@ Top-level packages:
    canonical inference records. Do not introduce a parallel route or data model.
 5. Run focused executable test scripts while iterating. Run the full regression pass
    for cross-layer changes.
+6. If the change adds or alters anything a user would notice (a setting, command,
+   launch flag, tool, module, or capability), read
+   `src/aiix/config/guide/guide-maintenance.md` before you finish and update the AIIX
+   guide as it describes. The in-app agent learns what AIIX can do only from that
+   guide, so a feature missing from it does not exist for the agent. The task is not
+   done until `python scripts/test_aiix_guide.py` passes.
 
 ## Current execution path
 
@@ -205,6 +211,7 @@ runtime record, worker, or operation artifact is published.
 | Runtime request/update semantics | `runtime/runtime_request.py` | agent instruction handling, shell/subagent result reporting, router |
 | Sessions/messages/recovery metadata | `orchestration/session_service.py` | `domain/models.py`, storage adapter, replay paths |
 | Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, shared shell execution |
+| AIIX guide (agent-facing self-description) | `src/aiix/config/guide/index.md`, `runtime/guide_tool.py` | the topic page for the changed feature, `prompts/tools/main_agent.md`, `test_aiix_guide.py` |
 | Context snapshot/memory | `runtime/agentic_context_engineering.py` | `domain/context_snapshot.py`, `domain/context_graph.py`, `domain/inference.py`, `memory.py`, prompt assets/areas |
 | Context size limit/compaction | `runtime/context_compaction.py`, `docs/todos.md` | `config/context_settings.py`, `core.context` in `default_config.json`, agent loop |
 | Context graph (jobs, subagents, folding) | `docs/context-graph-design.md`, `domain/context_graph.py` | `domain/context_indexer.py` (save-time indexing), `runtime/context_lens.py` (folding), `topic_tools.py` (`context_expand`), viewer `viewers/context.html` |
@@ -335,6 +342,7 @@ Focused architecture checks:
 - conversation memory and `recall_context`: `test_memory_conversation.py`
 - turn-end failure sweep: `test_memory_experience.py`
 - agent context dumps: `test_agent_context_dump.py`
+- AIIX guide index/pages and `aiix_guide` tool: `test_aiix_guide.py`
 - live context viewer (`/debug.context.show`): `test_context_viewer.py`
 - live memory viewer (`/debug.memory.show`): `test_memory_viewer.py`
 - live library viewer (`/debug.xlibrary.show`): `test_xlibrary_viewer.py`
@@ -369,5 +377,7 @@ credentials.
 Update `docs/aiix.md` whenever an architectural boundary, ownership rule, lifecycle,
 or primary execution flow changes. Update a narrower document when the change is
 local to that subject, but keep `docs/aiix.md` and this routing guide consistent with
-the implemented code. When documentation and code disagree, establish the intended
-behavior from the task and tests, then make the code, tests, and relevant docs agree.
+the implemented code. When a user-visible setting, command, or capability changes,
+update its page in `src/aiix/config/guide/` (and the index row for a new topic) so
+the agent's own guide stays true; follow `src/aiix/config/guide/guide-maintenance.md`.
+When documentation and code disagree, establish the intended behavior from the task and tests, then make the code, tests, and relevant docs agree.
