@@ -65,10 +65,10 @@ pre { background: var(--code-bg); border: 1px solid var(--line); border-radius: 
 mark { background: var(--new); color: inherit; }
 /* Context graph */
 :root { --k-prompt: #7c3aed; --k-topic: #2563eb; --k-job: #b45309; --k-subagent: #15803d;
-  --k-module: #57534e; --k-external: #a8a29e; --node-bg: #ffffff; }
+  --k-compaction: #be185d; --k-module: #57534e; --k-external: #a8a29e; --node-bg: #ffffff; }
 @media (prefers-color-scheme: dark) {
   :root { --k-prompt: #c4b5fd; --k-topic: #93c5fd; --k-job: #fcd34d; --k-subagent: #86efac;
-    --k-module: #d6d3d1; --k-external: #78716c; --node-bg: #1c1917; }
+    --k-compaction: #f9a8d4; --k-module: #d6d3d1; --k-external: #78716c; --node-bg: #1c1917; }
 }
 .graph-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px;
   background: var(--code-bg); margin: 4px 0 6px; }
@@ -205,7 +205,7 @@ function renderMessage(rid, m, i, fresh) {
 
 // -- Context graph -----------------------------------------------------------------
 const SVGNS = "http://www.w3.org/2000/svg";
-const KINDS = ["prompt", "topic", "job", "subagent"];
+const KINDS = ["prompt", "topic", "job", "subagent", "compaction"];
 const EDGE_COLORS = {
   subtask_of: "var(--k-topic)", relates_to: "var(--muted)", blocked_by: "var(--warn-fg)",
   depends_on: "var(--k-job)", references: "var(--accent)", handed_off_to: "var(--k-subagent)",

@@ -777,13 +777,37 @@ the agent refuses a call to any tool the inference did not advertise, even when
 earlier history called it. `topic_close`/`topic_return` refuse outside a
 topic-engine main agent, so `top_root` never folds.
 
-**Size limit.** `core.context` sets a context size limit: `limit_tokens`, else
-`limit_ratio` (default 0.9) of the model's `context_window`; with neither known there
-is none. Before every model call `ContextCompactor` (`runtime/context_compaction.py`)
-estimates the projected request at four characters per token. Under the limit the
-context is sent as built; over it the only remedy is compaction, never folding by
-size. Compaction is not implemented yet and raises `NotImplementedError`
-(`docs/todos.md`).
+**Size limit and compaction.** `core.context` sets a context size limit:
+`limit_tokens`, else `limit_ratio` (default 0.9) of the model's `context_window`; with
+neither known there is none. Before every model call `ContextCompactor`
+(`runtime/context_compaction.py`) estimates the projected request at four characters
+per token, calibrated per agent by the prompt size the provider reported for its last
+call. Under the limit the context is sent as built; over it the only remedy is
+compaction, never folding by size.
+
+Compaction runs automatically, inside the agent loop, before the call that would
+exceed the limit, and shrinks the context to `compaction_target_ratio` (default 0.6)
+of the limit. It stops at the first step that fits: (1) tool results before the
+current turn longer than 600 characters are replaced by summaries of at most 600
+characters, oldest first; (2) the oldest stretch before the current turn is merged
+into one running summary, cut only on a user message with every earlier tool call
+answered; (3) as a last resort, the current turn's tool results except the latest
+batch are shortened. Summaries come from the agent's own model through
+`complete_for_session` (prompts `internal/compaction_tool_results` and
+`internal/compaction_summary`), and their usage is counted with the turn's. A failed
+summarizer call falls back to a mechanical digest or a head-and-tail clip; only a
+context that cannot fit even then raises `ContextLimitExceeded`. The frontend sees run
+status `compacting`.
+
+The result is durable: the agent's `CompactionNode` (`compaction`, contained by the
+prompt root) records `through_info_id`, the summary, and the shortened tool results.
+The transcript is never changed. `prepare_context` re-applies the node at every
+inference (`apply_compaction`, `compaction_summary_part`): covered messages are
+dropped before the lens runs, and the summary becomes the first graph part, followed
+by any still-running job or subagent whose anchor was summarized. Between compactions
+the context is therefore byte-stable. Compaction serves linear conversations (plain
+sessions and every subagent); a topic-engine main agent over the limit still raises
+`NotImplementedError` (`docs/todos.md`).
 
 A topic owns no messages. It owns ordered, non-overlapping **segments** — views over
 the flat, append-only transcript that already exists. Folding, unfolding, rollback

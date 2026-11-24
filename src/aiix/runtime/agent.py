@@ -30,14 +30,14 @@ from aiix.runtime.iteration_limit import (
     build_iteration_limit_report,
     iteration_self_check_prompt,
 )
-from aiix.runtime.context_compaction import ContextCompactor
+from aiix.runtime.context_compaction import CompactionRequest, ContextCompactor
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
-from aiix.runtime.model_gateway import ModelGateway, RequestedToolCall
+from aiix.runtime.model_gateway import ModelGateway, ModelMessage, RequestedToolCall
 from aiix.runtime.runtime_modules import AgentRuntimeModule
 from aiix.runtime.runtime_object import RuntimeInstruction
 from aiix.orchestration.ports import read_package
-from aiix.domain.context_graph import ContextGraph
+from aiix.domain.context_graph import COMPACTION_NODE_ID, ContextGraph
 from aiix.runtime.agent_update import AgentUpdateType
 from aiix.runtime.runtime_request import (
     TERMINAL_REQUEST_STATUSES,
@@ -756,12 +756,26 @@ class AgentRuntime(AiixUnit):
                 iteration_graph, turn_boundary_info_id = self._graph_for_iteration(
                     session_id, resolved_runtime_id, turn_start_index
                 )
-                context_snapshot = self._context_engineer.prepare_context(
-                    frame=self._frame_for_iteration(
-                        session_id=session_id,
-                        runtime_id=resolved_runtime_id,
-                        turn_signature=turn_signature,
-                    ),
+                iteration_frame = self._frame_for_iteration(
+                    session_id=session_id,
+                    runtime_id=resolved_runtime_id,
+                    turn_signature=turn_signature,
+                )
+                # The self-check offers exactly one decision; no other work runs
+                # outside the budget.
+                iteration_tools = (
+                    [self._budget_request_definition()]
+                    if self_check is not None
+                    else self.list_tool_definitions(
+                        active_agent.agent_area,
+                        memory_enabled=bool(session_config.get("enable_memory", True)),
+                    )
+                )
+                # Compaction rebuilds the snapshot with candidate nodes, so the build
+                # is a function of the compaction node alone.
+                build_snapshot = lambda compaction: self._context_engineer.prepare_context(  # noqa: E731
+                    frame=iteration_frame,
+                    compaction=compaction,
                     graph=iteration_graph,
                     turn_boundary_info_id=turn_boundary_info_id,
                     origin=InferenceOrigin(
@@ -777,31 +791,46 @@ class AgentRuntime(AiixUnit):
                         credential_name=active_agent.credential_name,
                     ),
                     messages=conversation,
-                    # The self-check offers exactly one decision; no other work runs
-                    # outside the budget.
-                    tools=(
-                        [self._budget_request_definition()]
-                        if self_check is not None
-                        else self.list_tool_definitions(
-                            active_agent.agent_area,
-                            memory_enabled=bool(session_config.get("enable_memory", True)),
-                        )
-                    ),
+                    tools=iteration_tools,
                     session_config=session_config,
                     fallback_system_prompt=self._system_prompt,
                 )
+                compaction_key = (session_id, resolved_runtime_id)
+                context_snapshot = build_snapshot(
+                    iteration_graph.compaction() if iteration_graph is not None else None
+                )
                 # Under the size limit the context is sent as built; over it the
                 # only remedy is compaction, never folding by size.
-                context_snapshot = self._context_compactor.enforce(
+                context_limit = self._context_compactor.over_limit(
                     context_snapshot,
                     context_window=self._context_window(active_agent.model),
+                    key=compaction_key,
                 )
+                if context_limit is not None:
+                    context_snapshot = self._compact_context(
+                        session_id=session_id,
+                        runtime_id=resolved_runtime_id,
+                        turn_signature=turn_signature,
+                        agent=active_agent,
+                        session_config=session_config,
+                        graph=iteration_graph,
+                        frame=iteration_frame,
+                        messages=conversation,
+                        boundary_info_id=turn_boundary_info_id,
+                        limit=context_limit,
+                        build=build_snapshot,
+                        usage_snapshots=usage_snapshots,
+                        event_sink=active_event_sink,
+                    )
                 active_event_sink.on_agent_inference(
                     session_id, resolved_runtime_id, turn_signature, "start"
                 )
                 model_response = self._model_gateway.complete_context(context_snapshot)
                 if model_response.usage is not None:
                     usage_snapshots.append(model_response.usage)
+                    self._context_compactor.observe(
+                        context_snapshot, compaction_key, model_response.usage.input_tokens
+                    )
                 inference_outcome = "tool_call" if model_response.tool_calls else "response"
                 active_event_sink.on_agent_inference(
                     session_id,
@@ -1338,6 +1367,82 @@ class AgentRuntime(AiixUnit):
                     content=user_message,
                 )
         return user_record
+
+    def _compact_context(
+        self,
+        *,
+        session_id: str,
+        runtime_id: str,
+        turn_signature: str,
+        agent: Any,
+        session_config: dict[str, Any],
+        graph: ContextGraph | None,
+        frame: "TopicContextFrame | None",
+        messages: list[CanonicalMessage],
+        boundary_info_id: str | None,
+        limit: int,
+        build: Callable[[Any], Any],
+        usage_snapshots: list[UsageSnapshot],
+        event_sink: RuntimeEventSink,
+    ) -> Any:
+        """Compact an over-limit context, save the result, and return the new snapshot.
+
+        The summaries come from the agent's own model. Their usage is counted with
+        the turn's, before the main call whose usage stays last. Saving can fail
+        only on an invalid graph; the compacted snapshot is still used for this
+        call, and the next over-limit call compacts again.
+        """
+
+        if frame is not None:
+            raise NotImplementedError(
+                "Context compaction is not implemented for the topic context engine: "
+                f"the active topic's context is over the {limit}-token limit."
+            )
+        prompts = self._context_engineer.prompt_collection
+        config = dict(session_config)
+        config["model"] = agent.model
+        config["adapter_type"] = agent.adapter_type
+        config["credential_name"] = agent.credential_name
+
+        def summarize(prompt_name: str, user_prompt: str) -> str | None:
+            try:
+                response = self._model_gateway.complete_for_session(
+                    session_config=config,
+                    messages=[ModelMessage(role="user", content=user_prompt)],
+                    tools=[],
+                    system_prompt=prompts.load_prompt(prompt_name),
+                )
+            except Exception:  # noqa: BLE001 - a failed summary falls back to a digest
+                return None
+            if response.usage is not None:
+                usage_snapshots.append(response.usage)
+            return response.content
+
+        event_sink.on_run_status(session_id, runtime_id, turn_signature, "compacting")
+        result = self._context_compactor.compact(
+            CompactionRequest(
+                key=(session_id, runtime_id),
+                messages=messages,
+                boundary_info_id=boundary_info_id,
+                current=graph.compaction() if graph is not None else None,
+                limit=limit,
+                build=build,
+                summarize=summarize,
+                at=utc_now_iso(),
+            )
+        )
+
+        def store(target: ContextGraph, _session: Any) -> None:
+            target.nodes[COMPACTION_NODE_ID] = result.node
+
+        try:
+            self._session_service.mutate_context_graph(
+                session_id, store, runtime_id=runtime_id
+            )
+        except (ValueError, KeyError):
+            pass
+        event_sink.on_run_status(session_id, runtime_id, turn_signature, "running")
+        return result.snapshot
 
     def _graph_for_iteration(
         self,

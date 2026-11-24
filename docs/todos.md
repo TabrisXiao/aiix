@@ -3,30 +3,21 @@
 Agreed work that is not implemented yet. Each entry says what was decided and
 where it starts. Remove an entry when it ships, and update the docs it names.
 
-## Context compaction (G11)
+## Topic-engine context compaction (G11)
 
-**Decided.** The context has a size limit (`core.context`: `limit_tokens`, else
-`limit_ratio` of the model's `context_window`; no limit when neither is known).
-Under the limit the current strategy is unchanged. Over the limit the only remedy
-is context compaction. The lens never folds or demotes nodes by size.
+**Decided.** Over the `core.context` limit the only remedy is compaction; the lens
+never folds or demotes nodes by size. Linear conversations (plain sessions and every
+subagent) are compacted automatically into the agent's `CompactionNode`
+(`src/aiix/runtime/context_compaction.py`, `docs/aiix.md`).
 
-**Now.** `ContextCompactor.enforce` (`src/aiix/runtime/context_compaction.py`) runs
-before every model call in `AgentRuntime`, estimates the projected request at
-four characters per token, and calls `ContextCompactor.compact`, which raises
-`NotImplementedError`. An over-limit turn therefore fails instead of reaching the
-provider. Test: `scripts/test_context_compaction.py`.
+**Now.** A topic-engine main agent (an inference with a topic frame) over the limit
+raises `NotImplementedError` from `AgentRuntime._compact_context`. Folding already
+keeps other topics out, so only the ACTIVE topic's thread and frame need shrinking.
 
-**To decide and build.**
-
-- What compaction replaces: the oldest exchanges before the fold horizon, so the
-  current turn stays byte-stable (D7).
-- Whether a compaction is durable (a stored summary the graph references) or
-  recomputed per inference, and how claims and anchors inside a compacted range
-  stay valid.
-- Whether compaction needs a model call (a summarizer) and what happens when that
-  call fails.
-- Whether the chars/4 estimate should be calibrated against the provider-reported
-  `context_tokens`.
+**To decide and build.** How to compact the active topic's view: whether its
+segments carry their own compaction, how that interacts with subdivision of an
+oversized topic, and whether a topic's close summary can replace its compacted
+stretch. Test: `scripts/test_context_compaction.py`.
 
 ## Subagent graph as the subagent node's subgraph
 

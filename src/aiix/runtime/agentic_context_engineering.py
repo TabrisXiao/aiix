@@ -13,6 +13,7 @@ from aiix.config.agent_areas import (
 from aiix.config.prompt_collection import PromptCollection
 from aiix.domain.context_graph import (
     ROOT_TOPIC_ID,
+    CompactionNode,
     ContextGraph,
     PromptPart,
 )
@@ -24,6 +25,7 @@ from aiix.domain.inference import (
     InferenceOrigin,
     InferenceTarget,
 )
+from aiix.runtime.context_compaction import apply_compaction, compaction_summary_part
 from aiix.runtime.context_lens import apply_lens
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.tool_registry import ToolDefinition
@@ -58,6 +60,12 @@ class AgenticContextEngineer:
         self._area_registry = area_registry or AgentAreaRegistry(self._prompt_collection)
         self._memory_service = memory_service
         self._module_manager = module_manager
+
+    @property
+    def prompt_collection(self) -> PromptCollection:
+        """Return the prompt assets this engineer loads from."""
+
+        return self._prompt_collection
 
     @property
     def memory_service(self) -> SimpleMemoryService | None:
@@ -147,6 +155,7 @@ class AgenticContextEngineer:
         frame: "TopicContextFrame | None" = None,
         graph: ContextGraph | None = None,
         turn_boundary_info_id: str | None = None,
+        compaction: CompactionNode | None = None,
     ) -> ContextSnapshot:
         """Build the context snapshot for one agent inference.
 
@@ -158,7 +167,18 @@ class AgenticContextEngineer:
         index/results/guidance become the snapshot's graph section. The *messages*
         a frame selects are resolved by the engine, so this stays the single
         prompt-producing boundary either way.
+
+        `compaction` is the agent's compaction node, applied to a linear
+        conversation only: it drops the summarized messages, shortens compacted
+        tool results, and adds the summary as a graph part. Pass it explicitly
+        (rather than reading it from `graph`) so the compactor can try a
+        candidate node before it is saved.
         """
+
+        compaction_part: PromptPart | None = None
+        if compaction is not None and frame is None:
+            compaction_part = compaction_summary_part(compaction, messages, graph)
+            messages = apply_compaction(compaction, messages)
 
         audience = (
             SUBAGENT_AUDIENCE
@@ -294,6 +314,8 @@ class AgenticContextEngineer:
             for tool in tools
         )
         graph_parts = list(frame.parts if frame is not None else ())
+        if compaction_part is not None:
+            graph_parts.insert(0, compaction_part)
         topic_memory = self._topic_memory_part(graph_focus, memory_enabled)
         if topic_memory is not None:
             graph_parts.append(topic_memory)

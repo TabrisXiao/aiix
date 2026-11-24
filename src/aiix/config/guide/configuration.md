@@ -24,7 +24,7 @@ or `echo $AIIX_HOME` (POSIX shells).
 | `core.agent` | defaults for new sessions (see `agent-settings`) |
 | `core.models` | model catalog (see `models`) |
 | `core.engine` | per-engine tuning (see `topics`) |
-| `core.context` | context size limit (see `context`) |
+| `core.context` | context size limit and compaction (see `context`) |
 | `core.memory` | memory class switches and capacities (see `memory`) |
 | `core.shell` | shell confirmation and job timing (see `shell`) |
 | `core.internet` | web access switch and limits (see `internet`) |

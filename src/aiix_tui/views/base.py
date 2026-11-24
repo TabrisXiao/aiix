@@ -710,6 +710,7 @@ class BaseView(InterfaceView):
             "running": "working...",
             "waiting": "waiting...",
             "waiting_instruction": "waiting for input...",
+            "compacting": "compacting context...",
             "completed": "ready",
             "interrupted": "interrupted",
             "failed": "run failed",

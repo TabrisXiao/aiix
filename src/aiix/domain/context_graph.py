@@ -555,6 +555,50 @@ class JobNode(ContextNode):
         }
 
 
+COMPACTION_NODE_ID = "compaction"
+
+
+@dataclass(slots=True)
+class CompactionNode(ContextNode):
+    """The agent's durable context compaction (G11); at most one per graph.
+
+    Messages up to and including `through_info_id` are replaced by `summary`, and
+    each tool-result message named in `tool_summaries` renders as that short text
+    instead of its stored content. The transcript itself is never changed, and
+    the node only changes when a compaction runs, so the compacted context stays
+    byte-stable between compactions (D7).
+    """
+
+    KIND: ClassVar[str] = "compaction"
+    STATUSES: ClassVar[frozenset[str]] = frozenset({"active"})
+
+    through_info_id: str | None = None
+    summary: str = ""
+    tool_summaries: dict[str, str] = field(default_factory=dict)
+    compactions: int = 0
+
+    def payload_dict(self) -> dict[str, Any]:
+        return {
+            "through_info_id": self.through_info_id,
+            "summary": self.summary,
+            "tool_summaries": dict(self.tool_summaries),
+            "compactions": self.compactions,
+        }
+
+    @classmethod
+    def payload_fields(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_summaries = payload.get("tool_summaries") or {}
+        if not isinstance(raw_summaries, dict):
+            raise ValueError("Compaction tool_summaries must be an object.")
+        raw_count = payload.get("compactions", 0)
+        return {
+            "through_info_id": _optional(payload.get("through_info_id")),
+            "summary": str(payload.get("summary", "")),
+            "tool_summaries": {str(key): str(value) for key, value in raw_summaries.items()},
+            "compactions": int(raw_count) if isinstance(raw_count, int) else 0,
+        }
+
+
 @dataclass(slots=True)
 class ModuleNode(ContextNode):
     """Preserve a node of an unregistered module kind verbatim.
@@ -602,6 +646,7 @@ CORE_NODE_KINDS = (
     ContextNodeKind(TopicNode, frozenset({"prompt", "topic"})),
     ContextNodeKind(SubagentNode, frozenset({"topic"}), claims_exchanges=True),
     ContextNodeKind(JobNode, frozenset({"topic"}), claims_exchanges=True),
+    ContextNodeKind(CompactionNode, frozenset({"prompt"})),
 )
 
 # An unregistered module kind may sit where a module kind may sit, and nothing
@@ -849,6 +894,12 @@ class ContextGraph:
         if not isinstance(node, TopicNode) or node.status != "active":
             return None
         return node
+
+    def compaction(self) -> "CompactionNode | None":
+        """Return the agent's compaction node, or None before its first compaction."""
+
+        node = self.nodes.get(COMPACTION_NODE_ID)
+        return node if isinstance(node, CompactionNode) else None
 
     def topic(self, node_id: str | None) -> TopicNode | None:
         """Return the topic node under `node_id`, or None."""
