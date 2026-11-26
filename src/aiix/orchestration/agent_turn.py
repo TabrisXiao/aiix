@@ -218,6 +218,9 @@ class AgentTurnExecutor:
             cancellation=runtime_context.cancellation,
             publish=self._publish,
         )
+        if getattr(payload, "mode", "message") == "compact":
+            self._compact(agent_engine, runtime_context, payload, sink)
+            return
         recovery_started = False
         recovery_status = "failed"
         result = None
@@ -285,6 +288,45 @@ class AgentTurnExecutor:
             if result is not None:
                 for callback in result.after_yield:
                     callback()
+
+    def _compact(
+        self,
+        agent_engine: Any,
+        runtime_context: Any,
+        payload: Any,
+        sink: GatewayEventSink,
+    ) -> None:
+        """Run one manual compaction and close its request with what it did.
+
+        Nothing is appended to the transcript, so there is no turn recovery to
+        record; inbox work that arrived meanwhile is settled as after a turn.
+        """
+
+        request = payload.request
+        try:
+            result = agent_engine.compact_now(
+                session_id=payload.session_id,
+                runtime_id=runtime_context.runtime_id,
+                signature=runtime_context.key.signature,
+                event_sink=sink,
+            )
+            if result is None:
+                text = "Nothing to compact yet."
+            else:
+                text = (
+                    f"Context compacted: about {result.estimate_before} -> "
+                    f"{result.estimate_after} tokens."
+                )
+            sink.emit(
+                InterfaceEndpoint.PortDataType.RUN_RESPONSE,
+                RunResponse(content=text, mode="compacted"),
+                payload.session_id,
+                runtime_context.key.signature,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._reject(request, str(exc), code="REQUEST_FAILED")
+        finally:
+            self._retire_inbox(runtime_context)
 
     def _emit_close(
         self,

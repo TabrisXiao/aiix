@@ -26,6 +26,8 @@ class AgentTurnPayload:
     role: str = "user"
     origin: str = "user"
     info_id: str | None = None
+    # `message` runs a turn; `compact` compacts the context between turns.
+    mode: str = "message"
 
 
 @dataclass(slots=True, frozen=True)

@@ -521,6 +521,22 @@ class GatewayClient:
         self._send(package)
         return signature
 
+    def compact_context(self) -> str:
+        """Ask for a manual context compaction; return its lifecycle signature."""
+
+        if not self._session_id:
+            raise InterfaceError("No active session exists.")
+        package = self._build_package(
+            InboundDataType.RUN_COMPACT,
+            Empty(),
+            session_id=self._session_id,
+        )
+        signature = str(package.signature)
+        with self._inflight_lock:
+            self._inflight.add(signature)
+        self._send(package)
+        return signature
+
     def interrupt_run(self) -> None:
         """Ask the orchestrator to interrupt the active run.
 

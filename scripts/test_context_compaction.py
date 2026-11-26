@@ -12,12 +12,17 @@ from aiix.domain.context_graph import (
     COMPACTION_NODE_ID,
     CompactionNode,
     ContextGraph,
+    compaction_node_id,
 )
 from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.runtime.context_compaction import (
     SUMMARY_PART_KIND,
     TOOL_SUMMARY_MAX_CHARS,
     TOOL_SUMMARY_PREFIX,
+    CONVERSATION_STAGES,
+    TOPIC_STAGES,
+    TopicGraphSkimStage,
+    ConversationHistoryStage,
     ContextCompactor,
     ContextLimitExceeded,
     apply_compaction,
@@ -69,7 +74,8 @@ class RecordingGateway:
             if self.fail_summaries:
                 raise RuntimeError("summarizer down")
             return ModelResponse(content="GOAL: finish the compaction test.")
-        raise AssertionError("unexpected internal inference")
+        # Anything else is a topic-engine stage (triage, router): always CONTINUE.
+        return ModelResponse(content=json.dumps({"action": "continue"}))
 
     def complete(self, *args, **kwargs):
         raise AssertionError("unused")
@@ -311,10 +317,170 @@ def _test_calibration() -> None:
     assert compactor.calibration(key) == 4.0, "calibration is clamped"
 
 
+def _topic_turn(app, session, text: str, signature: str, *, limit: int, target: int):
+    engine = _engine(app, session, limit=limit, target=target)
+    try:
+        return _run(app, session, engine, text, signature)
+    finally:
+        engine.stop()
+
+
+def _test_pipelines() -> None:
+    assert isinstance(CONVERSATION_STAGES[0], ConversationHistoryStage)
+    assert isinstance(TOPIC_STAGES[0], ConversationHistoryStage), "topics run the same stage first"
+    assert isinstance(TOPIC_STAGES[1], TopicGraphSkimStage), "then the graph skim"
+    assert compaction_node_id() == COMPACTION_NODE_ID
+    assert compaction_node_id("topic_a") == "compaction.topic_a"
+
+
+def _test_topic_engine(root: Path, base: int) -> None:
+    gateway = RecordingGateway()
+    app = _app(root, gateway)
+    session = app.session_service.create_session(
+        title="Topic", session_config={"engine": "topic_context_engine"}
+    )
+    roomy = base + 100_000
+    for turn in range(6):
+        _topic_turn(
+            app, session, f"turn {turn} " + "u" * 4000, f"sig_t{turn}", limit=roomy, target=roomy
+        )
+    assert not gateway.summary_calls, "nothing is compacted under the limit"
+    before = gateway.contexts[-1]
+    topic_id = before.focus.node_id
+    assert topic_id != "top_root", "the inference ran in a topic frame"
+
+    # The same conversation compaction runs over the ACTIVE topic's thread.
+    size = estimate_snapshot_tokens(before)
+    _topic_turn(app, session, "next", "sig_next", limit=size, target=size - 4000)
+    graph = app.session_service.get_context_graph(session.session_id)
+    node = graph.compaction(topic_id)
+    assert node is not None and node.container_id == topic_id, "the topic owns its compaction"
+    assert graph.compaction() is None, "no linear-scope node in a topic session"
+    compacted = [item.node_id for item in graph.nodes.values() if isinstance(item, CompactionNode)]
+    assert compacted == [compaction_node_id(topic_id)], "only the expanded topic is compacted"
+    assert node.through_info_id is not None and gateway.summary_calls
+    sent = gateway.contexts[-1]
+    assert sent.focus.node_id == topic_id and sent.messages[-1].content == "next"
+    assert [part.kind for part in sent.graph][:1] == [SUMMARY_PART_KIND]
+    assert estimate_snapshot_tokens(sent) <= size
+    _assert_paired(sent)
+
+    # The graph skim changes nothing yet, so a topic context the conversation stage
+    # cannot fit fails like a linear one, before the provider call.
+    calls = len(gateway.contexts)
+    try:
+        result = _topic_turn(app, session, "tiny", "sig_tiny", limit=base // 2, target=base // 4)
+    except ContextLimitExceeded:
+        pass
+    else:
+        assert getattr(result, "status", "") == "failed", "an unfittable context fails the turn"
+    assert len(gateway.contexts) == calls, "an over-limit context never reaches the provider"
+
+    # A manual compaction summarizes the expanded topic's thread up to its latest
+    # safe cut, under the limit, into the same topic's node.
+    engine = _engine(app, session, limit=roomy, target=roomy)
+    through = graph.compaction(topic_id).through_info_id
+    result = engine.compact_now(
+        session_id=session.session_id,
+        runtime_id=session.main_runtime_id,
+        signature="sig_manual_topic",
+    )
+    engine.stop()
+    assert result is not None and "summary" in result.steps
+    graph = app.session_service.get_context_graph(session.session_id)
+    manual = graph.compaction(topic_id)
+    assert manual.through_info_id != through and manual.compactions == node.compactions + 1
+    assert [n.node_id for n in graph.nodes.values() if isinstance(n, CompactionNode)] == [
+        compaction_node_id(topic_id)
+    ]
+    app.stop()
+
+
+def _test_manual_compaction(root: Path) -> None:
+    gateway = RecordingGateway()
+    app = _app(root, gateway)
+    session = app.session_service.create_session(title="Manual")
+    engine = _engine(app, session, limit=1_000_000, target=600_000)
+    manual = dict(session_id=session.session_id, runtime_id=session.main_runtime_id)
+    assert engine.compact_now(signature="sig_empty", **manual) is None, "nothing to compact"
+    assert _compaction(app, session) is None, "an empty compaction is not stored"
+
+    _seed(app, session, turns=4, user_chars=100, tool_chars=300)
+    result = engine.compact_now(signature="sig_manual", **manual)
+    assert result is not None and result.steps == ["summary"], "far under the limit, still"
+    node = _compaction(app, session)
+    stored = app.session_service.get_agent(session.session_id, session.main_runtime_id).messages
+    last_user = max(
+        index for index, m in enumerate(stored) if m.role == "user" and m.kind != "tool_result"
+    )
+    assert node.through_info_id == stored[last_user - 1].sys.info_id, "the latest safe cut"
+    assert node.compactions == 1 and gateway.summary_calls and not gateway.tool_calls
+
+    _run(app, session, engine, "next", "sig_after")
+    sent = gateway.contexts[-1]
+    assert [part.kind for part in sent.graph if part.kind == SUMMARY_PART_KIND]
+    assert sent.messages[0].content.startswith("turn 3 "), "the last exchange is kept"
+    _assert_paired(sent)
+    assert _compaction(app, session).compactions == 1, "the next turn does not compact again"
+    engine.stop()
+    app.stop()
+
+
+def _test_compact_command(root: Path) -> None:
+    """`/compact` runs through the interface, the orchestrator, and the agent runtime."""
+
+    import os
+    import sys
+    import time
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from aiix.orchestration.ports import InterfaceEndpoint
+    from aiix_interface import InterfaceConfig
+    from inproc_harness import InProcApp
+
+    os.environ["AIIX_HOME"] = str(root)
+    gateway = RecordingGateway()
+    harness = InProcApp(InterfaceConfig.load(), model_gateway=gateway)
+    session_id = harness.start()
+    responses = InterfaceEndpoint.PortDataType.RUN_RESPONSE
+
+    def settle() -> None:
+        deadline = time.time() + 10
+        while harness.client.has_active_work() and time.time() < deadline:
+            time.sleep(0.02)
+        assert not harness.client.has_active_work(), "the request closed"
+        # The reply reaches the frontend just before the runtime retires the
+        # operation; a request sent in between is queued (a message) or busy.
+        runtime = harness.orchestrator._session_runtime(session_id, "agent")  # noqa: SLF001
+        while runtime.check_status().active_operations and time.time() < deadline:
+            time.sleep(0.02)
+
+    try:
+        for turn in range(3):
+            harness.protocol.handle_input(f"question {turn}")
+            settle()
+        reply = harness.protocol.handle_input("/compact now")
+        assert reply.status["code"] == "INVALID_ARGUMENT"
+        reply = harness.protocol.handle_input("/compact")
+        assert reply.status["code"] == "COMPACTING", reply.to_dict()
+        signature = reply.data["signature"]
+        assert harness.wait_for(
+            lambda e: e.data_type is responses
+            and e.signature == signature
+            and getattr(e.payload, "mode", "") == "compacted"
+        ), harness.types()
+        settle()
+        graph = harness.context.session_service.get_context_graph(session_id)
+        assert graph.compaction() is not None and gateway.summary_calls
+    finally:
+        harness.stop()
+
+
 def main() -> int:
     _test_settings()
     _test_node_round_trip()
     _test_calibration()
+    _test_pipelines()
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         base = _baseline_tokens(root / "base")
@@ -323,6 +489,9 @@ def main() -> int:
         _test_summary_step(root / "summary", base, fail=False)
         _test_summary_step(root / "digest", base, fail=True)
         _test_cannot_fit(root / "tiny", base)
+        _test_topic_engine(root / "topic", base)
+        _test_manual_compaction(root / "manual")
+        _test_compact_command(root / "command")
     print("context size limit and compaction: ok")
     return 0
 

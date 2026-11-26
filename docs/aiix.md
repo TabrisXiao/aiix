@@ -787,27 +787,49 @@ compaction, never folding by size.
 
 Compaction runs automatically, inside the agent loop, before the call that would
 exceed the limit, and shrinks the context to `compaction_target_ratio` (default 0.6)
-of the limit. It stops at the first step that fits: (1) tool results before the
+of the limit. It is a pipeline of stages that stops at the first one that fits.
+`ConversationHistoryStage` comes first in every engine: (1) tool results before the
 current turn longer than 600 characters are replaced by summaries of at most 600
 characters, oldest first; (2) the oldest stretch before the current turn is merged
 into one running summary, cut only on a user message with every earlier tool call
-answered; (3) as a last resort, the current turn's tool results except the latest
-batch are shortened. Summaries come from the agent's own model through
+answered. `CurrentTurnStage` comes last: the current turn's tool results except the
+latest batch are shortened. The conversation stage only compacts the conversation
+the context expands. Under the topic engine that is the ACTIVE topic's thread (plus
+any messages no topic covers yet), scoped by `_compaction_scope` to the topic's own
+node; folded topics are never compacted, and their nodes apply again when they
+return. The plain engine runs `CONVERSATION_STAGES`; the topic engine
+(`TopicAgentRuntime._compaction_stages`) runs `TOPIC_STAGES`, which adds
+`TopicGraphSkimStage` after the conversation stage to skim the graph text (index,
+recent results, guidance). The skim is a no-op for now.
+
+Compaction can also be requested by the user. `/compact` sends `request.run.compact`
+(`RUN_COMPACT`, an `Empty` payload); the orchestrator answers `busy` (final) while
+the session's agent has an operation, else starts an agent-runtime operation with
+`AgentTurnPayload(mode="compact")`. `AgentTurnExecutor` calls
+`AgentRuntime.compact_now`, which builds the context the next inference would see
+and compacts it with `force`: the conversation is summarized up to its latest safe
+cut whatever its size, every stage runs, and nothing raises. The request closes
+with `info.run.response` in mode `compacted` (rendered as a system line); a forced
+compaction that changed nothing is not stored and answers "Nothing to compact yet."
+Summaries come from the agent's own model through
 `complete_for_session` (prompts `internal/compaction_tool_results` and
 `internal/compaction_summary`), and their usage is counted with the turn's. A failed
 summarizer call falls back to a mechanical digest or a head-and-tail clip; only a
 context that cannot fit even then raises `ContextLimitExceeded`. The frontend sees run
 status `compacting`.
 
-The result is durable: the agent's `CompactionNode` (`compaction`, contained by the
-prompt root) records `through_info_id`, the summary, and the shortened tool results.
+The result is durable: one `CompactionNode` per scope records `through_info_id`, the
+summary, and the shortened tool results. A linear conversation is one scope
+(`compaction`, contained by the prompt root); under the topic engine each topic's
+thread is its own (`compaction.<topic_id>`, contained by that topic), so returning
+to a topic restores its compaction.
 The transcript is never changed. `prepare_context` re-applies the node at every
 inference (`apply_compaction`, `compaction_summary_part`): covered messages are
 dropped before the lens runs, and the summary becomes the first graph part, followed
 by any still-running job or subagent whose anchor was summarized. Between compactions
-the context is therefore byte-stable. Compaction serves linear conversations (plain
-sessions and every subagent); a topic-engine main agent over the limit still raises
-`NotImplementedError` (`docs/todos.md`).
+the context is therefore byte-stable. The current turn starts at the first message
+of the view whose transcript position is at or after the turn's start, so a topic
+thread is handled like the transcript (`AgentRuntime._turn_horizon`).
 
 A topic owns no messages. It owns ordered, non-overlapping **segments** — views over
 the flat, append-only transcript that already exists. Folding, unfolding, rollback

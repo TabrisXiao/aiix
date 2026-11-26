@@ -351,6 +351,11 @@ def build_default_registry() -> CommandRegistry:
     registry = CommandRegistry()
     registry.register("help", _cmd_help, "List internal commands.")
     registry.register("stop", _cmd_stop, "Interrupt the active run.")
+    registry.register(
+        "compact",
+        _cmd_compact,
+        "Compact the conversation context now (summarize earlier turns).",
+    )
     registry.register("status", _cmd_status, "Show session, run, and key status.")
     registry.register(
         "orchestrator.status",
@@ -546,6 +551,32 @@ def _cmd_stop(ctx: CommandContext) -> InterfaceResponse:
         ctx.protocol.interrupt_run()
         return command_response(ctx.raw_input, "Interrupting the active run.", data={"command": "stop"})
     return command_response(ctx.raw_input, "Nothing is running.", data={"command": "stop"})
+
+
+def _cmd_compact(ctx: CommandContext) -> InterfaceResponse:
+    """Compact the session's context now; the result arrives as a run response."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "/compact does not accept arguments.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    if ctx.protocol.has_active_work():
+        return error_response(
+            ctx.raw_input,
+            "A run is active; wait for it to finish or type /stop, then /compact.",
+            code="BUSY",
+            kind="internal_command",
+        )
+    signature = ctx.protocol.compact_context()
+    return command_response(
+        ctx.raw_input,
+        "Compacting the context...",
+        code="COMPACTING",
+        data={"command": "compact", "signature": signature},
+    )
 
 
 def _cmd_status(ctx: CommandContext) -> InterfaceResponse:

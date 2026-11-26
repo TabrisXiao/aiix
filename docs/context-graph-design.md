@@ -449,15 +449,17 @@ memory already uses for topics.
 
 ### Engineering gaps
 
-- **G11 — Size limit. Linear compaction built; topic compaction open.** The lens
+- **G11 — Size limit. Compaction built; topic graph skim open.** The lens
   folds by the fold horizon only and never by size. `core.context` sets a limit
   (`limit_tokens`, else `limit_ratio` of the model's window);
   `runtime/context_compaction.py` estimates the projected request at chars/4,
   calibrated by the last provider-reported size, before every model call. Over the
   limit a linear conversation is compacted automatically into the agent's durable
   `CompactionNode` (shortened old tool results, then a running summary of the oldest
-  turns; see `docs/aiix.md`). A topic-engine main agent still raises
-  `NotImplementedError`. See `docs/todos.md`.
+  turns; see `docs/aiix.md`). The topic engine runs the same compaction over only the
+  expanded conversation, the ACTIVE topic's thread, into that topic's own node;
+  folded topics are never compacted. The graph skim that follows it is a no-op stub.
+  `/compact` runs the same pipeline on request. See `docs/todos.md`.
 - **G12 — Module context contract.** `ModuleContextRequest` passes flat `messages`
   and returns blocks. It must receive a read-only graph view and return either prompt
   `custom` parts or nodes of its registered kinds. **Open:** modules return

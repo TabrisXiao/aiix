@@ -30,14 +30,21 @@ from aiix.runtime.iteration_limit import (
     build_iteration_limit_report,
     iteration_self_check_prompt,
 )
-from aiix.runtime.context_compaction import CompactionRequest, ContextCompactor
+from aiix.runtime.context_compaction import (
+    CONVERSATION_STAGES,
+    CompactionRequest,
+    CompactionResult,
+    CompactionStage,
+    ContextCompactor,
+)
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
 from aiix.runtime.model_gateway import ModelGateway, ModelMessage, RequestedToolCall
 from aiix.runtime.runtime_modules import AgentRuntimeModule
 from aiix.runtime.runtime_object import RuntimeInstruction
 from aiix.orchestration.ports import read_package
-from aiix.domain.context_graph import COMPACTION_NODE_ID, ContextGraph
+from aiix.domain.context_graph import CompactionNode, ContextGraph, compaction_node_id
+from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.runtime.agent_update import AgentUpdateType
 from aiix.runtime.runtime_request import (
     TERMINAL_REQUEST_STATUSES,
@@ -771,33 +778,22 @@ class AgentRuntime(AiixUnit):
                         memory_enabled=bool(session_config.get("enable_memory", True)),
                     )
                 )
-                # Compaction rebuilds the snapshot with candidate nodes, so the build
-                # is a function of the compaction node alone.
-                build_snapshot = lambda compaction: self._context_engineer.prepare_context(  # noqa: E731
+                build_snapshot = self._snapshot_builder(
+                    session_id=session_id,
+                    agent=active_agent,
                     frame=iteration_frame,
-                    compaction=compaction,
                     graph=iteration_graph,
                     turn_boundary_info_id=turn_boundary_info_id,
-                    origin=InferenceOrigin(
-                        session_id=session_id,
-                        runtime_id=resolved_runtime_id,
-                        agent_area=active_agent.agent_area,
-                        workspace=active_agent.workspace,
-                        parent_runtime_id=active_agent.parent_runtime_id,
-                    ),
-                    target=InferenceTarget(
-                        model=active_agent.model,
-                        adapter_type=active_agent.adapter_type,
-                        credential_name=active_agent.credential_name,
-                    ),
                     messages=conversation,
                     tools=iteration_tools,
                     session_config=session_config,
-                    fallback_system_prompt=self._system_prompt,
                 )
                 compaction_key = (session_id, resolved_runtime_id)
+                compaction_scope = self._compaction_scope(iteration_frame)
                 context_snapshot = build_snapshot(
-                    iteration_graph.compaction() if iteration_graph is not None else None
+                    iteration_graph.compaction(compaction_scope)
+                    if iteration_graph is not None
+                    else None
                 )
                 # Under the size limit the context is sent as built; over it the
                 # only remedy is compaction, never folding by size.
@@ -816,12 +812,12 @@ class AgentRuntime(AiixUnit):
                         graph=iteration_graph,
                         frame=iteration_frame,
                         messages=conversation,
-                        boundary_info_id=turn_boundary_info_id,
+                        turn_start_index=turn_start_index,
                         limit=context_limit,
                         build=build_snapshot,
                         usage_snapshots=usage_snapshots,
                         event_sink=active_event_sink,
-                    )
+                    ).snapshot
                 active_event_sink.on_agent_inference(
                     session_id, resolved_runtime_id, turn_signature, "start"
                 )
@@ -1368,6 +1364,164 @@ class AgentRuntime(AiixUnit):
                 )
         return user_record
 
+    def _compaction_scope(self, frame: "TopicContextFrame | None") -> str | None:
+        """Return the compaction scope of one inference's conversation.
+
+        A linear conversation is one scope (None). A topic frame scopes compaction
+        to its ACTIVE topic, whose thread is the only conversation expanded in the
+        context; folded topics are never compacted.
+        """
+
+        return frame.active_topic_id if frame is not None else None
+
+    def _compaction_stages(
+        self, frame: "TopicContextFrame | None"
+    ) -> tuple[CompactionStage, ...]:
+        """Return the compaction pipeline for one inference.
+
+        A linear conversation runs the conversation stages; the topic engine adds
+        its graph skim after them.
+        """
+
+        _ = frame
+        return CONVERSATION_STAGES
+
+    def _snapshot_builder(
+        self,
+        *,
+        session_id: str,
+        agent: Any,
+        frame: "TopicContextFrame | None",
+        graph: ContextGraph | None,
+        turn_boundary_info_id: str | None,
+        messages: list[CanonicalMessage],
+        tools: list[Any],
+        session_config: dict[str, Any],
+    ) -> Callable[[CompactionNode | None], ContextSnapshot]:
+        """Return the inference's snapshot build as a function of its compaction node.
+
+        Compaction rebuilds the snapshot with candidate nodes, so everything else
+        about the inference is fixed here.
+        """
+
+        def build(compaction: CompactionNode | None) -> ContextSnapshot:
+            return self._context_engineer.prepare_context(
+                frame=frame,
+                compaction=compaction,
+                graph=graph,
+                turn_boundary_info_id=turn_boundary_info_id,
+                origin=InferenceOrigin(
+                    session_id=session_id,
+                    runtime_id=agent.runtime_id,
+                    agent_area=agent.agent_area,
+                    workspace=agent.workspace,
+                    parent_runtime_id=agent.parent_runtime_id,
+                ),
+                target=InferenceTarget(
+                    model=agent.model,
+                    adapter_type=agent.adapter_type,
+                    credential_name=agent.credential_name,
+                ),
+                messages=messages,
+                tools=tools,
+                session_config=session_config,
+                fallback_system_prompt=self._system_prompt,
+            )
+
+        return build
+
+    def compact_now(
+        self,
+        *,
+        session_id: str,
+        runtime_id: str,
+        signature: str,
+        event_sink: RuntimeEventSink | None = None,
+    ) -> CompactionResult | None:
+        """Compact the agent's context on request, between turns.
+
+        The context is built as the next inference would see it (the transcript, or
+        the ACTIVE topic's thread), then compacted with `force`: the conversation is
+        summarized up to its latest safe cut whatever its size, and the topic engine
+        also skims its graph. Returns None when there is nothing to compact.
+        """
+
+        if not self.started:
+            raise RuntimeError("Agent runtime is not started.")
+        sink = event_sink or NullRuntimeEventSink()
+        agent = self._session_service.get_agent(session_id, runtime_id)
+        session_config = dict(agent.config)
+        session_config.update(
+            {
+                "model": agent.model,
+                "adapter_type": agent.adapter_type,
+                "credential_name": agent.credential_name,
+            }
+        )
+        turn_start_index = len(agent.messages)
+        conversation = self._build_conversation(session_id, agent.runtime_id)
+        graph, turn_boundary_info_id = self._graph_for_iteration(
+            session_id, agent.runtime_id, turn_start_index
+        )
+        frame = self._frame_for_iteration(
+            session_id=session_id, runtime_id=agent.runtime_id, turn_signature=signature
+        )
+        build = self._snapshot_builder(
+            session_id=session_id,
+            agent=agent,
+            frame=frame,
+            graph=graph,
+            turn_boundary_info_id=turn_boundary_info_id,
+            messages=conversation,
+            tools=self.list_tool_definitions(
+                agent.agent_area,
+                memory_enabled=bool(session_config.get("enable_memory", True)),
+            ),
+            session_config=session_config,
+        )
+        key = (session_id, agent.runtime_id)
+        scope = self._compaction_scope(frame)
+        current = build(graph.compaction(scope) if graph is not None else None)
+        # Without a configured limit the summary is sized against the context itself.
+        limit = self._context_compactor.limit_for(
+            self._context_window(agent.model)
+        ) or max(self._context_compactor.estimate(current, key), 1)
+        result = self._compact_context(
+            session_id=session_id,
+            runtime_id=agent.runtime_id,
+            turn_signature=signature,
+            agent=agent,
+            session_config=session_config,
+            graph=graph,
+            frame=frame,
+            messages=conversation,
+            turn_start_index=turn_start_index,
+            limit=limit,
+            build=build,
+            usage_snapshots=[],
+            event_sink=sink,
+            force=True,
+        )
+        return result if result.steps else None
+
+    @staticmethod
+    def _turn_horizon(
+        messages: list[CanonicalMessage],
+        transcript: list[MessageRecord],
+        turn_start_index: int,
+    ) -> int:
+        """Return the index in `messages` where the current turn begins.
+
+        `messages` may be a subset of the transcript (a topic's thread), so the turn
+        start is found by transcript position rather than by one message id.
+        """
+
+        position = {record.sys.info_id: index for index, record in enumerate(transcript)}
+        for index, message in enumerate(messages):
+            if position.get(message.sys.info_id, -1) >= turn_start_index:
+                return index
+        return len(messages)
+
     def _compact_context(
         self,
         *,
@@ -1379,25 +1533,25 @@ class AgentRuntime(AiixUnit):
         graph: ContextGraph | None,
         frame: "TopicContextFrame | None",
         messages: list[CanonicalMessage],
-        boundary_info_id: str | None,
+        turn_start_index: int,
         limit: int,
         build: Callable[[Any], Any],
         usage_snapshots: list[UsageSnapshot],
         event_sink: RuntimeEventSink,
-    ) -> Any:
-        """Compact an over-limit context, save the result, and return the new snapshot.
+        force: bool = False,
+    ) -> CompactionResult:
+        """Compact a context, save the result, and return it with the new snapshot.
 
-        The summaries come from the agent's own model. Their usage is counted with
-        the turn's, before the main call whose usage stays last. Saving can fail
-        only on an invalid graph; the compacted snapshot is still used for this
-        call, and the next over-limit call compacts again.
+        The scope and the pipeline come from the engine (`_compaction_scope`,
+        `_compaction_stages`); the conversation compacted is only the one the
+        context expands. `force` is a manual compaction; one that changed nothing
+        is not saved. The summaries come from the agent's own model, and
+        their usage is counted with the turn's, before the main call whose usage
+        stays last. Saving can fail only on an invalid graph; the compacted
+        snapshot is still used for this call, and the next over-limit call
+        compacts again.
         """
 
-        if frame is not None:
-            raise NotImplementedError(
-                "Context compaction is not implemented for the topic context engine: "
-                f"the active topic's context is over the {limit}-token limit."
-            )
         prompts = self._context_engineer.prompt_collection
         config = dict(session_config)
         config["model"] = agent.model
@@ -1418,22 +1572,33 @@ class AgentRuntime(AiixUnit):
                 usage_snapshots.append(response.usage)
             return response.content
 
+        scope = self._compaction_scope(frame)
+        node_id = compaction_node_id(scope)
+        transcript = self._session_service.get_agent(session_id, runtime_id).messages
         event_sink.on_run_status(session_id, runtime_id, turn_signature, "compacting")
         result = self._context_compactor.compact(
             CompactionRequest(
                 key=(session_id, runtime_id),
                 messages=messages,
-                boundary_info_id=boundary_info_id,
-                current=graph.compaction() if graph is not None else None,
+                horizon=self._turn_horizon(messages, transcript, turn_start_index),
+                current=graph.compaction(scope) if graph is not None else None,
                 limit=limit,
                 build=build,
                 summarize=summarize,
                 at=utc_now_iso(),
-            )
+                node_id=node_id,
+                container_id=scope if scope is not None else (
+                    graph.root_id if graph is not None else "prompt"
+                ),
+                force=force,
+            ),
+            self._compaction_stages(frame),
         )
+        if force and not result.steps:
+            return result
 
         def store(target: ContextGraph, _session: Any) -> None:
-            target.nodes[COMPACTION_NODE_ID] = result.node
+            target.nodes[node_id] = result.node
 
         try:
             self._session_service.mutate_context_graph(
@@ -1441,8 +1606,9 @@ class AgentRuntime(AiixUnit):
             )
         except (ValueError, KeyError):
             pass
-        event_sink.on_run_status(session_id, runtime_id, turn_signature, "running")
-        return result.snapshot
+        if not force:
+            event_sink.on_run_status(session_id, runtime_id, turn_signature, "running")
+        return result
 
     def _graph_for_iteration(
         self,

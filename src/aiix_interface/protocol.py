@@ -917,6 +917,11 @@ class InterfaceProtocol:
 
         return self._client.has_active_work()
 
+    def compact_context(self) -> str:
+        """Ask the backend to compact the session's context now; return the signature."""
+
+        return self._client.compact_context()
+
     def interrupt_run(self) -> None:
         """Forward an interrupt through the typed backend event contract."""
 

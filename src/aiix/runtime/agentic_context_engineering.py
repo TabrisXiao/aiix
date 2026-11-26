@@ -168,15 +168,15 @@ class AgenticContextEngineer:
         a frame selects are resolved by the engine, so this stays the single
         prompt-producing boundary either way.
 
-        `compaction` is the agent's compaction node, applied to a linear
-        conversation only: it drops the summarized messages, shortens compacted
-        tool results, and adds the summary as a graph part. Pass it explicitly
-        (rather than reading it from `graph`) so the compactor can try a
-        candidate node before it is saved.
+        `compaction` is the compaction node of the conversation's scope (the
+        transcript, or the ACTIVE topic's thread): it drops the summarized
+        messages, shortens compacted tool results, and adds the summary as a graph
+        part. Pass it explicitly (rather than reading it from `graph`) so the
+        compactor can try a candidate node before it is saved.
         """
 
         compaction_part: PromptPart | None = None
-        if compaction is not None and frame is None:
+        if compaction is not None:
             compaction_part = compaction_summary_part(compaction, messages, graph)
             messages = apply_compaction(compaction, messages)
 

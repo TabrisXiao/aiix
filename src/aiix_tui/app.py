@@ -801,7 +801,12 @@ class AiixApp(App[None], inherit_bindings=False):
         )
         if is_chat or is_direct_tool_call:
             self._view.render_user(parsed.content if is_chat else content)
-        if is_chat:
+        is_compact = (
+            parsed.kind is InputKind.INTERNAL_COMMAND
+            and parsed.command_name == "compact"
+            and not parsed.argument.strip()
+        )
+        if is_chat or is_compact:
             if not self._client.has_active_work():
                 self._begin_run()
         self._handle_input(content)

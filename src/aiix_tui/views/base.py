@@ -221,6 +221,8 @@ class BaseView(InterfaceView):
             if mode == "interrupted":
                 suffix = f": {content}" if content else ""
                 self._system(f"run interrupted{suffix}")
+            elif mode == "compacted":
+                self._system(content)
             elif mode != "yielded" or content:
                 self._assistant(content)
             if not self.host.client.has_active_work():

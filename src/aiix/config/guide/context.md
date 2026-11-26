@@ -11,8 +11,15 @@
   context as CONVERSATION SUMMARY. The session's own model writes the summaries.
   Details only in the summary are gone from your context; rerun a tool to see its
   full output again. Changes take effect on restart.
-- Topic-engine sessions (see `topics`) are not compacted yet, so a very long single
-  topic can still stop at the limit.
+- The user can also type `/compact` between turns to compact now, whatever the
+  size: everything before the latest exchange becomes the summary. It is refused
+  while a run is active, and says "Nothing to compact yet." when there is no
+  earlier exchange.
+- Topic-engine sessions (see `topics`) compact only the active topic's own
+  conversation, the same way, kept per topic; folded topics are left as they are.
+  A compaction there also skims the topic graph, but that step does not shorten
+  anything yet, so a session whose topic blocks alone are too large can still stop
+  at the limit.
 - Detached jobs and finished subagents fold into a short line in your context once
   they are in the past, so delegating keeps your own context small.
 

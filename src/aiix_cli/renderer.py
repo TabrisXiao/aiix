@@ -316,6 +316,8 @@ class CliRenderer:
             if mode == "interrupted":
                 suffix = f" {content}" if isinstance(content, str) and content.strip() else ""
                 self._write_system_message(f"sys> run interrupted.{suffix}")
+            elif mode == "compacted":
+                self._write_system_message(f"sys> {content}")
             elif mode != "yielded" or (isinstance(content, str) and content.strip()):
                 self._print_assistant(content if isinstance(content, str) else "")
             return

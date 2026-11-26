@@ -12,6 +12,7 @@ commands yourself; tell the user which one to type.
 | `/help` | list command families |
 | `/status` | session, run, key, and context status |
 | `/stop` | interrupt the current run |
+| `/compact` | compact the context now: summarize all but the latest exchange (see `context`) |
 | `/model [name or number]` | list or select a model |
 | `/secret.list`, `/secret.set <name> <value>`, `/secret.clear <name>` | manage credentials |
 | `/tool.confirm <signature> approve` (or `reject`) | resolve a paused tool call |

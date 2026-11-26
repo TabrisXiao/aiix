@@ -558,9 +558,20 @@ class JobNode(ContextNode):
 COMPACTION_NODE_ID = "compaction"
 
 
+def compaction_node_id(scope_id: str | None = None) -> str:
+    """Return the compaction node id for one scope.
+
+    A linear conversation has one scope, the whole transcript (`compaction`, in the
+    prompt root). Under the topic engine each topic's thread is its own scope
+    (`compaction.<topic_id>`, inside that topic).
+    """
+
+    return COMPACTION_NODE_ID if scope_id is None else f"{COMPACTION_NODE_ID}.{scope_id}"
+
+
 @dataclass(slots=True)
 class CompactionNode(ContextNode):
-    """The agent's durable context compaction (G11); at most one per graph.
+    """One scope's durable context compaction (G11); at most one per scope.
 
     Messages up to and including `through_info_id` are replaced by `summary`, and
     each tool-result message named in `tool_summaries` renders as that short text
@@ -646,7 +657,7 @@ CORE_NODE_KINDS = (
     ContextNodeKind(TopicNode, frozenset({"prompt", "topic"})),
     ContextNodeKind(SubagentNode, frozenset({"topic"}), claims_exchanges=True),
     ContextNodeKind(JobNode, frozenset({"topic"}), claims_exchanges=True),
-    ContextNodeKind(CompactionNode, frozenset({"prompt"})),
+    ContextNodeKind(CompactionNode, frozenset({"prompt", "topic"})),
 )
 
 # An unregistered module kind may sit where a module kind may sit, and nothing
@@ -895,10 +906,10 @@ class ContextGraph:
             return None
         return node
 
-    def compaction(self) -> "CompactionNode | None":
-        """Return the agent's compaction node, or None before its first compaction."""
+    def compaction(self, scope_id: str | None = None) -> "CompactionNode | None":
+        """Return one scope's compaction node, or None before its first compaction."""
 
-        node = self.nodes.get(COMPACTION_NODE_ID)
+        node = self.nodes.get(compaction_node_id(scope_id))
         return node if isinstance(node, CompactionNode) else None
 
     def topic(self, node_id: str | None) -> TopicNode | None:

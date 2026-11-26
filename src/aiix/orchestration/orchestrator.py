@@ -620,6 +620,7 @@ class Orchestrator(AiixUnit):
             InboundDataType.SESSION_CONFIG_UPDATE: self._handle_session_config_update,
             InboundDataType.RUN_MESSAGE: self._handle_run_message,
             InboundDataType.RUN_STOP: self._handle_run_stop,
+            InboundDataType.RUN_COMPACT: self._handle_run_compact,
             InboundDataType.SESSION_STOP: self._handle_session_stop,
             InboundDataType.SECRET_SET: self._handle_secret_set,
             InboundDataType.SECRET_STATUS_REQUEST: self._handle_secret_status,
@@ -2797,6 +2798,67 @@ class Orchestrator(AiixUnit):
             resource_claims=(
                 RuntimeResourceClaim("provider", agent.adapter_type),
             ),
+        )
+        if not started:
+            self._reject(
+                request,
+                started.message,
+                code=("RUNTIME_OVERLOADED" if started.retryable else "BUSY"),
+            )
+
+    def _handle_run_compact(self, request: PortPackage) -> None:
+        """Compact the session main agent's context on request, between turns.
+
+        Compaction is an operation on the session's agent runtime, so it waits for
+        nothing and never overlaps a turn: a busy agent answers `busy`, final, and
+        the user retries once the turn ends.
+        """
+
+        session_id = request.session_id
+        if not session_id:
+            self._reject(request, "A session_id is required; create the session first.")
+            return
+        try:
+            self._ensure_session_runtimes(session_id)
+        except (SessionConfigurationError, RuntimeError) as exc:
+            self._reject(request, str(exc), code="REQUEST_FAILED")
+            return
+        runtime = self._session_runtime(session_id, "agent")
+        with self._lock:
+            direct_tool_call_active = session_id in self._active_command_tool_calls
+        if direct_tool_call_active or runtime.check_status().active_operations:
+            self._reply(
+                request,
+                FrontendDataType.ACCEPTED,
+                Accepted(
+                    request_type=request.data_type.value,
+                    summary="The session is busy with an active run.",
+                    status="busy",
+                ),
+                session_id=session_id,
+                final=True,
+            )
+            return
+        agent = self._ctx.session_service.get_agent(session_id, runtime.runtime_id)
+        started = runtime.start_operation(
+            RuntimeOperationKey(
+                source_runtime_id="frontend",
+                signature=request.signature or new_message_id("compact"),
+            ),
+            AgentTurnPayload(
+                request=request,
+                session_id=session_id,
+                content=None,
+                origin="user",
+                mode="compact",
+            ),
+            on_result=lambda _result: None,
+            on_error=lambda exc: self._reject(request, str(exc), code="REQUEST_FAILED"),
+            thread_name=f"aiix-agent-compact-{session_id}",
+            before_start=lambda: self._accept(
+                request, "Compaction accepted.", session_id=session_id
+            ),
+            resource_claims=(RuntimeResourceClaim("provider", agent.adapter_type),),
         )
         if not started:
             self._reject(

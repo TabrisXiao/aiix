@@ -182,10 +182,14 @@ runtime record, worker, or operation artifact is published.
   result. Indexing never fails a save, and `topic_close`/`topic_return` never fold
   `top_root`. Topics carry no tool list; the agent refuses any call to a tool the
   inference did not advertise. Over the `core.context` size limit the only remedy
-  is compaction, never folding by size. Linear conversations are compacted
-  automatically into the agent's durable `CompactionNode` (the transcript is never
-  changed); topic-engine compaction is not built yet. Agreed but unbuilt work is
-  tracked in `docs/todos.md`.
+  is compaction, never folding by size. Compaction runs automatically as a stage
+  pipeline into a durable `CompactionNode` per scope (the transcript, or one
+  topic's thread); the transcript is never changed. Both engines run the same
+  `ConversationHistoryStage` over only the conversation the context expands (the
+  topic engine: the ACTIVE topic's thread, never folded topics); the topic engine's
+  graph-skim stage after it is a stub. `/compact` (`request.run.compact`) runs a
+  forced compaction as an agent-runtime operation between turns.
+  Agreed but unbuilt work is tracked in `docs/todos.md`.
 - Persistence goes through repository protocols. Keep filesystem-specific behavior
   in the filesystem adapter or shell spool.
 - Provider-neutral runtime code uses `ContextSnapshot` (lowered only by its
@@ -215,7 +219,7 @@ runtime record, worker, or operation artifact is published.
 | Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, shared shell execution |
 | AIIX guide (agent-facing self-description) | `src/aiix/config/guide/index.md`, `runtime/guide_tool.py` | the topic page for the changed feature, `prompts/tools/main_agent.md`, `test_aiix_guide.py` |
 | Context snapshot/memory | `runtime/agentic_context_engineering.py` | `domain/context_snapshot.py`, `domain/context_graph.py`, `domain/inference.py`, `memory.py`, prompt assets/areas |
-| Context size limit/compaction | `runtime/context_compaction.py`, `docs/todos.md` | `config/context_settings.py`, `core.context` in `default_config.json`, `CompactionNode` in `domain/context_graph.py`, `prepare_context`, `_compact_context` in `agent.py`, `internal/compaction_*.md` prompts |
+| Context size limit/compaction | `runtime/context_compaction.py`, `docs/todos.md` | `config/context_settings.py`, `core.context` in `default_config.json`, `CompactionNode` in `domain/context_graph.py`, `prepare_context`, `_compact_context`/`_compaction_scope`/`_compaction_stages`/`compact_now` in `agent.py` and `topic_agent.py`, `/compact` (`RUN_COMPACT` in `ports.py`, `_handle_run_compact`, `AgentTurnExecutor._compact`), `internal/compaction_*.md` prompts |
 | Context graph (jobs, subagents, folding) | `docs/context-graph-design.md`, `domain/context_graph.py` | `domain/context_indexer.py` (save-time indexing), `runtime/context_lens.py` (folding), `topic_tools.py` (`context_expand`), viewer `viewers/context.html` |
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |

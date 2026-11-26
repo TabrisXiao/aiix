@@ -26,6 +26,7 @@ from aiix.orchestration.topic_service import (
 )
 from aiix.runtime.agent import AgentRuntime
 from aiix.runtime.cancellation import CancellationToken
+from aiix.runtime.context_compaction import TOPIC_STAGES, CompactionStage
 from aiix.runtime.topic_classifier import (
     TopicClassification,
     TopicClassifier,
@@ -453,6 +454,18 @@ class TopicAgentRuntime(AgentRuntime):
         if runtime_id != session.main_runtime_id:
             return None
         return self._composer.compose(session, turn_signature=turn_signature)
+
+    def _compaction_stages(
+        self, frame: TopicContextFrame | None
+    ) -> tuple[CompactionStage, ...]:
+        """Compact the expanded topic's thread like a linear one, then skim the graph.
+
+        A frame-less inference (a subagent, an unseeded graph) is linear.
+        """
+
+        if frame is None:
+            return super()._compaction_stages(frame)
+        return TOPIC_STAGES
 
     def _after_tool_batch(
         self,

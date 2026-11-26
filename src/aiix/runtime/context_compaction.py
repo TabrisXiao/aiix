@@ -2,17 +2,21 @@
 
 A context under the limit is sent exactly as the lens built it. Over the limit the
 only remedy is compaction; the lens never folds by size. Compaction runs
-automatically, before the model call that would exceed the limit, and shrinks the
-context to the compaction target (a fraction of the limit) so it is not needed
-again for many inferences.
+automatically, before the model call whose converted context (the projected
+request) would exceed the limit, and shrinks it to the compaction target (a
+fraction of the limit) so it is not needed again for many inferences. It can also
+be triggered manually between turns (`force`), which summarizes the conversation up
+to its latest safe cut whatever its size.
 
 Compaction is durable. Its result is the agent's `CompactionNode`, which names the
 last message the summary covers and the tool results it shortened. The transcript
 is never changed; `apply_compaction` re-derives the compacted message list from it
 at every inference, so the context stays byte-stable between compactions (D7).
 
-A compaction runs at most three steps, stopping as soon as the context fits the
-target:
+A compaction is a pipeline of stages that stops as soon as the context fits the
+target. `ConversationHistoryStage` runs first in both engines, over the
+conversation expanded in the context: the transcript for a linear session, or the
+ACTIVE topic's thread under the topic engine. Folded topics are never compacted.
 
 1. Old tool results — those before the current turn — longer than
    `TOOL_SUMMARY_MAX_CHARS` are replaced by short summaries, oldest first.
@@ -20,9 +24,15 @@ target:
    by one summary that merges the previous summary with the stretch. A cut only
    falls on a user message with every earlier tool call answered, so a call and
    its result are never split.
-3. As a last resort, the current turn's own tool results are shortened too, all
-   but the latest batch. That breaks the turn's byte-stability, but it is better
-   than failing the turn.
+
+The topic engine then runs `TopicGraphSkimStage`, which skims the topic graph's
+rendered text (not built yet: it changes nothing). Last, `CurrentTurnStage` shortens
+the current turn's own tool results, all but the latest batch. That breaks the
+turn's byte-stability, but it is better than failing it.
+
+Each scope keeps its own node (`compaction_node_id`): one for a linear
+conversation, and one for each topic that was compacted while it was ACTIVE. A
+folded topic's node is kept unchanged and applies again when the topic returns.
 
 Summaries come from the session's own model. A summarizer call that fails falls
 back to a mechanical digest, so compaction never fails a turn; only a context that
@@ -33,8 +43,6 @@ Sizes are estimated at four characters per token over the projected request
 tokenizer is available provider-neutrally. Each agent's estimate is calibrated by
 the prompt size the provider reported for its last call.
 
-This compaction serves the plain engine's linear conversation. The topic engine's
-active-topic view needs its own method and is not compacted yet.
 """
 
 from __future__ import annotations
@@ -42,6 +50,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from typing import Protocol
 
 from aiix.config.context_settings import ContextLimitSettings
 from aiix.domain.context_graph import (
@@ -197,7 +206,7 @@ def compaction_summary_part(
         content += "\n\nSTILL RUNNING (started in the summarized part):\n" + "\n".join(live)
     return PromptPart(
         kind=SUMMARY_PART_KIND,
-        source=f"graph:{COMPACTION_NODE_ID}",
+        source=f"graph:{node.node_id}",
         content=content,
         section="graph",
     )
@@ -210,19 +219,28 @@ def compaction_summary_part(
 class CompactionRequest:
     """Everything one compaction needs from the agent loop.
 
-    `messages` is the conversation before compaction (the transcript view the
-    lens receives), `boundary_info_id` the current turn's first message, and
-    `build` rebuilds the snapshot with a candidate compaction node applied.
+    `messages` is the conversation before compaction (the message view the lens
+    receives: the whole transcript, or one topic's thread). Messages from
+    `horizon` on belong to the current turn. `current` is the scope's stored node;
+    without one, a new node is created as `node_id` inside `container_id`. `build`
+    rebuilds the snapshot with a candidate compaction node applied.
+
+    `force` marks a manual compaction: the conversation is summarized up to its
+    latest safe cut whatever the context's size, every stage runs, and the result
+    is returned even if it is still over the limit.
     """
 
     key: tuple[str, str]
     messages: Sequence[CanonicalMessage]
-    boundary_info_id: str | None
+    horizon: int
     current: CompactionNode | None
     limit: int
     build: Callable[[CompactionNode | None], ContextSnapshot]
     summarize: Summarizer
     at: str
+    node_id: str = COMPACTION_NODE_ID
+    container_id: str = PROMPT_NODE_ID
+    force: bool = False
 
 
 @dataclass(slots=True)
@@ -234,6 +252,156 @@ class CompactionResult:
     steps: list[str] = field(default_factory=list)
     estimate_before: int = 0
     estimate_after: int = 0
+
+
+@dataclass(slots=True)
+class CompactionRun:
+    """One compaction in progress: the candidate node and snapshot every stage shares."""
+
+    compactor: "ContextCompactor"
+    request: CompactionRequest
+    messages: list[CanonicalMessage]
+    target: int
+    node: CompactionNode
+    snapshot: ContextSnapshot
+    steps: list[str] = field(default_factory=list)
+    estimate_before: int = 0
+    estimate_after: int = 0
+
+    def rebuild(self, step: str) -> None:
+        """Rebuild the snapshot from the current node, recording `step`."""
+
+        self.snapshot = self.request.build(self.node)
+        if step not in self.steps:
+            self.steps.append(step)
+
+    def fits(self, bound: int | None = None) -> bool:
+        """Return whether the snapshot fits `bound` (default: the target)."""
+
+        self.estimate_after = self.compactor.estimate(self.snapshot, self.request.key)
+        return self.estimate_after <= (self.target if bound is None else bound)
+
+
+class CompactionStage(Protocol):
+    """One step of a compaction pipeline.
+
+    A stage shrinks the shared run in place and returns whether the context now
+    fits the target, which ends the pipeline. Stages run in order, so cheaper and
+    less lossy stages come first.
+    """
+
+    name: str
+
+    def run(self, run: CompactionRun) -> bool: ...
+
+
+class ConversationHistoryStage:
+    """Compact the conversation before the current turn: the engine-neutral part.
+
+    First old tool results become short summaries, oldest first; then the oldest
+    stretch merges into the running summary. It works on whatever message list the
+    request carries: the transcript, or the ACTIVE topic's thread.
+    """
+
+    name = "conversation_history"
+
+    def run(self, run: CompactionRun) -> bool:
+        compactor, messages = run.compactor, run.messages
+        horizon = run.request.horizon
+        start = compaction_start(run.node, messages)
+        if run.request.force:
+            # A manual compaction summarizes everything up to the latest safe cut
+            # in one pass, then lets the later stages run too.
+            self._summarize_to(run, start, compactor._choose_cut(messages, start, horizon, run))
+            return False
+        if compactor._shorten(
+            run, compactor._long_tool_results(messages, start, horizon, run.node), "tool_results"
+        ):
+            return True
+        # The cut is chosen from per-message estimates, which overcount messages
+        # the lens already folds, so a cut that falls short is followed by another.
+        for _ in range(_MAX_SUMMARY_PASSES):
+            start = compaction_start(run.node, messages)
+            cut = compactor._choose_cut(messages, start, horizon, run)
+            if cut is None:
+                break
+            self._summarize_to(run, start, cut)
+            if run.fits():
+                return True
+        return False
+
+    @staticmethod
+    def _summarize_to(run: CompactionRun, start: int, cut: int | None) -> None:
+        """Merge `messages[start:cut]` into the running summary and rebuild."""
+
+        if cut is None:
+            return
+        compactor, messages = run.compactor, run.messages
+        run.node.summary = compactor._summarize_range(
+            run.node.summary,
+            messages[start:cut],
+            run.node,
+            run.request.summarize,
+            run.request.limit,
+            summary_chars=compactor._summary_chars(run.target),
+        )
+        run.node.through_info_id = messages[cut - 1].sys.info_id
+        # Shortened results inside the summarized stretch are no longer shown.
+        for message in messages[start:cut]:
+            run.node.tool_summaries.pop(message.sys.info_id, None)
+        run.rebuild("summary")
+
+
+class CurrentTurnStage:
+    """Last resort: shorten the current turn's tool results, all but the latest batch.
+
+    This breaks the turn's byte-stability (D7), so it runs after every other stage;
+    it is still better than failing the turn.
+    """
+
+    name = "current_turn"
+
+    def run(self, run: CompactionRun) -> bool:
+        messages, horizon = run.messages, run.request.horizon
+        last_agent = max(
+            (index for index in range(horizon, len(messages)) if messages[index].role == "agent"),
+            default=horizon,
+        )
+        return run.compactor._shorten(
+            run,
+            run.compactor._long_tool_results(messages, horizon, last_agent, run.node),
+            "current_turn_tool_results",
+        )
+
+
+class TopicGraphSkimStage:
+    """Skim the topic graph's rendered context. Not built yet: it changes nothing.
+
+    After the expanded topic's conversation is compacted, the rest of a topic
+    inference is graph text: the topic index, recent results, and guidance. What the
+    skim removes is still to be designed (`docs/todos.md`); until then the stage
+    leaves the graph as it is, and compaction never fails because of it.
+    """
+
+    name = "topic_graph_skim"
+
+    def run(self, run: CompactionRun) -> bool:
+        _ = run
+        return False
+
+
+# The plain engine's pipeline: the conversation before the current turn first, the
+# current turn only as a last resort. The topic engine runs the same conversation
+# stage over the expanded topic's thread, then skims the graph.
+CONVERSATION_STAGES: tuple[CompactionStage, ...] = (
+    ConversationHistoryStage(),
+    CurrentTurnStage(),
+)
+TOPIC_STAGES: tuple[CompactionStage, ...] = (
+    ConversationHistoryStage(),
+    TopicGraphSkimStage(),
+    CurrentTurnStage(),
+)
 
 
 class ContextCompactor:
@@ -287,108 +455,85 @@ class ContextCompactor:
 
     # -- Compacting --------------------------------------------------------------------
 
-    def compact(self, request: CompactionRequest) -> CompactionResult:
-        """Compact the context to the target; raise only when it cannot fit the limit."""
+    def compact(
+        self,
+        request: CompactionRequest,
+        stages: Sequence[CompactionStage] = CONVERSATION_STAGES,
+    ) -> CompactionResult:
+        """Run `stages` until the context fits the target; raise only over the limit.
 
-        key = request.key
-        messages = list(request.messages)
-        target = self._settings.target_for(request.limit)
+        A forced (manual) compaction runs every stage and never raises: a context
+        still over the limit is compacted again before its next model call.
+        """
+
+        run = self.begin(request)
+        for stage in stages:
+            if stage.run(run) and not request.force:
+                return self._finish(run)
+        if request.force or run.fits(request.limit):
+            return self._finish(run)
+        raise ContextLimitExceeded(
+            f"The context is about {run.estimate_after} tokens after compaction, "
+            f"over the {request.limit}-token limit. The system prompt, tool definitions, "
+            "and the current turn's latest messages alone do not fit."
+        )
+
+    def begin(self, request: CompactionRequest) -> CompactionRun:
+        """Start a run from the scope's stored node, or a new one."""
+
         node = (
             replace(request.current, tool_summaries=dict(request.current.tool_summaries))
             if request.current is not None
             else CompactionNode(
-                node_id=COMPACTION_NODE_ID,
+                node_id=request.node_id,
                 title="Context compaction",
                 abstract="",
                 status="active",
                 created_at=request.at,
                 updated_at=request.at,
-                container_id=PROMPT_NODE_ID,
+                container_id=request.container_id,
             )
         )
-        snapshot = request.build(node)
-        result = CompactionResult(
-            snapshot=snapshot,
+        return CompactionRun(
+            compactor=self,
+            request=request,
+            messages=list(request.messages),
+            target=self._settings.target_for(request.limit),
             node=node,
-            estimate_before=self.estimate(request.build(request.current), key),
+            snapshot=request.build(node),
+            estimate_before=self.estimate(request.build(request.current), request.key),
         )
 
-        def fits(bound: int) -> bool:
-            result.estimate_after = self.estimate(result.snapshot, key)
-            return result.estimate_after <= bound
+    @staticmethod
+    def _finish(run: CompactionRun) -> CompactionResult:
+        node = run.node
+        node.compactions += 1
+        node.updated_at = run.request.at
+        node.abstract = (
+            f"{node.compactions} compaction(s); "
+            f"{len(node.tool_summaries)} shortened tool result(s)"
+        )
+        if not run.estimate_after:
+            run.fits()
+        return CompactionResult(
+            snapshot=run.snapshot,
+            node=node,
+            steps=list(run.steps),
+            estimate_before=run.estimate_before,
+            estimate_after=run.estimate_after,
+        )
 
-        positions = {message.sys.info_id: index for index, message in enumerate(messages)}
-        horizon = positions.get(request.boundary_info_id or "", len(messages))
+    def _shorten(self, run: CompactionRun, indices: list[int], step: str) -> bool:
+        """Summarize the tool results at `indices` batch by batch until the target fits."""
 
-        def shorten(indices: list[int], step: str) -> bool:
-            for batch in self._tool_batches(messages, indices, request.limit):
-                result.node.tool_summaries.update(
-                    self._summarize_tool_results(messages, batch, request.summarize)
-                )
-                result.snapshot = request.build(result.node)
-                if step not in result.steps:
-                    result.steps.append(step)
-                if fits(target):
-                    return True
-            return fits(target)
-
-        # Step 1: old tool results, oldest first.
-        start = compaction_start(result.node, messages)
-        if shorten(self._long_tool_results(messages, start, horizon, result.node), "tool_results"):
-            return self._finish(result, request.at)
-
-        # Step 2: the oldest stretch before the current turn becomes the summary.
-        # The cut is chosen from per-message estimates, which overcount messages
-        # the lens already folds, so a cut that falls short is followed by another.
-        for _ in range(_MAX_SUMMARY_PASSES):
-            start = compaction_start(result.node, messages)
-            cut = self._choose_cut(messages, start, horizon, result, target, key)
-            if cut is None:
-                break
-            result.node.summary = self._summarize_range(
-                result.node.summary,
-                messages[start:cut],
-                result.node,
-                request.summarize,
-                request.limit,
-                summary_chars=self._summary_chars(target),
+        for batch in self._tool_batches(run.messages, indices, run.request.limit):
+            run.node.tool_summaries.update(
+                self._summarize_tool_results(run.messages, batch, run.request.summarize)
             )
-            result.node.through_info_id = messages[cut - 1].sys.info_id
-            # Shortened results inside the summarized stretch are no longer shown.
-            for message in messages[start:cut]:
-                result.node.tool_summaries.pop(message.sys.info_id, None)
-            result.snapshot = request.build(result.node)
-            if "summary" not in result.steps:
-                result.steps.append("summary")
-            if fits(target):
-                return self._finish(result, request.at)
-
-        # Step 3: the current turn's tool results, all but the latest batch.
-        last_agent = max(
-            (index for index in range(horizon, len(messages)) if messages[index].role == "agent"),
-            default=horizon,
-        )
-        if shorten(
-            self._long_tool_results(messages, horizon, last_agent, result.node),
-            "current_turn_tool_results",
-        ):
-            return self._finish(result, request.at)
-        if fits(request.limit):
-            return self._finish(result, request.at)
-        raise ContextLimitExceeded(
-            f"The context is about {result.estimate_after} tokens after compaction, "
-            f"over the {request.limit}-token limit. The system prompt, tool definitions, "
-            "and the current turn's latest messages alone do not fit."
-        )
-
-    def _finish(self, result: CompactionResult, at: str) -> CompactionResult:
-        result.node.compactions += 1
-        result.node.updated_at = at
-        result.node.abstract = (
-            f"{result.node.compactions} compaction(s); "
-            f"{len(result.node.tool_summaries)} shortened tool result(s)"
-        )
-        return result
+            run.rebuild(step)
+            if run.fits():
+                return True
+        return run.fits()
 
     @staticmethod
     def _summary_chars(target: int) -> int:
@@ -482,19 +627,20 @@ class ContextCompactor:
         messages: Sequence[CanonicalMessage],
         start: int,
         horizon: int,
-        result: CompactionResult,
-        target: int,
-        key: tuple[str, str],
+        run: CompactionRun,
     ) -> int | None:
         """Return the earliest safe cut that fits the target, else the latest safe cut.
+
+        A forced compaction always takes the latest safe cut.
 
         A cut at index `i` summarizes `messages[start:i]` and keeps `messages[i:]`.
         It must land on a user message (never a tool result) with every earlier tool
         call answered before it, and must keep at least one message.
         """
 
-        ratio = self.calibration(key)
-        current = result.estimate_after or self.estimate(result.snapshot, key)
+        ratio = self.calibration(run.request.key)
+        current = self.estimate(run.snapshot, run.request.key)
+        target = run.target
         reserve = _chars_to_tokens(self._summary_chars(target))
         removed = 0
         open_calls: set[str] = set()
@@ -502,7 +648,7 @@ class ContextCompactor:
         for index in range(start, min(horizon, len(messages) - 1) + 1):
             if index > start:
                 message = messages[index - 1]
-                removed += int(_chars_to_tokens(self._shown_chars(message, result.node)) * ratio)
+                removed += int(_chars_to_tokens(self._shown_chars(message, run.node)) * ratio)
                 open_calls.update(call.sys.info_id for call in message.tool_calls)
                 if message.kind == "tool_result":
                     open_calls.discard(message.sys.parent_id or "")
@@ -512,7 +658,7 @@ class ContextCompactor:
             if candidate.role != "user" or candidate.kind == "tool_result" or open_calls:
                 continue
             chosen = index
-            if current - removed + reserve <= target:
+            if not run.request.force and current - removed + reserve <= target:
                 break
         return chosen
 
