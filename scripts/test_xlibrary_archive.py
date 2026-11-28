@@ -167,12 +167,16 @@ def check_merge(root: Path, archive_path: Path, ids: dict[str, str]) -> None:
     target, memory = open_library(root / "merged")
     # Same bytes as the source's notes: a duplicate. Same path as its drawing: a rename.
     same = file_doc(target, root, "same-notes.md", b"Meeting notes about the garden plan.", fields("My notes", "/mine/notes"))["doc_id"]
+    # The drawing in the archive has changed since filing. The original bytes
+    # in this library must not cause its new contents to be skipped.
+    file_doc(target, root, "original.dwg", b"\x00\x01binary drawing", fields("Original", "/mine/original"))
     file_doc(target, root, "other.md", b"Something else entirely.", fields("Other", "/work/drawing"))
     memory.note("conventions", {"rule": "Local rule first"}, session_id=SESSION)
     memory.note("conventions", {"rule": "Garden documents go under /home/garden"}, session_id=SESSION)
 
     report = import_archive(target, memory, archive_path, mode="merge", session_id=SESSION)
     assert report["duplicates"] == [{"doc_id": ids["notes"], "duplicate_of": same}], report
+    assert (target.docs_dir / ids["blob"] / "v1.dwg").read_bytes() == b"\x00\x01tampered drawing"
     assert report["imported"] == 3, report
     assert report["renamed"] == [{"from": "/work/drawing", "to": "/work/drawing-imported"}], report
     # Relations from a duplicate are not re-created; memory keeps local items on top.

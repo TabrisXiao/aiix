@@ -56,6 +56,7 @@ from .store import (
     _read_json,
     _refuse_secret,
     _remove,
+    _sha256,
     _unique,
     _write_json,
 )
@@ -246,6 +247,7 @@ class _Incoming:
 
     document: Document
     entries: dict[str, str]  # file name inside the folder -> zip entry name
+    payload_hashes: dict[str, str] = field(default_factory=dict)
     source_id: str = ""
     new_id: str = ""
     duplicate_of: str = ""
@@ -290,6 +292,8 @@ def import_archive(
         if ARCHIVE_MEMORY in infos:
             memory_payload = json.loads(_read_entry(archive, infos[ARCHIVE_MEMORY], manifest))
         with store._lock:
+            if not dry_run:
+                store._require_lease(session_id)
             store._refresh_if_changed()
             if mode == "restore" and store._documents:
                 raise LibraryError(
@@ -297,12 +301,11 @@ def import_archive(
                     f"{len(store._documents)} documents. Use merge, or restore into "
                     "a fresh workspace."
                 )
-            dropped = _plan(store, incoming, base)
+            dropped = _plan(store, incoming, base, manifest)
             report = _report(manifest, mode, base, incoming, rejected, dropped)
             if dry_run:
                 report["dry_run"] = True
                 return report
-            store._require_lease(session_id)
             try:
                 for item in incoming:
                     if not item.duplicate_of:
@@ -492,7 +495,9 @@ def _match_files(
                 if name not in entries:
                     raise LibraryError(f"{name} is listed but not in the archive")
                 item.entries[name] = entries[name]
-            if manifest["files"][entries[stored.file]]["sha256"] != stored.sha256:
+            digest = manifest["files"][entries[stored.file]]["sha256"]
+            item.payload_hashes[stored.file] = digest
+            if digest != stored.sha256:
                 # The source library's copy was already modified; carry the flag.
                 stored.integrity = "modified"
                 item.modified.append(stored.file)
@@ -536,7 +541,41 @@ def _checked_document(raw: object, doc_id: str) -> Document:
     return document
 
 
-def _plan(store: LibraryStore, incoming: list[_Incoming], base: str) -> list[dict[str, str]]:
+def _filed_payloads(
+    store: LibraryStore, incoming: list[_Incoming], manifest: dict[str, Any]
+) -> dict[str, str]:
+    """Find local copies by their actual bytes, reading only candidate sizes."""
+
+    wanted: dict[int, set[str]] = {}
+    for item in incoming:
+        for name, digest in item.payload_hashes.items():
+            size = manifest["files"][item.entries[name]]["bytes"]
+            wanted.setdefault(size, set()).add(digest)
+    found: dict[str, str] = {}
+    for document in store._documents.values():
+        for version in document.versions:
+            for stored in version.stored_files():
+                if not wanted:
+                    return found
+                path = store._folder(document) / stored.file
+                try:
+                    size = path.stat().st_size
+                    if size not in wanted:
+                        continue
+                    digest = _sha256(path)
+                except FileNotFoundError:
+                    continue
+                if digest in wanted[size]:
+                    found[digest] = document.doc_id
+                    wanted[size].remove(digest)
+                    if not wanted[size]:
+                        del wanted[size]
+    return found
+
+
+def _plan(
+    store: LibraryStore, incoming: list[_Incoming], base: str, manifest: dict[str, Any]
+) -> list[dict[str, str]]:
     """Choose each document's id and path; return the relations that must be dropped."""
 
     used_ids = set(store._documents)
@@ -544,11 +583,11 @@ def _plan(store: LibraryStore, incoming: list[_Incoming], base: str) -> list[dic
         item.path for item in store._documents.values() if item.status != "trashed"
     }
     mapping: dict[str, str] = {}
+    filed = _filed_payloads(store, incoming, manifest)
     for item in incoming:
         document = item.document
-        hashes = [stored.sha256 for version in document.versions for stored in version.stored_files()]
-        if hashes and all(sha in store._hashes for sha in hashes):
-            item.duplicate_of = store._hashes[document.version().sha256][0]
+        if all(digest in filed for digest in item.payload_hashes.values()):
+            item.duplicate_of = filed[item.payload_hashes[document.version().file]]
             mapping[item.source_id] = item.duplicate_of
             continue
         new_id = document.doc_id

@@ -52,7 +52,7 @@ Export: `aiix-xlibrary export [DEST]`
 Import: `aiix-xlibrary import ARCHIVE`
 
 - `--mode merge` (default) adds to the current library. It skips documents
-  already filed, renames a clashing path to `<path>-imported`, gives a clashing
+  whose payload bytes are already filed, renames a clashing path to `<path>-imported`, gives a clashing
   document a new id, and keeps the library's own memory items first.
   `--under /imported` places every imported path below that prefix.
 - `--mode restore` loads into an empty library and keeps every id and path.
