@@ -18,6 +18,9 @@
 - `/debug.history.dump [path]`: the conversation panel text.
 - `/debug.dump [folder]`: session, config, and chat history bundled for a bug report.
 
+The live context viewer and both agent context dumps apply the saved compaction
+for each agent's current conversation or active topic.
+
 ## Replays
 
 `/debug.make_replay <name>` turns the session into a deterministic replay case, and

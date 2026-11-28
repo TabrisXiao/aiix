@@ -209,6 +209,8 @@ def build_session_context_snapshots(
                     )
                 )
             tools = _advertised_tools(application, session, agent)
+            graph = agent.context_graph
+            scope = frame.active_topic_id if frame is not None else None
             contexts.append(
                 context_engineer.prepare_context(
                     origin=InferenceOrigin(
@@ -229,7 +231,8 @@ def build_session_context_snapshots(
                     frame=frame,
                     # The dump shows the *next* inference: a new turn whose boundary
                     # lies after every stored message, so everything may fold.
-                    graph=agent.context_graph,
+                    graph=graph,
+                    compaction=graph.compaction(scope) if graph is not None else None,
                 )
             )
         return contexts

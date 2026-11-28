@@ -15,6 +15,7 @@ from aiix.domain.context_graph import (
     compaction_node_id,
 )
 from aiix.domain.context_snapshot import ContextSnapshot
+from aiix.inference_context import build_session_context_snapshots
 from aiix.runtime.context_compaction import (
     SUMMARY_PART_KIND,
     TOOL_SUMMARY_MAX_CHARS,
@@ -333,6 +334,14 @@ def _test_pipelines() -> None:
     assert compaction_node_id("topic_a") == "compaction.topic_a"
 
 
+def _assert_dump_matches_compaction(root: Path, session, live: ContextSnapshot) -> None:
+    snapshots = build_session_context_snapshots(root, session.session_id)
+    dumped = next(s for s in snapshots if s.origin.runtime_id == session.main_runtime_id)
+    assert dumped.messages == live.messages
+    summaries = [p for p in live.graph if p.kind == SUMMARY_PART_KIND]
+    assert summaries and [p for p in dumped.graph if p.kind == SUMMARY_PART_KIND] == summaries
+
+
 def _test_topic_engine(root: Path, base: int) -> None:
     gateway = RecordingGateway()
     app = _app(root, gateway)
@@ -387,6 +396,7 @@ def _test_topic_engine(root: Path, base: int) -> None:
     )
     engine.stop()
     assert result is not None and "summary" in result.steps
+    _assert_dump_matches_compaction(root, session, result.snapshot)
     graph = app.session_service.get_context_graph(session.session_id)
     manual = graph.compaction(topic_id)
     assert manual.through_info_id != through and manual.compactions == node.compactions + 1
@@ -408,6 +418,7 @@ def _test_manual_compaction(root: Path) -> None:
     _seed(app, session, turns=4, user_chars=100, tool_chars=300)
     result = engine.compact_now(signature="sig_manual", **manual)
     assert result is not None and result.steps == ["summary"], "far under the limit, still"
+    _assert_dump_matches_compaction(root, session, result.snapshot)
     node = _compaction(app, session)
     stored = app.session_service.get_agent(session.session_id, session.main_runtime_id).messages
     last_user = max(
