@@ -24,7 +24,8 @@ Each entry maps a model name to its adapter and credential:
 - `adapter_type` is exactly one of `openai_chat_completion`, `openai_response`,
   `anthropic`. Any other value is rejected.
 - `credential_name` names an entry in the `secrets` section.
-- `context_window` (tokens, optional) only sizes the `ctx` status display.
+- `context_window` (tokens, optional) sizes the `ctx` display and determines
+  the ratio-based compaction limit when `core.context.limit_tokens` is unset.
 
 To add a model: add an entry under `core.models` (see `configuration` for how to
 edit), restart, then `/model <name>`. The name is sent to the provider as is, so it

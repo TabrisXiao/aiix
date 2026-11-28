@@ -138,6 +138,8 @@ def build_session_context_snapshots(
     application = build_application(
         data_root=resolved_workspace,
         tool_gateway=DisabledToolGateway(),
+        engine_defaults=core_config.get("engine"),
+        memory_defaults=core_config.get("memory"),
         agent_defaults=(
             core_config.get("agent")
             if isinstance(core_config.get("agent"), dict)

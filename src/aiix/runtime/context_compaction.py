@@ -25,8 +25,8 @@ ACTIVE topic's thread under the topic engine. Folded topics are never compacted.
    falls on a user message with every earlier tool call answered, so a call and
    its result are never split.
 
-The topic engine then runs `TopicGraphSkimStage`, which skims the topic graph's
-rendered text (not built yet: it changes nothing). Last, `CurrentTurnStage` shortens
+The topic engine then runs `TopicGraphSkimStage`, which shortens rendered topic
+blocks that exceed the remaining budget. Last, `CurrentTurnStage` shortens
 the current turn's own tool results, all but the latest batch. That breaks the
 turn's byte-stability, but it is better than failing it.
 
@@ -47,7 +47,9 @@ the prompt size the provider reported for its last call.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol
@@ -374,20 +376,79 @@ class CurrentTurnStage:
         )
 
 
-class TopicGraphSkimStage:
-    """Skim the topic graph's rendered context. Not built yet: it changes nothing.
+_SKIM_ORDER = ("topic_results", "topic_index", "topic_memory", "topic_guidance")
 
-    After the expanded topic's conversation is compacted, the rest of a topic
-    inference is graph text: the topic index, recent results, and guidance. What the
-    skim removes is still to be designed (`docs/todos.md`); until then the stage
-    leaves the graph as it is, and compaction never fails because of it.
-    """
+
+def _graph_part_key(part: PromptPart) -> str:
+    text = f"{part.kind}\0{part.content}"
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _skim_text(part: PromptPart, limit: int) -> str:
+    if len(part.content) <= limit:
+        return part.content
+    if part.kind == "topic_guidance":
+        # Keep the transition and its closing instruction when both can be shown.
+        return _clip(part.content, limit) if limit >= 100 else ""
+    # The composer puts the newest results and best-ranked index entries first.
+    # Keep complete lines, including at least one body line under the heading.
+    marker = "\n…"
+    end = part.content.rfind("\n", 0, max(0, limit - len(marker) + 1))
+    if end <= part.content.find("\n"):
+        return ""
+    return part.content[:end] + marker
+
+
+def apply_graph_skim(parts: list[PromptPart], limits: dict[str, int]) -> list[PromptPart]:
+    """Apply the saved cuts only to the exact topic blocks from which they came."""
+
+    if not limits:
+        return parts
+    result = []
+    for part in parts:
+        limit = limits.get(_graph_part_key(part)) if part.kind in _SKIM_ORDER else None
+        if limit is None:
+            result.append(part)
+        elif content := _skim_text(part, limit):
+            result.append(replace(part, content=content))
+    return result
+
+
+class TopicGraphSkimStage:
+    """Meet the target by shortening optional graph text in priority order."""
 
     name = "topic_graph_skim"
 
     def run(self, run: CompactionRun) -> bool:
-        _ = run
-        return False
+        if run.fits():
+            return True
+        # Start with the original blocks so a second compaction still addresses
+        # their source text. Only cuts for the current frame need to be stored.
+        full = run.snapshot
+        previous = run.node.graph_part_limits
+        if previous:
+            full = run.request.build(replace(run.node, graph_part_limits={}))
+        ratio = run.compactor.calibration(run.request.key)
+        # The raw estimate rounds up to a whole token before calibration.
+        tokens = math.ceil((run.estimate_after - run.target + 1) / ratio)
+        needed = tokens * CHARS_PER_TOKEN
+        excess = needed
+        limits = {}
+        for kind in _SKIM_ORDER:
+            for part in full.graph:
+                if part.kind != kind:
+                    continue
+                key = _graph_part_key(part)
+                old = previous.get(key, len(part.content))
+                shown = _skim_text(part, old)
+                limit = max(0, len(shown) - excess) if excess > 0 else old
+                if limit < len(part.content):
+                    limits[key] = limit
+                    excess -= len(shown) - len(_skim_text(part, limit))
+        if excess < needed:
+            run.node.graph_part_limits = limits
+            run.rebuild(self.name)
+        return run.fits()
 
 
 # The plain engine's pipeline: the conversation before the current turn first, the

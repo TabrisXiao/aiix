@@ -3,24 +3,6 @@
 Agreed work that is not implemented yet. Each entry says what was decided and
 where it starts. Remove an entry when it ships, and update the docs it names.
 
-## Topic graph skim (G11)
-
-**Decided.** A topic-engine compaction, automatic (the converted context is over
-the `core.context` limit) or manual (`/compact`), has two steps. The topic compact
-is the plain engine's conversation compaction applied only to the topic content
-expanded in the context, the ACTIVE topic's thread, stored per topic
-(`compaction.<topic_id>`); it is built. The graph skim shortens the graph-rendered
-context: the topic index, recent results, guidance, and topic memory.
-
-**Now.** `TopicGraphSkimStage` runs second in `TOPIC_STAGES`
-(`src/aiix/runtime/context_compaction.py`) and changes nothing, so a topic context
-whose graph text alone is over the limit fails the turn with `ContextLimitExceeded`.
-
-**To decide and build.** What the skim removes first (archived or low-score index
-entries, older recent-result summaries), whether it is durable or recomputed per
-inference given D7, and how it uses node scores (G14). Test:
-`scripts/test_context_compaction.py`.
-
 ## Subagent graph as the subagent node's subgraph
 
 **Decided.** A child's graph stays on its own `AgentRecord`; the parent's

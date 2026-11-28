@@ -195,6 +195,7 @@ def build_application(
     tool_gateway: "ToolGateway",
     agent_defaults: dict | None = None,
     engine_defaults: dict | None = None,
+    context_defaults: dict | None = None,
     model_defaults: dict | None = None,
     shell_defaults: dict | None = None,
     internet_defaults: dict | None = None,
@@ -302,7 +303,9 @@ def build_application(
     )
     topic_service = TopicService(session_service, topic_settings)
     context_compactor = ContextCompactor(
-        ContextLimitSettings.from_dict(bundled_core.get("context"))
+        ContextLimitSettings.from_dict(
+            context_defaults if isinstance(context_defaults, dict) else bundled_core.get("context")
+        )
     )
     scheduler_values = dict(resolved_runtime_defaults)
     scheduler_values["max_internet_operations_per_session"] = (
@@ -756,6 +759,7 @@ def build_orchestrator(
             engine_defaults=(
                 engine_defaults if isinstance(engine_defaults, dict) else None
             ),
+            context_defaults=core_config.get("context"),
             model_defaults=model_defaults if isinstance(model_defaults, dict) else None,
             shell_defaults=shell_defaults if isinstance(shell_defaults, dict) else None,
             internet_defaults=(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from aiix.bootstrap import build_application
@@ -15,6 +16,7 @@ from aiix.domain.context_graph import (
     compaction_node_id,
 )
 from aiix.domain.context_snapshot import ContextSnapshot
+from aiix.domain.topics import TopicSummary
 from aiix.inference_context import build_session_context_snapshots
 from aiix.runtime.context_compaction import (
     SUMMARY_PART_KIND,
@@ -374,8 +376,7 @@ def _test_topic_engine(root: Path, base: int) -> None:
     assert estimate_snapshot_tokens(sent) <= size
     _assert_paired(sent)
 
-    # The graph skim changes nothing yet, so a topic context the conversation stage
-    # cannot fit fails like a linear one, before the provider call.
+    # Even after skimming, the fixed prompt and tool definitions must fit.
     calls = len(gateway.contexts)
     try:
         result = _topic_turn(app, session, "tiny", "sig_tiny", limit=base // 2, target=base // 4)
@@ -404,6 +405,64 @@ def _test_topic_engine(root: Path, base: int) -> None:
         compaction_node_id(topic_id)
     ]
     app.stop()
+
+
+def _test_graph_only(root: Path, *, manual: bool) -> None:
+    gateway = RecordingGateway()
+    engine_settings = {"topic_context_engine": {"index_max_entries": 9, "abstract_max_chars": 200}}
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps({"core": {"engine": engine_settings}}), encoding="utf-8")
+    app = build_application(
+        data_root=root, model_gateway=gateway, tool_gateway=DisabledToolGateway(),
+        engine_defaults=engine_settings,
+    )
+    session = app.session_service.create_session(
+        title="Short thread", session_config={"engine": "topic_context_engine"}
+    )
+    sid = session.session_id
+    topic = app.topic_service.ensure_seeded(sid, title="First topic")
+    for i in range(12):
+        app.topic_service.apply_pivot(
+            sid, title=f"Topic {i}", abstract="indexed details " * 15,
+            related=[{"topic_id": topic, "kind": "relates_to"}],
+            summary=TopicSummary(results="finished work " * 150),
+            turn_signature=f"pivot_{i}",
+        )
+        topic = app.topic_service.get_state(sid).focus_id
+    original, = build_session_context_snapshots(root, sid)
+    fixed = estimate_snapshot_tokens(replace(original, graph=()))
+    limit, target = fixed + 420, fixed + 300
+    assert estimate_snapshot_tokens(original) > limit
+    engine = _engine(app, session, limit=limit, target=target)
+    try:
+        if manual:
+            result = engine.compact_now(session_id=sid, runtime_id=session.main_runtime_id, signature="manual")
+            assert result and result.steps == ["topic_graph_skim"]
+            snapshot = result.snapshot
+        else:
+            _run(app, session, engine, "short question", "auto")
+            snapshot = gateway.contexts[-1]
+        assert estimate_snapshot_tokens(snapshot) <= target
+        assert not gateway.summary_calls and not gateway.tool_calls
+        graph = app.session_service.get_context_graph(sid)
+        node = graph.compaction(topic)
+        assert node.graph_part_limits and not node.through_info_id
+        assert len(graph.topics()) == 13
+        dumped, = build_session_context_snapshots(root, sid)
+        index = next(p for p in snapshot.graph if p.kind == "topic_index")
+        assert index.content.endswith("…") and index in dumped.graph
+        assert len(index.content) < len(next(p.content for p in original.graph if p.kind == "topic_index"))
+        # A changed index is fresh evidence. A previous cut must not mask it.
+        def rename(graph, stored_session):
+            entries, _ = app.topic_service.index_entries(stored_session)
+            graph.topic(entries[-1].node_id).title = "Newly renamed topic"
+
+        app.session_service.mutate_context_graph(sid, rename)
+        refreshed, = build_session_context_snapshots(root, sid)
+        assert "Newly renamed topic" in next(p.content for p in refreshed.graph if p.kind == "topic_index")
+    finally:
+        engine.stop()
+        app.stop()
 
 
 def _test_manual_compaction(root: Path) -> None:
@@ -467,6 +526,9 @@ def _test_compact_command(root: Path) -> None:
             return response
 
     gateway = PausedGateway()
+    root.mkdir()
+    settings = {"limit_tokens": 77777, "compaction_target_ratio": 0.75}
+    (root / "config.json").write_text(json.dumps({"core": {"context": settings}}), encoding="utf-8")
     harness = InProcApp(InterfaceConfig.load(), model_gateway=gateway)
     session_id = harness.start()
     responses = InterfaceEndpoint.PortDataType.RUN_RESPONSE
@@ -483,6 +545,8 @@ def _test_compact_command(root: Path) -> None:
             time.sleep(0.02)
 
     try:
+        runtime = harness.orchestrator._session_runtime(session_id, "agent")
+        assert runtime.module.engine._context_compactor.settings == ContextLimitSettings.from_dict(settings)
         for turn in range(3):
             harness.protocol.handle_input(f"question {turn}")
             settle()
@@ -560,6 +624,8 @@ def main() -> int:
         _test_summary_step(root / "digest", base, fail=True)
         _test_cannot_fit(root / "tiny", base)
         _test_topic_engine(root / "topic", base)
+        _test_graph_only(root / "graph-auto", manual=False)
+        _test_graph_only(root / "graph-manual", manual=True)
         _test_manual_compaction(root / "manual")
         _test_compact_command(root / "command")
     print("context size limit and compaction: ok")

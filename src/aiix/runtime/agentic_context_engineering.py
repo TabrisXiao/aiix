@@ -25,7 +25,7 @@ from aiix.domain.inference import (
     InferenceOrigin,
     InferenceTarget,
 )
-from aiix.runtime.context_compaction import apply_compaction, compaction_summary_part
+from aiix.runtime.context_compaction import apply_compaction, apply_graph_skim, compaction_summary_part
 from aiix.runtime.context_lens import apply_lens
 from aiix.runtime.memory import SimpleMemoryService
 from aiix.runtime.tool_registry import ToolDefinition
@@ -319,6 +319,8 @@ class AgenticContextEngineer:
         topic_memory = self._topic_memory_part(graph_focus, memory_enabled)
         if topic_memory is not None:
             graph_parts.append(topic_memory)
+        if frame is not None and compaction is not None:
+            graph_parts = apply_graph_skim(graph_parts, compaction.graph_part_limits)
         # The lens folds the agent's job and subagent nodes into their anchors;
         # without a graph it passes the messages through untouched.
         lens = apply_lens(graph, messages, turn_boundary_info_id=turn_boundary_info_id)

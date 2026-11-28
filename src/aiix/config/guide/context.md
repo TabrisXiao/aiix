@@ -19,9 +19,10 @@
   at the next checkpoint, including after an in-flight summarizer call returns.
 - Topic-engine sessions (see `topics`) compact only the active topic's own
   conversation, the same way, kept per topic; folded topics are left as they are.
-  A compaction there also skims the topic graph, but that step does not shorten
-  anything yet, so a session whose topic blocks alone are too large can still stop
-  at the limit.
+  When the conversation still exceeds the target, AIIX shortens the displayed
+  topic results, index, attached memory and transition guidance, in that order.
+  The stored topics keep their full content. Use `context_expand` with a topic
+  ID to read its details.
 - Detached jobs and finished subagents fold into a short line in your context once
   they are in the past, so delegating keeps your own context small.
 

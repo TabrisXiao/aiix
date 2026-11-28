@@ -587,12 +587,16 @@ class CompactionNode(ContextNode):
     summary: str = ""
     tool_summaries: dict[str, str] = field(default_factory=dict)
     compactions: int = 0
+    # Original graph block digest -> retained characters. A changed block is
+    # rendered in full until it needs compaction in its own right.
+    graph_part_limits: dict[str, int] = field(default_factory=dict)
 
     def payload_dict(self) -> dict[str, Any]:
         return {
             "through_info_id": self.through_info_id,
             "summary": self.summary,
             "tool_summaries": dict(self.tool_summaries),
+            **({"graph_part_limits": dict(self.graph_part_limits)} if self.graph_part_limits else {}),
             "compactions": self.compactions,
         }
 
@@ -602,10 +606,14 @@ class CompactionNode(ContextNode):
         if not isinstance(raw_summaries, dict):
             raise ValueError("Compaction tool_summaries must be an object.")
         raw_count = payload.get("compactions", 0)
+        limits = payload.get("graph_part_limits", {})
+        if not isinstance(limits, dict) or any(type(v) is not int or v < 0 for v in limits.values()):
+            raise ValueError("Compaction graph_part_limits must contain nonnegative integers.")
         return {
             "through_info_id": _optional(payload.get("through_info_id")),
             "summary": str(payload.get("summary", "")),
             "tool_summaries": {str(key): str(value) for key, value in raw_summaries.items()},
+            "graph_part_limits": dict(limits),
             "compactions": int(raw_count) if isinstance(raw_count, int) else 0,
         }
 

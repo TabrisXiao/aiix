@@ -187,7 +187,8 @@ runtime record, worker, or operation artifact is published.
   topic's thread); the transcript is never changed. Both engines run the same
   `ConversationHistoryStage` over only the conversation the context expands (the
   topic engine: the ACTIVE topic's thread, never folded topics); the topic engine's
-  graph-skim stage after it is a stub. `/compact` (`request.run.compact`) runs a
+  graph-skim stage then trims rendered topic blocks to fit, recording cuts for
+  those exact blocks in the topic's compaction node. `/compact` (`request.run.compact`) runs a
   forced compaction as an agent-runtime operation between turns.
   Agreed but unbuilt work is tracked in `docs/todos.md`.
 - Persistence goes through repository protocols. Keep filesystem-specific behavior

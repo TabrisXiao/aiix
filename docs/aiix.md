@@ -799,8 +799,13 @@ any messages no topic covers yet), scoped by `_compaction_scope` to the topic's 
 node; folded topics are never compacted, and their nodes apply again when they
 return. The plain engine runs `CONVERSATION_STAGES`; the topic engine
 (`TopicAgentRuntime._compaction_stages`) runs `TOPIC_STAGES`, which adds
-`TopicGraphSkimStage` after the conversation stage to skim the graph text (index,
-recent results, guidance). The skim is a no-op for now.
+`TopicGraphSkimStage` after the conversation stage. When the snapshot still
+exceeds the target, the skim trims recent results from oldest first, then
+low-ranked topic index entries, attached memory, and finally transition
+guidance. It preserves the conversation summary and still-running work.
+The topic's compaction node records character limits keyed by each original
+block's digest. An unchanged block renders the same after restart. A changed
+block is shown in full until the size limit triggers another compaction.
 
 Compaction can also be requested by the user. `/compact` sends `request.run.compact`
 (`RUN_COMPACT`, an `Empty` payload); the orchestrator answers `busy` (final) while
