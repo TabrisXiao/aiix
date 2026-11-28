@@ -440,6 +440,7 @@ def _test_manual_compaction(root: Path) -> None:
 def _test_compact_command(root: Path) -> None:
     """`/compact` runs through the interface, the orchestrator, and the agent runtime."""
 
+    import io
     import os
     import sys
     import threading
@@ -447,6 +448,7 @@ def _test_compact_command(root: Path) -> None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from aiix.orchestration.ports import InterfaceEndpoint
+    from aiix_cli.renderer import CliRenderer
     from aiix_interface import InterfaceConfig
     from inproc_harness import InProcApp
 
@@ -515,6 +517,12 @@ def _test_compact_command(root: Path) -> None:
         settle()
         graph = harness.context.session_service.get_context_graph(session_id)
         assert graph.compaction() is not None and gateway.summary_calls
+        log = io.StringIO()
+        renderer = CliRenderer(log_mode="raw", output_stream=log)
+        for event in harness.events:
+            if event.data_type is responses:
+                renderer.render_item(event)
+        assert signature in log.getvalue() and "[orchestrator]" in log.getvalue()
     finally:
         resume.set()
         harness.stop()

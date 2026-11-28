@@ -324,7 +324,6 @@ class AgentTurnExecutor:
                 InterfaceEndpoint.PortDataType.RUN_RESPONSE,
                 RunResponse(content=text, mode="compacted"),
                 payload.session_id,
-                runtime_context.key.signature,
             )
         except RunCancelled:
             sink.emit(
@@ -358,7 +357,6 @@ class AgentTurnExecutor:
                 **({"mode": mode} if mode else {}),
             ),
             result.session_id,
-            result.turn_signature,
         )
 
     def _retire_inbox(self, runtime_context: Any) -> None:

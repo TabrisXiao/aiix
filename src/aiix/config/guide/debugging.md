@@ -29,6 +29,8 @@ for each agent's current conversation or active topic.
 ## Diagnostics switches
 
 - `cli.develop_mode` or `aiixc --log`: protocol trace in the CLI.
+- `aiixc --log raw` shows the source and request signature for run replies,
+  including `/compact`.
 - `core.stream_activity`: backend activity streaming.
 
 ## Environment variables

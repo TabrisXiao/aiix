@@ -85,6 +85,7 @@ class GatewayEventSink(RuntimeEventSink):
         data_type: InterfaceEndpoint.PortDataType,
         payload: Payload,
         session_id: str | None = None,
+        *,
         source: Source | None = None,
     ) -> None:
         """Send one package with request correlation to attached frontends."""
