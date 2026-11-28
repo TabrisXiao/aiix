@@ -320,19 +320,20 @@ class AgentTurnExecutor:
                     f"Context compacted: about {result.estimate_before} -> "
                     f"{result.estimate_after} tokens."
                 )
-            sink.emit(
-                InterfaceEndpoint.PortDataType.RUN_RESPONSE,
-                RunResponse(content=text, mode="compacted"),
-                payload.session_id,
-            )
+            response = RunResponse(content=text, mode="compacted")
         except RunCancelled:
-            sink.emit(
-                InterfaceEndpoint.PortDataType.RUN_RESPONSE,
-                RunResponse(content="", mode="interrupted"),
-                payload.session_id,
-            )
+            response = RunResponse(content="", mode="interrupted")
         except Exception as exc:  # noqa: BLE001
             self._reject(request, str(exc), code="REQUEST_FAILED")
+            return
+        if self._session_updated_payload is not None:
+            session = self._session_service.get_session(payload.session_id)
+            sink.emit(
+                InterfaceEndpoint.PortDataType.SESSION_UPDATED,
+                self._session_updated_payload(session, session.session_metadata),
+                payload.session_id,
+            )
+        sink.emit(InterfaceEndpoint.PortDataType.RUN_RESPONSE, response, payload.session_id)
 
     def _emit_close(
         self,

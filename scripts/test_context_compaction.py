@@ -448,6 +448,7 @@ def _test_compact_command(root: Path) -> None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from aiix.orchestration.ports import InterfaceEndpoint
+    from aiix.runtime.usage_cost_plugin import UsageSnapshot
     from aiix_cli.renderer import CliRenderer
     from aiix_interface import InterfaceConfig
     from inproc_harness import InProcApp
@@ -458,10 +459,12 @@ def _test_compact_command(root: Path) -> None:
 
     class PausedGateway(RecordingGateway):
         def complete_for_session(self, session_config, messages, tools, system_prompt=None):
+            response = super().complete_for_session(session_config, messages, tools, system_prompt)
             if SUMMARY_PROMPT_MARK in (system_prompt or ""):
                 entered.set()
                 assert resume.wait(10), "summarizer never released"
-            return super().complete_for_session(session_config, messages, tools, system_prompt)
+                response.usage = UsageSnapshot("mock", "mock", 500, 50, 20, 520, 0.01, "mock")
+            return response
 
     gateway = PausedGateway()
     harness = InProcApp(InterfaceConfig.load(), model_gateway=gateway)
@@ -485,6 +488,19 @@ def _test_compact_command(root: Path) -> None:
             settle()
         reply = harness.protocol.handle_input("/compact now")
         assert reply.status["code"] == "INVALID_ARGUMENT"
+        previous = harness.context.session_service.get_session(session_id).session_metadata["conversation_status"]
+
+        def check_usage(signature: str, calls: int) -> None:
+            updated = next(e.payload.session_metadata["conversation_status"] for e in harness.events
+                           if e.signature == signature and e.data_type is InterfaceEndpoint.PortDataType.SESSION_UPDATED)
+            for key, delta in (
+                ("total_model_calls", 1), ("total_tokens", 520), ("total_input_tokens", 500),
+                ("total_output_tokens", 20), ("total_cached_input_tokens", 50), ("total_estimated_cost_usd", 0.01),
+            ):
+                assert updated[key] == previous[key] + calls * delta, (key, updated)
+            for key in ("last_round_tokens", "last_round_estimated_cost_usd", "last_turn_status", "context_tokens"):
+                assert updated[key] == previous[key], key
+
         # Stop during the first summary, leaving its candidate node unpublished.
         first = harness.protocol.handle_input("/compact").data["signature"]
         assert entered.wait(5)
@@ -494,6 +510,7 @@ def _test_compact_command(root: Path) -> None:
         assert harness.wait_for(lambda e: e.signature == first and e.final and e.payload.mode == "interrupted")
         settle()
         assert harness.context.session_service.get_context_graph(session_id).compaction() is None
+        check_usage(first, 1)
 
         entered.clear()
         resume.clear()
@@ -509,6 +526,7 @@ def _test_compact_command(root: Path) -> None:
             and e.signature == signature
             and getattr(e.payload, "mode", "") == "compacted"
         ), harness.types()
+        check_usage(signature, 2)
         assert harness.wait_for(lambda e: e.signature == followup and e.final and e.payload.status == "applied")
         assert harness.wait_for(
             lambda e: e.data_type is responses and str(e.signature).startswith("sig_wake") and e.final

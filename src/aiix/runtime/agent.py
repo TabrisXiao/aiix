@@ -1489,23 +1489,30 @@ class AgentRuntime(AiixUnit):
         limit = self._context_compactor.limit_for(
             self._context_window(agent.model)
         ) or max(self._context_compactor.estimate(current, key), 1)
-        result = self._compact_context(
-            session_id=session_id,
-            runtime_id=agent.runtime_id,
-            turn_signature=signature,
-            agent=agent,
-            session_config=session_config,
-            graph=graph,
-            frame=frame,
-            messages=conversation,
-            turn_start_index=turn_start_index,
-            limit=limit,
-            build=build,
-            usage_snapshots=[],
-            event_sink=sink,
-            cancellation=cancellation,
-            force=True,
-        )
+        usage: list[UsageSnapshot] = []
+        try:
+            result = self._compact_context(
+                session_id=session_id,
+                runtime_id=agent.runtime_id,
+                turn_signature=signature,
+                agent=agent,
+                session_config=session_config,
+                graph=graph,
+                frame=frame,
+                messages=conversation,
+                turn_start_index=turn_start_index,
+                limit=limit,
+                build=build,
+                usage_snapshots=usage,
+                event_sink=sink,
+                cancellation=cancellation,
+                force=True,
+            )
+        finally:
+            if usage:
+                self._update_conversation_status(
+                    session_id, agent.runtime_id, None, session_config, usage, starts_round=False
+                )
         return result if result.steps else None
 
     @staticmethod
@@ -1998,7 +2005,7 @@ class AgentRuntime(AiixUnit):
         self,
         session_id: str,
         runtime_id: str,
-        run_status: str,
+        run_status: str | None,
         session_config: dict[str, object],
         usage_snapshots: list[UsageSnapshot],
         starts_round: bool,
@@ -2011,12 +2018,12 @@ class AgentRuntime(AiixUnit):
         A round spans from one user input to the next and may hold several turns.
         A turn that starts from user input opens a new round; a drain-only turn (a
         yielded child or detached job reporting back) continues the current round,
-        so its usage adds to it.
+        so its usage adds to it. Between turns (run_status=None), only session
+        totals advance, including for summarizer calls billed before cancellation.
         """
 
         agent = self._session_service.get_agent(session_id, runtime_id)
-        existing_metadata = dict(agent.metadata)
-        existing_status = existing_metadata.get("conversation_status", {})
+        existing_status = agent.metadata.get("conversation_status", {})
         if not isinstance(existing_status, dict):
             existing_status = {}
 
@@ -2065,9 +2072,8 @@ class AgentRuntime(AiixUnit):
             else ("anthropic" if model.startswith("claude-") else "openai")
         )
 
-        existing_metadata["conversation_status"] = {
-            "provider": provider,
-            "model": model,
+        status = {
+            **existing_status,
             "total_model_calls": previous_total_calls + run_model_call_count,
             "total_input_tokens": previous_input_tokens + run_input_tokens,
             "total_cached_input_tokens": previous_cached_input_tokens + run_cached_input_tokens,
@@ -2077,21 +2083,23 @@ class AgentRuntime(AiixUnit):
                 previous_estimated_cost + run_estimated_cost_usd,
                 8,
             ),
-            "last_round_tokens": previous_round_tokens + run_total_tokens,
-            "last_round_estimated_cost_usd": round(
-                previous_round_cost + run_estimated_cost_usd,
-                8,
-            ),
-            "context_tokens": context_tokens,
-            "context_window_tokens": context_window,
-            "last_turn_status": run_status,
             "updated_at": utc_now_iso(),
         }
+        if run_status is not None:
+            status.update(
+                provider=provider,
+                model=model,
+                last_round_tokens=previous_round_tokens + run_total_tokens,
+                last_round_estimated_cost_usd=round(previous_round_cost + run_estimated_cost_usd, 8),
+                context_tokens=context_tokens,
+                context_window_tokens=context_window,
+                last_turn_status=run_status,
+            )
         updated_agent = self._session_service.update_agent_metadata(
             session_id=session_id,
             runtime_id=runtime_id,
-            metadata=existing_metadata,
-            merge=False,
+            metadata={"conversation_status": status},
+            merge=True,
         )
         return dict(updated_agent.metadata)
 

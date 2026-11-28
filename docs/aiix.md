@@ -815,7 +815,10 @@ Input queued during compaction wakes a turn when the operation retires. A stop
 observed before the graph save closes the compaction as `interrupted`.
 Summaries come from the agent's own model through
 `complete_for_session` (prompts `internal/compaction_tool_results` and
-`internal/compaction_summary`), and their usage is counted with the turn's. A failed
+`internal/compaction_summary`). Automatic summarizer usage counts toward the
+turn. Manual summarizer usage increments the session totals even when a later
+checkpoint interrupts compaction. Round and realized-context figures continue
+to describe the conversation. A failed
 summarizer call falls back to a mechanical digest or a head-and-tail clip; only a
 context that cannot fit even then raises `ContextLimitExceeded`. The frontend sees run
 status `compacting`.
