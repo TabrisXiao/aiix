@@ -15,6 +15,8 @@
   size: everything before the latest exchange becomes the summary. It is refused
   while a run is active, and says "Nothing to compact yet." when there is no
   earlier exchange.
+  Messages sent during compaction run afterward. `/stop` can interrupt it
+  at the next checkpoint, including after an in-flight summarizer call returns.
 - Topic-engine sessions (see `topics`) compact only the active topic's own
   conversation, the same way, kept per topic; folded topics are left as they are.
   A compaction there also skims the topic graph, but that step does not shorten

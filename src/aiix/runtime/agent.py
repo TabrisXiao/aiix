@@ -817,6 +817,7 @@ class AgentRuntime(AiixUnit):
                         build=build_snapshot,
                         usage_snapshots=usage_snapshots,
                         event_sink=active_event_sink,
+                        cancellation=cancellation,
                     ).snapshot
                 active_event_sink.on_agent_inference(
                     session_id, resolved_runtime_id, turn_signature, "start"
@@ -1437,6 +1438,7 @@ class AgentRuntime(AiixUnit):
         runtime_id: str,
         signature: str,
         event_sink: RuntimeEventSink | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> CompactionResult | None:
         """Compact the agent's context on request, between turns.
 
@@ -1448,6 +1450,7 @@ class AgentRuntime(AiixUnit):
 
         if not self.started:
             raise RuntimeError("Agent runtime is not started.")
+        self._raise_if_cancelled(cancellation)
         sink = event_sink or NullRuntimeEventSink()
         agent = self._session_service.get_agent(session_id, runtime_id)
         session_config = dict(agent.config)
@@ -1500,6 +1503,7 @@ class AgentRuntime(AiixUnit):
             build=build,
             usage_snapshots=[],
             event_sink=sink,
+            cancellation=cancellation,
             force=True,
         )
         return result if result.steps else None
@@ -1538,6 +1542,7 @@ class AgentRuntime(AiixUnit):
         build: Callable[[Any], Any],
         usage_snapshots: list[UsageSnapshot],
         event_sink: RuntimeEventSink,
+        cancellation: CancellationToken | None,
         force: bool = False,
     ) -> CompactionResult:
         """Compact a context, save the result, and return it with the new snapshot.
@@ -1559,6 +1564,7 @@ class AgentRuntime(AiixUnit):
         config["credential_name"] = agent.credential_name
 
         def summarize(prompt_name: str, user_prompt: str) -> str | None:
+            self._raise_if_cancelled(cancellation)
             try:
                 response = self._model_gateway.complete_for_session(
                     session_config=config,
@@ -1566,10 +1572,14 @@ class AgentRuntime(AiixUnit):
                     tools=[],
                     system_prompt=prompts.load_prompt(prompt_name),
                 )
+            except RunCancelled:
+                raise
             except Exception:  # noqa: BLE001 - a failed summary falls back to a digest
+                self._raise_if_cancelled(cancellation)
                 return None
             if response.usage is not None:
                 usage_snapshots.append(response.usage)
+            self._raise_if_cancelled(cancellation)
             return response.content
 
         scope = self._compaction_scope(frame)
@@ -1594,10 +1604,12 @@ class AgentRuntime(AiixUnit):
             ),
             self._compaction_stages(frame),
         )
+        self._raise_if_cancelled(cancellation)
         if force and not result.steps:
             return result
 
         def store(target: ContextGraph, _session: Any) -> None:
+            self._raise_if_cancelled(cancellation)
             target.nodes[node_id] = result.node
 
         try:

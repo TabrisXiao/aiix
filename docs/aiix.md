@@ -811,6 +811,8 @@ and compacts it with `force`: the conversation is summarized up to its latest sa
 cut whatever its size, every stage runs, and nothing raises. The request closes
 with `info.run.response` in mode `compacted` (rendered as a system line); a forced
 compaction that changed nothing is not stored and answers "Nothing to compact yet."
+Input queued during compaction wakes a turn when the operation retires. A stop
+observed before the graph save closes the compaction as `interrupted`.
 Summaries come from the agent's own model through
 `complete_for_session` (prompts `internal/compaction_tool_results` and
 `internal/compaction_summary`), and their usage is counted with the turn's. A failed

@@ -26,6 +26,7 @@ from aiix.orchestration.event_contract import (
 )
 from aiix.orchestration.event_sink import GatewayEventSink
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage, read_package
+from aiix.runtime.cancellation import RunCancelled
 from aiix.runtime.runtime_object import RuntimeInstruction
 
 
@@ -299,7 +300,8 @@ class AgentTurnExecutor:
         """Run one manual compaction and close its request with what it did.
 
         Nothing is appended to the transcript, so there is no turn recovery to
-        record; inbox work that arrived meanwhile is settled as after a turn.
+        record. Leave queued input in the runtime inbox so operation retirement
+        wakes a turn to apply it, including when compaction is interrupted.
         """
 
         request = payload.request
@@ -309,6 +311,7 @@ class AgentTurnExecutor:
                 runtime_id=runtime_context.runtime_id,
                 signature=runtime_context.key.signature,
                 event_sink=sink,
+                cancellation=runtime_context.cancellation,
             )
             if result is None:
                 text = "Nothing to compact yet."
@@ -323,10 +326,14 @@ class AgentTurnExecutor:
                 payload.session_id,
                 runtime_context.key.signature,
             )
+        except RunCancelled:
+            sink.emit(
+                InterfaceEndpoint.PortDataType.RUN_RESPONSE,
+                RunResponse(content="", mode="interrupted"),
+                payload.session_id,
+            )
         except Exception as exc:  # noqa: BLE001
             self._reject(request, str(exc), code="REQUEST_FAILED")
-        finally:
-            self._retire_inbox(runtime_context)
 
     def _emit_close(
         self,

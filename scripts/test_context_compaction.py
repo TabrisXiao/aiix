@@ -431,6 +431,7 @@ def _test_compact_command(root: Path) -> None:
 
     import os
     import sys
+    import threading
     import time
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -439,7 +440,17 @@ def _test_compact_command(root: Path) -> None:
     from inproc_harness import InProcApp
 
     os.environ["AIIX_HOME"] = str(root)
-    gateway = RecordingGateway()
+    entered = threading.Event()
+    resume = threading.Event()
+
+    class PausedGateway(RecordingGateway):
+        def complete_for_session(self, session_config, messages, tools, system_prompt=None):
+            if SUMMARY_PROMPT_MARK in (system_prompt or ""):
+                entered.set()
+                assert resume.wait(10), "summarizer never released"
+            return super().complete_for_session(session_config, messages, tools, system_prompt)
+
+    gateway = PausedGateway()
     harness = InProcApp(InterfaceConfig.load(), model_gateway=gateway)
     session_id = harness.start()
     responses = InterfaceEndpoint.PortDataType.RUN_RESPONSE
@@ -461,18 +472,40 @@ def _test_compact_command(root: Path) -> None:
             settle()
         reply = harness.protocol.handle_input("/compact now")
         assert reply.status["code"] == "INVALID_ARGUMENT"
+        # Stop during the first summary, leaving its candidate node unpublished.
+        first = harness.protocol.handle_input("/compact").data["signature"]
+        assert entered.wait(5)
+        harness.client.interrupt_run()
+        assert harness.wait_for(lambda e: getattr(e.payload, "summary", "") == "Run interrupt requested.")
+        resume.set()
+        assert harness.wait_for(lambda e: e.signature == first and e.final and e.payload.mode == "interrupted")
+        settle()
+        assert harness.context.session_service.get_context_graph(session_id).compaction() is None
+
+        entered.clear()
+        resume.clear()
         reply = harness.protocol.handle_input("/compact")
         assert reply.status["code"] == "COMPACTING", reply.to_dict()
         signature = reply.data["signature"]
+        assert entered.wait(5)
+        followup = harness.client.send_message("question queued during compaction")
+        assert harness.wait_for(lambda e: e.signature == followup and getattr(e.payload, "status", "") == "queued")
+        resume.set()
         assert harness.wait_for(
             lambda e: e.data_type is responses
             and e.signature == signature
             and getattr(e.payload, "mode", "") == "compacted"
         ), harness.types()
+        assert harness.wait_for(lambda e: e.signature == followup and e.final and e.payload.status == "applied")
+        assert harness.wait_for(
+            lambda e: e.data_type is responses and str(e.signature).startswith("sig_wake") and e.final
+        )
+        assert any(m.content == "question queued during compaction" for m in gateway.contexts[-1].messages)
         settle()
         graph = harness.context.session_service.get_context_graph(session_id)
         assert graph.compaction() is not None and gateway.summary_calls
     finally:
+        resume.set()
         harness.stop()
 
 
