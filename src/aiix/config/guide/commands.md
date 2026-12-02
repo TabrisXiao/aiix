@@ -26,7 +26,8 @@ commands yourself; tell the user which one to type.
 `/orchestrator.status`, `/runtime.list`, `/runtime.status <id>`,
 `/runtime.cancel <id>`, `/runtime.instruction <id> <message>`,
 `/runtime.watch [id or all]`, `/runtime.unwatch [id or all]`, `/temp.status`,
-`/temp.cleanup`.
+`/temp.cleanup`, `/jobs.recover` (recover or discard shell jobs an earlier AIIX run
+left unfinished, when the startup question was not answered).
 
 ## Direct tool calls
 

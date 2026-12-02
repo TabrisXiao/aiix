@@ -357,6 +357,8 @@ class _PendingConfirmation:
     action: str
     raw_input: str
     on_confirm: ConfirmationHandler
+    # Run when the user explicitly chooses deny; leaving without an answer does not.
+    on_reject: ConfirmationHandler | None = None
 
 
 class InterfaceProtocol:
@@ -1015,6 +1017,7 @@ class InterfaceProtocol:
         action: str,
         on_confirm: ConfirmationHandler,
         details: dict[str, Any] | None = None,
+        on_reject: ConfirmationHandler | None = None,
     ) -> InterfaceResponse:
         """Return a frontend confirmation contract and retain its action in memory.
 
@@ -1028,6 +1031,7 @@ class InterfaceProtocol:
             action=action,
             raw_input=raw_input,
             on_confirm=on_confirm,
+            on_reject=on_reject,
         )
         interaction = dict(details or {})
         interaction.update(
@@ -1050,8 +1054,14 @@ class InterfaceProtocol:
         self,
         confirmation_id: str,
         accepted: bool,
+        *,
+        answered: bool = True,
     ) -> InterfaceResponse:
-        """Resolve a pending command continuation and emit its final response."""
+        """Resolve a pending command continuation and emit its final response.
+
+        `answered=False` means the frontend gave up without a choice (end of input,
+        Ctrl+C). That cancels like a deny but never runs a deny action.
+        """
 
         pending = self._pending_confirmations.pop(confirmation_id, None)
         if pending is None:
@@ -1061,6 +1071,16 @@ class InterfaceProtocol:
                 code="UNKNOWN_CONFIRMATION",
                 kind="internal_command",
             )
+        elif not accepted and answered and pending.on_reject is not None:
+            try:
+                response = pending.on_reject()
+            except InterfaceError as exc:
+                response = error_response(
+                    pending.raw_input,
+                    str(exc),
+                    code="COMMAND_FAILED",
+                    kind="internal_command",
+                )
         elif not accepted:
             response = command_response(
                 pending.raw_input,
@@ -1080,6 +1100,43 @@ class InterfaceProtocol:
                 )
         self._emit_response(response)
         return response
+
+    def job_recovery_prompt(self) -> InterfaceResponse | None:
+        """Ask whether to recover the unfinished jobs an earlier run left, if any.
+
+        Approve reattaches or settles them; deny stops and deletes them. A frontend
+        that closes without an answer leaves them for the next start.
+        """
+
+        count = self._client.pending_job_recovery
+        if count <= 0:
+            return None
+        noun = "job" if count == 1 else "jobs"
+        prompt = (
+            f"{count} background shell {noun} from an earlier AIIX run did not "
+            "finish. Recover them? Approve reattaches running jobs and settles the "
+            "rest; deny stops them and deletes their files."
+        )
+
+        def send(decision: str) -> InterfaceResponse:
+            signature = self._client.recover_shell_jobs(decision)
+            return command_response(
+                "/jobs.recover",
+                "Recovering background jobs."
+                if decision == "recover"
+                else "Discarding background jobs.",
+                code="JOB_RECOVERY_REQUESTED",
+                data={"signature": signature, "decision": decision},
+            )
+
+        return self.request_confirmation(
+            raw_input="/jobs.recover",
+            prompt=prompt,
+            action="recover background jobs",
+            on_confirm=lambda: send("recover"),
+            on_reject=lambda: send("discard"),
+            details={"pending_jobs": count},
+        )
 
     def reinitialize_workspace(self) -> dict[str, Any]:
         """Reset the shared workspace configuration."""

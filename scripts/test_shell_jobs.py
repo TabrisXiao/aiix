@@ -122,11 +122,13 @@ def _session_with_runtimes(orchestrator, context, name: str, root: Path):
     `create_session` only writes the session record. Workspace init rehydrates hosts
     for sessions that already exist, so one created afterwards has none -- and without
     a tool runtime there is no conduit, which is what a detached job needs to ask for
-    a job manager entry.
+    a job manager entry. It is also opened, as a frontend would, so its job
+    completion notices are delivered rather than held.
     """
 
     session = context.session_service.create_session(name, workspace=str(root))
     orchestrator._ensure_session_runtimes(session.session_id)  # noqa: SLF001
+    context.shell_execution.open_session(session.session_id)
     return context.session_service.get_session(session.session_id)
 
 
@@ -223,6 +225,11 @@ def _test_job_finished_while_down_is_delivered_not_lost() -> int:
 
             # Jobs never create runtime records; the manifest is the authority.
             assert recovered_app.storage.runtimes.load(signature) is None
+
+            # Startup only finds it in the monitor list; the user decides.
+            assert recovered_app.shell_execution.pending_recovery_count() == 1
+            counts = recovered_app.shell_execution.recover_pending()
+            assert counts == {"reattached": 0, "finished": 1, "lost": 0}, counts
 
             # And the obligation to report is written down, so the agent is told.
             manifest = json.loads(
@@ -434,7 +441,14 @@ def main() -> int:
         }
         assert signature not in report_ids, "healthy detached job was incorrectly marked lost"
         assert recovered_app.runtime_registry.get(signature) is None
+        # Startup lists it for the user's decision and does not reattach on its own.
+        assert signature not in recovered_app.shell_execution.active_signatures()
+        assert recovered_app.shell_execution.pending_recovery_count() == 1
+        counts = recovered_app.shell_execution.recover_pending()
+        assert counts == {"reattached": 1, "finished": 0, "lost": 0}, counts
         assert signature in recovered_app.shell_execution.active_signatures()
+        # The session is opened as a frontend would, so its notices are delivered.
+        recovered_app.shell_execution.open_session(session.session_id)
 
         waited = recovered_app.exec_tool_registry.call(
             SHELL_JOB_WAIT_NAME,
@@ -536,8 +550,13 @@ def main() -> int:
         manifest["notification"]["state"] = "pending"
         manifest["notification"]["delivered_at"] = None
         recovered_app.shell_execution._write_json(manifest_path, manifest)  # noqa: SLF001
+        # The entry still says a notice is owed, as it does in that crash window.
+        recovered_app.shell_execution.store.settle_entry(manifest)
         recovered_app.shell_execution._queued_notifications.clear()  # noqa: SLF001
         recovered_app.shell_execution.set_result_sink(submitted.append)
+        # Installing a sink delivers nothing; opening the session does.
+        assert submitted == []
+        recovered_app.shell_execution.open_session(recovered_session.session_id)
         assert len(submitted) == 1, submitted
         assert signature in submitted[0].content
         assert submitted[0].session_id == recovered_session.session_id
@@ -546,8 +565,8 @@ def main() -> int:
         message_id = submitted[0].info_id
 
         # Retiring the notification durably is what stops a restart from replaying
-        # every historical completion: re-scanning now submits nothing.
-        recovered_app.shell_execution.dispatch_pending_notifications()
+        # every historical completion: opening again submits nothing.
+        recovered_app.shell_execution.open_session(recovered_session.session_id)
         assert len(submitted) == 1
 
         # Replay the crash window once more. The deterministic info_id is what keeps
@@ -556,8 +575,9 @@ def main() -> int:
         manifest["notification"]["state"] = "pending"
         manifest["notification"]["delivered_at"] = None
         recovered_app.shell_execution._write_json(manifest_path, manifest)  # noqa: SLF001
+        recovered_app.shell_execution.store.settle_entry(manifest)
         recovered_app.shell_execution._queued_notifications.clear()  # noqa: SLF001
-        recovered_app.shell_execution.dispatch_pending_notifications()
+        recovered_app.shell_execution.open_session(recovered_session.session_id)
         assert len(submitted) == 2
         assert submitted[1].info_id == message_id
 

@@ -60,6 +60,8 @@ class ShellJobManager:
         iter_artifact_roots: Callable[[], Any],
         runtime_registry: "RuntimeRegistry",
         *,
+        monitor_dir: Path,
+        notice_expiry_days: float = 10.0,
         monitor_interval_seconds: float = 0.1,
         heartbeat_interval_seconds: float = 1.0,
         stale_after_seconds: float = 10.0,
@@ -70,6 +72,7 @@ class ShellJobManager:
         self.store = ShellJobStore(
             artifact_root_for_session,
             iter_artifact_roots,
+            monitor_dir=monitor_dir,
             heartbeat_interval_seconds=heartbeat_interval_seconds,
             stale_after_seconds=stale_after_seconds,
             result_tail_bytes=result_tail_bytes,
@@ -87,6 +90,14 @@ class ShellJobManager:
         self._result_sink: BackgroundResultSink | None = None
         self._queued_notifications: set[str] = set()
         self._reported_starts: set[str] = set()
+        self.notice_expiry_days = max(0.0, notice_expiry_days)
+        # Sessions a frontend created or resumed in this process. Only these receive
+        # completion notices at once; any other session's notice waits, so a session
+        # nobody is looking at never runs an unrequested turn.
+        self._open_sessions: set[str] = set()
+        # Entries an earlier process left open, found at startup, until the user
+        # decides to recover or discard them.
+        self._pending_recovery: dict[str, dict[str, Any]] = {}
 
     @property
     def heartbeat_interval_seconds(self) -> float:
@@ -160,59 +171,209 @@ class ShellJobManager:
 
     def set_result_sink(self, sink: BackgroundResultSink) -> None:
         self._result_sink = sink
-        self.dispatch_pending_notifications()
 
-    def prepare_startup_recovery(self) -> None:
-        """Classify durable jobs before ordinary runtime admission begins."""
+    # -- Monitor list: startup, recovery, delivery ------------------------------
 
-        for manifest_path in self.store.iter_manifest_paths():
+    def prepare_startup(self) -> int:
+        """Read the monitor list once; return how many jobs need the user's decision.
+
+        Only the entries are read. Pending notices older than the expiry are dropped.
+        An `open` entry whose owner process is gone is unfinished work of an earlier
+        AIIX run; it waits for `recover_pending` or `discard_pending`. An entry whose
+        owner is another live AIIX process belongs to that process and is left alone.
+        """
+
+        self.store.seed_entries_once()
+        self._expire_notices()
+        pending = {
+            str(entry["signature"]): entry
+            for entry in self.store.entries()
+            if entry.get("state") == "open" and not _owner_alive(entry)
+        }
+        with self._condition:
+            self._pending_recovery = pending
+        return len(pending)
+
+    def pending_recovery_count(self) -> int:
+        with self._condition:
+            return len(self._pending_recovery)
+
+    def recover_pending(self) -> dict[str, int]:
+        """Recover every job found at startup; return how many ended each way.
+
+        - its supervisor still runs and beats: reattached, completion arrives as usual;
+        - its supervisor wrote a final result: settled as finished while away;
+        - otherwise nobody can say how it ended: marked `lost`.
+
+        A settled detached job's notice goes to its agent now when its session is
+        open, and otherwise when that session is next opened.
+        """
+
+        counts = {"reattached": 0, "finished": 0, "lost": 0}
+        for entry in self._take_pending():
             try:
-                manifest = self._read_manifest_path(manifest_path)
-                signature = str(manifest["signature"])
-                status = str(manifest["status"])
-                if status in SHELL_JOB_TERMINAL_STATUSES:
-                    self.store.persist_completion_notification(manifest)
-                    self.store.write_manifest(manifest)
-                    continue
-                result = self._read_json_optional(manifest_path.parent / "result.json")
-                if result is not None and str(result.get("status")) in (
-                    SHELL_JOB_TERMINAL_STATUSES
-                ):
-                    manifest.update(
-                        {
-                            "status": str(result["status"]),
-                            "return_code": result.get("return_code"),
-                            "error": result.get("error"),
-                            "finished_at": result.get("finished_at"),
-                            "updated_at": result.get("finished_at") or utc_now_iso(),
-                        }
-                    )
-                    self.store.persist_completion_notification(manifest)
-                    self.store.write_manifest(manifest)
-                    continue
-                if not self.store.supervisor_is_healthy(manifest):
-                    self.store.mark_lost(
-                        manifest, "Shell supervisor stopped unexpectedly."
-                    )
-                    continue
-                self._admit_existing(signature, str(manifest["session_id"]))
+                outcome = self._recover_job(entry)
             except Exception:  # noqa: BLE001
-                # Invalid and old-schema spools remain for diagnosis.
+                # Its entry stays; the next start asks again.
                 continue
+            if outcome in counts:
+                counts[outcome] += 1
+        return counts
 
-    def dispatch_pending_notifications(self) -> None:
-        for path in self.store.iter_manifest_paths():
+    def discard_pending(self) -> dict[str, int]:
+        """Stop and delete every job found at startup, as the user asked.
+
+        Live processes are terminated, the manifest is closed as `cancelled` with
+        its notice withdrawn, the entry leaves the list, and the spool is deleted.
+        A spool Windows still holds open is left for retention, which may now
+        delete it.
+        """
+
+        discarded = 0
+        for entry in self._take_pending():
             try:
-                self._dispatch_completion(self._read_manifest_path(path))
-            except ShellJobError:
+                self._discard_job(entry)
+            except Exception:  # noqa: BLE001
+                continue
+            discarded += 1
+        return {"discarded": discarded}
+
+    def open_session(self, session_id: str) -> None:
+        """Mark a session as open in this process and deliver its waiting notices."""
+
+        if not session_id:
+            return
+        with self._condition:
+            self._open_sessions.add(session_id)
+        for entry in self.store.entries():
+            if (
+                entry.get("session_id") != session_id
+                or entry.get("state") != "awaiting_delivery"
+                or _owner_alive(entry)
+            ):
+                continue
+            try:
+                self._dispatch_completion(self._entry_manifest(entry))
+            except Exception:  # noqa: BLE001
                 continue
 
-    def _admit_existing(self, signature: str, session_id: str) -> None:
+    def _take_pending(self) -> list[dict[str, Any]]:
+        with self._condition:
+            pending = list(self._pending_recovery.values())
+            self._pending_recovery = {}
+        return pending
+
+    def _entry_manifest(self, entry: dict[str, Any]) -> dict[str, Any]:
+        signature = str(entry["signature"])
+        session_id = str(entry.get("session_id") or "")
+        return self.store.read_manifest_path(
+            self._job_dir(signature, session_id or None) / "manifest.json"
+        )
+
+    def _recover_job(self, entry: dict[str, Any]) -> str:
+        signature = str(entry["signature"])
+        try:
+            manifest = self._entry_manifest(entry)
+        except ShellJobError:
+            # The spool is gone: there is nothing left to recover or report.
+            self.store.remove_entry(signature)
+            return "missing"
+        session_id = str(manifest["session_id"])
+        outcome = "settled"
+        if str(manifest["status"]) not in SHELL_JOB_TERMINAL_STATUSES:
+            result = self._read_json_optional(self._job_dir(signature) / "result.json")
+            if result is not None and str(result.get("status")) in (
+                SHELL_JOB_TERMINAL_STATUSES
+            ):
+                manifest.update(
+                    {
+                        "status": str(result["status"]),
+                        "return_code": result.get("return_code"),
+                        "error": result.get("error"),
+                        "finished_at": result.get("finished_at"),
+                        "updated_at": result.get("finished_at") or utc_now_iso(),
+                    }
+                )
+                self.store.persist_completion_notification(manifest)
+                self.store.write_manifest(manifest)
+                outcome = "finished"
+            elif self.store.supervisor_is_healthy(manifest):
+                if not self._admit_existing(signature, session_id):
+                    raise ShellJobError(f"Shell job could not be reattached: {signature}")
+                # This process now owns it.
+                self.store.settle_entry(manifest)
+                return "reattached"
+            else:
+                self.store.mark_lost(manifest, "Shell supervisor stopped unexpectedly.")
+                outcome = "lost"
+        else:
+            # Finished, but the previous process stopped before settling its entry.
+            self.store.persist_completion_notification(manifest)
+            self.store.write_manifest(manifest)
+        self._dispatch_completion(manifest)
+        return outcome
+
+    def _discard_job(self, entry: dict[str, Any]) -> None:
+        signature = str(entry["signature"])
+        try:
+            manifest = self._entry_manifest(entry)
+        except ShellJobError:
+            self.store.remove_entry(signature)
+            return
+        job_dir = self._job_dir(signature)
+        if str(manifest["status"]) not in SHELL_JOB_TERMINAL_STATUSES:
+            for pid_key in ("command_pid", "supervisor_pid"):
+                pid = _positive_int(manifest.get(pid_key))
+                if pid is not None and process_exists(pid):
+                    _terminate_pid_tree(pid)
+            timestamp = utc_now_iso()
+            manifest.update(
+                {
+                    "status": "cancelled",
+                    "error": "Discarded by the user when AIIX started.",
+                    "finished_at": timestamp,
+                    "updated_at": timestamp,
+                }
+            )
+        notification = manifest.get("notification")
+        if isinstance(notification, dict) and notification.get("state") == "pending":
+            notification["state"] = "discarded"
+        # Closing the manifest also takes the job off the monitor list.
+        self.store.write_manifest(manifest)
+        errors: list[str] = []
+        self.runtime_registry.artifact_guard.delete_if_inactive(
+            job_dir, job_dir.parent, errors
+        )
+
+    def _expire_notices(self) -> None:
+        """Withdraw pending notices older than the expiry, so their spools can go."""
+
+        cutoff = datetime.now(timezone.utc).timestamp() - (
+            self.notice_expiry_days * 86400.0
+        )
+        for entry in self.store.entries():
+            if entry.get("state") != "awaiting_delivery" or _owner_alive(entry):
+                continue
+            finished = _parse_timestamp(entry.get("finished_at"))
+            if finished is None or finished.timestamp() >= cutoff:
+                continue
+            try:
+                manifest = self._entry_manifest(entry)
+            except ShellJobError:
+                self.store.remove_entry(str(entry["signature"]))
+                continue
+            notification = manifest.get("notification")
+            if isinstance(notification, dict) and notification.get("state") == "pending":
+                notification["state"] = "expired"
+                notification["expired_at"] = utc_now_iso()
+            self.store.write_manifest(manifest)
+
+    def _admit_existing(self, signature: str, session_id: str) -> bool:
         admission, lease = self.runtime_registry.scheduler.acquire_shell_job(
             signature, session_id, recovered=True
         )
         if not admission or lease is None:
-            return
+            return False
         path = self._job_dir(signature, session_id)
         self.runtime_registry.artifact_guard.activate(path)
         with self._condition:
@@ -222,6 +383,7 @@ class ShellJobManager:
             # needs only its eventual completion projection in this process.
             self._reported_starts.add(signature)
             self._condition.notify_all()
+        return True
 
     def _admit_new(self, signature: str, session_id: str) -> None:
         admission, lease = self.runtime_registry.scheduler.acquire_shell_job(
@@ -245,6 +407,12 @@ class ShellJobManager:
         if lease is not None:
             lease.release()
         self.runtime_registry.artifact_guard.deactivate(self._job_dir(signature))
+        # A foreground job ends without this process writing its manifest, and a
+        # stopping process leaves unfinished jobs listed for the next start.
+        try:
+            self.store.settle_entry(self.load_manifest(signature))
+        except ShellJobError:
+            self.store.remove_entry(signature)
 
     def _monitor_loop(self) -> None:
         while not self._stop.is_set():
@@ -488,6 +656,9 @@ class ShellJobManager:
                 )
             return existing, False
         self._admit_new(signature, session_id)
+        # Listed before the spool exists, so a crash at any later point leaves an
+        # entry for the next start to settle.
+        self.store.open_entry(signature, session_id, detached=detached)
         timestamp = utc_now_iso()
         manifest: dict[str, Any] = {
             "schema_version": SHELL_JOB_SCHEMA_VERSION,
@@ -918,15 +1089,22 @@ class ShellJobManager:
             error=error,
         )
 
-    def _dispatch_completion(self, manifest: dict[str, Any]) -> None:
+    def _dispatch_completion(self, manifest: dict[str, Any]) -> bool:
+        """Hand one pending completion notice to its agent; return whether it went."""
+
         if self._result_sink is None:
-            return
+            return False
+        with self._condition:
+            session_open = str(manifest.get("session_id") or "") in self._open_sessions
+        if not session_open:
+            # Held until a frontend opens that session; its entry keeps it owed.
+            return False
         notification = manifest.get("notification")
         if not isinstance(notification, dict) or notification.get("state") != "pending":
-            return
+            return False
         notification_id = str(notification.get("notification_id") or "")
         if not notification_id or notification_id in self._queued_notifications:
-            return
+            return False
         signature = str(manifest["signature"])
         with self._condition:
             handoff = self._read_json_optional(
@@ -964,8 +1142,9 @@ class ShellJobManager:
         # False means the addressed runtime refused the report and it must be retried.
         if accepted is False:
             self._queued_notifications.discard(notification_id)
-            return
+            return False
         self.store.mark_notification_delivered(signature, notification_id)
+        return True
 
     def _format_completion_notification(self, manifest: dict[str, Any]) -> str:
         signature = str(manifest["signature"])
@@ -1008,6 +1187,13 @@ def _parse_timestamp(value: object) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _owner_alive(entry: dict[str, Any]) -> bool:
+    """Return whether another live AIIX process owns this monitor entry."""
+
+    pid = _positive_int(entry.get("owner_pid"))
+    return pid is not None and pid != os.getpid() and process_exists(pid)
 
 
 def _positive_int(value: object) -> int | None:

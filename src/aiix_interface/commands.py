@@ -375,6 +375,11 @@ def build_default_registry() -> CommandRegistry:
         _cmd_temp_cleanup,
         "Delete eligible inactive temp artifacts after confirmation.",
     )
+    registry.register(
+        "jobs.recover",
+        _cmd_jobs_recover,
+        "Recover or discard unfinished shell jobs from an earlier AIIX run.",
+    )
     registry.register("cost", _cmd_cost, "Show organization-cost subcommands.")
     registry.register(
         "cost.today",
@@ -771,6 +776,26 @@ def _cmd_cost_today(ctx: CommandContext) -> InterfaceResponse:
         "Organization cost requested.",
         code="COST_REQUESTED",
         data={"signature": signature, "action": "cost today"},
+    )
+
+
+def _cmd_jobs_recover(ctx: CommandContext) -> InterfaceResponse:
+    """Ask again about unfinished jobs an earlier run left, when none was answered."""
+
+    if ctx.argument.strip():
+        return error_response(
+            ctx.raw_input,
+            "Usage: /jobs.recover.",
+            code="INVALID_ARGUMENT",
+            kind="internal_command",
+        )
+    response = ctx.protocol.job_recovery_prompt()
+    if response is not None:
+        return response
+    return command_response(
+        ctx.raw_input,
+        "No background jobs from an earlier AIIX run need recovery.",
+        code="NOTHING_TO_RECOVER",
     )
 
 

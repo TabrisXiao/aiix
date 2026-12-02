@@ -1313,6 +1313,11 @@ class AiixApp(App[None], inherit_bindings=False):
         self.set_run_state("ready")
         if self._startup_notice:
             self._view.render_system(self._startup_notice)
+        # Unfinished jobs from an earlier run: recover or discard, as the user says.
+        with self._protocol_lock:
+            recovery = self._protocol.job_recovery_prompt()
+        if recovery is not None:
+            self._handle_directive(recovery)
         composer = self.query_one("#composer", Composer)
         if self._replay is not None:
             composer.placeholder = "Running replay..."

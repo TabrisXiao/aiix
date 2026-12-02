@@ -96,6 +96,9 @@ class WorkspaceStatus(Payload):
     status: str
     root: str
     paths: dict[str, str] = field(default_factory=dict)
+    # Unfinished shell jobs an earlier AIIX run left behind, found in the monitor
+    # list. The frontend asks the user to recover or discard them.
+    pending_job_recovery: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -223,6 +226,27 @@ class TempStorageStatus(Payload):
     cleanup_confirmation_required: bool
     reclaimed_bytes: int = 0
     deleted_artifacts: int = 0
+
+
+@dataclass(slots=True, frozen=True)
+class ShellJobRecovery(Payload):
+    """The user's answer about unfinished jobs from an earlier AIIX run.
+
+    `recover` reattaches or settles them; `discard` stops and deletes them.
+    """
+
+    decision: str
+
+
+@dataclass(slots=True, frozen=True)
+class ShellJobRecoveryStatus(Payload):
+    """What one recovery decision did, as counts."""
+
+    decision: str
+    reattached: int = 0
+    finished: int = 0
+    lost: int = 0
+    discarded: int = 0
 
 
 @dataclass(slots=True, frozen=True)

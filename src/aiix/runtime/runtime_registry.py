@@ -102,7 +102,8 @@ class RuntimeRegistry:
         Session hosts are marked lost here and then rehydrated as fresh idle wrappers
         by the orchestrator. Every per-request runtime stays lost; replaying subagent
         inference would repeat provider and tool effects. Durable shell jobs are
-        recovered by their shared manager and never appear in this record list.
+        recovered on request by their shared manager and never appear in this
+        record list.
         """
 
         with self._lock:

@@ -201,6 +201,7 @@ class InterfaceEndpoint:
         RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
         TEMP_STATUS_REQUEST = "request.temp.status"
         TEMP_CLEANUP = "request.temp.cleanup"
+        SHELL_JOBS_RECOVER = "request.shell_jobs.recover"
         COST_TODAY = "request.cost.today"
         TOOL_EXEC = "request.tool.exec"
 
@@ -229,6 +230,7 @@ class InterfaceEndpoint:
         RUNTIME_SUBSCRIPTION = "signal.runtime.subscription"
         RUNTIME_UPDATED = "signal.runtime.updated"
         TEMP_STORAGE_STATUS = "signal.temp.status"
+        SHELL_JOBS_RECOVERY = "signal.shell_jobs.recovery"
         TASK_FLOW_UPDATED = "signal.task_flow.updated"
         TOPIC_UPDATED = "signal.topic.updated"
         MEMORY_INTEGRATION = "signal.memory.integration"
@@ -262,6 +264,7 @@ class InterfaceEndpoint:
                 "RUNTIME_STATUS",
                 "RUNTIME_SUBSCRIPTION",
                 "TEMP_STORAGE_STATUS",
+                "SHELL_JOBS_RECOVERY",
                 "COST_REPORT",
             }
 
@@ -345,6 +348,7 @@ class OrchestratorEndpoint(InterfaceEndpoint):
         RUNTIME_SUBSCRIBE = "request.runtime.subscribe"
         TEMP_STATUS_REQUEST = "request.temp.status"
         TEMP_CLEANUP = "request.temp.cleanup"
+        SHELL_JOBS_RECOVER = "request.shell_jobs.recover"
         COST_TODAY = "request.cost.today"
 
         @property

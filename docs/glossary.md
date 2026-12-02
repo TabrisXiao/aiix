@@ -73,7 +73,9 @@ and add an entry here when you introduce a new one.
 | **Spool** | A job's directory, `sessions/<session_id>/temp/<signature>/`, with manifest, logs, and result. |
 | **Handoff** | A subagent's `yield_control` redirecting named job completions to its parent. |
 | **Tool inversion** | Agents advertise tools but execute them only through the orchestrator-owned runtime selected by the tool definition. |
-| **Recovery** | Startup reclassification of old records and jobs before any runtime is admitted. |
+| **Recovery** | Startup reclassification of old runtime records before any runtime is admitted, plus the user-approved recovery of shell jobs an earlier run left unfinished. Both read only the monitor list. |
+| **Monitor list** | The `<workspace>/monitor/` folder: one entry per nonterminal runtime record and per shell job AIIX still owes something (unfinished, or finished with an undelivered notice). Startup reads only these entries. |
+| **Open session** | A session a frontend created or resumed in this process. Only open sessions receive job completion notices; others keep them until opened. |
 | **Retention** | Background deletion of terminal records and inactive classified artifacts only. |
 
 ## Context, models, and memory

@@ -198,9 +198,13 @@ runtime record, worker, or operation artifact is published.
   translation stays in model gateway adapters.
 - The frontend may persist secrets in an OS vault. The backend stores raw provider
   credentials only in `InMemorySecretStore`; do not write or emit them.
-- Startup recovery runs before runtime admission. Stable agent hosts are recreated,
-  healthy detached jobs are reattached, and unfinished subagents are marked lost
-  without replay.
+- Startup recovery runs before runtime admission and reads only the monitor list
+  (`<workspace>/monitor/`, one entry per unfinished runtime record or owed shell
+  job), never the records or spools. Stable agent hosts are recreated and unfinished
+  subagents are marked lost without replay. Shell jobs an earlier run left unfinished
+  are recovered or discarded only on the user's answer (`request.shell_jobs.recover`);
+  job completion notices reach only sessions a frontend created or resumed in this
+  process, and expire after `core.shell.notice_expiry_days`.
 - Retention may delete only terminal records and manifest-classified inactive
   artifacts in flat session or workspace temp roots. Live work and pending
   completion notifications are protected.
@@ -330,6 +334,8 @@ Focused architecture checks:
 - iteration limit (evidence, self-check, user-approved extension, stuck
   hand-back): `test_iteration_limit.py`
 - shell/background work: `test_shell_jobs.py`, `test_async_runtime_inputs.py`
+- monitor list (runtime and job entries, startup recover/discard question, notice
+  delivery to open sessions, expiry, seeding): `test_job_monitor.py`
 - providers: `test_model_selection.py`, `test_openai_gateways.py`,
   `test_anthropic_gateway.py`
 - frontends: `test_cli_mock_stream.py`, `test_cli_interrupt.py`,

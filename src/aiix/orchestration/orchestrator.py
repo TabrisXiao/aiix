@@ -75,6 +75,8 @@ from aiix.orchestration.event_contract import (
     Source,
     ToolExec,
     ToolConfirm,
+    ShellJobRecovery,
+    ShellJobRecoveryStatus,
     TempCleanupRequest,
     TempStorageStatus,
     WorkspaceStatus,
@@ -632,6 +634,7 @@ class Orchestrator(AiixUnit):
             InboundDataType.RUNTIME_SUBSCRIBE: self._handle_runtime_subscribe,
             InboundDataType.TEMP_STATUS_REQUEST: self._handle_temp_status,
             InboundDataType.TEMP_CLEANUP: self._handle_temp_cleanup,
+            InboundDataType.SHELL_JOBS_RECOVER: self._handle_shell_jobs_recover,
             InboundDataType.COST_TODAY: self._handle_cost_today,
         }
         handler = handlers.get(package.data_type)
@@ -1272,14 +1275,13 @@ class Orchestrator(AiixUnit):
         )
         try:
             # Recovery, then rehydration, in that order and in one place. Reconciling
-            # refuses to run once any runtime exists, so it has to precede the hosts;
-            # and reattached jobs report to parents that must exist, so the hosts have
-            # to precede any traffic. This is the only composition that owns runtimes,
-            # which is why it is the only one that recovers.
+            # refuses to run once any runtime exists, so it has to precede the hosts.
+            # This is the only composition that owns runtimes, which is why it is the
+            # only one that recovers. Shell jobs are not recovered here: a session's
+            # jobs are recovered on request (`shell_job_recover`).
             from aiix.bootstrap import recover_startup_runtimes
 
             recover_startup_runtimes(
-                shell_execution=context.shell_execution,
                 runtime_registry=context.runtime_registry,
                 runtimes=context.storage.runtimes,
                 session_service=context.session_service,
@@ -1291,6 +1293,9 @@ class Orchestrator(AiixUnit):
             self._ensure_internet_runtime()
             self._ensure_memory_runtime()
             context.shell_execution.set_result_sink(self._submit_background_result)
+            # The monitor list, read once: jobs an earlier run left unfinished wait
+            # for the user's decision (`request.shell_jobs.recover`).
+            pending_job_recovery = context.shell_execution.prepare_startup()
         except Exception as exc:  # noqa: BLE001
             context.stop()
             self._workspace = None
@@ -1320,6 +1325,7 @@ class Orchestrator(AiixUnit):
                 status="ready",
                 root=str(workspace.root),
                 paths=workspace.to_dict(),
+                pending_job_recovery=pending_job_recovery,
             ),
         )
 
@@ -1374,22 +1380,40 @@ class Orchestrator(AiixUnit):
         )
 
     def _handle_temp_status(self, request: PortPackage) -> None:
-        """Report temp usage so the frontend can ask before broad cleanup."""
+        """Report temp usage so the frontend can ask before broad cleanup.
 
-        snapshot = self._ctx.runtime_retention.temp_status()
-        self._accept(request, "Temp storage status ready.")
-        self._reply(
-            request,
-            FrontendDataType.TEMP_STORAGE_STATUS,
-            TempStorageStatus(
-                total_bytes=snapshot.total_bytes,
-                reclaimable_bytes=snapshot.reclaimable_bytes,
-                limit_bytes=snapshot.limit_bytes,
-                cleanup_confirmation_required=(
-                    snapshot.cleanup_confirmation_required
+        Measuring walks every temp root, so it runs off the dispatch thread: every
+        session start asks for it, and requests behind it (the startup secret
+        status) must not wait for the walk. The report closes the request when done.
+        """
+
+        retention = self._ctx.runtime_retention
+        self._accept(request, "Temp storage status requested.")
+
+        def report() -> None:
+            try:
+                snapshot = retention.temp_status()
+            except Exception as exc:  # noqa: BLE001
+                self._reject(
+                    request,
+                    f"Temp storage status failed: {exc}",
+                    code="REQUEST_FAILED",
+                )
+                return
+            self._reply(
+                request,
+                FrontendDataType.TEMP_STORAGE_STATUS,
+                TempStorageStatus(
+                    total_bytes=snapshot.total_bytes,
+                    reclaimable_bytes=snapshot.reclaimable_bytes,
+                    limit_bytes=snapshot.limit_bytes,
+                    cleanup_confirmation_required=(
+                        snapshot.cleanup_confirmation_required
+                    ),
                 ),
-            ),
-        )
+            )
+
+        threading.Thread(target=report, name="aiix-temp-status", daemon=True).start()
 
     def _handle_cost_today(self, request: PortPackage) -> None:
         """Report today's organization spend from each provider's admin cost API.
@@ -1458,6 +1482,33 @@ class Orchestrator(AiixUnit):
                 reclaimed_bytes=snapshot.reclaimed_bytes,
                 deleted_artifacts=snapshot.deleted_artifacts,
             ),
+        )
+
+    def _handle_shell_jobs_recover(self, request: PortPackage) -> None:
+        """Recover or discard the unfinished jobs found at startup, as the user chose."""
+
+        payload = request.payload
+        decision = getattr(payload, "decision", None)
+        if not isinstance(payload, ShellJobRecovery) or decision not in {
+            "recover",
+            "discard",
+        }:
+            self._reject(
+                request,
+                "Field 'decision' must be 'recover' or 'discard'.",
+                code="INVALID_REQUEST",
+            )
+            return
+        shell_execution = self._ctx.shell_execution
+        if decision == "recover":
+            counts = shell_execution.recover_pending()
+        else:
+            counts = shell_execution.discard_pending()
+        self._accept(request, "Shell job recovery completed.")
+        self._reply(
+            request,
+            FrontendDataType.SHELL_JOBS_RECOVERY,
+            ShellJobRecoveryStatus(decision=decision, **counts),
         )
 
     # -- Frontend runtime controls ---------------------------------------------
@@ -1795,6 +1846,8 @@ class Orchestrator(AiixUnit):
             ),
             session_id=session.session_id,
         )
+        # A frontend now shows this session, so its job notices are delivered.
+        self._ctx.shell_execution.open_session(session.session_id)
 
     def _handle_session_list(self, request: PortPackage) -> None:
         """Return newest-first summaries of all durable sessions."""
@@ -1931,6 +1984,9 @@ class Orchestrator(AiixUnit):
             ),
             session_id=session_id,
         )
+        # After the reply, so the restored history renders before anything a waiting
+        # notice wakes: completions held while the session was closed arrive now.
+        self._ctx.shell_execution.open_session(session_id)
 
     def _handle_session_config_update(self, request: PortPackage) -> None:
         """Merge a validated configuration update into an existing session."""

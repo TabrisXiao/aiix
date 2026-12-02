@@ -337,6 +337,11 @@ def build_application(
         storage.layout.temp_artifact_root,
         storage.layout.iter_temp_artifact_roots,
         runtime_registry,
+        monitor_dir=storage.layout.monitor_dir,
+        notice_expiry_days=_positive_float(
+            resolved_shell_defaults.get("notice_expiry_days"),
+            10.0,
+        ),
         monitor_interval_seconds=_positive_float(
             resolved_shell_defaults.get("monitor_interval_seconds"),
             0.1,
@@ -389,7 +394,8 @@ def build_application(
             else None
         )
     )
-    runtime_retention.cleanup()
+    # No pass here: the janitor's first pass runs after its initial delay, off the
+    # startup path.
     runtime_retention.start()
     if model_gateway is not None:
         resolved_model_gateway: ModelGateway = model_gateway
@@ -784,33 +790,31 @@ def build_orchestrator(
 
 def recover_startup_runtimes(
     *,
-    shell_execution: "ShellJobManager",
     runtime_registry: RuntimeRegistry,
     runtimes: "RuntimeRepository",
     session_service: SessionService,
 ) -> None:
-    """Reconcile every runtime left behind by a previous process, in order.
+    """Reconcile every runtime record left behind by a previous process, in order.
 
-    The order is the whole content of this function, and none of it is arbitrary:
-
-    1. **Ask what is still alive first.** Each revivable kind inspects its own durable
-       state and returns the work whose external process genuinely survived. This must
-       precede reconciliation, which would otherwise declare it lost.
-    2. **Reconcile the record list**, exempting those. Everything else nonterminal
-       belongs to a dead process and becomes `lost`. This must happen before any
-       runtime is created -- `reconcile_startup` enforces that itself.
-    3. **Record the reconciliation** so the session history shows what was repaired.
-    4. **Reattach** the survivors, recreating monitors for processes still running.
-    5. **Report the losses** to the runtimes that were waiting on them, so an agent is
+    1. **Reconcile the record list.** Every nonterminal record belongs to a dead
+       process and becomes `lost`. This must happen before any runtime is created --
+       `reconcile_startup` enforces that itself.
+    2. **Record the reconciliation** so the session history shows what was repaired.
+    3. **Report the losses** to the runtimes that were waiting on them, so an agent is
        not left holding a request that can never close.
+
+    Durable shell jobs are not runtimes and are deliberately not recovered here.
+    Their supervisors may outlive AIIX, but scanning every session's spools on every
+    launch made startup cost grow with history. A session's jobs are recovered on
+    request instead (`ShellJobManager.recover_session`, the `shell_job_recover`
+    tool), when the user or the main agent sees a job whose completion never came.
 
     Session *hosts* are deliberately not rehydrated here. Recreating an agent runtime
     needs the orchestrator's turn executor, which does not exist at this layer, so the
     Orchestrator does it immediately after this returns -- and after, not before,
-    because step 2 refuses to run once any runtime exists.
+    because step 1 refuses to run once any runtime exists.
     """
 
-    shell_execution.prepare_startup_recovery()
     reconciliation = runtime_registry.reconcile_startup()
     session_service.record_runtime_reconciliation(reconciliation)
     _close_orphaned_background_work(reconciliation, runtimes, session_service)

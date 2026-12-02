@@ -102,7 +102,8 @@
       "stale_after_seconds": 10.0,
       "cancel_grace_seconds": 5.0,
       "default_max_runtime_seconds": null,
-      "result_tail_bytes": 32768
+      "result_tail_bytes": 32768,
+      "notice_expiry_days": 10
     },
     "internet": {
       "enabled": true,
@@ -139,6 +140,7 @@
       "max_requests_per_runtime": 64,
       "retention": {
         "cleanup_interval_seconds": 300.0,
+        "initial_delay_seconds": 60.0,
         "terminal_record_max_age_days": 90.0,
         "terminal_records_per_session": 1000,
         "terminal_records_global": 10000,

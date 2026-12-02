@@ -25,6 +25,9 @@ class RuntimeRetentionPolicy:
     """Configure terminal-record retention and reserved-temp disk quotas."""
 
     cleanup_interval_seconds: float = 300.0
+    # The first pass waits this long after start, so a launch never competes with a
+    # janitor scan of every temp root. Zero cleans at once.
+    initial_delay_seconds: float = 60.0
     terminal_record_max_age_days: float | None = 90.0
     terminal_records_per_session: int | None = 1000
     terminal_records_global: int | None = 10000
@@ -51,6 +54,14 @@ class RuntimeRetentionPolicy:
                 return fallback
             return value if value > 0 else fallback
 
+        def nonnegative_float(name: str) -> float:
+            fallback = float(getattr(defaults, name))
+            try:
+                value = float(raw.get(name, fallback))
+            except (TypeError, ValueError):
+                return fallback
+            return value if value >= 0 else fallback
+
         def optional_float(name: str) -> float | None:
             value = raw.get(name, getattr(defaults, name))
             if value is None:
@@ -73,6 +84,7 @@ class RuntimeRetentionPolicy:
 
         return cls(
             cleanup_interval_seconds=positive_float("cleanup_interval_seconds"),
+            initial_delay_seconds=nonnegative_float("initial_delay_seconds"),
             terminal_record_max_age_days=optional_float(
                 "terminal_record_max_age_days"
             ),
@@ -367,8 +379,15 @@ class RuntimeRetentionManager:
         return report
 
     def _run(self) -> None:
-        """Clean immediately, then on interval or explicit wakeups."""
+        """Clean after the initial delay, then on interval or explicit wakeups.
 
+        Wakeups during the delay (startup recovery marks old records lost, each of
+        which asks for cleanup) fold into that first pass instead of starting one.
+        """
+
+        if self._stop.wait(timeout=self.policy.initial_delay_seconds):
+            return
+        self._wake.clear()
         while not self._stop.is_set():
             try:
                 self.cleanup()

@@ -36,6 +36,7 @@ class ShellJobStore:
         artifact_root_for_session: Callable[[str | None], Path],
         iter_artifact_roots: Callable[[], Iterable[Path]],
         *,
+        monitor_dir: Path,
         heartbeat_interval_seconds: float = 1.0,
         stale_after_seconds: float = 10.0,
         result_tail_bytes: int = 32768,
@@ -44,6 +45,8 @@ class ShellJobStore:
 
         self._artifact_root_for_session = artifact_root_for_session
         self._iter_artifact_roots = iter_artifact_roots
+        self._monitor_dir = monitor_dir
+        self._entry_lock = threading.RLock()
         self._job_paths: dict[str, Path] = {}
         self.heartbeat_interval_seconds = max(0.25, heartbeat_interval_seconds)
         # Never call a job stale before it has had a chance to beat twice. A tighter
@@ -120,15 +123,19 @@ class ShellJobStore:
         resolved = path.resolve()
         if not self._is_direct_artifact(resolved.parent):
             raise ShellJobError("Shell job path escapes the jobs root.")
-        payload = self.read_json_required(resolved)
+        return self._validated(self.read_json_required(resolved), resolved.parent)
+
+    def _validated(self, payload: dict[str, Any], job_dir: Path) -> dict[str, Any]:
+        """Validate one manifest read from `job_dir` and remember where it lives."""
+
         if int(payload.get("schema_version", 0)) != SHELL_JOB_SCHEMA_VERSION:
             raise ShellJobError("Unsupported shell job schema version.")
         signature = str(payload.get("signature", ""))
-        if not _SIGNATURE.fullmatch(signature) or resolved.parent.name != signature:
+        if not _SIGNATURE.fullmatch(signature) or job_dir.name != signature:
             raise ShellJobError("Invalid shell job signature identity.")
         if str(payload.get("kind")) != "shell_job":
             raise ShellJobError("Artifact is not a shell job.")
-        self._job_paths[signature] = resolved.parent
+        self._job_paths[signature] = job_dir
         if str(payload.get("status")) not in {
             "queued",
             "starting",
@@ -146,6 +153,7 @@ class ShellJobStore:
             self.job_dir(str(manifest["signature"])) / "manifest.json",
             manifest,
         )
+        self.settle_entry(manifest)
 
     def require_session_job(self, signature: str, session_id: str) -> dict[str, Any]:
         """Return a manifest only when it belongs to the asking session."""
@@ -259,6 +267,125 @@ class ShellJobStore:
             current["notification"] = notification
             current["updated_at"] = utc_now_iso()
             self.write_json(path, current)
+            self.settle_entry(current)
+
+    # -- Monitor list -----------------------------------------------------------
+    #
+    # One small entry per job AIIX still owes something: `open` while the job is
+    # unfinished, `awaiting_delivery` once it finished but its detached completion
+    # notice has not reached its agent. Startup reads only these entries, so its
+    # cost follows the open jobs rather than every spool ever written. Only AIIX
+    # writes them, never a supervisor: an entry means "AIIX must still act".
+
+    def _entry_path(self, signature: str) -> Path:
+        if not _SIGNATURE.fullmatch(signature):
+            raise ShellJobError("Invalid shell job signature.")
+        return self._monitor_dir / f"job.{signature}.json"
+
+    def entries(self) -> list[dict[str, Any]]:
+        """Return every job entry in the monitor list, in a stable order."""
+
+        if not self._monitor_dir.is_dir():
+            return []
+        entries: list[dict[str, Any]] = []
+        for path in sorted(self._monitor_dir.glob("job.*.json")):
+            signature = path.name[len("job.") : -len(".json")]
+            payload = self.read_json_optional(path)
+            if (
+                payload is not None
+                and _SIGNATURE.fullmatch(signature)
+                and str(payload.get("signature")) == signature
+            ):
+                entries.append(payload)
+        return entries
+
+    def open_entry(self, signature: str, session_id: str, *, detached: bool) -> None:
+        """List a job as open before its spool or supervisor exists."""
+
+        with self._entry_lock:
+            self._monitor_dir.mkdir(parents=True, exist_ok=True)
+            self.write_json(
+                self._entry_path(signature),
+                {
+                    "signature": signature,
+                    "session_id": session_id,
+                    "detached": detached,
+                    "state": "open",
+                    "owner_pid": os.getpid(),
+                    "finished_at": None,
+                },
+            )
+
+    def remove_entry(self, signature: str) -> None:
+        """Drop one job from the monitor list."""
+
+        with self._entry_lock:
+            self._entry_path(signature).unlink(missing_ok=True)
+
+    def settle_entry(
+        self,
+        manifest: dict[str, Any],
+        *,
+        owner_pid: int | None = None,
+    ) -> None:
+        """Make one job's entry match its manifest; write only on a change.
+
+        Unfinished: `open`. Finished with a pending detached notice:
+        `awaiting_delivery`. Anything else is owed nothing and leaves the list.
+        `owner_pid` defaults to this process for an unfinished job, which only the
+        process that runs or reattached it writes.
+        """
+
+        signature = str(manifest["signature"])
+        status = str(manifest.get("status"))
+        notification = manifest.get("notification")
+        if status not in SHELL_JOB_TERMINAL_STATUSES:
+            state = "open"
+        elif (
+            bool(manifest.get("detached"))
+            and isinstance(notification, dict)
+            and notification.get("state") == "pending"
+        ):
+            state = "awaiting_delivery"
+        else:
+            self.remove_entry(signature)
+            return
+        desired = {
+            "signature": signature,
+            "session_id": str(manifest.get("session_id") or ""),
+            "detached": bool(manifest.get("detached")),
+            "state": state,
+            "owner_pid": os.getpid() if owner_pid is None else owner_pid,
+            "finished_at": manifest.get("finished_at"),
+        }
+        with self._entry_lock:
+            path = self._entry_path(signature)
+            if self.read_json_optional(path) == desired:
+                return
+            self._monitor_dir.mkdir(parents=True, exist_ok=True)
+            self.write_json(path, desired)
+
+    def seed_entries_once(self) -> None:
+        """Build entries from every stored spool once, for jobs made before them.
+
+        This is the only full scan of the spools, and it runs on the first start
+        with a monitor list. Their owner is unknown, so it is recorded as 0.
+        """
+
+        marker = self._monitor_dir / ".seeded.job"
+        if marker.exists():
+            return
+        listed = {str(entry["signature"]) for entry in self.entries()}
+        for path in self.iter_manifest_paths():
+            # An existing entry is newer knowledge than the spool scan.
+            if path.parent.name in listed:
+                continue
+            try:
+                self.settle_entry(self.read_manifest_path(path), owner_pid=0)
+            except (ShellJobError, TypeError, ValueError):
+                continue
+        self._monitor_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1", encoding="utf-8")
 
     # -- Liveness ---------------------------------------------------------------
 

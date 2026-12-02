@@ -23,6 +23,8 @@ from aiix.unit import AiixUnit
 RecordType = TypeVar("RecordType")
 
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
+_MONITOR_ENTRY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,191}$")
+_MONITOR_KINDS = ("runtime", "job")
 
 
 def resolve_memory_path(path: str | Path) -> Path:
@@ -61,6 +63,10 @@ class FilesystemLayout:
         # artifacts live beside their session record under
         # ``sessions/<session_id>/temp``.
         self.temp_dir = root / "temp"
+        # The monitor list: one small entry per piece of background work that was
+        # started and is not settled yet. Startup reads only this folder to find
+        # what an earlier process left unfinished, never the records or spools.
+        self.monitor_dir = root / "monitor"
         self.dev_act_records_dir = root / "dev_act_records"
         self.module_data_dir = root / "module_data"
 
@@ -74,6 +80,7 @@ class FilesystemLayout:
             self.memory_path.parent,
             self.runtimes_dir,
             self.temp_dir,
+            self.monitor_dir,
             self.dev_act_records_dir,
             self.module_data_dir,
         ):
@@ -140,6 +147,39 @@ class FilesystemLayout:
         if not directory.exists():
             return []
         return sorted(path for path in directory.iterdir() if path.suffix == ".json")
+
+    def monitor_entry_path(self, kind: str, entry_id: str) -> Path:
+        """Return one monitor-list entry: `<kind>.<id>.json` in the monitor folder."""
+
+        if kind not in _MONITOR_KINDS or not _MONITOR_ENTRY_ID.fullmatch(entry_id):
+            raise ValueError(f"Invalid monitor entry: {kind}.{entry_id}")
+        return self.monitor_dir / f"{kind}.{entry_id}.json"
+
+    def list_monitor_entries(self, kind: str) -> list[tuple[str, Path]]:
+        """Return `(id, path)` for every entry of one kind, in a stable order."""
+
+        if kind not in _MONITOR_KINDS:
+            raise ValueError(f"Unknown monitor entry kind: {kind}")
+        if not self.monitor_dir.is_dir():
+            return []
+        prefix = f"{kind}."
+        entries: list[tuple[str, Path]] = []
+        for path in sorted(self.monitor_dir.glob(f"{prefix}*.json")):
+            entry_id = path.name[len(prefix) : -len(".json")]
+            if _MONITOR_ENTRY_ID.fullmatch(entry_id):
+                entries.append((entry_id, path))
+        return entries
+
+    def monitor_seeded(self, kind: str) -> bool:
+        """Return whether one kind's entries were built from the full store once."""
+
+        return (self.monitor_dir / f".seeded.{kind}").exists()
+
+    def mark_monitor_seeded(self, kind: str) -> None:
+        """Record that one kind's entries now cover everything stored before them."""
+
+        self.monitor_dir.mkdir(parents=True, exist_ok=True)
+        (self.monitor_dir / f".seeded.{kind}").write_text("1", encoding="utf-8")
 
     def session_path(self, session_id: str) -> Path:
         """Return the storage path for one session record."""
@@ -384,13 +424,46 @@ class FilesystemRuntimeRepository(RuntimeRepository):
         self._lock = threading.RLock()
 
     def save(self, runtime: RuntimeRecord) -> None:
-        """Create or replace one runtime record."""
+        """Create or replace one runtime record and keep its monitor entry true.
+
+        A nonterminal record has an entry in the monitor list and a terminal one has
+        none, so `list_active` reads only those entries instead of every record.
+        """
 
         with self._lock:
             self._layout.write_json(
                 self._layout.runtime_path(runtime.runtime_id),
                 runtime.to_dict(),
             )
+            self._sync_entry(runtime)
+
+    def _sync_entry(self, record: RuntimeRecord) -> None:
+        """Add or remove one record's monitor entry to match its status."""
+
+        path = self._layout.monitor_entry_path("runtime", record.runtime_id)
+        if record.status in self._TERMINAL_STATUSES:
+            path.unlink(missing_ok=True)
+        elif not path.exists():
+            self._layout.write_json(
+                path,
+                {
+                    "runtime_id": record.runtime_id,
+                    "runtime_kind": record.runtime_kind,
+                    "session_id": record.session_id,
+                },
+            )
+
+    def _ensure_seeded(self) -> None:
+        """Build entries from every stored record once, for records made before them."""
+
+        if self._layout.monitor_seeded("runtime"):
+            return
+        for path in self._layout.list_json_files(self._layout.runtimes_dir):
+            payload = self._layout.read_json(path)
+            record = self._load_payload(payload) if payload is not None else None
+            if record is not None:
+                self._sync_entry(record)
+        self._layout.mark_monitor_seeded("runtime")
 
     def load(self, runtime_id: str) -> RuntimeRecord | None:
         """Load one runtime record if it exists and is valid."""
@@ -418,16 +491,22 @@ class FilesystemRuntimeRepository(RuntimeRepository):
         return list(reversed(_sort_records_by_timestamp(records, "updated_at")))
 
     def list_active(self) -> list[RuntimeRecord]:
-        """Return every nonterminal runtime record."""
+        """Return every nonterminal runtime record, reading only its monitor entries.
+
+        An entry whose record is gone or already terminal is stale (a crash between
+        the two writes) and is removed here.
+        """
 
         with self._lock:
-            records = [
-                record
-                for path in self._layout.list_json_files(self._layout.runtimes_dir)
-                if (payload := self._layout.read_json(path)) is not None
-                if (record := self._load_payload(payload)) is not None
-                and record.status not in self._TERMINAL_STATUSES
-            ]
+            self._ensure_seeded()
+            records: list[RuntimeRecord] = []
+            for runtime_id, entry_path in self._layout.list_monitor_entries("runtime"):
+                payload = self._layout.read_json(self._layout.runtime_path(runtime_id))
+                record = self._load_payload(payload) if payload is not None else None
+                if record is None or record.status in self._TERMINAL_STATUSES:
+                    entry_path.unlink(missing_ok=True)
+                    continue
+                records.append(record)
         return list(reversed(_sort_records_by_timestamp(records, "updated_at")))
 
     def list_all(self) -> list[RuntimeRecord]:
@@ -458,6 +537,9 @@ class FilesystemRuntimeRepository(RuntimeRepository):
                 path.unlink()
             except FileNotFoundError:
                 return False
+            self._layout.monitor_entry_path("runtime", runtime_id).unlink(
+                missing_ok=True
+            )
             return True
 
     @staticmethod

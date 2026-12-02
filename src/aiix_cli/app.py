@@ -147,6 +147,35 @@ def run_cli(
     return _run_batch(client, protocol, bus, orchestrator, effective_log_mode, raw)
 
 
+def _ask_job_recovery(
+    client: GatewayClient,
+    protocol: InterfaceProtocol,
+    read_line,
+    *,
+    interactive: bool,
+) -> bool:
+    """Ask about unfinished jobs from an earlier run; return whether input ended.
+
+    Piped input is the user's script, so it is never consumed by a startup question;
+    that run is told to answer with /jobs.recover instead.
+    """
+
+    if client.pending_job_recovery <= 0:
+        return False
+    if not interactive:
+        client.inbox.note_system(
+            f"sys> {client.pending_job_recovery} background shell job(s) from an "
+            "earlier AIIX run did not finish. Use /jobs.recover to recover or "
+            "discard them."
+        )
+        return False
+    response = protocol.job_recovery_prompt()
+    if response is None:
+        return False
+    _response, end_of_input = _resolve_cli_interaction(protocol, response, read_line)
+    return end_of_input
+
+
 def _run_interactive(
     client: GatewayClient,
     protocol: InterfaceProtocol,
@@ -182,6 +211,7 @@ def _run_interactive(
             renderer,
             read_line,
             clear_screen=_pt_clear,
+            interactive=True,
         )
 
 
@@ -240,6 +270,7 @@ def _run_batch(
         renderer,
         read_line,
         clear_screen=None,
+        interactive=False,
     )
 
 
@@ -251,6 +282,8 @@ def _serve(
     renderer: CliRenderer,
     read_line,
     clear_screen,
+    *,
+    interactive: bool = False,
 ) -> int:
     """Run the session loop: start the orchestrator, handshake, then read + process.
 
@@ -282,6 +315,9 @@ def _serve(
         client.create_session()
         if not renderer._raw:
             _report_api_key_warning(client)
+        # Before the printer starts, so the question owns the terminal.
+        if _ask_job_recovery(client, protocol, read_line, interactive=interactive):
+            return 0
         renderer.set_interactive(True)
         history_provider = getattr(renderer, "conversation_history", None)
         if callable(history_provider):
@@ -390,9 +426,20 @@ def _resolve_cli_interaction(
         try:
             answer = read_line(f"{presentation}\nSelect an option: ")
         except EOFError:
-            return protocol.resolve_confirmation(interaction.interaction_id, False), True
+            # No answer is not a deny: nothing a deny would do runs.
+            return (
+                protocol.resolve_confirmation(
+                    interaction.interaction_id, False, answered=False
+                ),
+                True,
+            )
         except KeyboardInterrupt:
-            return protocol.resolve_confirmation(interaction.interaction_id, False), False
+            return (
+                protocol.resolve_confirmation(
+                    interaction.interaction_id, False, answered=False
+                ),
+                False,
+            )
         option = interaction.option_for_number(answer) or interaction.option_for_value(answer)
         if option is not None:
             break

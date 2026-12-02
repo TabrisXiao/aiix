@@ -52,6 +52,7 @@ from aiix.orchestration.event_contract import (
     SessionCreate,
     SessionConfigUpdate,
     SessionResume,
+    ShellJobRecovery,
     Source,
     WorkspaceInit,
     build_workflow_package,
@@ -119,6 +120,9 @@ class GatewayClient:
         # the orchestrator is *given* it: a frontend has to be able to receive before
         # it can be told the identity it will be addressed by.
         self._inbox = InterfaceInbox()
+        # Unfinished jobs an earlier AIIX run left, as workspace init reported them,
+        # until the user answers the recovery question.
+        self._pending_job_recovery = 0
         # The port identity the orchestrator assigns at `attach()`. Empty until then.
         self._interface_id: str = ""
         # A port back to the orchestrator, taken once attached. None means "submit
@@ -362,13 +366,38 @@ class GatewayClient:
             in {FrontendDataType.WORKSPACE_STATUS, FrontendDataType.ERROR},
         )
         status = self._find(events, FrontendDataType.WORKSPACE_STATUS)
+        self._pending_job_recovery = int(
+            getattr(status.payload, "pending_job_recovery", 0) or 0
+        )
         # `config.json` was prepared up front by `ensure_workspace` before the backend
         # started, so there is nothing to write here — the backend has just loaded it.
         return {
             "status": getattr(status.payload, "status", None),
             "root": getattr(status.payload, "root", None),
             "paths": dict(getattr(status.payload, "paths", {}) or {}),
+            "pending_job_recovery": self._pending_job_recovery,
         }
+
+    @property
+    def pending_job_recovery(self) -> int:
+        """Return how many unfinished earlier jobs still wait for the user's answer."""
+
+        return self._pending_job_recovery
+
+    def recover_shell_jobs(self, decision: str) -> str:
+        """Send the user's answer about earlier unfinished jobs (non-blocking).
+
+        `recover` reattaches or settles them; `discard` stops and deletes them. The
+        result renders from `signal.shell_jobs.recovery`.
+        """
+
+        if decision not in {"recover", "discard"}:
+            raise InterfaceError("Shell job recovery decision must be recover or discard.")
+        self._pending_job_recovery = 0
+        return self._submit_runtime_request(
+            InboundDataType.SHELL_JOBS_RECOVER,
+            ShellJobRecovery(decision=decision),
+        )
 
     def create_session(self, workspace: str | None = None) -> str:
         """Create one session and remember its id (blocking; startup only).
@@ -946,26 +975,38 @@ class GatewayClient:
         wait_timeout = self._config.request_timeout if timeout is None else timeout
         deadline = time.monotonic() + wait_timeout
         replies: list[PortPackage] = []
-        while time.monotonic() < deadline:
-            item = self._inbox.poll(timeout=deadline - time.monotonic())
-            if item is None:
-                continue
-            if not isinstance(item, PortPackage):
-                # Startup is quiet; ignore frontend-local chrome (e.g. the trace of
-                # the request we just noted).
-                continue
-            if item.signature != request.signature:
-                continue
-            replies.append(item)
-            if item.data_type is FrontendDataType.ERROR:
-                raise InterfaceError(
-                    str(getattr(item.payload, "message", "Unknown orchestrator error."))
-                )
-            if stop_when(item):
-                return replies
-        raise InterfaceError(
-            f"Timed out waiting for a reply to {request.data_type.value}."
-        )
+        # Packages for other work are set aside, not dropped: a resumed session's
+        # waiting job notice can wake a turn during startup, and the renderer that
+        # starts afterwards must still see that turn from its first package.
+        held: list[PortPackage] = []
+        try:
+            while time.monotonic() < deadline:
+                item = self._inbox.poll(timeout=deadline - time.monotonic())
+                if item is None:
+                    continue
+                if not isinstance(item, PortPackage):
+                    # Ignore frontend-local chrome (e.g. the trace of the request
+                    # we just noted).
+                    continue
+                if item.signature != request.signature:
+                    held.append(item)
+                    continue
+                replies.append(item)
+                if item.data_type is FrontendDataType.ERROR:
+                    raise InterfaceError(
+                        str(
+                            getattr(
+                                item.payload, "message", "Unknown orchestrator error."
+                            )
+                        )
+                    )
+                if stop_when(item):
+                    return replies
+            raise InterfaceError(
+                f"Timed out waiting for a reply to {request.data_type.value}."
+            )
+        finally:
+            self._inbox.requeue_front(held)
 
     @staticmethod
     def _secret_status(packages: list[PortPackage]) -> dict[str, Any]:

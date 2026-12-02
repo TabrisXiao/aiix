@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -264,6 +265,35 @@ def main() -> int:
             pass
         else:
             raise AssertionError("Runtime repository deletion accepted a path escape.")
+
+        # The janitor's first pass waits out its initial delay, off the startup
+        # path; a wake during the delay folds into that single first pass.
+        passes: list[float] = []
+        delayed = RuntimeRetentionManager(
+            repository,
+            storage.layout.iter_temp_artifact_roots,
+            RuntimeRetentionPolicy(cleanup_interval_seconds=60, initial_delay_seconds=0.4),
+        )
+        delayed.cleanup = lambda: passes.append(time.monotonic())  # type: ignore[method-assign]
+        started = time.monotonic()
+        delayed.start()
+        delayed.request_cleanup()
+        time.sleep(0.2)
+        assert passes == [], "retention cleaned before its initial delay"
+        deadline = time.monotonic() + 3.0
+        while not passes and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(passes) == 1, passes
+        assert passes[0] - started >= 0.35, passes[0] - started
+        time.sleep(0.2)
+        assert len(passes) == 1, "a wake during the delay started a second pass"
+        delayed.stop()
+        assert RuntimeRetentionPolicy.from_dict({}).initial_delay_seconds == 60.0
+        assert (
+            RuntimeRetentionPolicy.from_dict({"initial_delay_seconds": 0}).initial_delay_seconds
+            == 0.0
+        )
+        print("retention waits out its initial delay: ok")
 
         print("runtime retention and artifact quota checks passed")
         return 0

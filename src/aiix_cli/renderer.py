@@ -18,6 +18,7 @@ from typing import Any, TextIO
 from aiix.orchestration.event_contract import SessionCreate, Source, payload_to_dict
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix_interface.cost_report import format_cost_report
+from aiix_interface.job_recovery import format_job_recovery
 from aiix_interface.interaction import confirmation_interaction
 from aiix_interface.output_format import format_agent_text
 
@@ -621,6 +622,12 @@ class CliRenderer:
                     f"temp> limit reached: {total} byte(s), {reclaimable} safely "
                     "reclaimable. Run /temp.cleanup to review deletion."
                 )
+            return
+
+        if event.data_type is InterfaceEndpoint.PortDataType.SHELL_JOBS_RECOVERY:
+            self._write_system_message(
+                "jobs> " + format_job_recovery(payload_to_dict(payload))
+            )
             return
 
         if event.data_type is InterfaceEndpoint.PortDataType.COST_REPORT:

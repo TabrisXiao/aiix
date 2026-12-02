@@ -99,6 +99,21 @@ class InterfaceInbox:
             )
         )
 
+    def requeue_front(self, items: list[Any]) -> None:
+        """Put items a startup request set aside back at the head, in their order.
+
+        A blocking startup request drains this inbox looking for its own reply.
+        Anything else it meets (a turn that a resumed session's waiting notice woke,
+        for example) belongs to the renderer that starts afterwards.
+        """
+
+        if not items:
+            return
+        with self._items.mutex:
+            self._items.queue.extendleft(reversed(items))
+            self._items.unfinished_tasks += len(items)
+            self._items.not_empty.notify(len(items))
+
     # -- Frontend-local chrome --------------------------------------------------
 
     def notice(self, kind: str, payload: Any = None) -> None:

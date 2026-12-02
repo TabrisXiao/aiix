@@ -21,6 +21,7 @@ from aiix.orchestration.event_contract import Source, TaskFlowUpdated
 from aiix.orchestration.ports import InterfaceEndpoint, PortPackage
 from aiix_interface import RenderNotice
 from aiix_interface.cost_report import format_cost_report
+from aiix_interface.job_recovery import format_job_recovery
 from aiix_interface.output_format import format_agent_text
 from aiix_tui.transcript import SelectableRichLog, Transcript, prefixed_renderable
 from aiix_tui.views.contract import InterfaceView, ViewHost
@@ -421,6 +422,9 @@ class BaseView(InterfaceView):
                     f"temp limit reached: {total} byte(s), {reclaimable} safely "
                     "reclaimable; run /temp.cleanup to review deletion"
                 )
+            return
+        if message_type == "signal.shell_jobs.recovery":
+            self._system("jobs: " + format_job_recovery(data))
             return
         if message_type == "signal.tool.failed":
             label, _ = self._describe_tool(data)

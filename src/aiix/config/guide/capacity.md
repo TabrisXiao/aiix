@@ -17,6 +17,7 @@ Concurrency limits:
 Internet limits are in `core.internet` (see `internet`).
 
 Retention, `core.runtime.retention`: `cleanup_interval_seconds` (300),
+`initial_delay_seconds` (60; the first pass after AIIX starts),
 `terminal_record_max_age_days` (90), `terminal_records_per_session` (1000),
 `terminal_records_global` (10000), `operation_artifact_max_age_days` (14),
 `operation_artifact_max_bytes` (512 MiB), `job_artifact_max_age_days` (30),

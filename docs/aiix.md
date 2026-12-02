@@ -66,13 +66,18 @@ The frontend startup sequence is:
    composes storage, session/config services, memory and triage, model adapters,
    enabled feature modules, tools, runtime registry/scheduler/retention, shell
    execution, and subagent support.
-6. Startup recovery classifies old runtime records and durable job manifests before
-   any new runtime is admitted.
+6. Startup recovery reads only the monitor list (`<workspace>/monitor/`, §11): old
+   runtime records are classified before any new runtime is admitted, and shell jobs
+   an earlier run left unfinished are counted in `signal.workspace.status`
+   (`pending_job_recovery`) for the user to recover or discard.
 7. Non-stopped sessions receive fresh session-lifetime agent runtime wrappers.
 8. One orchestrator-owned shell execution runtime and one isolated internet access
    runtime are created for the whole process.
 9. The frontend performs status/session startup requests, checks temp capacity, then starts its single
-   inbox consumer.
+   inbox consumer. When `pending_job_recovery` is positive it asks the user, through
+   the shared confirmation contract, whether to recover those jobs and sends the
+   answer as `request.shell_jobs.recover` (`recover` or `discard`); closing without
+   an answer leaves them for the next start.
 
 `ApplicationContext` owns the dependency graph and lifecycle ordering. Its
 `start()` and `stop()` methods provide a common lifecycle boundary for the
@@ -591,6 +596,13 @@ A main-agent turn yields back to its frontend after this acknowledgement. A suba
 turn does not: its job remains addressed to that child until completion or an
 explicit durable `yield_control` handoff.
 
+Every job has a monitor-list entry (§11) from before its spool exists until AIIX owes
+it nothing: a foreground job's entry leaves when it finishes, a detached job's once
+its completion notice is delivered. Notices go only to sessions a frontend created or
+resumed in this process; another session's notice waits, with its entry in state
+`awaiting_delivery`, until that session is opened, and is withdrawn as `expired`
+after `core.shell.notice_expiry_days` (default 10).
+
 Status, wait, read, and cancel are ordinary `TOOL_EXEC` calls to the same shared
 runtime and invoke its owned manager directly; there is no per-job port or internal
 self-addressing hop. Cancelling one signature cannot cancel the shared runtime or
@@ -1104,25 +1116,43 @@ has changed the catalog. See `docs/xlibrary-design.md`.
 
 ## 11. Recovery and retention
 
-Recovery runs exactly once during workspace initialization and before any runtime is
-created:
+Startup never scans runtime records or job spools. It reads the **monitor list**,
+`<workspace>/monitor/`: one small file per piece of unfinished background work,
+`runtime.<runtime_id>.json` for each nonterminal runtime record and
+`job.<signature>.json` for each shell job AIIX still owes something. Entries are
+written by their owners (the filesystem runtime repository on every record save, the
+shell job store on every manifest write it makes) and are created and deleted
+atomically, so processes sharing a workspace never rewrite a shared list. An entry
+whose work turns out to be settled is dropped when read, so a crash between the two
+writes repairs itself. On the first start with a monitor list, each kind is seeded once
+from the full store (`.seeded.<kind>`).
 
-1. `ShellJobManager` inspects manifests, restores leases for healthy supervisors,
-   reconciles terminal result files, and marks vanished work lost.
-2. The registry marks every other nonterminal runtime record from the previous
-   process `lost`.
-3. Reconciliation metadata is written to the relevant sessions.
-4. The shared `ShellExecutionRuntime` starts one manager loop over recovered jobs.
-5. Lost child work is recorded as a deterministic parent transcript update.
-6. Stable agent hosts are recreated as fresh idle wrappers; old inference is never
+Recovery runs during workspace initialization and before any runtime is created:
+
+1. The registry marks every nonterminal runtime record from the previous process
+   `lost`, reading only `runtime.*` entries.
+2. Reconciliation metadata is written to the relevant sessions.
+3. Lost child work is recorded as a deterministic parent transcript update.
+4. Stable agent hosts are recreated as fresh idle wrappers; old inference is never
    replayed.
-7. Durable job completions that occurred while AIIX was down are dispatched once.
+5. `ShellJobManager.prepare_startup` reads the `job.*` entries. Pending notices older
+   than `core.shell.notice_expiry_days` are withdrawn (`expired`). An `open` entry
+   whose `owner_pid` is gone is unfinished work of an earlier run and is reported as
+   `pending_job_recovery`; an entry owned by another live AIIX process is left alone.
+6. The frontend asks the user. `recover` restores leases for healthy supervisors,
+   settles jobs whose supervisor wrote a final result, and marks the rest `lost`;
+   `discard` terminates their process trees, closes them as `cancelled` with any
+   notice withdrawn, and deletes their spools. No answer changes nothing.
+7. Completion notices are delivered only to sessions a frontend created or resumed in
+   this process (on resume, after `info.session.resumed`), never to the others.
 
 Session recovery also marks interrupted direct tool calls, active turns, and pending
 tool confirmations explicitly. It does not silently resume a model call or repeat a
 side effect.
 
-`RuntimeRetentionManager` performs best-effort cleanup on a background thread. It may
+`RuntimeRetentionManager` performs best-effort cleanup on a background thread. Its
+first pass waits `initial_delay_seconds` (default 60) after start, so a launch never
+competes with it; cleanup requests during that delay fold into the first pass. It may
 delete only terminal runtime records and manifest-classified inactive artifacts in
 the flat session or workspace temp roots. Live runtime IDs, active operation paths,
 nonterminal/corrupt jobs, and pending completion notifications are protected.
@@ -1295,8 +1325,10 @@ The implementation relies on these rules:
   results and child work events are never published to frontends.
 - Durable runtime status describes executor lifecycle, not work success or failure.
 - Subagent inference is never replayed after a crash.
-- Detached jobs are reattached only when their supervisor and heartbeat prove they
-  survived.
+- Startup reads only the monitor list. Earlier unfinished jobs are recovered or
+  discarded only on the user's answer, and are reattached only when their
+  supervisor and heartbeat prove they survived.
+- Job completion notices reach only sessions a frontend opened in this process.
 - Provider translation stays behind model adapters; runtime code consumes canonical
   inference structures.
 - Raw secrets never enter normal storage or observability output.
@@ -1449,6 +1481,8 @@ The most architecture-relevant checks are:
 - subagent isolation/lifecycle: `scripts/test_subagent_context.py`,
   `scripts/test_subagent_runtime.py`, `scripts/test_subagent_yield.py`,
   `scripts/test_multi_agent_session.py`;
+- monitor list, startup job recovery question, and notice delivery:
+  `scripts/test_job_monitor.py`;
 - shell durability and asynchronous input: `scripts/test_shell_jobs.py`,
   `scripts/test_async_runtime_inputs.py`;
 - model adapters: `scripts/test_openai_gateways.py`,
