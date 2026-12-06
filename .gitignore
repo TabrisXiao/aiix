@@ -13,3 +13,7 @@ data/
 !/thoughts.md
 !/refactor.md
 !/updates.md
+
+# Local chat transcripts and context dumps
+chat*.txt
+ctx*.json
