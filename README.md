@@ -270,3 +270,7 @@ python scripts\test_subagent_context.py
 - dev plan: [docs/dev.md](C:/Users/Tabris/project/aiix/docs/dev.md)
 - subagent system: [docs/subagent.md](C:/Users/Tabris/project/aiix/docs/subagent.md)
 - smoke-test notes: [docs/smoke-test.md](C:/Users/Tabris/project/aiix/docs/smoke-test.md)
+
+## License
+
+AIIX is licensed under the [Apache License, Version 2.0](LICENSE).
