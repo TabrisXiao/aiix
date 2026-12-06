@@ -6,7 +6,7 @@ and tests before relying on older planning notes.
 
 ## Project overview
 
-AIIX is a Python 3.11+ local AI agent assistant. The CLI and Textual TUI are thin
+AIIX is a Python 3.14+ local AI agent assistant. The CLI and Textual TUI are thin
 frontends over one in-process backend. The backend owns workspace composition,
 sessions, model inference, tools, runtime lifecycle, recovery, storage, and resource
 admission.

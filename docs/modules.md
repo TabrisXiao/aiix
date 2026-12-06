@@ -709,7 +709,7 @@ memory-module/
 id = "memory"
 version = "1.0.0"
 module-api = "1"
-requires-aiix = ">=0.1,<1"
+requires-aiix = ">=1,<2"
 entrypoint = "module.py:create_module"
 ```
 
@@ -722,13 +722,13 @@ A Python package can keep its AIIX metadata in `pyproject.toml`:
 
 ```toml
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "aiix-memory"
 version = "1.0.0"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 
 [project.entry-points."aiix.modules"]
 memory = "aiix_memory:create_module"
@@ -736,7 +736,7 @@ memory = "aiix_memory:create_module"
 [tool.aiix.module]
 id = "memory"
 module-api = "1"
-requires-aiix = ">=0.1,<1"
+requires-aiix = ">=1,<2"
 ```
 
 Package installation uses `pip --target` with a private `site-packages` directory

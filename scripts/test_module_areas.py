@@ -342,7 +342,7 @@ def check_live_area() -> None:
         source.mkdir()
         source.joinpath("aiix-module.toml").write_text(
             '[module]\nid = "demoarea"\nversion = "1.0.0"\nmodule-api = "1"\n'
-            'requires-aiix = ">=0.1,<1"\nentrypoint = "module.py:create_module"\n',
+            'requires-aiix = ">=1,<2"\nentrypoint = "module.py:create_module"\n',
             encoding="utf-8",
         )
         source.joinpath("module.py").write_text(DEMO_MODULE, encoding="utf-8")

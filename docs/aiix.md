@@ -7,7 +7,7 @@ terminology is defined in `docs/glossary.md`.
 
 ## 1. System shape
 
-AIIX is a local, backend-first agent assistant for Python 3.11+. The CLI and Textual
+AIIX is a local, backend-first agent assistant for Python 3.14+. The CLI and Textual
 TUI are thin frontends over the same in-process backend. The backend owns sessions,
 agent execution, model routing, tools, runtime lifecycle, persistence, recovery, and
 resource admission.

@@ -193,7 +193,7 @@ def main() -> int:
 id = "demo"
 version = "1.0.0"
 module-api = "1"
-requires-aiix = ">=0.1,<1"
+requires-aiix = ">=1,<2"
 entrypoint = "module.py:create_module"
 ''',
                 encoding="utf-8",
@@ -214,7 +214,7 @@ packaged_demo = "packaged_demo:create_module"
 [tool.aiix.module]
 id = "packaged_demo"
 module-api = "1"
-requires-aiix = ">=0.1,<1"
+requires-aiix = ">=1,<2"
 ''',
                 encoding="utf-8",
             )

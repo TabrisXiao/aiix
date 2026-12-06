@@ -4,7 +4,7 @@
 
 ## Requirements
 
-- Python `3.11+`
+- Python `3.14+`
 - optional: an OpenAI or Anthropic API key for real model calls
 
 ## Install
