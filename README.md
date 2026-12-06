@@ -263,13 +263,16 @@ python scripts\test_subagent_context.py
 
 ## More Design Detail
 
-- architecture: [docs/spec.md](C:/Users/Tabris/project/aiix/docs/spec.md)
+- architecture: [docs/aiix.md](docs/aiix.md)
+- glossary: [docs/glossary.md](docs/glossary.md)
 - event communication contract:
-  [docs/event-communication-contract.md](C:/Users/Tabris/project/aiix/docs/event-communication-contract.md)
-- Interface Protocol: [docs/interface-protocol.md](C:/Users/Tabris/project/aiix/docs/interface-protocol.md)
-- dev plan: [docs/dev.md](C:/Users/Tabris/project/aiix/docs/dev.md)
-- subagent system: [docs/subagent.md](C:/Users/Tabris/project/aiix/docs/subagent.md)
-- smoke-test notes: [docs/smoke-test.md](C:/Users/Tabris/project/aiix/docs/smoke-test.md)
+  [docs/event-communication-contract.md](docs/event-communication-contract.md)
+- Interface Protocol: [docs/interface-protocol.md](docs/interface-protocol.md)
+- feature modules: [docs/modules.md](docs/modules.md)
+- memory: [docs/memory.md](docs/memory.md)
+- subagent system: [docs/subagent.md](docs/subagent.md)
+- dev plan: [docs/dev.md](docs/dev.md)
+- smoke-test notes: [docs/smoke-test.md](docs/smoke-test.md)
 
 ## License
 
