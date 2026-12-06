@@ -1,6 +1,6 @@
 # aiix
 
-`aiix` is a prototype backend for an AI agent assistant. The project is backend-first and includes a Textual TUI plus a CLI for local testing and inspection.
+`aiix` is a local AI agent assistant. One in-process backend owns sessions, model inference, tools, and recovery; the Textual TUI (`aiix`) and the plain CLI (`aiixc`) are thin frontends over it.
 
 ## Requirements
 
@@ -102,7 +102,7 @@ $env:ANTHROPIC_API_KEY="..."
 
 Use `/model` to select a bundled model: `gpt-4.1-mini`, `gpt-5.6-luna`,
 `gpt-5.6-sol`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `claude-sonnet-4-6`,
-`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, or `claude-fable-5-1`. Manage credentials with `/secret`, `/secret.list`,
+`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-1`, or `claude-fable-5-2`. Manage credentials with `/secret`, `/secret.list`,
 `/secret.set <item_name> <value>`, and `/secret.clear <item_name>`. Overwrites
 and clears use a frontend confirmation continuation. An `/api` command
 is not supported.

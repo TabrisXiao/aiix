@@ -520,13 +520,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--api_key",
-        help="Override the OpenAI API key for this session.",
+        help="Override the selected model's API key for this session.",
     )
     parser.add_argument(
         "--raw",
         action="store_true",
         help="Print the protocol's structured JSON (handle_input results and backend "
-        "events) as indented JSON instead of rendered text — a direct visual check.",
+        "events) as indented JSON instead of rendered text, as a direct visual check.",
     )
     parser.add_argument(
         "--load_memory",

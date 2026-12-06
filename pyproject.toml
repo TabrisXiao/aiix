@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aiix"
-version = "0.1.0"
-description = "Prototype backend for the aiix agent assistant."
+version = "1.0.0"
+description = "A local AI agent assistant with a terminal UI and CLI."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

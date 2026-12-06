@@ -293,7 +293,7 @@ def _test_latest_model_request_options() -> None:
     default_payload = gateway.build_request_payload(messages, [])
     assert default_payload["model"] == "claude-opus-5-5"
 
-    for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"):
+    for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"):
         payload = gateway.build_request_payload(messages, [], model=model)
         assert payload["thinking"] == {
             "type": "adaptive",

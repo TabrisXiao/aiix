@@ -33,13 +33,19 @@ DEFAULT_ANTHROPIC_MAX_TOKENS = 64000
 # Models whose thinking blocks are bound to the conversation prefix ("preserved
 # thinking"). Requests opt into dropping a mismatched block instead of failing.
 PRESERVED_THINKING_MODELS = frozenset(
-    {"claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}
+    {
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+    }
 )
 THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 # Models whose classifier refusals can be retried server-side on the model
 # Anthropic recommends for the refusal category. Haiku 5.5 has no fallback.
 SERVER_FALLBACK_MODELS = frozenset(
-    {"claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"}
+    {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"}
 )
 SERVER_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 # Request fields newer than the oldest supported SDK's typed parameters.

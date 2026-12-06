@@ -934,7 +934,7 @@ def _aiix_version() -> str:
     try:
         return importlib.metadata.version("aiix")
     except importlib.metadata.PackageNotFoundError:
-        return "0.1.0"
+        return "1.0.0"
 
 
 def _modules_disabled_by_environment() -> bool:
