@@ -189,16 +189,14 @@ when it is a behavior instruction or is global by class.
 ### 4.2 Topic node (`kind="topic"`)
 
 Today's `TopicNode` becomes the payload: `segments`, `summary`, `completion`,
-`origin`, `stats`, `usage_log`, `exclusion_note`, `candidate_memories`. Status
+`origin`, `stats`, `usage_log`, `exclusion_note`. Status
 `active | folded | archived`. Subtopics from subdivision are contained topics
 (`container_id` = parent topic) — the structural `subtask_of` edges subdivision
 creates today become containment.
 
-New attachments:
-
-- `memory_refs`: memory items retrieved for this topic (key_info, terms, experience),
-  stored as `(class, key, revision)` references, rendered with the node when it is
-  `expanded`.
+Module-owned attachments live under `attachments.modules[owner]`. The default
+memory module stores active-topic IDs, per-input notes and fold candidates
+there. An inactive module's data remains opaque to the topic engine.
 
 Topics carry no tool list: every node, `top_root` included, sees the area's tools
 (§9 G6).
@@ -419,7 +417,7 @@ memory already uses for topics.
   the gateway.
 - **G7 — Topic-related memory has no association today.** Memory items are global
   sliding queues with no topic key; key_info/experience/terms reach the model only by
-  search. A topic's `memory_refs` needs a retrieval trigger (on topic create/return,
+  search. A topic's module attachment needs a retrieval trigger (on topic create/return,
   query with title+abstract through `memory_search`'s matcher), a staleness rule when
   the item is replaced or evicted, and a split of memory classes into global
   (behavior → prompt node) and topical (key_info, experience, terms → topic nodes).

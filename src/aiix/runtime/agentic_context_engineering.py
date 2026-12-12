@@ -27,7 +27,7 @@ from aiix.domain.inference import (
 )
 from aiix.runtime.context_compaction import apply_compaction, apply_graph_skim, compaction_summary_part
 from aiix.runtime.context_lens import apply_lens
-from aiix.runtime.memory import SimpleMemoryService
+from dataclasses import replace
 from aiix.runtime.tool_registry import ToolDefinition
 
 # A prompt file large enough to crowd out the conversation is a mistake, not a
@@ -51,14 +51,12 @@ class AgenticContextEngineer:
         self,
         prompt_collection: PromptCollection | None = None,
         area_registry: AgentAreaRegistry | None = None,
-        memory_service: SimpleMemoryService | None = None,
         module_manager: "ModuleManager | None" = None,
     ) -> None:
         """Store prompt assets and dynamic context contributors."""
 
         self._prompt_collection = prompt_collection or PromptCollection()
         self._area_registry = area_registry or AgentAreaRegistry(self._prompt_collection)
-        self._memory_service = memory_service
         self._module_manager = module_manager
 
     @property
@@ -67,48 +65,15 @@ class AgenticContextEngineer:
 
         return self._prompt_collection
 
-    @property
-    def memory_service(self) -> SimpleMemoryService | None:
-        """Return the memory service this engineer renders memory from."""
+    def memory_event(self, name, *args, default=None):
+        if self._module_manager is None:
+            return default
+        return self._module_manager.memory_event(name, *args, default=default)
 
-        return self._memory_service
-
-    def _topic_memory_part(
-        self,
-        focus: Any,
-        memory_enabled: bool,
-    ) -> PromptPart | None:
-        """Render the focused topic's attached memory, resolved now (G7).
-
-        References are resolved at render time, so an item evicted from its queue
-        since attachment simply drops out instead of rendering stale text.
-        """
-
-        if focus is None or not memory_enabled or not focus.attachments.memory_refs:
-            return None
-        lines: list[str] = []
-        for ref in focus.attachments.memory_refs:
-            item = next(
-                (
-                    candidate
-                    for candidate in self._memory_service.list_items(ref.memory_class)
-                    if candidate.key() == ref.key
-                ),
-                None,
-            )
-            if item is None:
-                continue
-            body = "; ".join(f"{name}: {value}" for name, value in item.to_dict().items() if value)
-            lines.append(f"- [{ref.memory_class}] {body}")
-        if not lines:
-            return None
-        return PromptPart(
-            kind="topic_memory",
-            source=f"memory:topic:{focus.node_id}",
-            content="TOPIC MEMORY (remembered items relevant to this topic):\n"
-            + "\n".join(lines),
-            section="graph",
-        )
+    def input_applied(self, record, session_id, config):
+        if (record.origin == "user" and record.role == "user"
+                and config.get("enable_memory", True)):
+            self.memory_event("input_applied", session_id, record.sys.info_id, record.content)
 
     @staticmethod
     def _load_instruction_prompt(
@@ -192,48 +157,43 @@ class AgenticContextEngineer:
             if area_name
             else self._area_registry.get_default_area(audience)
         )
-        audience_prompt = (
-            "main_agent" if audience == MAIN_AGENT_AUDIENCE else "subagent"
-        )
+        from aiix.modules.contracts import ModuleContextRequest
 
-
-        prompt_parts: list[PromptPart] = [
+        child = audience == SUBAGENT_AUDIENCE
+        behavior = "subagents/report" if child else "behaviors/main_agent"
+        prompt_parts = [
             PromptPart(
-                kind="working_area",
+                kind="behavior_guide" if child else "working_area",
                 source=f"prompt:{area.prompt_name}",
                 content=self._prompt_collection.load_prompt(area.prompt_name),
             ),
-            PromptPart(
-                kind="behavior_guide",
-                source=f"prompt:behaviors/{audience_prompt}",
-                content=self._prompt_collection.load_prompt(
-                    f"behaviors/{audience_prompt}"
-                ),
-            ),
+            PromptPart("behavior_guide", f"prompt:{behavior}", self._prompt_collection.load_prompt(behavior)),
         ]
-        # Remembered behavior preferences belong with the behavior guide rather
-        # than among memory notes: they direct how the agent works.
-        memory_enabled = self._memory_service is not None and bool(
-            session_config.get("enable_memory", True)
-        )
-        if memory_enabled:
-            prompt_parts.append(
-                PromptPart(
-                    kind="behavior_guide",
-                    source="prompt:behaviors/memory",
-                    content=self._prompt_collection.load_prompt("behaviors/memory"),
-                )
-            )
-            behavior_block = self._memory_service.behavior_block(origin.session_id)
-            if behavior_block:
-                prompt_parts.append(
-                    PromptPart(
-                        kind="behavior_guide",
-                        source="memory:behavior",
-                        content=behavior_block,
-                        section="custom",
-                    )
-                )
+        graph_focus = graph.focus_node() if graph is not None else None
+        request = ModuleContextRequest(origin, target, tuple(messages), dict(session_config))
+        memory_parts = ()
+        if "internet" not in area.tool_groups and (
+            audience == SUBAGENT_AUDIENCE or session_config.get("enable_memory", True)
+        ):
+            memory_parts = self.memory_event("context", request, graph_focus, default=())
+        prompt_parts.extend(p for p in memory_parts if p.kind == "behavior_guide")
+        if (graph_focus and audience == MAIN_AGENT_AUDIENCE and self._module_manager
+                and self._module_manager.memory and session_config.get("enable_memory", True)):
+            owner = self._module_manager.memory.module_id
+            notes = graph_focus.attachments.modules.get(owner, {})
+            seen: set[str] = set()
+
+            def with_note(msg):
+                data = notes.get(msg.sys.info_id)
+                if msg.origin != "user" or data is None:
+                    return msg
+                if self._module_manager.memory_hooks.project_note:
+                    data = self.memory_event("project_note", data, seen)
+                if isinstance(data, str) and data.strip():
+                    return replace(msg, content=msg.content + "\n\n" + data[:8192])
+                return msg
+
+            messages = [with_note(msg) for msg in messages]
         instruction_file = self._load_instruction_prompt(
             session_config.get("instruction_prompt"),
             workspace=origin.workspace,
@@ -257,31 +217,10 @@ class AgenticContextEngineer:
                 )
             )
 
-        if memory_enabled:
-            conversation_block = self._memory_service.conversation_block(
-                origin.session_id
-            )
-            if conversation_block:
-                prompt_parts.append(
-                    PromptPart(
-                        kind="injection_note",
-                        source="memory:conversation",
-                        content=conversation_block,
-                        section="custom",
-                    )
-                )
-
+        prompt_parts.extend(p for p in memory_parts
+                            if p.kind != "behavior_guide" and p.section != "graph")
         if self._module_manager is not None:
-            from aiix.modules.contracts import ModuleContextRequest
-
-            module_blocks = self._module_manager.contribute_context(
-                ModuleContextRequest(
-                    origin=origin,
-                    target=target,
-                    messages=tuple(messages),
-                    session_config=dict(session_config),
-                )
-            )
+            module_blocks = self._module_manager.contribute_context(request)
             prompt_parts.extend(
                 PromptPart(
                     kind="injection_note",
@@ -293,32 +232,36 @@ class AgenticContextEngineer:
             )
 
         if tools:
-            prompt_parts.append(
-                PromptPart(
-                    kind="tool_instructions",
-                    source=f"prompt:tools/{audience_prompt}",
-                    content=self._prompt_collection.load_prompt(
-                        f"tools/{audience_prompt}"
-                    ),
-                )
-            )
+            guidance = ["tools/main_agent"]
+            if child:
+                guidance = ["tools/common", *(tool.guidance for tool in tools if tool.guidance)]
+            for name in dict.fromkeys(guidance):
+                prompt_parts.append(PromptPart(
+                    "tool_instructions", f"prompt:{name}", self._prompt_collection.load_prompt(name)
+                ))
 
         # The agent refuses any call to a tool not advertised here.
         graph_focus = graph.focus_node() if graph is not None else None
+        def schema(tool):
+            base = tool.input_schema
+            if (tool.name == "topic_close" and self._module_manager
+                    and self._module_manager.memory and session_config.get("enable_memory", True)):
+                extra = self._module_manager.memory_hooks.fold_schema
+                return {**base, "properties": {**extra, **base["properties"]}}
+            return base
+
         canonical_tools = tuple(
             CanonicalToolDefinition(
                 name=tool.name,
                 description=tool.description,
-                input_schema=tool.input_schema,
+                input_schema=schema(tool),
             )
             for tool in tools
         )
         graph_parts = list(frame.parts if frame is not None else ())
         if compaction_part is not None:
             graph_parts.insert(0, compaction_part)
-        topic_memory = self._topic_memory_part(graph_focus, memory_enabled)
-        if topic_memory is not None:
-            graph_parts.append(topic_memory)
+        graph_parts.extend(p for p in memory_parts if p.section == 'graph')
         if frame is not None and compaction is not None:
             graph_parts = apply_graph_skim(graph_parts, compaction.graph_part_limits)
         # The lens folds the agent's job and subagent nodes into their anchors;

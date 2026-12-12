@@ -144,7 +144,11 @@ function section(key, label, tag, open, cls) {
 
 function renderItem(cls, item, i) {
   const id = `${cls}/${item.key}`;
-  const fields = item.fields || {};
+  const fields = {...item.fields};
+  if (item.scope) {
+    fields.scope = JSON.stringify(item.scope);
+    fields["applies here"] = item.applies_here ? "yes" : "no";
+  }
   const [headField, tailField] = HEADLINES[cls] || [Object.keys(fields)[0], null];
   const head = el("span");
   head.append(el("span", "idx", String(i + 1)), el("span", "head", preview(fields[headField], 70)));
@@ -187,6 +191,11 @@ function renderInfo(data) {
     ["exists", data.exists ? "yes" : "no — nothing has been registered yet"],
     ["write lease", data.lease ? `${data.lease.session_id} (pid ${data.lease.pid})` : "free — no live session holds it"],
   ];
+  for (const entry of data.selections || []) {
+    rows.push([entry.path, (entry.ids.join(", ") || "no hits") +
+      (entry.scope === "matched" ? " · matching environment" : "") +
+      (entry.filing_timeout ? " · filing timed out" : "")]);
+  }
   if ((data.unknown_classes || []).length) rows.push(["ignored classes", data.unknown_classes.join(", ")]);
   infoEl.replaceChildren(...rows.flatMap(([k, v]) => [el("dt", "", k), el("dd", "", v)]));
   infoEl.classList.remove("hidden");

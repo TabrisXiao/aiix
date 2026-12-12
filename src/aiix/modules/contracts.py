@@ -19,6 +19,7 @@ from aiix.runtime.tool_registry import (
     ToolDefinition,
     ToolExecutionContext,
     ToolResult,
+    ToolRegistry,
 )
 
 
@@ -199,6 +200,9 @@ class AreaContribution:
     summary_budget: int
     workspace: AreaWorkspaceProvider | None = None
     on_end: AreaEndHook | None = None
+    allow_memory_context: bool = False
+    exclude_tools: frozenset[str] = frozenset()
+    allow_memory_reports: bool = False
 
     @property
     def prompt_name(self) -> str:
@@ -239,7 +243,61 @@ class TaskFlowContribution:
 
 
 @dataclass(slots=True)
+class MemoryHooks:
+    """Optional operations supplied by the one selected memory module."""
+
+    context: Callable[[ModuleContextRequest, Any], Iterable[PromptPart]] | None = None
+    input_applied: Callable[[str, str, str, tuple[str, ...], dict[str, Any]], str | dict[str, Any] | None] | None = None
+    project_note: Callable[[str | dict[str, Any], set[str]], str | None] | None = None
+    session_open: Callable[[str], None] | None = None
+    session_close: Callable[[str], None] | None = None
+    shutdown: Callable[[], None] | None = None
+    topic_fold: Callable[[Any], None] | None = None
+    topic_focus: Callable[[str, Any], None] | None = None
+    child_start: Callable[[str, str, str, str, Callable[[], bool], bool, bool], None] | None = None
+    child_report: Callable[[str, str, str, tuple[str, ...]], None] | None = None
+    child_end: Callable[[str], None] | None = None
+    section: str = ""
+    tools: ToolRegistry | None = None
+    transcript_target: Callable[[str, dict[str, Any]], str | None] | None = None
+    fold_prompt: str = ""
+    fold_schema: dict[str, Any] = field(default_factory=dict)
+    parse_fold: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    guide: str = ""
+    session_end: Callable[[Any], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryHost:
+    """Host operations available at activation, after selection succeeds."""
+
+    path: Path | None
+    complete: Callable[..., Any]
+    config: Callable[..., dict[str, Any]]
+    transcript: Callable[[str], Any]
+    metadata: Callable[..., Any]
+    thread: Callable[..., list[Any]]
+    is_topic: Callable[[str], bool]
+    read_attachment: Callable[[str, str, str], Any]
+    attach: Callable[..., None]
+    summarize: Callable[..., Any]
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryContribution:
+    module_id: str
+    activate: Callable[[MemoryHost], MemoryHooks]
+    viewer: Callable[[Path, Path | None], dict[str, Any]] | None
+    accepts_path: bool
+
+    @property
+    def runtime_kind(self) -> str:
+        return f"module.{self.module_id}.memory"
+
+
+@dataclass(slots=True)
 class ModuleContributions:
+    memory: MemoryContribution | None = None
     tools: list[ToolContribution] = field(default_factory=list)
     contexts: list[ContextContribution] = field(default_factory=list)
     runtimes: list[RuntimeContribution] = field(default_factory=list)
@@ -256,6 +314,27 @@ class ModuleRegistrar:
         self.module_id = module_id
         self.contributions = ModuleContributions()
         self._runtime_kinds: set[str] = set()
+
+    def add_memory_module(
+        self,
+        activate: Callable[[MemoryHost], MemoryHooks],
+        *,
+        version: int = 1,
+        viewer: Callable[[Path, Path | None], dict[str, Any]] | None = None,
+        accepts_path: bool = False,
+    ) -> None:
+        """Declare a memory capability. Activation is deferred until selection."""
+        if type(version) is not int or version != 1 or not callable(activate):
+            raise ValueError("Unsupported memory module contract.")
+        if viewer is not None and not callable(viewer):
+            raise ValueError("A memory viewer must be callable.")
+        if type(accepts_path) is not bool:
+            raise ValueError("accepts_path must be a boolean.")
+        if self.contributions.memory is not None:
+            raise ValueError("Duplicate memory capability.")
+        self.contributions.memory = MemoryContribution(
+            self.module_id, activate, viewer, accepts_path
+        )
 
     def add_tool(
         self,
@@ -312,6 +391,9 @@ class ModuleRegistrar:
         summary_budget: int = 2000,
         workspace: AreaWorkspaceProvider | None = None,
         on_end: AreaEndHook | None = None,
+        allow_memory_context: bool = False,
+        exclude_tools: Iterable[str] = (),
+        allow_memory_reports: bool = False,
     ) -> str:
         """Declare one agent working area and return its name.
 
@@ -338,7 +420,7 @@ class ModuleRegistrar:
         if not prompt:
             raise ValueError(f"Module area '{normalized}' must have a prompt.")
         resolved_audiences = frozenset(str(value).strip() for value in audiences)
-        if not resolved_audiences or not resolved_audiences <= MODULE_AREA_AUDIENCES:
+        if len(resolved_audiences) != 1 or not resolved_audiences <= MODULE_AREA_AUDIENCES:
             raise ValueError(
                 f"Module area '{normalized}' audiences must be drawn from "
                 "'main' and 'subagent'."
@@ -384,6 +466,9 @@ class ModuleRegistrar:
                 summary_budget=int(summary_budget),
                 workspace=workspace,
                 on_end=on_end,
+                allow_memory_context=allow_memory_context,
+                exclude_tools=frozenset(exclude_tools),
+                allow_memory_reports=allow_memory_reports,
             )
         )
         return normalized

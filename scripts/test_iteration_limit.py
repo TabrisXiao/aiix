@@ -83,7 +83,7 @@ class MainGateway:
         assert REQUEST_MORE_ITERATIONS_NAME not in {tool.name for tool in context.tools}
         return ModelResponse(
             content="Still going.",
-            tool_calls=[_shell(f"main_call_{self.calls}", f"echo step{self.calls}")],
+            tool_calls=[RequestedToolCall(id=f"main_call_{self.calls}", name="aiix_guide", arguments={})],
         )
 
 
@@ -115,7 +115,7 @@ class DelegatingGateway:
                     id="delegate_limit_test",
                     name="start_subagent",
                     arguments={
-                        "area": "software_engineering",
+                        "area": "coder",
                         "task_name": "iteration limit test",
                         "task": "Run the steps.",
                     },

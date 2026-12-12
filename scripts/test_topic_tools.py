@@ -202,7 +202,9 @@ def _test_close_and_return_move_the_frame(root: Path) -> None:
     assert state.nodes[first].status == "folded"
     assert state.nodes[first].completion == "done"
     assert state.nodes[first].exclusion_note == "Rejected the queue-based design."
-    assert state.nodes[first].candidate_memories[0].content == "Wants short summaries."
+    owned = state.nodes[first].attachments.modules["memory"]
+    fold = next(v for k, v in owned.items() if k.startswith("fold:"))
+    assert fold["candidate_memories"][0]["content"] == "Wants short summaries."
     fresh = str(state.focus_id)
     assert fresh != first
 

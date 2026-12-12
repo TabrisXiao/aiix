@@ -76,7 +76,9 @@ class TopicReplayScript:
             return None
         normalized = system_prompt.strip()
         for name, text in self._prompts.items():
-            if normalized == text:
+            if normalized == text or (
+                name == "internal/topic_close" and normalized.startswith(text + "\n")
+            ):
                 return name
         return None
 
@@ -142,10 +144,10 @@ class TopicReplayScript:
             "abstract": node.abstract,
             "completion": node.completion,
             "exclusion_note": node.exclusion_note,
-            "candidate_memories": [
-                {"content": item.content, "kind": item.kind}
-                for item in node.candidate_memories
-            ],
+            "_fold_extensions": {
+                owner: next((values[k] for k in reversed(values) if k.startswith("fold:")), {})
+                for owner, values in node.attachments.modules.items()
+            },
         }
 
     def _subdivide_payload(self, user_prompt: str) -> dict[str, Any]:

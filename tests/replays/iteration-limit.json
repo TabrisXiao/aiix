@@ -47,7 +47,7 @@
               "signature": "sig_iterlimit_delegate",
               "name": "start_subagent",
               "arguments": {
-                "area": "software_engineering",
+                "area": "coder",
                 "task_name": "count steps",
                 "task": "Count from step 1 upward by running one `echo step N` shell command per iteration, then report the last step reached."
               },
@@ -62,10 +62,10 @@
       ]
     },
     {
-      "actor_id": "software_engineering_1",
+      "actor_id": "coder_1",
       "selector": {
         "role": "child",
-        "agent_area": "software_engineering",
+        "agent_area": "coder",
         "initial_message": "Count from step 1 upward by running one `echo step N` shell command per iteration, then report the last step reached.",
         "task_name": "count steps"
       },

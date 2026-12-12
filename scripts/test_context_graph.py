@@ -17,7 +17,6 @@ from aiix.domain.context_graph import (
     ContextNodeKindRegistry,
     JobNode,
     JobOutcome,
-    MemoryRef,
     ModuleNode,
     NodeAttachments,
     PromptNode,
@@ -75,7 +74,7 @@ def _sample_graph() -> ContextGraph:
             PROMPT_NODE_ID,
             "active",
             attachments=NodeAttachments(
-                memory_refs=[MemoryRef("key_info", "build-cmd", 2)],
+                modules={"sample": {"refs": ["build-cmd"]}},
             ),
         ),
         segments=[TopicSegment("m3", None)],
@@ -138,7 +137,7 @@ def _test_roundtrip() -> None:
     assert [node.node_id for node in restored.topics()] == ["top_1", "top_2", "top_3"]
     assert job.outcome.exit_code == 0
     focus = restored.focus_node()
-    assert focus is not None and [ref.key for ref in focus.attachments.memory_refs] == ["build-cmd"]
+    assert focus is not None and focus.attachments.modules["sample"]["refs"] == ["build-cmd"]
     validate_transcript_references(restored, TRANSCRIPT)
 
 
@@ -273,9 +272,9 @@ def _test_claim_rules() -> None:
     _expect_error(lambda: validate_transcript_references(graph, TRANSCRIPT), "overlap")
 
 
-def _test_memory_refs_are_topical() -> None:
-    _expect_error(lambda: MemoryRef("behavior", "k"), "Unsupported node memory class")
-    _expect_error(lambda: MemoryRef("conversation", "k"), "Unsupported node memory class")
+def _test_invalid_attachments() -> None:
+    assert NodeAttachments.from_dict({"modules": [1]}).is_empty
+    assert NodeAttachments.from_dict({"modules": {"demo": "broken"}}).is_empty
 
 
 def _test_module_kinds() -> None:
@@ -391,7 +390,7 @@ def main() -> int:
     _test_structural_rejections()
     _test_edge_rules()
     _test_claim_rules()
-    _test_memory_refs_are_topical()
+    _test_invalid_attachments()
     _test_module_kinds()
     _test_snapshot_projection()
     _test_snapshot_rejections()

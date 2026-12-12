@@ -1174,6 +1174,12 @@ class SessionService:
             agent.workspace = agent.workspace_override or session.workspace
             try:
                 base_config = self._effective_agent_config(agent)
+                if agent.parent_runtime_id:
+                    old = base_config.get("agent_area") or agent.agent_area
+                    renamed = {"software_engineering": "coder", "code_review": "code_reviewer",
+                               "internet_research": "internet_researcher"}
+                    if old in renamed:
+                        base_config["agent_area"] = renamed[old]
                 if not base_config.get("agent_area") and agent.agent_area:
                     base_config["agent_area"] = (
                         self._config_manager.normalize_area_name(agent.agent_area)
@@ -1181,6 +1187,8 @@ class SessionService:
                 resolved_config = self._config_manager.resolve_config(
                     base_config=base_config,
                 )
+                if agent.parent_runtime_id and resolved_config.get("agent_area") in renamed:
+                    resolved_config["agent_area"] = renamed[resolved_config["agent_area"]]
                 self._apply_agent_config(agent, resolved_config)
             except ValueError:
                 # Keep the record inspectable. The normal configuration path will

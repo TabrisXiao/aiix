@@ -520,7 +520,7 @@ def process_exists(pid: int) -> bool:
     groups created that way. Against a target sharing our console the event comes back
     to us instead, raising `KeyboardInterrupt` in aiix itself.
 
-    `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` asks the question that was
+    `OpenProcess` with `SYNCHRONIZE` asks the question that was
     actually meant, and delivers nothing.
     """
 
@@ -529,15 +529,15 @@ def process_exists(pid: int) -> bool:
     if os.name == "nt":
         import ctypes
 
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
         kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
         if not handle:
             return False
         try:
             # A handle still opens for a process that exited but has not been
             # reaped, so confirm it is not already signalled.
-            still_running = kernel32.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0
+            still_running = kernel32.WaitForSingleObject(handle, 0) == 258  # WAIT_TIMEOUT
         finally:
             kernel32.CloseHandle(handle)
         return still_running

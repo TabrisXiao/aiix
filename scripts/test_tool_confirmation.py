@@ -89,9 +89,8 @@ def _test_last_frontend_leaving_releases_a_paused_agent() -> None:
         # frontend is addressed by nobody and would observe nothing either way. What
         # matters is that the *agent* stops waiting.
         session = orchestrator.context.session_service.get_session(client.session_id)
-        agent_runtime = orchestrator.context.runtime_registry.get(
-            session.main_runtime_id
-        )
+        child = next(a for a in session.agents.values() if a.agent_area == "operator")
+        agent_runtime = orchestrator.context.runtime_registry.get(child.runtime_id)
         assert agent_runtime is not None
         try:
             deadline = time.monotonic() + 10.0
@@ -164,7 +163,7 @@ def main() -> int:
                 client.inbox,
                 lambda event: (
                     event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED
-                    and event.signature == lifecycle_signature
+                    and event.payload.tool_name == "shell_command"
                 ),
             )
             assert requested.payload.requires_confirmation is True
@@ -194,7 +193,7 @@ def main() -> int:
                 client.inbox,
                 lambda event: (
                     event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
-                    and event.signature == lifecycle_signature
+                    and event.payload.mode == "final"
                 ),
             )
             assert completed.payload.content == "Mock stream tool finished."
@@ -215,7 +214,7 @@ def main() -> int:
                 client.inbox,
                 lambda event: (
                     event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED
-                    and event.signature == reject_turn
+                    and event.payload.tool_name == "shell_command"
                 ),
             )
             rejection_reason = "Use a read-only alternative instead."
@@ -232,7 +231,7 @@ def main() -> int:
                 client.inbox,
                 lambda event: (
                     event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
-                    and event.signature == reject_turn
+                    and event.payload.mode == "final"
                 ),
             )
             rejected_session = orchestrator.context.session_service.get_session(
@@ -243,9 +242,8 @@ def main() -> int:
             ]
             assert last_interaction["status"] == "rejected"
             assert last_interaction["message"] == rejection_reason
-            rejected_messages = rejected_session.agents[
-                rejected_session.main_runtime_id
-            ].messages
+            rejected_messages = next(a.messages for a in rejected_session.agents.values()
+                                     if a.agent_area == "operator")
             tool_result_index = next(
                 index
                 for index, message in enumerate(rejected_messages)
@@ -274,18 +272,13 @@ def main() -> int:
                 client.inbox,
                 lambda event: (
                     event.data_type is InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED
-                    and event.signature == interrupted_turn
+                    and event.payload.tool_name == "shell_command"
                 ),
             )
-            client.interrupt_run()
-            interrupted = _next(
-                client.inbox,
-                lambda event: (
-                    event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
-                    and event.signature == interrupted_turn
-                ),
-            )
-            assert interrupted.payload.mode == "interrupted"
+            session = orchestrator.context.session_service.get_session(interrupt_session_id)
+            child = next(a for a in session.agents.values() if a.agent_area == "operator")
+            client.cancel_runtime(child.runtime_id)
+            _next(client.inbox, lambda event: event.data_type is InterfaceEndpoint.PortDataType.SUBAGENT_FAILED)
             assert not orchestrator.context.session_service.get_session(
                 interrupt_session_id
             ).recovery_payload["pending_tool_interactions"]

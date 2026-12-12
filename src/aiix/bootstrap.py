@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from uuid import uuid4
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +13,8 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from aiix.config.agent_areas import AgentAreaRegistry
 from aiix.config.context_settings import ContextLimitSettings
-from aiix.config.memory_settings import MemorySettings
+from aiix.modules.contracts import MemoryHost, MemoryHooks
+from aiix.modules.memory_access import MemoryAccess
 from aiix.config.models import ModelCatalog
 from aiix.config.prompt_collection import PromptCollection
 from aiix.config.session_config import (
@@ -39,18 +42,6 @@ from aiix.runtime.delegate_tool import build_delegate_tool
 from aiix.runtime.iteration_limit import (
     REQUEST_MORE_ITERATIONS_DEFINITION,
     execute_request_more_iterations,
-)
-from aiix.runtime.memory import SimpleMemoryService
-from aiix.runtime.memory_conversation import (
-    RECALL_CONTEXT_DEFINITION,
-    ConversationMemoryRecorder,
-    RecallConfirmationPolicy,
-)
-from aiix.runtime.memory_experience import ExperienceSweeper
-from aiix.runtime.memory_tools import (
-    MEMORY_TOOL_DEFINITIONS,
-    MemoryToolService,
-    MemoryWorker,
 )
 from aiix.runtime.internet_access import (
     ARTIFACT_READ_DEFINITION,
@@ -108,7 +99,6 @@ class ApplicationContext:
     session_service: SessionService
     model_gateway: ModelGateway
     triage_service: AgentTriageService
-    memory_service: SimpleMemoryService
     subagent_service: SubagentService
     topic_service: TopicService
     # Widened from `Callable[[], AgentRuntime]` so the engine can be selected per
@@ -132,20 +122,12 @@ class ApplicationContext:
     shell_execution: ShellJobManager
     internet_access: InternetAccessService
     internet_tool_registry: ToolRegistry
-    # The memory runtime's tool host: memory tools and their background worker.
-    memory_tools: MemoryToolService
-    memory_tool_registry: ToolRegistry
-    # Records conversation memory and serves `recall_context`.
-    memory_conversations: ConversationMemoryRecorder
-    # Sweeps completed main-agent turns for diagnosed, unregistered failures.
-    experience_sweeper: ExperienceSweeper
     module_manager: ModuleManager
     # Reads provider organization spend with admin keys for `request.cost.today`.
     org_cost: OrgCostService
     # How one agent turn runs. None in a composition with no outbound route, which is
     # what a read-only diagnostic build is: it can read state but cannot run a turn.
     agent_turn_executor: Any | None = None
-    # The single broker a confirmation-required tool call waits on.
 
     def stop(self) -> None:
         """Stop workspace-bound units in dependency order."""
@@ -157,35 +139,24 @@ class ApplicationContext:
             registry.stop()
         self.exec_tool_registry.stop()
         self.internet_tool_registry.stop()
-        self.memory_tool_registry.stop()
-        self.memory_tools.stop()
         stop_gateway = getattr(self.model_gateway, "stop", None)
         if callable(stop_gateway):
             stop_gateway()
-        self.memory_service.stop()
         self.storage.stop()
 
     def start(self) -> None:
         """Start or restart workspace-bound units in dependency order."""
 
         self.storage.start()
-        self.memory_service.start()
         start_gateway = getattr(self.model_gateway, "start", None)
         if callable(start_gateway):
             start_gateway()
         self.module_manager.start()
         self.exec_tool_registry.start()
         self.internet_tool_registry.start()
-        self.memory_tools.start()
-        self.memory_tool_registry.start()
         for registry in self.agent_tool_registries:
             registry.start()
         self.runtime_retention.start()
-
-
-# How long the main agent waits, before a model call, for its finished subagents'
-# lessons to be filed in one worker call; the turn carries on if it runs out.
-SUBAGENT_LESSON_FILING_SECONDS = 60.0
 
 
 def build_application(
@@ -206,7 +177,6 @@ def build_application(
     conduit_factory: "Callable[[str], object] | None" = None,
     event_publisher: "Callable[[object], None] | None" = None,
     memory_path: Path | None = None,
-    memory_defaults: dict | None = None,
 ) -> ApplicationContext:
     """Create the default application wiring for the local prototype.
 
@@ -237,7 +207,7 @@ def build_application(
         resolved_data_root = Path(env_data_root)
     else:
         resolved_data_root = Path.cwd() / "data"
-    storage = FilesystemStorageProvider(resolved_data_root, memory_path=memory_path)
+    storage = FilesystemStorageProvider(resolved_data_root)
     secret_store = InMemorySecretStore()
     prompt_collection = PromptCollection()
     area_registry = AgentAreaRegistry(prompt_collection=prompt_collection)
@@ -283,14 +253,6 @@ def build_application(
         config_manager=config_manager,
         workspace=str(resolved_data_root),
     )
-    memory_service = SimpleMemoryService(
-        storage=storage,
-        settings=MemorySettings.from_dict(
-            memory_defaults
-            if isinstance(memory_defaults, dict)
-            else bundled_core.get("memory")
-        ),
-    )
     resolved_engine_defaults = (
         engine_defaults
         if isinstance(engine_defaults, dict)
@@ -323,13 +285,16 @@ def build_application(
     )
     module_manager = ModuleManager(
         workspace_root=resolved_data_root,
-        config=modules_config,
+        config=modules_config if modules_config is not None else bundled_core.get('modules'),
         runtime_registry=runtime_registry,
         official_root=official_modules_root,
         external_root=external_modules_root,
         event_publisher=event_publisher,
     )
     module_manager.load_enabled()
+    capability = module_manager.memory
+    if memory_path is not None and (capability is None or not capability.accepts_path):
+        raise ValueError("--load_memory requires an enabled memory module that accepts a path.")
     # Module areas join the catalog before anything reads it: the delegate schema,
     # triage, and session config all resolve areas through this one registry.
     area_registry.register_module_areas(module_manager.agent_areas())
@@ -440,8 +405,7 @@ def build_application(
     )
 
     # The subagent reuses a full AgentRuntime with shell and structured patch
-    # tools (but no delegate tool, which is the recursion guard). Memory stays
-    # disabled so it is a stateless worker whose behavior comes from its profile.
+    # tools filtered by area. Children have no delegate or memory tools.
     subagent_tool_registry = build_default_tool_registry(
         include_yield_control=True,
         shell_execution=shell_execution
@@ -462,16 +426,13 @@ def build_application(
             context_engineer=AgenticContextEngineer(
                 prompt_collection=prompt_collection,
                 area_registry=area_registry,
-                memory_service=None,
+
                 module_manager=module_manager,
             ),
-            memory_service=None,
+
             tool_call_policy=shell_policy,
             tool_gateway=tool_gateway,
             area_registry=area_registry,
-            # Lessons are extracted at the end of each subagent turn, before its
-            # result reaches the parent; only the main agent's loop files them.
-            turn_observer=experience_sweeper.on_subagent_turn_finished,
             model_catalog=model_catalog,
             context_compactor=context_compactor,
         )
@@ -495,6 +456,7 @@ def build_application(
     exec_tool_registry.register(delegate_definition, delegate_handler)
     main_tool_registry = build_default_tool_registry(
         include_apply_patch=False,
+        include_shell_command=False,
         shell_execution=shell_execution,
     )
     main_tool_registry.register(delegate_definition, delegate_handler)
@@ -509,72 +471,121 @@ def build_application(
         exec_tool_registry.register(definition, handler)
     # AIIX's own guide is for the main agent, which answers the user about AIIX and
     # changes its configuration; subagents work on a delegated task instead.
-    main_tool_registry.register(AIIX_GUIDE_DEFINITION, execute_aiix_guide)
-    exec_tool_registry.register(AIIX_GUIDE_DEFINITION, execute_aiix_guide)
-    # Memory tools are advertised to main agents only; the memory runtime executes
-    # them from its own registry.
-    memory_worker = MemoryWorker(resolved_model_gateway, prompt_collection)
-    memory_tools = MemoryToolService(
-        memory_service,
-        memory_worker,
-        session_service.get_agent_config,
-    )
-    memory_tool_registry = memory_tools.build_registry()
-    memory_conversations = ConversationMemoryRecorder(
-        memory_service,
-        session_service,
-        topic_service,
-        TopicSummarizer(resolved_model_gateway, topic_settings, prompt_collection),
-        memory_tools.submit,
-        worker=memory_worker,
-    )
-    memory_tool_registry.register(
-        RECALL_CONTEXT_DEFINITION, memory_conversations.recall_context
-    )
-    topic_service.set_fold_listener(memory_conversations.on_topic_folded)
-    # Main-agent turns that met a failure the agent did not register are swept for
-    # diagnosed lessons after they complete.
-    def runtime_live(runtime_id: str) -> bool:
-        snapshot = runtime_registry.snapshot(runtime_id)
-        return snapshot is not None and snapshot.status in ("idle", "active")
+    def guide(arguments, context):
+        return execute_aiix_guide(arguments, context, memory_guide=module_manager.memory_hooks.guide)
 
-    experience_sweeper = ExperienceSweeper(
-        memory_service,
-        memory_worker,
-        session_service,
-        memory_tools.submit,
-        runtime_live=runtime_live,
-    )
+    main_tool_registry.register(AIIX_GUIDE_DEFINITION, guide)
+    exec_tool_registry.register(AIIX_GUIDE_DEFINITION, guide)
+    main_tool_call_policy = shell_policy
+    if capability:
+        def attach(session_id, runtime_id, topic_id, key, data):
+            def change(graph, session):
+                node = graph.topic(topic_id) if topic_id else graph.focus_node()
+                if node is not None:
+                    owned = node.attachments.modules.setdefault(capability.module_id, {})
+                    owned.setdefault("version", 1)
+                    owned[key] = data
+            session_service.mutate_context_graph(session_id, change, runtime_id)
 
-    def file_subagent_lessons(session_id: str, runtime_id: str, report) -> None:
-        """Before the main agent responds, file what its finished subagents learned."""
+        def read_attachment(sid, topic_id, key):
+            graph = session_service.get_context_graph(sid)
+            node = graph.topic(topic_id) if graph else None
+            if node:
+                return deepcopy(node.attachments.modules.get(capability.module_id, {}).get(key))
+            return None
 
-        _ = runtime_id
-        if not experience_sweeper.ready_to_file(session_id):
-            return
-        lessons = sum(
-            len(items) for items in experience_sweeper.pending_lessons(session_id).values()
-        )
-        outcome: dict[str, int] = {}
-        report("started", lessons=lessons)
-        finished = memory_tools.run_and_wait(
-            lambda: outcome.setdefault("stored", experience_sweeper.file_pending(session_id)),
-            SUBAGENT_LESSON_FILING_SECONDS,
-        )
-        if finished:
-            report("completed", lessons=lessons, stored=outcome.get("stored", 0))
-        else:
-            report("timed_out", lessons=lessons)
-    # Only the main agent can recall earlier conversations, and the first recall
-    # into each earlier session asks the user.
-    main_tool_call_policy = RecallConfirmationPolicy(shell_policy, memory_conversations)
-    for definition in (*MEMORY_TOOL_DEFINITIONS, RECALL_CONTEXT_DEFINITION):
-        main_tool_registry.register(
-            definition,
-            lambda arguments, context, name=definition.name: memory_tool_registry.call(
-                name, arguments, context
-            ),
-        )
+        from dataclasses import replace
+        access = MemoryAccess(shell_policy, session_service)
+        hooks = capability.activate(MemoryHost(
+            path=memory_path,
+            complete=lambda **kwargs: resolved_model_gateway.complete_for_session(**kwargs),
+            config=session_service.get_agent_config,
+            transcript=access.transcript,
+            metadata=session_service.update_session_metadata,
+            thread=topic_service.thread_records,
+            is_topic=topic_service.is_topic_session,
+            read_attachment=read_attachment,
+            attach=attach,
+            summarize=TopicSummarizer(
+                resolved_model_gateway, topic_settings, prompt_collection
+            ).summarize,
+        ))
+        if not isinstance(hooks, MemoryHooks):
+            raise TypeError("Memory module must return MemoryHooks.")
+        # Give the module bounded input history and a snapshot at session
+        # boundaries. It has no unrestricted session lookup.
+        if hooks.input_applied and not getattr(resolved_model_gateway, "replaying_inputs", False):
+            on_input = hooks.input_applied
+
+            def apply_input(sid, info_id, text):
+                session = session_service.get_session(sid)
+                graph = session.main_context_graph()
+                focus = graph.focus_node() if graph else None
+                if focus and info_id in focus.attachments.modules.get(capability.module_id, {}):
+                    return
+                history = session.agents[session.main_runtime_id].messages
+                recent = tuple(m.content[:600] for m in history[-7:]
+                               if m.kind == "message" and m.origin in ("user", "agent")
+                               and m.sys.info_id != info_id)
+                attachments = focus.attachments.modules.get(capability.module_id, {}) if focus else {}
+                note = on_input(sid, info_id, text, recent, dict(attachments))
+                if isinstance(note, str) and note.strip():
+                    attach(sid, None, None, info_id, note[:8192])
+                elif isinstance(note, dict) and hooks.project_note:
+                    encoded = json.dumps(note, allow_nan=False, ensure_ascii=False)
+                    if len(encoded) <= 16384:
+                        attach(sid, None, None, info_id, json.loads(encoded))
+
+            module_manager.apply_memory_input = apply_input
+        if hooks.session_end:
+            on_end = hooks.session_end
+            module_manager.session_ending = lambda sid: on_end(session_service.get_session(sid))
+        module_manager.memory_hooks = hooks
+        if hooks.parse_fold:
+            topic_service.fold_keys = frozenset(hooks.fold_schema)
+
+            def prepare_extension(sid, fields):
+                if not session_service.get_agent_config(sid).get("enable_memory", True):
+                    return None
+                replay = fields.get("_fold_extensions")
+                if isinstance(replay, dict):
+                    fields = replay.get(capability.module_id, {})
+                if not isinstance(fields, dict):
+                    return None
+                selected = {k: fields[k] for k in topic_service.fold_keys if k in fields}
+                data = module_manager.memory_event("parse_fold", selected, default={})
+                if not isinstance(data, dict) or not data:
+                    return None
+                try:
+                    clean = json.loads(json.dumps(data, allow_nan=False))
+                except (ValueError, TypeError, RecursionError):
+                    return None
+                return capability.module_id, "fold:" + uuid4().hex, clean
+
+            topic_service.prepare_extension = prepare_extension
+        if hooks.topic_fold:
+            def folded(event):
+                if session_service.get_agent_config(event.session_id).get("enable_memory", True):
+                    module_manager.memory_event("topic_fold", event)
+            topic_service.set_fold_listener(folded)
+        if hooks.tools:
+            access.resolve = hooks.transcript_target
+            main_tool_call_policy = access
+            bound = ToolRegistry()
+            module_manager.memory_access = access
+            for definition in hooks.tools.list_definitions():
+                name = definition.name
+                if name not in {"memory_register", "memory_search", "recall_context"} and not name.startswith(capability.module_id + "_"):
+                    raise ValueError(f"Memory tool outside module namespace: {name}")
+                resolved = replace(definition, tool_group="memory", direct_callable=False,
+                                   runtime_kind=capability.runtime_kind)
+
+                def execute(arguments, context, name=name):
+                    return access.execute(hooks.tools, name, arguments, context)
+
+                bound.register(resolved, execute)
+                main_tool_registry.register(resolved, execute)
+            module_manager.memory_hooks = replace(hooks, tools=bound)
     module_manager.install_tool_contributions(
         main=main_tool_registry,
         subagent=subagent_tool_registry,
@@ -596,15 +607,12 @@ def build_application(
             "context_engineer": AgenticContextEngineer(
                 prompt_collection=prompt_collection,
                 area_registry=area_registry,
-                memory_service=memory_service,
+
                 module_manager=module_manager,
             ),
-            "memory_service": memory_service,
             "tool_call_policy": main_tool_call_policy,
             "tool_gateway": tool_gateway,
             "area_registry": area_registry,
-            "turn_observer": experience_sweeper.on_turn_finished,
-            "before_inference": file_subagent_lessons,
             "model_catalog": model_catalog,
             "context_compactor": context_compactor,
         }
@@ -615,7 +623,8 @@ def build_application(
                     resolved_model_gateway, topic_settings, prompt_collection
                 ),
                 summarizer=TopicSummarizer(
-                    resolved_model_gateway, topic_settings, prompt_collection
+                    resolved_model_gateway, topic_settings, prompt_collection,
+                    fold_prompt=module_manager.memory_hooks.fold_prompt,
                 ),
                 subdivider=TopicSubdivider(
                     resolved_model_gateway, topic_settings, prompt_collection
@@ -662,7 +671,7 @@ def build_application(
         session_service=session_service,
         model_gateway=resolved_model_gateway,
         triage_service=triage_service,
-        memory_service=memory_service,
+
         subagent_service=subagent_service,
         topic_service=topic_service,
         main_agent_runtime_factory=build_main_agent_runtime,
@@ -677,10 +686,6 @@ def build_application(
         shell_execution=shell_execution,
         internet_access=internet_access,
         internet_tool_registry=internet_tool_registry,
-        memory_tools=memory_tools,
-        memory_tool_registry=memory_tool_registry,
-        memory_conversations=memory_conversations,
-        experience_sweeper=experience_sweeper,
         module_manager=module_manager,
         org_cost=OrgCostService(secret_store),
     )
@@ -754,7 +759,6 @@ def build_orchestrator(
         internet_defaults = core_config.get("internet")
         runtime_defaults = core_config.get("runtime")
         modules_config = core_config.get("modules")
-        memory_defaults = core_config.get("memory")
         if modules_config is not None and not isinstance(modules_config, dict):
             raise ValueError("core.modules must be an object.")
         return build_application(
@@ -778,9 +782,6 @@ def build_orchestrator(
             conduit_factory=for_runtime,
             event_publisher=publish_event,
             memory_path=memory_path,
-            memory_defaults=(
-                memory_defaults if isinstance(memory_defaults, dict) else None
-            ),
         )
 
     orchestrator = Orchestrator(context_factory, shared_bus)

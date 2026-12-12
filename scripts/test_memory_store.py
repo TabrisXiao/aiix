@@ -9,8 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from aiix.config.memory_settings import MemorySettings
-from aiix.domain.memory import (
+from modules.memory.settings import MemorySettings
+from modules.memory.records import (
     BehaviorMemory,
     ConversationMemory,
     ExperienceMemory,
@@ -18,13 +18,13 @@ from aiix.domain.memory import (
     MemoryQueues,
     TermMemory,
 )
-from aiix.runtime.memory import HISTORICAL_NOTE, SimpleMemoryService
-from aiix.storage.filesystem import FilesystemStorageProvider, resolve_memory_path
+from modules.memory.store import HISTORICAL_NOTE, MemoryStore
+from modules.memory.repository import FilesystemMemoryRepository, MemoryLayout, resolve_memory_path
 
 
-def _service(root: Path, settings: dict | None = None, **storage) -> SimpleMemoryService:
-    return SimpleMemoryService(
-        FilesystemStorageProvider(root, **storage),
+def _service(root: Path, settings: dict | None = None, **storage) -> MemoryStore:
+    return MemoryStore(
+        FilesystemMemoryRepository(MemoryLayout(root, **storage)),
         settings=MemorySettings.from_dict(settings),
     )
 

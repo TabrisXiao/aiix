@@ -9,8 +9,7 @@ Required JSON shape:
   "results": "<what was decided, produced, or learned>",
   "abstract": "<one sentence, for the topic index>",
   "completion": "in_progress",
-  "exclusion_note": null,
-  "candidate_memories": [{"content": "...", "kind": "preference"}]
+  "exclusion_note": null
 }
 
 Rules:
@@ -26,11 +25,6 @@ Rules:
 - `exclusion_note` is a single line recording a direction that was tried and
   rejected, and why. It is the one thing that survives when a spent topic is later
   archived, so write it whenever this topic ruled something out. Otherwise null.
-- `candidate_memories` holds durable facts about the *user* — stated preferences,
-  working habits, or standing constraints — that would still be true in an
-  unrelated session. Mark them; do not decide anything. Omit anything specific to
-  this task, and return an empty array when there is nothing durable. `kind` is one
-  of `preference`, `behavior`, or `fact`.
 
 Return the JSON object alone. Do not include Markdown, commentary, or an
 explanation outside it.

@@ -1,5 +1,14 @@
 # Agentic Context Engineering Design
 
+## Implemented prompt assembly
+
+For the executable architecture see [AIIX](aiix.md) and [memory](memory.md).
+The sections below preserve the original design proposal. The current ACE
+uses the selected memory module's prompt parts and per-input notes. It does
+not run model calls while rendering context. A child receives its role,
+report contract, eligible frozen context, and only the guidance referenced
+by its advertised tools. ACE deduplicates fragments in advertisement order.
+
 ## 1. Purpose
 
 This document defines the design of `Agentic Context Engineering` (`ACE`) for `aiix`.

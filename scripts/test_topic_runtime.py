@@ -166,7 +166,9 @@ def _test_continue_pivot_and_thread_filtering(root: Path) -> None:
     assert state.nodes[topic_a].status == "folded"
     assert state.nodes[topic_a].summary.results == "Chose batches of 500."
     assert state.nodes[topic_a].completion == "done"
-    assert state.nodes[topic_a].candidate_memories[0].kind == "preference"
+    owned = state.nodes[topic_a].attachments.modules["memory"]
+    fold = next(v for k, v in owned.items() if k.startswith("fold:"))
+    assert fold["candidate_memories"][0]["kind"] == "preference"
     assert state.edge(topic_b, topic_a, "subtask_of") is not None
 
     snapshot = gateway.contexts[-1]

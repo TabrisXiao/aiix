@@ -177,12 +177,7 @@ class InternetAccessRuntime:
 
 
 class MemoryRuntime:
-    """Execute memory tool operations against the shared memory file.
-
-    One per orchestrator, shared by every session. Registration notes are filed by
-    the memory tool service's own background worker, so an operation here only
-    validates and queues them; searches answer within the operation.
-    """
+    """Shared execution host for the selected memory module's main-agent tools."""
 
     class PortDataType(str, Enum):
         TOOL_EXEC = "memory.tool.exec"

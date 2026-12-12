@@ -102,7 +102,7 @@ class YieldGateway:
                     id="delegate_yield_test",
                     name="start_subagent",
                     arguments={
-                        "area": "software_engineering",
+                        "area": "coder",
                         "task_name": "yield a detached job",
                         "task": "Start the detached verification job, then yield it to me.",
                     },
@@ -180,7 +180,7 @@ class OwnedJobGateway:
                     id="delegate_owned_job",
                     name="start_subagent",
                     arguments={
-                        "area": "software_engineering",
+                        "area": "operator",
                         "task_name": "retain detached job",
                         "task": "Start the job, keep ownership, and report its result.",
                     },

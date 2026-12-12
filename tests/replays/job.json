@@ -77,7 +77,7 @@
               "signature": "sig_tool_8f7155160b8e",
               "name": "start_subagent",
               "arguments": {
-                "area": "software_engineering",
+                "area": "coder",
                 "task_name": "wait-20-seconds",
                 "task": "Run a job whose only purpose is to wait for 20 seconds, then report that the wait is complete. Do not inspect or modify the repository and do not perform any other work.",
                 "context_hints": "The user explicitly requested a subagent to run a 20-second waiting job."
@@ -93,10 +93,10 @@
       ]
     },
     {
-      "actor_id": "software_engineering_1",
+      "actor_id": "coder_1",
       "selector": {
         "role": "child",
-        "agent_area": "software_engineering",
+        "agent_area": "coder",
         "initial_message": "Run a job whose only purpose is to wait for 20 seconds, then report that the wait is complete. Do not inspect or modify the repository and do not perform any other work.\n\nContext hints:\nThe user explicitly requested a subagent to run a 20-second waiting job.",
         "task_name": "wait-20-seconds"
       },

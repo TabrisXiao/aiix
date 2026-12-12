@@ -1,7 +1,8 @@
 # Modules
 
-Modules add optional features: tools, context, subagent areas, and runtimes. They
-are off by default, and a disabled module is never loaded.
+Modules add optional features: tools, context, subagent areas, and runtimes. The official
+`memory` module is on by default. Other modules start disabled. A disabled
+module is never loaded.
 
 ## Enabling
 
@@ -14,14 +15,15 @@ are off by default, and a disabled module is never loaded.
   disable or repair it.
 
 Official modules ship with the installation. External ones are installed under
-`<workspace>/modules/<id>/`. Each module keeps its data in
-`<workspace>/module_data/<id>/`. Writing a module is covered by `docs/modules.md` in
+`<workspace>/modules/<id>/`. Modules normally keep data under
+`<workspace>/module_data/<id>/`. The default memory file lives in the workspace. Writing a module is covered by `docs/modules.md` in
 the AIIX repository.
 
 ## Official modules
 
 | Module | What it adds |
 | --- | --- |
+| `memory` | shared memory, automatic recall and scoped lessons (see `memory`) |
 | `xlibrary` | a versioned library for the user's documents, run by a librarian subagent (see `xlibrary`) |
 | `workflow` | a durable, revisioned task graph that feeds the main agent one node at a time, with its own graph and control tools |
 

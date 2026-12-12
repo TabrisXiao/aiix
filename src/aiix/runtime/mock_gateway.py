@@ -71,7 +71,25 @@ class MockModelGateway(AiixUnit):
         if is_major_with_delegate and delegation_requested:
             return self._mock_major_delegation_turn(messages, tool_messages)
 
-        if latest_user_text in {"run mock stream tool", "what's my python version?"}:
+        demos = ("run mock stream tool", "what's my python version?")
+        if is_major_with_delegate and latest_user_text in demos:
+            initial = ("I will run the mock shell tool now." if latest_user_text == demos[0]
+                       else "I will check your Python version now.")
+            return ModelResponse(
+                content=initial,
+                tool_calls=[RequestedToolCall(
+                    id="tool_delegate_command", name="start_subagent",
+                    arguments={"area": "operator", "task_name": "run command", "task": latest_user_text},
+                )],
+                usage=self._build_mock_usage(initial),
+            )
+        if is_major_with_delegate and user_messages and user_messages[-1].origin == "subagent":
+            result = self._extract_subagent_completion(latest_user_text)
+            if result:
+                return ModelResponse(content=result, usage=self._build_mock_usage(result))
+        if not is_major_with_delegate and "shell_command" in tool_names:
+            latest_user_text = next((demo for demo in demos if demo in latest_user_text), latest_user_text)
+        if latest_user_text in demos:
             if not tool_messages:
                 default_command = (
                     "python --version"
@@ -204,7 +222,7 @@ class MockModelGateway(AiixUnit):
                         id="tool_delegate_1",
                         name="start_subagent",
                         arguments={
-                            "area": "software_engineering",
+                            "area": "coder",
                             "task_name": "inspect shell command policy",
                             "task": (
                                 "Find where the read-only shell-command policy is defined "

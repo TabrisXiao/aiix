@@ -168,9 +168,9 @@ child `AgentRecord`s never carry segments.
   ],
   "exclusion_note": null,              // set when a direction was rejected; the
                                        // one-liner that survives pruning
-  "candidate_memories": [              // validated before promotion, never auto-committed
-    {"content": "...", "kind": "preference|behavior|fact", "status": "candidate"}
-  ]
+  "attachments": {"modules": {"memory": {"version": 1, "fold:<id>": {
+    "candidate_memories": [{"content": "...", "kind": "fact", "status": "candidate"}]
+  }}}}
 }
 ```
 
@@ -473,7 +473,7 @@ Producing the three-part summary when a node folds:
 - **Stage-1 closes** call `TopicSummarizer` (`topic_classifier.py` sibling): one
   `complete_for_session` call with `prompts/internal/topic_close`, input = the
   folding topic's thread (truncated tail-first to a token budget), output = strict
-  JSON `{goal, approach, results, abstract, completion, candidate_memories[]}`.
+  JSON `{goal, approach, results, abstract, completion}` plus selected module fields.
   Failure fallback: keep the previous summary marked `stale`, or synthesize a
   minimal abstract from the node title + first user message — folding never blocks
   the turn.
@@ -682,7 +682,7 @@ Handlers close over `TopicService` and read `session_id` from
 | Tool | Arguments | Effect |
 | --- | --- | --- |
 | `topic_expand` | `topic_id`, `reason` | Read-only. Returns the folded node's summary **and** its rendered thread (tail-first, budget-capped) as the tool result. Logs `usage_log` entry with `trigger=reason`; bumps `expansion_count`. |
-| `topic_close` | `summary {goal, approach, results}`, `completion`, optional `exclusion_note`, optional `candidate_memories[]` | Stage-2 fold of the active topic with an agent-authored summary (§6.6); opens a fresh empty ACTIVE node (`origin:"pivot"`). Emits `topic_transition` marker. |
+| `topic_close` | `summary {goal, approach, results}`, `completion`, optional `exclusion_note`, optional module fold fields | Stage-2 fold of the active topic with an agent-authored summary (§6.6); opens a fresh empty ACTIVE node (`origin:"pivot"`). Emits `topic_transition` marker. |
 | `topic_return` | `topic_id`, optional `summary` | Stage-2 fold of the active topic (agent summary or summarizer), then activates the target as §6.3 RETURN. Emits `topic_transition` marker. |
 
 Stage 1 needs no tools — it is a single structured-output inference (`triage`
@@ -813,11 +813,9 @@ its beginning. The stage-1 skip rule (§6.2) prevents double inference on turn o
 ### 11.2 Memory
 
 `capture_from_user_message` continues untouched (it is orthogonal, message-level).
-Topic folding adds the *deliberate* channel: summarizer-extracted
-`candidate_memories` sit on the node until a promotion step (user command or a
-future curator pass) validates them into the session-independent memory store
-through `SimpleMemoryService.promote_candidate_memory`, keeping their kind —
-matching the idea doc ("validated before promotion, rather than auto-committed").
+The default memory module adds the optional `candidate_memories` fold field.
+It validates candidates and files them on the memory worker after commit.
+The topic engine stores opaque module attachments. See [memory](memory.md).
 
 ### 11.3 Subagents and the workflow module
 

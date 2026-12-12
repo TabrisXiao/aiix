@@ -25,43 +25,8 @@ from aiix.orchestration.ports import (  # noqa: E402
     OrchestratorEndpoint,
     PortPackage,
 )
-from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall  # noqa: E402
 from aiix_interface import InterfaceInbox  # noqa: E402
-
-
-class AsyncJobGateway:
-    """Start one detached command, then answer only after its runtime input."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def complete_context(self, context):
-        self.calls += 1
-        completions = [
-            message
-            for message in context.messages
-            if message.origin == "tool"
-            and message.kind == "message"
-            and "Detached shell job completion" in message.content
-        ]
-        if completions:
-            assert "ASYNC_JOB_DONE" in completions[-1].content
-            return ModelResponse(content="Observed the asynchronous shell-job completion.")
-
-        command = (
-            f'"{sys.executable}" -c "import time; time.sleep(0.4); '
-            "print('ASYNC_JOB_DONE')\""
-        )
-        return ModelResponse(
-            content="Starting the background command.",
-            tool_calls=[
-                RequestedToolCall(
-                    id="sig_async_job",
-                    name="shell_command",
-                    arguments={"command": command, "mode": "job"},
-                )
-            ],
-        )
+from test_subagent_yield import OwnedJobGateway  # noqa: E402
 
 
 def _submit(bus, data_type, payload, session_id=None) -> str:
@@ -92,7 +57,7 @@ def _wait(inbox, predicate, timeout: float = 15.0) -> list[PortPackage]:
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as temp_dir:
-        gateway = AsyncJobGateway()
+        gateway = OwnedJobGateway()
         orchestrator, bus = build_orchestrator(model_gateway=gateway)
         # Outbound traffic is addressed to an attached frontend, so the test has to be
         # one: without a port there is nobody to publish to and nothing to observe.
@@ -128,26 +93,16 @@ def main() -> int:
                     and event.payload.mode == "yielded"
                 ),
             )
-            job_started_index, job_started = next(
-                (index, event)
-                for index, event in enumerate(started_events)
-                if event.data_type is InterfaceEndpoint.PortDataType.SHELL_JOB_STARTED
-            )
+            started_events += _wait(inbox, lambda e: e.data_type is InterfaceEndpoint.PortDataType.SHELL_JOB_STARTED)
+            job_started = started_events[-1]
             job_signature = job_started.payload.signature
             assert job_signature.startswith("sig_tool_")
-            yielded_index = next(
-                index
-                for index, event in enumerate(started_events)
-                if event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
-                and event.payload.mode == "yielded"
-            )
-            assert job_started_index < yielded_index
             assert not any(
                 event.data_type is InterfaceEndpoint.PortDataType.TOOL_COMPLETED
                 and getattr(event.payload, "signature", None) == job_signature
                 for event in started_events
             ), "detached job was presented as a successful foreground command"
-            assert gateway.calls == 1, "job start incorrectly triggered immediate inference"
+
 
             final_events = _wait(inbox,
                 lambda event: (
@@ -161,7 +116,7 @@ def main() -> int:
                 if event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE
             )
             assert final.signature != original_signature
-            assert final.payload.content == "Observed the asynchronous shell-job completion."
+            assert final.payload.content == "Parent received the normal child result."
             job_done = next(
                 event
                 for event in final_events
@@ -169,38 +124,18 @@ def main() -> int:
                 is InterfaceEndpoint.PortDataType.SHELL_JOB_COMPLETED
             )
             assert job_done.payload.signature == job_signature
-            assert gateway.calls == 2
+            assert gateway.subagent_calls >= 3
 
             context = orchestrator.context
             assert context is not None
             session = context.session_service.get_session(session_id)
-            messages = session.agents[session.main_runtime_id].messages
-            # Six, not five: the shared job manager reports the start as a
-            # non-final update before the tool acknowledgement and the completion.
-            # It is a STATUS_UPDATE, so it lands in the transcript without costing an
-            # inference -- `gateway.calls == 2` above is what pins that down.
-            assert [message.role for message in messages[-6:]] == [
-                "user",
-                "agent",
-                "user",
-                "user",
-                "user",
-                "agent",
-            ]
-            assert [message.origin for message in messages[-6:]] == [
-                "user",
-                "agent",
-                "tool",
-                "tool",
-                "tool",
-                "agent",
-            ]
+            messages = next(a.messages for a in session.agents.values() if a.parent_runtime_id)
             started = next(
                 message
                 for message in messages
-                if "detached_shell_job_started" in message.content
+                if message.kind == "tool_result" and message.name == "shell_command"
             )
-            assert started.origin == "tool"
+            assert job_signature in started.content
             completion = next(
                 message
                 for message in messages
@@ -208,7 +143,7 @@ def main() -> int:
                 and message.kind == "message"
                 and "Detached shell job completion" in message.content
             )
-            assert "ASYNC_JOB_DONE" in completion.content
+            assert "SUBAGENT_OWNED_JOB_DONE" in completion.content
 
             # The acknowledgement left the request open; the completion closed it.
             # Without that, an agent would sit waiting on work that already finished

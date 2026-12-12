@@ -29,7 +29,6 @@ TOPIC_ORIGINS = frozenset({"triage", "pivot", "return", "recovery", "subdivide",
 TOPIC_EDGE_KINDS = frozenset({"subtask_of", "relates_to", "blocked_by"})
 TOPIC_ACTIONS = frozenset({"continue", "pivot", "return", "rollback", "subdivide"})
 TOPIC_USAGE_EVENTS = frozenset({"expand", "return", "mention"})
-TOPIC_MEMORY_KINDS = frozenset({"preference", "behavior", "fact"})
 
 
 def _clean(value: Any) -> str:
@@ -202,36 +201,6 @@ class TopicUsageEntry:
             trigger=str(payload.get("trigger", "")),
             turn_signature=_optional(payload.get("turn_signature")),
             used=None if raw_used is None else bool(raw_used),
-        )
-
-
-@dataclass(slots=True)
-class TopicCandidateMemory:
-    """Hold one durable-memory candidate extracted at fold time."""
-
-    content: str
-    kind: str = "fact"
-    status: str = "candidate"
-
-    def __post_init__(self) -> None:
-        if self.kind not in TOPIC_MEMORY_KINDS:
-            raise ValueError(f"Unsupported candidate memory kind: {self.kind}")
-        if self.status not in {"candidate", "promoted", "rejected"}:
-            raise ValueError(f"Unsupported candidate memory status: {self.status}")
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert the candidate into a plain serializable dictionary."""
-
-        return {"content": self.content, "kind": self.kind, "status": self.status}
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "TopicCandidateMemory":
-        """Build a candidate memory from stored JSON data."""
-
-        return cls(
-            content=str(payload.get("content", "")),
-            kind=_clean(payload.get("kind")) or "fact",
-            status=_clean(payload.get("status")) or "candidate",
         )
 
 

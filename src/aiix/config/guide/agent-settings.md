@@ -8,7 +8,7 @@ they apply).
 | `engine` | `normal_engine` | `normal_engine` or `topic_context_engine` (see `topics`); fixed per session |
 | `model` | `gpt-4.1-mini` | default model; `/model` updates it (see `models`) |
 | `instruction_prompt` | `""` | **path** to a file of standing instructions (see below) |
-| `enable_memory` | `true` | master memory switch for the main agent (see `memory`) |
+| `enable_memory` | `true` | session switch for memory, including delegated work (see `memory`) |
 | `max_iterations` | `500` | model/tool rounds per turn before the self-check (see `iteration-limit`) |
 
 `agent_area` has no default: the first message is triaged into an area.
@@ -25,11 +25,11 @@ your instructions from the next inference on, without a restart. Setting the pat
 itself is a `core.agent` change and needs a restart (a new session).
 
 Use it when the user wants rules that always apply ("always answer in French",
-"follow our code style"). For one preference learned in conversation, a `behavior`
-memory is lighter (see `memory`).
+"follow our code style"). If the active module supports it, save individual preferences as behavior
+memory (see `memory`).
 
 ## Adjusting yourself without config
 
-- How you work: register a `behavior` memory (it reaches the prompt next session).
+- If available, register behavior preferences for future sessions.
 - A longer budget for one turn: `request_more_iterations` at the limit.
 - Different expertise or tools: delegate to a subagent area (see `delegation`).

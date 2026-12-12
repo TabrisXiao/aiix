@@ -15,7 +15,6 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from aiix.config.session_config import SessionConfigManager  # noqa: E402
 from aiix.runtime.agentic_context_engineering import AgenticContextEngineer  # noqa: E402
-from aiix.runtime.memory import SimpleMemoryService  # noqa: E402
 from aiix.runtime.model_gateway import (  # noqa: E402
     ModelMessage,
     OpenAIChatCompletionModelGateway,
@@ -42,8 +41,7 @@ def main() -> int:
     config_manager = SessionConfigManager(secret_store)
     session_config = config_manager.resolve_config(None)
     storage = FilesystemStorageProvider(REPO_ROOT / "data-demo-llm-payload")
-    memory_service = SimpleMemoryService(storage=storage)
-    context_engineer = AgenticContextEngineer(memory_service=memory_service)
+    context_engineer = AgenticContextEngineer()
     gateway = OpenAIChatCompletionModelGateway(
         secret_store=secret_store,
         model=str(session_config.get("model", "gpt-4.1-mini")),

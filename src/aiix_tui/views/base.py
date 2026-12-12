@@ -36,12 +36,6 @@ THINKING_PULSE_SECONDS = 1.1
 THINKING_DIM_OPACITY = 0.35
 # Subagent lessons being filed into memory: a glowing line pinned like the
 # thinking indicator, then a green line in the history once filing finishes.
-MEMORY_INTEGRATING_TEXT = "learnt some lessons and integrating them into memory..."
-MEMORY_INTEGRATING_STYLE = "bold #C084FC"
-MEMORY_DONE_TEXT = "Memory integration done."
-MEMORY_DONE_STYLE = "bold #3FB950"
-MEMORY_PULSE_SECONDS = 0.7
-MEMORY_DIM_OPACITY = 0.45
 TASK_FLOW_DONE_STYLE = "bold #2E8B57"
 TASK_FLOW_RUNNING_STYLE = "bold blink #FEA62B"
 TASK_FLOW_PENDING_STYLE = "#7DD3FC"
@@ -57,13 +51,6 @@ class BaseView(InterfaceView):
         background: $surface;
     }
     BaseView #thinking {
-        width: 1fr;
-        height: 1;
-        padding: 0 1;
-        background: $surface;
-        display: none;
-    }
-    BaseView #memory-integration {
         width: 1fr;
         height: 1;
         padding: 0 1;
@@ -92,8 +79,6 @@ class BaseView(InterfaceView):
         self._inferring_runtimes: set[str] = set()
         self._thinking_pulse: Timer | None = None
         self._thinking_dim = False
-        self._memory_pulse: Timer | None = None
-        self._memory_dim = False
         self._progress_indent = 0
 
     def compose(self) -> ComposeResult:
@@ -103,7 +88,6 @@ class BaseView(InterfaceView):
         # Pinned under the transcript rather than written into it: the log is
         # append-only, so an entry inside it cannot both stay last and pulse.
         yield Static("", id="thinking")
-        yield Static("", id="memory-integration")
 
     # --- InterfaceView contract ----------------------------------------------
 
@@ -156,7 +140,6 @@ class BaseView(InterfaceView):
         # stopped mid-call - so the indicator clears on the run boundary too.
         self._inferring_runtimes.clear()
         self._refresh_thinking()
-        self._stop_memory_integration()
 
     def reset(self) -> None:
         """Clear the transcript and live-work state before a session replay."""
@@ -321,17 +304,6 @@ class BaseView(InterfaceView):
                         tokens, window if isinstance(window, int) else None
                     )
             self._refresh_thinking()
-            return
-        if message_type == "signal.memory.integration":
-            status = str(data.get("status") or "")
-            if status == "started":
-                self._start_memory_integration()
-            elif status == "completed":
-                self._stop_memory_integration()
-                self._progress(MEMORY_DONE_TEXT, style=MEMORY_DONE_STYLE)
-            elif status == "timed_out":
-                self._stop_memory_integration()
-                self._system("memory integration is still finishing in the background")
             return
         if message_type == "signal.session.updated":
             self.host.apply_session_update(data)
@@ -754,7 +726,7 @@ class BaseView(InterfaceView):
     def _describe_subagent(area: str, task_name: str) -> str:
         """Name one delegation the way a reader would say it aloud.
 
-        Both halves arrive as identifiers - `internet_research`, `check_the_date`
+        Both halves arrive as identifiers - `internet_researcher`, `check_the_date`
         - so the underscores come out to leave "Subagent of internet research for
         check the date". Either half can be missing, and the phrase still has to
         read. The result is a subject, not a sentence: the lifecycle handlers
@@ -938,40 +910,6 @@ class BaseView(InterfaceView):
         indicator.styles.text_opacity = 1.0
         indicator.display = False
 
-    def _start_memory_integration(self) -> None:
-        """Pin the glowing memory-integration line under the transcript."""
-
-        indicator = self.query_one("#memory-integration", Static)
-        indicator.update(Text(MEMORY_INTEGRATING_TEXT, style=MEMORY_INTEGRATING_STYLE))
-        indicator.display = True
-        if self._memory_pulse is not None:
-            return
-        self._memory_dim = False
-        self._memory_pulse = self.set_interval(
-            MEMORY_PULSE_SECONDS, self._pulse_memory_integration
-        )
-        self._pulse_memory_integration()
-
-    def _pulse_memory_integration(self) -> None:
-        """Glow: fade the line toward the other end of its range."""
-
-        self._memory_dim = not self._memory_dim
-        self.query_one("#memory-integration", Static).styles.animate(
-            "text_opacity",
-            value=MEMORY_DIM_OPACITY if self._memory_dim else 1.0,
-            duration=MEMORY_PULSE_SECONDS,
-        )
-
-    def _stop_memory_integration(self) -> None:
-        """Hide the glowing line and leave no animation running behind it."""
-
-        if self._memory_pulse is not None:
-            self._memory_pulse.stop()
-            self._memory_pulse = None
-        indicator = self.query_one("#memory-integration", Static)
-        indicator.styles.text_opacity = 1.0
-        indicator.display = False
-
     def _log(self) -> RichLog:
         """Return the transcript widget."""
 
@@ -980,10 +918,6 @@ class BaseView(InterfaceView):
 
 __all__ = [
     "BaseView",
-    "MEMORY_DONE_STYLE",
-    "MEMORY_DONE_TEXT",
-    "MEMORY_INTEGRATING_STYLE",
-    "MEMORY_INTEGRATING_TEXT",
     "SHELL_JOB_STATUS_STYLE",
     "TASK_FLOW_DONE_STYLE",
     "TASK_FLOW_PENDING_STYLE",

@@ -1,253 +1,117 @@
-# AIIX Memory
+# AIIX memory
 
-Memory lets the agent carry knowledge about the user and its own past work across
-sessions. This document is the design for the five memory classes, their register
-and recall rules, and the implementation status of each part.
+The official [memory module](../src/modules/memory/module.py) is enabled by
+default. A workspace can disable it or select a replacement. See
+[the integration contract](modules.md#memory-modules). There is no second
+store or fallback service. A session with `enable_memory=false` skips memory
+work in both engines and during delegation.
 
-## 1. Principles
+## Settings and persistence
 
-- **Independent of sessions.** One memory file is shared by every session in a
-  workspace: `<workspace>/memory.json` by default, or the file chosen with
-  `aiix --load_memory <path>` / `aiixc --load_memory <path>` (a folder means its
-  `memory.json`). The file is portable; items hold no session ownership,
-  timestamp, or ID. A `ref` is a lookup pointer only.
-- **Five classes, each a strict sliding window.** Every class is a fixed-size queue,
-  most recent first. Registering an item puts it at the top: an item with the same
-  key is replaced (that is how an update lands), and a new item pushes the oldest
-  out once the class is full. Recalling an item moves it to the top. There is no
-  pinning; restating something moves it back to the top.
-- **Each class can be switched off.** `core.memory.<class>.enabled` and `.capacity`
-  in `config.json`. A disabled class neither registers nor recalls. The
-  session-level `enable_memory` stays the master switch (always off for
-  subagents). Settings live in config, never in the memory file, so the file stays
-  portable.
-- **Exclusive writer.** One session at a time holds the write lease for a memory
-  file; every other session, in this or another process, reads only, and its
-  recalls do not reorder queues.
-- **Marked as historical.** Every memory block and search result says it comes
-  from earlier conversations and may have changed; the agent confirms with the user
-  when it matters.
-- **Prompt-stable.** Classes that live in the prompt are fixed at a session's first
-  inference so the system prompt stays stable for prompt caching. Memory
-  registered later reaches the next session.
+Set `core.modules.memory.enabled` to false and restart to turn memory off.
+Use `core.modules.memory.settings` for the following options. Legacy
+`core.memory` class settings are translated before defaults are merged.
+Explicit module values win. The next model preference save writes the
+translated configuration. Previously saved sessions retain their own
+`enable_memory` switch.
 
-## 2. File format
+| Class | Default capacity | Fields and use |
+| --- | ---: | --- |
+| `system` | 30 | A situation and lesson for a matching host and shell |
+| `experience` | 50 | A situation and a reusable lesson |
+| `key_info` | 50 | A decision or detail, optionally when it applies |
+| `terms` | 100 | A term, meaning and optional source reference |
+| `behavior` | 30 | A preference for the main agent |
+| `conversation` | 20 | A title, abstract and reference to an earlier stretch of conversation |
 
-```json
-{
-  "conversation": [{"title": "...", "abstract": "...", "ref": "sess_x#topic_y"}],
-  "experience":   [{"situation": "...", "lesson": "..."}],
-  "key_info":     [{"text": "...", "when": "..."}],
-  "terms":        [{"term": "ACE", "means": "...", "ref": "..."}],
-  "behavior":     [{"text": "..."}]
-}
-```
+All six classes default on. Each has `enabled` and `capacity` settings.
+The store reads the existing JSON object of class queues, newest first.
+The default path is `<workspace>/memory.json`. Pass `--load_memory` a JSON
+path or a folder to use its `memory.json`. Switching off never erases it.
+Only the holder of the adjacent `.lock` file can write. Within one process
+the most recently opened participating session holds the lease. A different
+live process can read the file. Session-close bookkeeping checks the process
+lease under the same lock as the write.
 
-Each list is most recent first. Empty classes and empty optional fields (`when`,
-`ref` on terms) are omitted. Malformed items, unknown classes, and duplicate keys
-are skipped on load.
+System records use a random host ID kept outside portable memory, under
+`%LOCALAPPDATA%/aiix/host-id` on Windows or
+`${XDG_STATE_HOME:-~/.local/state}/aiix/host-id` elsewhere. Scope also includes
+the resolved shell and hashes of available WSL, virtual environment, Conda or
+container identifiers. A missing or invalid identity disables system recall
+and filing. Old hostname-based scopes and other environments remain on disk
+and are excluded before ranking. Existing experience remains unscoped.
+Queue overflow evicts from
+the tail. Recalling a system or experience lesson never promotes it.
 
-| Class | Key (replace on match) | Default capacity |
-| --- | --- | --- |
-| `conversation` | `ref` | 20 |
-| `experience` | `situation` (case-insensitive) | 50 |
-| `key_info` | `text` (case-insensitive) | 50 |
-| `terms` | `term` (case-insensitive) | 100 |
-| `behavior` | `text` (case-insensitive) | 30 |
+## Filing
 
-## 3. The five classes
+Only the main agent can call `memory_register`. Eligible local children can
+append a `LESSONS` section to a successful final answer. Core strips it from
+the parent report. Lines have the shape `- system | situation | observation`
+or `- experience | situation | lesson`. Empty, failed, interrupted, yielded
+and iteration-limited reports provide no lessons. There is no turn-end sweep.
 
-### 3.1 Latest conversation (`conversation`)
+A serial worker validates notes, ranks eligible neighbors locally and requests
+one filing decision per nonempty batch. The model defaults to the session
+model, with an optional `model` override. The worker checks identities, target
+numbers, class, content and generated search fields. It supports add, update,
+merge, drop, confirm and skip. Changes to existing lessons require corroboration
+from recent user text or the reporting child's direct shell output. A whole
+observation must match the lesson and identify its subject. A correction keeps
+the situation and scope. Echoed commands, partial matches, quoted advice and
+unrelated targets cannot authorize replacement. A stale item or
+lost lease prevents the commit. A missing worker response can still preserve
+a screened, explicit behavior or key information note.
 
-The abstract of a recent conversation topic and where to find it, so the agent knows
-what the user last worked on with it.
+Conversation abstracts come from committed topic folds, the last active
+topic or a summary of new messages at session end. A reference has the form
+`session#topic` or `session@first..last`. Core requires approval before the
+first read of each earlier session from the current session. The
+`recall_context` tool returns a bounded transcript. Removing a session makes
+its references unavailable.
 
-- **Register.** When a topic folds (pivot or return), store the topic engine's
-  existing title and abstract with `ref = <session_id>#<topic_id>`. No extra model
-  call; a topic that never held a message is skipped. When a session ends, a
-  topic-engine session records its active topic the same way, and a normal-engine
-  session has the messages since its last record summarized with the topic-close
-  prompt, with `ref = <session_id>@<first_info_id>..<last_info_id>`. A stretch with
-  fewer than two user messages, or a failed summary, records nothing. The session's
-  `memory_conversation_through` metadata marks where the last record ended, so each
-  stretch is recorded once. A reopened topic updates its item and moves it to the
-  top.
-- **Session end.** A session ends when another session of the same process takes
-  the write lease (create or resume), when it is stopped, and when the orchestrator
-  shuts down; shutdown waits up to 15 seconds for the record. Frontends create or
-  resume a session only at startup, so in practice shutdown is the usual trigger.
-  The ending session may already have handed the lease on, so its record is written
-  under *process* authority: allowed while any session of this process holds the
-  lease, never into a file another process holds.
-- **Recall.** Abstracts from *other* sessions are in the prompt as "Recent
-  conversations". To read a topic's actual context the agent calls
-  `recall_context(ref)`, which needs the user's agreement through the tool
-  confirmation flow, once per recalled session per current session (approvals are
-  kept for the life of the process). A successful recall moves the item to the top.
-  If the referenced session, topic, or message range no longer exists, the tool
-  returns the error `context is removed`; a `ref` from a memory file loaded from
-  another workspace resolves the same way. A ref into the current session is
-  refused, since that context is already present. The transcript is capped at
-  24,000 characters, keeping the opening third and the closing rest.
+## Retrieval and context
 
-### 3.2 Experience (`experience`)
+A single local ranker serves filing, search, topic activation, user input and
+delegation. Optional per-item indexes hold keywords, aliases and a paraphrase.
+Records without indexes are immediately searchable. The lease holder requests
+missing indexes in background batches of up to 20. Valid results survive a
+restart. On session open the worker requests one batch of concrete excerpts
+for changed, eligible classes. It checks every returned subject against the
+source. The first prompt freezes the class index for the session, using local
+names when a refresh is unavailable or still running.
 
-Lessons the agent learned while doing work: notes worth keeping after finishing a
-small task, and failures or issues it met. Not the user's problems; those are
-conversation memory.
+- `topic_memory_max_items` defaults to three. The default module chooses
+  topic references and supplies the optional `candidate_memories` fold field.
+  Existing engine settings migrate under `core.modules.memory.settings`.
+- `memory_search` takes a query or item ID and optional class. Lookup uses no
+  model call. It returns up to five results, with IDs and original display fields.
+- `recall.enabled` defaults on. Applied human inputs can receive a historical
+  note keyed to the message in the active node's module attachments. ACE adds it
+  during projection. Repeated items and system lessons from a different scope
+  are suppressed. The stored human message remains intact. Topic matches
+  are resolved separately from IDs. Direct matching defaults to a threshold of
+  0.32. `recall.max_tokens` defaults to 512, estimated at four characters per
+  token. Whole items that exceed the budget are skipped.
+- `recall.rewrite_enabled` defaults off. A context-dependent query can request
+  a single rewrite even with partial matches. The worker sees eligible subject
+  lines. Only main inputs include recent dialogue and prior eligible IDs.
+  Merge up to three variants by item ID. After one second use direct hits.
+- Local children get matching system lessons. With `subagent_recall.enabled`
+  on, they also get task matches in terms and key information. Coders, operators
+  and reviewers can additionally receive experience. The default `max_items`
+  is eight. Children wait up to `filing_wait_ms` (500 by default) for prior
+  reports from that session. Only committed items enter the snapshot. It stays
+  fixed until child exit. Durable provenance contains item IDs and hashes.
+  No behavior or conversation blocks go to children. Internet researchers
+  receive no memory and cannot contribute lessons.
+- `/debug.memory.show` displays the active viewer. The default viewer includes
+  queues, switches, capacities, lease and recent selection metadata. The bounded
+  diagnostic history contains no query text. It is local to the process.
 
-- **Register.** After finishing a small task, or after a failure once the agent has
-  worked out *why* it failed. A workaround is optional; a diagnosed failure without
-  one is still recorded. Transient errors and bugs in the project being worked on
-  are not experience.
-- **Recall.** Only by search: `memory_search("experience", query)` before
-  non-trivial work or after a failure. The memory worker matches the query against
-  the queue; hits move to the top. Experience is never injected wholesale.
-
-### 3.3 Key information (`key_info`)
-
-Decisions the user made when the agent asked, instructions for specific tasks, and
-personal details the user wants kept. `when` names the kind of task an item applies
-to.
-
-- **Register.** The user answers a question the agent asked with a decision, gives
-  a standing instruction for a kind of task, or states information to keep.
-  Credentials are never stored. A contradicting decision replaces the old one.
-- **Recall.** Only by search: when the agent needs information it does not have, it
-  searches key information first and asks the user only if nothing is found. Hits
-  move to the top.
-
-### 3.4 Terms (`terms`)
-
-Words, jargon, and acronyms whose meaning differs from what the agent would assume,
-or that the user coined. `ref` optionally records where the term was defined.
-
-- **Register.** The user defines a term, corrects the agent's reading of one, or
-  keeps using an unfamiliar token whose meaning is clear from context. A
-  redefinition replaces the meaning.
-- **Recall.** Only by search: when the agent is unsure what a word means, it
-  searches terms before asking for clarification. An exact term match answers
-  directly; the memory worker handles fuzzy matches. Hits move to the top; `ref`
-  lets the agent recall the defining context.
-
-### 3.5 Behavior (`behavior`)
-
-The user's preferences about how the agent works.
-
-- **Register.** The user gives feedback about how the agent works rather than about
-  the task, or states a working preference. A contradicting preference replaces the
-  old one.
-- **Recall.** Every enabled item is rendered into the prompt's behavior section
-  (block source `memory:behavior`, next to the behavior guide), not among memory
-  notes, fixed per session. Inclusion is not a recall; restating a preference
-  moves it to the top.
-
-## 4. Registration and recall machinery
-
-- **The agent decides, the memory worker writes.** The main agent calls
-  `memory_register(class, note)` when its behavior prompt's register rules apply.
-  The note may be rough. The memory worker, running on the session's model, turns
-  the note into the class's item shape, compares it against the queue (add, update,
-  or skip), strips anything that looks like a credential, and writes it. It runs
-  off the agent's turn, so registration never slows or fails a turn.
-- **Search.** `memory_search(class, query)` is answered by the same worker: an
-  exact key match first, then a model match over the class queue.
-- **Code backstops.** Topic close registers conversation memory deterministically,
-  and the memory candidates its summary marked are filed through the worker (add,
-  update, or reject); each candidate's status records the outcome, and a candidate
-  whose lease moved on stays pending for `TopicService.promote_candidate_memories`.
-- **Failure sweep.** After each completed main-agent turn, `ExperienceSweeper`
-  checks that turn's tool results. A failure is a result with `success: false` or a
-  non-zero `return_code`, except memory tools and calls the user rejected. When one
-  failed and the agent registered no experience itself during the turn, the worker
-  reads the turn (12,000 characters, keeping its start and end, failures marked
-  FAILED) through `internal/memory_experience_sweep` and records at most three
-  lessons, only where the cause was identified. Turns without a failure cost no
-  model call.
-- **Subagent turns.** Subagent work is swept too, but a subagent never writes
-  memory. At the end of each completed subagent turn, before its result reaches the
-  main agent, one worker call *extracts* that turn's lessons without consulting the
-  queue (none for a turn without a failure). They are saved in the subagent's own
-  agent record (`metadata.memory_pending_lessons`), so they are durable and stay
-  with the work that taught them. Right before the main agent's next model call,
-  once no subagent of the session is still running, its loop waits (up to 60
-  seconds) while one worker call files every pending lesson against the
-  experience queue as it is then, through `internal/memory_experience_file` (add,
-  merge into an existing item, or leave out); the pending lists are then cleared.
-  A subagent counts as running until its last turn ended `completed`, `failed`, or
-  `interrupted`, or its runtime is no longer live. Every write from subagent work
-  therefore happens in the main agent's loop, serialized with all other memory
-  writes on the worker. Model calls: one per subagent turn that met a failure,
-  plus one for the whole batch. While the batch is filed, frontends show a
-  glowing "learnt some lessons and integrating them into memory..." line,
-  replaced by a green "Memory integration done." when it finishes
-  (`signal.memory.integration`). The main agent's `enable_memory` switch and model
-  govern its subagents' sweeps; a subagent's own config always has memory off.
-- **Ownership.** The memory tools run in one shared `MemoryRuntime` per
-  orchestrator, like `internet_access`. It admits only a session's main agent;
-  subagents are never shown the tools, and a session with `enable_memory` off is
-  not either. `MemoryToolService` owns the background registration queue.
-- **Search order.** An exact term match answers `terms` without a model call;
-  otherwise the worker matches over the numbered class queue; if the model call
-  fails, a lexical overlap match is used. An empty class answers without a call.
-- **Timing.** `memory_register` returns `queued` once its checks pass; the note is
-  filed in the background, so a search in the same breath may not see it yet.
-  Pending notes are dropped at shutdown rather than waited on.
-
-## 5. Write lease
-
-The lease is recorded beside the memory file in `<memory file>.lock` as
-`{"pid": ..., "session_id": ...}`.
-
-- The orchestrator claims the lease for a session when it creates or resumes it, so
-  the frontend's current session occupies the memory file. Within one process the
-  lease moves to the session claimed last. Stopping a session releases its lease,
-  and shutdown releases the process's lease.
-- A lease held by another live process leaves this process read-only. A lease
-  whose process has exited is stale and is taken over by the next claim.
-- Writes (`register`, `touch`, candidate promotion) check the lease and are refused
-  without it. Reads always work. The one exception is an ending session's
-  conversation record, written under process authority (§3.1).
-
-## 6. Open issues
-
-- **Subagents that do not finish normally.** Only completed subagent turns are
-  extracted for lessons. A subagent that fails, is interrupted, or crashes is
-  skipped, although those runs may hold the most useful lessons. This belongs to a
-  wider subagent diagnostics topic, outside memory: the parent should see each
-  subagent's real end state (completed, failed, interrupted, crashed), be told when
-  one did not finish normally, and be able to inspect that subagent's context.
-  Deferred; to be designed separately.
-
-## 7. Status
-
-| Part | Status |
-| --- | --- |
-| Shared memory file, `--load_memory`, minimal per-class format | Done |
-| Sliding queues, per-class switches and capacities (`core.memory`) | Done |
-| Exclusive write lease | Done |
-| Behavior rendered in the behavior section; conversation abstracts in the prompt | Done |
-| Topic-fold candidates promoted into `behavior` / `key_info` | Done (filed through the worker at fold) |
-| Keyword-heuristic capture | Removed |
-| Phase 2: shared memory runtime, `memory_register`, `memory_search` (experience, key info, terms) | Done |
-| Phase 3: conversation registration at topic close / session end, `recall_context` | Done |
-| Phase 4: turn-end failure sweep | Done |
-| Live memory-file viewer (`/debug.memory.show`) | Done |
-
-Code: `src/aiix/domain/memory.py` (items and queues), `src/aiix/config/memory_settings.py`
-(`core.memory`), `src/aiix/storage/filesystem.py` (`FilesystemMemoryRepository`,
-file and lease), `src/aiix/runtime/memory.py` (`SimpleMemoryService`), and prompt
-placement in `src/aiix/runtime/agentic_context_engineering.py`, tools and worker in
-`src/aiix/runtime/memory_tools.py`, the runtime in `src/aiix/runtime/runtime_modules.py`
-(`MemoryRuntime`) and `src/aiix/orchestration/orchestrator.py`, prompts
-`behaviors/memory.md`, `internal/memory_register.md`, `internal/memory_search.md`;
-conversation recording, candidate filing, `recall_context`, and its approval policy
-in `src/aiix/runtime/memory_conversation.py`, with the fold listener on
-`TopicService`; the failure sweep in `src/aiix/runtime/memory_experience.py` with
-`internal/memory_experience_sweep.md`, fed by `AgentRuntime`'s `turn_observer`
-(main and subagent engines) and `before_inference` (main engine), and
-`internal/memory_experience_file.md` for filing subagent lessons.
-The developer viewer is `src/aiix_interface/viewers/memory.py` and `memory.html`.
-Tests: `scripts/test_memory_store.py`, `scripts/test_memory_tools.py`,
-`scripts/test_memory_conversation.py`, `scripts/test_memory_experience.py`,
-`scripts/test_memory_viewer.py`.
+Run `scripts/test_memory_module.py` for replacement and resume, the remaining
+`test_memory_*.py` scripts for storage, tools, reports and recall, and
+`test_topic_attachments.py` and `test_subagent_context.py` for integration.
+The offline comparison uses scripted responses. See the
+[refactor plan](agent-refactor-plan.md) for the opt-in synthetic live pilot,
+its cost and the limits of the measurements.

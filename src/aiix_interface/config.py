@@ -348,6 +348,9 @@ class InterfaceConfig:
         core = parsed.setdefault("core", {})
         if not isinstance(core, dict):
             raise ValueError("Cannot save the model because 'core' is not an object.")
+        from aiix.orchestration.workspace import upgrade_core_settings
+
+        parsed["core"] = core = upgrade_core_settings(core)
         agent = core.setdefault("agent", {})
         if not isinstance(agent, dict):
             raise ValueError("Cannot save the model because 'core.agent' is not an object.")

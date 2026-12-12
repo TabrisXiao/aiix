@@ -62,7 +62,10 @@ def test_tool_returns_index_and_topics() -> None:
 def test_prompt_mentions_guide() -> None:
     text = PromptCollection().load_prompt("tools/main_agent")
     assert AIIX_GUIDE_NAME in text
-    assert AIIX_GUIDE_NAME not in PromptCollection().load_prompt("tools/subagent")
+    prompts = PromptCollection()
+    for name in prompts.list_prompt_names():
+        if name.startswith(("tools/", "subagents/")) and name != "tools/main_agent":
+            assert AIIX_GUIDE_NAME not in prompts.load_prompt(name)
 
 
 def main() -> None:

@@ -25,7 +25,7 @@ or `echo $AIIX_HOME` (POSIX shells).
 | `core.models` | model catalog (see `models`) |
 | `core.engine` | per-engine tuning (see `topics`) |
 | `core.context` | context size limit and compaction (see `context`) |
-| `core.memory` | memory class switches and capacities (see `memory`) |
+| `core.modules.memory` | default memory module switch, classes and recall settings (see `memory`) |
 | `core.shell` | shell confirmation and job timing (see `shell`) |
 | `core.internet` | web access switch and limits (see `internet`) |
 | `core.runtime` | concurrency and retention (see `capacity`) |

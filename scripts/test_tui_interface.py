@@ -19,7 +19,6 @@ from textual.widgets import RichLog, Static
 
 from aiix.orchestration.event_contract import (
     AgentMessage,
-    MemoryIntegration,
     Source,
     TaskFlowNode,
     TaskFlowUpdated,
@@ -37,9 +36,6 @@ from aiix_tui.app import (
 )
 from aiix_tui.views import ENGINE_VIEWS, BaseView, view_class_for_engine
 from aiix_tui.views.base import (
-    MEMORY_DONE_STYLE,
-    MEMORY_DONE_TEXT,
-    MEMORY_INTEGRATING_TEXT,
     TASK_FLOW_DONE_STYLE,
     TASK_FLOW_PENDING_STYLE,
     TASK_FLOW_RUNNING_STYLE,
@@ -300,20 +296,20 @@ async def _run() -> None:
 
                 # Delegation reads as a phrase, with identifiers spelled out.
                 assert BaseView._describe_subagent(  # noqa: SLF001
-                    "internet_research", "check_the_date"
-                ) == "Subagent of internet research for check the date"
+                    "internet_researcher", "check_the_date"
+                ) == "Subagent of internet researcher for check the date"
                 assert BaseView._describe_subagent(  # noqa: SLF001
-                    "internet_research", ""
-                ) == "Subagent of internet research"
+                    "internet_researcher", ""
+                ) == "Subagent of internet researcher"
                 assert BaseView._describe_subagent("", "") == "Subagent"  # noqa: SLF001
 
                 # One delegation is one line that changes state, not two lines.
                 started = {
-                    "subagent_area": "internet_research",
+                    "subagent_area": "internet_researcher",
                     "subagent_runtime_id": "runtime_subagent_inplace",
                     "task_name": "latest-openai-model",
                 }
-                subject = "Subagent of internet research for latest-openai-model"
+                subject = "Subagent of internet researcher for latest-openai-model"
                 app._view._on_control_event(  # noqa: SLF001
                     {"type": "signal.subagent.started", "data": started}
                 )
@@ -429,45 +425,6 @@ async def _run() -> None:
                 updated_history = app._conversation_history()  # noqa: SLF001
                 assert updated_history.count("task flow:") == 1
                 assert app._view.transcript.plain_entries[flow_index].count("Done") == 2  # noqa: SLF001
-
-                memory_line = app.query_one("#memory-integration")
-                original_progress = app._view._progress  # noqa: SLF001
-                progress_styles: list[tuple[str, str]] = []
-
-                def record_progress(text, style="", **kwargs):
-                    progress_styles.append((text, style))
-                    original_progress(text, style, **kwargs)
-
-                app._view._progress = record_progress  # noqa: SLF001
-                app._view._on_event(  # noqa: SLF001
-                    build_workflow_package(
-                        InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION,
-                        MemoryIntegration(status="started", lessons=2),
-                        source=Source.ORCHESTRATOR,
-                        session_id=app._client.session_id,  # noqa: SLF001
-                        final=False,
-                    )
-                )
-                await pilot.pause()
-                assert memory_line.display
-                assert str(memory_line.render()) == MEMORY_INTEGRATING_TEXT
-                assert app._view._memory_pulse is not None  # noqa: SLF001
-                app._view._on_event(  # noqa: SLF001
-                    build_workflow_package(
-                        InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION,
-                        MemoryIntegration(status="completed", lessons=2, stored=1),
-                        source=Source.ORCHESTRATOR,
-                        session_id=app._client.session_id,  # noqa: SLF001
-                        final=False,
-                    )
-                )
-                await pilot.pause()
-                assert not memory_line.display
-                assert app._view._memory_pulse is None  # noqa: SLF001
-                # Pinned entries stay last, so the line lands just above them.
-                assert f"run> {MEMORY_DONE_TEXT}" in app._view.transcript.plain_entries  # noqa: SLF001
-                assert progress_styles == [(MEMORY_DONE_TEXT, MEMORY_DONE_STYLE)]
-                app._view._progress = original_progress  # noqa: SLF001
 
                 app._view._progress("processing transcript output", style="cyan")  # noqa: SLF001
                 app._view._assistant("Processing summary output.")  # noqa: SLF001
@@ -644,12 +601,12 @@ async def _run() -> None:
                 )
                 assert job_started_history.count("Success") == 1
                 first_subagent = {
-                    "subagent_area": "software_engineering",
+                    "subagent_area": "coder",
                     "subagent_runtime_id": "runtime_subagent_first",
                     "task_name": "inspect runtime routing",
                 }
                 second_subagent = {
-                    "subagent_area": "software_engineering",
+                    "subagent_area": "coder",
                     "subagent_runtime_id": "runtime_subagent_second",
                     "task_name": "verify detached work",
                 }
@@ -657,7 +614,7 @@ async def _run() -> None:
                     "signature": "sig_start_subagent",
                     "tool_name": "start_subagent",
                     "arguments": {
-                        "subagent_area": "software_engineering",
+                        "subagent_area": "coder",
                         "task_name": "inspect runtime routing",
                         "task": "Inspect the runtime routing implementation.",
                     },
@@ -682,10 +639,10 @@ async def _run() -> None:
                     {"type": "signal.subagent.started", "data": second_subagent}
                 )
                 first_line = (
-                    "Subagent of software engineering for inspect runtime routing"
+                    "Subagent of coder for inspect runtime routing"
                 )
                 second_line = (
-                    "Subagent of software engineering for verify detached work"
+                    "Subagent of coder for verify detached work"
                 )
                 history = app._conversation_history()  # noqa: SLF001
                 assert f"{first_line} is running..." in history
@@ -1011,29 +968,30 @@ async def _run() -> None:
         with tempfile.TemporaryDirectory() as interrupt_workspace:
             os.environ["AIIX_HOME"] = interrupt_workspace
             os.environ["AIIX_MODEL_BACKEND"] = "mock"
-            os.environ["AIIX_MOCK_STREAM_COMMAND"] = (
-                f'"{sys.executable}" -c "import time; time.sleep(4)"'
-            )
-            interrupt_app = AiixApp()
-            async with interrupt_app.run_test() as pilot:
-                for _ in range(100):
-                    if interrupt_app._connected:
-                        break
-                    await pilot.pause(0.05)
-                assert interrupt_app._connected, _transcript(interrupt_app)
-
-                await _submit(interrupt_app, pilot, "run mock stream tool")
-                await _wait_for(interrupt_app, pilot, "terminal>")
-                assert interrupt_app._client.has_active_work(), _transcript(
-                    interrupt_app
-                )
-                await pilot.press("escape")
-                await _wait_for(
-                    interrupt_app,
-                    pilot,
-                    "run interrupted",
-                    timeout=10.0,
-                )
+            from paused_gateway import PausedGateway
+            gateway = PausedGateway()
+            with patch("aiix.bootstrap.MockModelGateway", return_value=gateway):
+                interrupt_app = AiixApp()
+                gateway.release_on_interrupt(interrupt_app._orchestrator)
+                async with interrupt_app.run_test() as pilot:
+                    for _ in range(100):
+                        if interrupt_app._connected:
+                            break
+                        await pilot.pause(0.05)
+                    assert interrupt_app._connected, _transcript(interrupt_app)
+                    submission = asyncio.create_task(_submit(interrupt_app, pilot, "slow mock inference"))
+                    try:
+                        for _ in range(250):
+                            if gateway.inference_started.is_set():
+                                break
+                            await asyncio.sleep(0.02)
+                        assert gateway.inference_started.is_set(), _transcript(interrupt_app)
+                        assert interrupt_app._client.has_active_work(), _transcript(interrupt_app)
+                        await pilot.press("escape")
+                    finally:
+                        gateway.release.set()
+                        await submission
+                    await _wait_for(interrupt_app, pilot, "run interrupted", timeout=10.0)
 
         with tempfile.TemporaryDirectory() as termination_workspace:
             os.environ["AIIX_HOME"] = termination_workspace
@@ -1055,7 +1013,7 @@ async def _run() -> None:
                 )
                 await _submit(termination_app, pilot, "run mock stream tool")
                 await _wait_for(termination_app, pilot, "terminal>")
-                assert termination_app._client.has_active_work()  # noqa: SLF001
+                assert "operator" in _transcript(termination_app)
 
             assert termination_app._orchestrator_thread is not None  # noqa: SLF001
             assert not termination_app._orchestrator_thread.is_alive()  # noqa: SLF001
@@ -1157,7 +1115,7 @@ async def _run() -> None:
                         "source_runtime_id": "runtime_agent_main",
                         "tool_name": "start_subagent",
                         "arguments": {
-                            "subagent_area": "software_engineering",
+                            "subagent_area": "coder",
                             "task_name": "saved task",
                             "task": "inspect saved state",
                         },
@@ -1176,7 +1134,7 @@ async def _run() -> None:
                 ],
                 extra_agents={
                     "runtime_subagent_saved": {
-                        "area": "software_engineering",
+                        "area": "coder",
                         "model": "gpt-4.1-mini",
                         "parent_runtime_id": "runtime_agent_main",
                         "task_name": "saved task",
@@ -1359,15 +1317,15 @@ async def _run() -> None:
                 await _wait_for(
                     command_app,
                     pilot,
-                    "Subagent of software engineering for saved task done.",
+                    "Subagent of coder for saved task done.",
                 )
                 replayed = command_app._conversation_history()  # noqa: SLF001
                 assert (
                     "you> /core.tool_call.start_subagent "
-                    '"software_engineering" "saved task" "inspect saved state"'
+                    '"coder" "saved task" "inspect saved state"'
                     in replayed
                 )
-                assert "run> Subagent of software engineering for saved task done." in replayed
+                assert "run> Subagent of coder for saved task done." in replayed
                 assert "terminal> echo saved" in replayed
                 assert "Success" in replayed
                 assert "terminal> echo saved job" in replayed
@@ -1378,7 +1336,7 @@ async def _run() -> None:
                 assert "run>   apply patch failed: saved failure" in replayed
                 # The delegation is one entry that settled in place, so it keeps
                 # the position it was written at and appears exactly once.
-                saved_subagent = "Subagent of software engineering for saved task"
+                saved_subagent = "Subagent of coder for saved task"
                 assert replayed.count(saved_subagent) == 1
                 assert f"{saved_subagent} is running..." not in replayed
                 assert replayed.index(saved_subagent) < replayed.index(

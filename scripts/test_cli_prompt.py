@@ -12,7 +12,6 @@ import os
 import sys
 import tempfile
 import threading
-import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -37,12 +36,19 @@ class _RecordingRenderer:
 
     def __init__(self) -> None:
         self.items: list = []
+        self.interrupted = threading.Event()
+        self.replied = threading.Event()
 
     def set_interactive(self, value: bool) -> None:
         _ = value
 
     def render_item(self, item) -> None:
         self.items.append(item)
+        if isinstance(item, PortPackage) and item.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE:
+            if getattr(item.payload, "mode", None) == "interrupted":
+                self.interrupted.set()
+            else:
+                self.replied.set()
 
     def reply_texts(self) -> list[str]:
         texts = []
@@ -67,9 +73,6 @@ class _RecordingRenderer:
 
 def main() -> int:
     os.environ["AIIX_MODEL_BACKEND"] = "mock"
-    os.environ["AIIX_MOCK_STREAM_COMMAND"] = (
-        f'"{sys.executable}" -c "import time; time.sleep(4)"'
-    )
 
     from prompt_toolkit import PromptSession
     from prompt_toolkit.application import create_app_session
@@ -81,7 +84,10 @@ def main() -> int:
         config = InterfaceConfig.load()
         config.ensure_workspace()
         bus = EventBus()
-        orchestrator, _ = build_orchestrator(bus=bus)
+        from paused_gateway import PausedGateway
+        gateway = PausedGateway()
+        orchestrator, _ = build_orchestrator(bus=bus, model_gateway=gateway)
+        gateway.release_on_interrupt(orchestrator)
         secret_store = InMemorySecretStore()
         secret_store.set_secret("aiix", "openai_api_key", "old-cli-secret")
         client = GatewayClient(
@@ -97,23 +103,19 @@ def main() -> int:
             pipe_input.send_text(
                 "/secret.set openai_api_key new-cli-sensitive\n"
                 "1\n"
-                "run mock stream tool\n"
+                "slow mock inference\n"
             )
 
             def send_interrupt_and_quit() -> None:
                 """Drive Escape and later input according to real run state."""
 
-                deadline = time.monotonic() + 5
-                while not client.has_active_work() and time.monotonic() < deadline:
-                    time.sleep(0.01)
+                assert gateway.inference_started.wait(5)
                 pipe_input.send_text("\x1b")
-                while client.has_active_work() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                pipe_input.send_text("hi there\n")
-                while not client.has_active_work() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                while client.has_active_work() and time.monotonic() < deadline:
-                    time.sleep(0.01)
+                # A fast reply can start and finish between two polls. Wait for
+                # actual terminal events and always unblock the CLI on timeout.
+                if renderer.interrupted.wait(8):
+                    pipe_input.send_text("hi there\n")
+                    renderer.replied.wait(8)
                 pipe_input.send_text("/q\n")
 
             feeder = threading.Thread(target=send_interrupt_and_quit, daemon=True)

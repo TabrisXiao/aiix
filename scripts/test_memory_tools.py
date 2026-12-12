@@ -10,15 +10,15 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from aiix.config.memory_settings import MemorySettings  # noqa: E402
-from aiix.domain.memory import (  # noqa: E402
+from modules.memory.settings import MemorySettings  # noqa: E402
+from modules.memory.records import (  # noqa: E402
     ExperienceMemory,
     KeyInfoMemory,
     TermMemory,
 )
 from aiix.orchestration.ports import InterfaceEndpoint  # noqa: E402
-from aiix.runtime.memory import HISTORICAL_NOTE, SimpleMemoryService  # noqa: E402
-from aiix.runtime.memory_tools import (  # noqa: E402
+from modules.memory.store import HISTORICAL_NOTE, MemoryStore  # noqa: E402
+from modules.memory.tools import (  # noqa: E402
     MEMORY_TOOL_GROUP,
     MemoryToolService,
     MemoryWorker,
@@ -27,7 +27,7 @@ from aiix.runtime.memory_tools import (  # noqa: E402
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
 from aiix.runtime.model_gateway import ModelResponse, RequestedToolCall  # noqa: E402
 from aiix.runtime.tool_registry import ToolExecutionContext  # noqa: E402
-from aiix.storage.filesystem import FilesystemStorageProvider  # noqa: E402
+from modules.memory.repository import FilesystemMemoryRepository, MemoryLayout  # noqa: E402
 from aiix_interface import InterfaceConfig  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
@@ -58,9 +58,9 @@ def _tools(
     *,
     settings: dict | None = None,
     session_config: dict | None = None,
-) -> tuple[MemoryToolService, SimpleMemoryService, _ScriptedWorkerGateway]:
-    memory = SimpleMemoryService(
-        FilesystemStorageProvider(root),
+) -> tuple[MemoryToolService, MemoryStore, _ScriptedWorkerGateway]:
+    memory = MemoryStore(
+        FilesystemMemoryRepository(MemoryLayout(root)),
         settings=MemorySettings.from_dict(settings),
     )
     gateway = _ScriptedWorkerGateway(replies)
@@ -222,14 +222,14 @@ def _test_search(root: Path) -> None:
         assert gateway.prompts == []
         assert memory.list_items("terms")[0].term == "ACE"
 
-        # Model match: item 2 of the numbered queue.
+        # Ranked local keyword match.
         result = tools.memory_search(
             {"memory_class": "key_info", "query": "which port for local dev?"}, _ctx()
         )
         assert result.output["matches"] == [{"text": "Uses port 8443 locally."}]
         assert memory.list_items("key_info")[0].text == "Uses port 8443 locally."
 
-        # Unparseable model reply: lexical fallback still finds the shared word.
+        # A second local match also avoids the gateway.
         result = tools.memory_search(
             {"memory_class": "key_info", "query": "staging deploy order"}, _ctx()
         )
@@ -243,6 +243,7 @@ def _test_search(root: Path) -> None:
         assert "ask the user" in result.output["note"]
 
         # An empty class answers without a model call.
+        assert gateway.prompts == []
         calls = len(gateway.prompts)
         result = tools.memory_search(
             {"memory_class": "experience", "query": "build"}, _ctx()
@@ -263,7 +264,7 @@ def _test_search(root: Path) -> None:
     finally:
         tools.stop()
         memory.stop()
-    print("search: exact, model, lexical fallback, empty, read-only: ok")
+    print("search: exact, ranked local, empty, read-only: ok")
 
 
 class _MemoryFlowGateway(MockModelGateway):
@@ -325,11 +326,11 @@ def _test_runtime_routing(root: Path) -> None:
         assert {"memory_register", "memory_search"} <= main_names
         assert not {"memory_register", "memory_search"} & sub_names
         session = context.session_service.get_session(session_id)
-        assert context.memory_service.can_write(session_id)
+        assert context.module_manager._loaded["memory"].instance.store.can_write(session_id)
         memory_runtimes = [
             state
             for state in context.runtime_registry.list_states()
-            if state.runtime_kind == "memory" and state.status != "lost"
+            if state.runtime_kind == "module.memory.memory" and state.status != "lost"
         ]
         assert len(memory_runtimes) == 1 and memory_runtimes[0].session_id is None
 
@@ -338,8 +339,8 @@ def _test_runtime_routing(root: Path) -> None:
             lambda event: event.data_type is InterfaceEndpoint.PortDataType.RUN_RESPONSE,
             timeout=15,
         ), "memory flow did not finish"
-        assert context.memory_tools.wait_idle()
-        assert context.memory_service.list_items("terms") == [
+        assert context.module_manager._loaded["memory"].instance.tools.wait_idle()
+        assert context.module_manager._loaded["memory"].instance.store.list_items("terms") == [
             TermMemory(term="ACE", means="Agentic Context Engineering")
         ]
         session = context.session_service.get_session(session_id)

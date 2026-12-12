@@ -1,6 +1,6 @@
 # Delegation and working areas
 
-Delegate substantial engineering, review, and web research with `start_subagent`
+Delegate every shell command, engineering task, review and web search with `start_subagent`
 (area, task_name, task). It returns at once; the subagent's compact completion
 (critical steps, result, references, confidence) arrives later as a new input.
 Give a self-contained task: goal, constraints, desired outcome, how to verify.
@@ -9,12 +9,15 @@ Give a self-contained task: goal, constraints, desired outcome, how to verify.
 
 | Area | Tools | Use for |
 | --- | --- | --- |
-| `software_engineering` | shell, jobs, `apply_patch`, `yield_control` | design, debugging, implementation, refactoring, tests |
-| `code_review` | shell, jobs, `apply_patch`, `yield_control` | finding defects, regressions, risks, missing tests |
-| `internet_research` | `web_search`, `web_fetch`, `artifact_read` only | anything that needs the web (see `internet`) |
+| `coder` | shell, jobs, `apply_patch`, `yield_control` | implementation, debugging and tests |
+| `operator` | shell, jobs, `yield_control` | running local commands |
+| `code_reviewer` | inspection commands, jobs, `yield_control` | finding defects and regressions |
+| `explorer` | inspection commands, jobs, `yield_control` | locating and explaining files |
+| `internet_researcher` | `web_search`, `web_fetch`, `artifact_read` | web research (see `internet`) |
 | module areas | as the module defines | for example `xlibrary` (see `xlibrary`) |
 
-Subagents cannot delegate further and have no memory. Each has its own transcript,
+Subagents cannot delegate or call memory tools. Eligible workers may receive
+frozen task context and report lessons. Web researchers receive no memory. Each has its own transcript,
 kept out of your context. Up to 8 can run under one agent at a time (see
 `capacity`).
 

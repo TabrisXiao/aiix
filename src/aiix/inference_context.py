@@ -9,8 +9,6 @@ from typing import Any
 from aiix.bootstrap import ApplicationContext, build_application
 from aiix.config.agent_areas import AgentAreaRegistryError, select_area_tools
 from aiix.runtime.iteration_limit import REQUEST_MORE_ITERATIONS_NAME
-from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
-from aiix.config.prompt_collection import PromptCollection
 from aiix.domain.context_snapshot import ContextSnapshot
 from aiix.domain.inference import (
     CanonicalMessage,
@@ -60,7 +58,7 @@ def _advertised_tools(
         definitions = [
             definition
             for definition in definitions
-            if definition.tool_group != MEMORY_TOOL_GROUP
+            if definition.tool_group != "memory"
         ]
     if not agent.agent_area:
         return definitions
@@ -139,7 +137,6 @@ def build_session_context_snapshots(
         data_root=resolved_workspace,
         tool_gateway=DisabledToolGateway(),
         engine_defaults=core_config.get("engine"),
-        memory_defaults=core_config.get("memory"),
         agent_defaults=(
             core_config.get("agent")
             if isinstance(core_config.get("agent"), dict)
@@ -174,8 +171,8 @@ def build_session_context_snapshots(
             else None
         )
         context_engineer = AgenticContextEngineer(
-            prompt_collection=PromptCollection(),
-            memory_service=application.memory_service,
+            prompt_collection=application.area_registry.prompt_collection,
+            area_registry=application.area_registry,
             module_manager=application.module_manager,
         )
         contexts: list[ContextSnapshot] = []

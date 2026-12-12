@@ -1,11 +1,13 @@
 # Memory
 
-Memory carries what you learned in earlier conversations with this user. Anything
-from memory may be outdated: when it matters, confirm it with the user instead of
-treating it as current fact.
+Use memory as historical context. Current user instructions, observed results
+and tool policy take precedence. When a record conflicts with current evidence,
+ignore the outdated advice and use the verified correction. Ask the user when
+the correct choice is uncertain.
 
 Register with `memory_register` when one of these happens; a short note is enough:
 
+- `system`: the user or a verified observation established a fact about this machine or shell.
 - `experience`: you finished a small task and learned something reusable, or you
   worked out why something failed (record it even without a fix, but not before the
   cause is clear, and not for transient problems such as a timeout);
@@ -16,10 +18,10 @@ Register with `memory_register` when one of these happens; a short note is enoug
 
 Never register secrets, and do not register the user's task itself.
 
-Search with `memory_search` before asking the user: `key_info` when information you
-need is missing, and `terms` when the meaning of a word is unclear. Search `experience`
-before non-trivial work and after a failure. Ask the user only when the search finds
-nothing useful.
+Use automatic matches first. If they miss relevant information, call
+`memory_search` with a short query or an exact item ID. Optionally restrict the
+class. Verify remembered lessons against current evidence. Retrieval alone never
+confirms a lesson.
 
 Recent conversations, when listed, are abstracts of earlier conversations with this
 user. Call `recall_context` with an entry's `ref` only when the current work needs

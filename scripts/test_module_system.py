@@ -261,7 +261,7 @@ requires-aiix = ">=1,<2"
             client.init_workspace()
             context = orchestrator.context
             assert context is not None
-            assert context.module_manager.enabled_ids == ("demo",)
+            assert context.module_manager.enabled_ids == ("demo", "memory")
             assert installed_bundle.joinpath("imported.marker").exists()
 
             definitions = {

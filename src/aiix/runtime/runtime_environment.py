@@ -51,25 +51,10 @@ def format_local_timestamp(moment: datetime | None = None) -> str:
 
 
 def detect_shell_hint() -> str:
-    """Return a best-effort shell hint without probing process internals.
-
-    The backend process may be launched by a UI rather than a human shell, so
-    this is only a hint. It is still useful context for Windows-vs-Unix command
-    selection and for local debugging.
-    """
-
-    explicit_shell = os.getenv("SHELL")
-    if explicit_shell:
-        return explicit_shell
-
-    comspec = os.getenv("COMSPEC") or os.getenv("ComSpec")
-    if comspec:
-        return comspec
-
-    if os.getenv("PSModulePath"):
-        return "powershell"
-
-    return "unknown"
+    """Report the shell used by subprocess shell=True and the batch runner."""
+    if os.name == "nt":
+        return os.getenv("COMSPEC") or "cmd.exe"
+    return "/bin/sh"
 
 
 def format_runtime_environment_heads_up(info: dict[str, object] | None = None) -> str:

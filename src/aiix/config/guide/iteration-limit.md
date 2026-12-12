@@ -3,8 +3,7 @@
 `max_iterations` caps model/tool rounds in one turn. Reaching it is never a failure.
 
 - Main agent cap: `core.agent.max_iterations` (default 500), stored per session.
-- Subagent cap: the area's `max_iterations` (20 for `software_engineering`,
-  `code_review`, and `internet_research`).
+- Subagent cap: the area's `max_iterations` (20 for each built-in type).
 
 At the cap the agent gets evidence: recent tool calls with outcomes, repeated
 identical calls, the failure streak, its latest note, and a `looks_stuck` hint.
@@ -17,6 +16,6 @@ identical calls, the failure streak, its latest note, and a `looks_stuck` hint.
   or ask. The user always confirms. Approval adds one more cap's worth of rounds
   and the same turn continues; there is no limit on how often to ask. Rejection
   ends the turn as `iteration_limit`, and the user can reply to continue.
-- `internet_research` subagents cannot ask; they stop at their cap.
+- `internet_researcher` subagents cannot ask; they stop at their cap.
 
 To raise the limit for future sessions, change `core.agent.max_iterations`.

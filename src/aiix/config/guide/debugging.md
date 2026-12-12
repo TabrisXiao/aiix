@@ -5,7 +5,7 @@
 | Show | Stop | Shows |
 | --- | --- | --- |
 | `/debug.context.show` | `/debug.context.stop` | each agent's full context: prompt, tools, conversation, context graph |
-| `/debug.memory.show` | `/debug.memory.stop` | the memory file's five queues |
+| `/debug.memory.show` | `/debug.memory.stop` | the active memory module's read-only view |
 | `/debug.xlibrary.show` | `/debug.xlibrary.stop` | the document library |
 
 ## Dumps to files

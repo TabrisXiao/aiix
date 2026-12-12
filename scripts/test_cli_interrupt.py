@@ -1,12 +1,12 @@
 """Test the gateway client + orchestrator: instruction and mid-run interrupt.
 
-Drives `GatewayClient` against the in-process `Orchestrator`, with the shell tool
-made slow (a 4s sleep), so the run stays active long enough to observe, by draining
+Drives `GatewayClient` against the in-process `Orchestrator`, with the mock inference
+held open by an event, so the run stays active long enough to observe, by draining
 the IO output plane:
 
 - an instruction lifecycle when a second message is sent during an active run
 - an interrupted run when `interrupt_run()` (emergency plane) lands mid-run and the
-  live shell subprocess is killed by the shared cancellation token
+  stale inference result is discarded
 """
 
 from __future__ import annotations
@@ -70,25 +70,22 @@ def _has_request(
 
 
 def main() -> int:
-    # Hold the run open inside the shell tool so the driver can act mid-run.
-    os.environ["AIIX_MOCK_STREAM_COMMAND"] = (
-        f'"{sys.executable}" -c "import time; time.sleep(4)"'
-    )
+    # Hold the run open inside the mock inference so the driver can act mid-run.
 
     import tempfile
 
     with tempfile.TemporaryDirectory() as temp_dir:
         os.environ["AIIX_HOME"] = temp_dir
         config = InterfaceConfig.load()
-        app = InProcApp(config)
+        from paused_gateway import PausedGateway
+        gateway = PausedGateway()
+        app = InProcApp(config, model_gateway=gateway)
+        gateway.release_on_interrupt(app.orchestrator)
         client = app.client
         app.start()
         try:
-            # Start a run; the shell tool holds it active for ~4s.
-            client.send_message("run mock stream tool")
-            assert _wait_until(
-                lambda: _has(app, InterfaceEndpoint.PortDataType.TOOL_STARTED)
-            ), "run never started its (long-running) tool"
+            client.send_message("slow mock inference")
+            assert gateway.inference_started.wait(5), "mock inference did not start"
 
             session = app.context.session_service.get_session(client.session_id)
             runtime_instruction_id = client.instruct_runtime(
@@ -114,7 +111,7 @@ def main() -> int:
             )
             print("instruction queued: ok")
 
-            # Interrupt the active run mid-flight; the shell subprocess is killed.
+            # Interrupt the active run mid-flight.
             client.interrupt_run()
             assert _wait_until(
                 lambda: _has(app, InterfaceEndpoint.PortDataType.RUN_RESPONSE, mode="interrupted"), timeout=10.0
@@ -131,9 +128,9 @@ def main() -> int:
                     status="rejected",
                 )
             ), "interrupt did not close the generic runtime instruction lifecycle"
-            print("interrupt + shell kill: ok")
+            print("interrupt + instruction cleanup: ok")
 
-            assert not _has(app, InterfaceEndpoint.PortDataType.RUN_RESPONSE, content="Mock stream tool finished."), (
+            assert not _has(app, InterfaceEndpoint.PortDataType.RUN_RESPONSE, content="Mock reply: slow mock inference"), (
                 "interrupted run should not have produced its final reply"
             )
 
@@ -141,6 +138,7 @@ def main() -> int:
             print("interface interrupt test passed")
             return 0
         finally:
+            gateway.release.set()
             app.stop()
 
 

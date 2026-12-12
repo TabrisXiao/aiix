@@ -235,7 +235,7 @@ class RuntimeToolGateway:
             data_type = ShellExecutionRuntime.PortDataType.TOOL_EXEC
         elif runtime_kind == "internet_access":
             data_type = InternetAccessRuntime.PortDataType.TOOL_EXEC
-        elif runtime_kind == "memory":
+        elif runtime_kind.startswith("module.") and runtime_kind.endswith(".memory"):
             data_type = MemoryRuntime.PortDataType.TOOL_EXEC
         else:
             raise RuntimeError(f"Unsupported tool runtime kind: {runtime_kind}")
@@ -572,15 +572,7 @@ class Orchestrator(AiixUnit):
 
         self._cancel_pending_confirmations("Orchestrator is shutting down.")
         if self._ctx is not None:
-            # The current session ends with the process: record it while the model
-            # gateway is still running, within a bounded wait.
-            try:
-                self._ctx.memory_conversations.session_ended(
-                    self._ctx.memory_service.lease_session()
-                )
-                self._ctx.memory_tools.wait_idle(MEMORY_SHUTDOWN_GRACE_SECONDS)
-            except Exception:  # noqa: BLE001
-                pass
+            self._ctx.module_manager.memory_event("shutdown")
         if self._runtime_subscription_remove is not None:
             self._runtime_subscription_remove()
             self._runtime_subscription_remove = None
@@ -1036,7 +1028,9 @@ class Orchestrator(AiixUnit):
                 return self._ensure_internet_runtime()
             except Exception:  # noqa: BLE001
                 return None
-        if runtime_kind == "memory":
+        if (self._ctx is not None and self._ctx.module_manager.memory
+                and runtime_kind == self._ctx.module_manager.memory.runtime_kind
+                and self._memory_tools is not None):
             try:
                 return self._ensure_memory_runtime()
             except Exception:  # noqa: BLE001
@@ -1232,7 +1226,7 @@ class Orchestrator(AiixUnit):
         self._start_activity_recorder(workspace)
         self._exec_tools = context.exec_tool_registry
         self._internet_tools = context.internet_tool_registry
-        self._memory_tools = context.memory_tool_registry
+        self._memory_tools = context.module_manager.memory_hooks.tools
         self._runtime_registry = context.runtime_registry
         self._runtime_router = RuntimeRouter(context.runtime_registry)
         context.subagent_service.set_result_sink(self._submit_background_result)
@@ -1291,7 +1285,8 @@ class Orchestrator(AiixUnit):
             # before any session can ask for a tool: one per orchestrator (`D7`).
             self._ensure_tool_runtime()
             self._ensure_internet_runtime()
-            self._ensure_memory_runtime()
+            if self._memory_tools is not None:
+                self._ensure_memory_runtime()
             context.shell_execution.set_result_sink(self._submit_background_result)
             # The monitor list, read once: jobs an earlier run left unfinished wait
             # for the user's decision (`request.shell_jobs.recover`).
@@ -2030,10 +2025,8 @@ class Orchestrator(AiixUnit):
     def _occupy_memory(self, session_id: str) -> None:
         """Give `session_id` the memory write lease; the session it replaces ended."""
 
-        previous = self._ctx.memory_service.lease_session()
-        self._ctx.memory_service.claim(session_id)
-        if previous is not None and previous != session_id:
-            self._ctx.memory_conversations.session_ended(previous)
+        if self._ctx.session_service.get_agent_config(session_id).get("enable_memory", True):
+            self._ctx.module_manager.memory_event("session_open", session_id)
 
     def _handle_session_stop(self, request: PortPackage) -> None:
         """Stop a session, cancelling any run still active on it."""
@@ -2048,8 +2041,7 @@ class Orchestrator(AiixUnit):
         if self._runtime_registry is not None:
             self._runtime_registry.stop_session(session_id, "session stopped")
         if self._ctx is not None:
-            self._ctx.memory_conversations.session_ended(session_id)
-            self._ctx.memory_service.release(session_id)
+            self._ctx.module_manager.memory_event("session_close", session_id)
         try:
             self._ctx.session_service.touch_session(session_id, status="stopped")
         except RuntimeError as exc:
@@ -2318,7 +2310,7 @@ class Orchestrator(AiixUnit):
                 return existing
         module = MemoryRuntime(self._execute_memory_runtime_operation)
         runtime = self._runtime_registry.create(
-            runtime_kind="memory",
+            runtime_kind=self._ctx.module_manager.memory.runtime_kind,
             session_id=None,
             module=module,
             max_operations=MEMORY_MAX_OPERATIONS,
@@ -3032,7 +3024,12 @@ class Orchestrator(AiixUnit):
             )
         except Exception:  # noqa: BLE001
             source_agent = None
-        if source_agent is None or source_agent.parent_runtime_id is not None:
+        if (
+            source_agent is None or source_agent.parent_runtime_id is not None
+            or not source_agent.config.get("enable_memory", True)
+            or not self._area_grants_group(request.session_id, payload.source_runtime_id, "memory")
+            or self._memory_tools.get_definition(payload.tool_name) is None
+        ):
             self._deliver_runtime_response(
                 memory_runtime.runtime_id,
                 payload.source_runtime_id,
@@ -3125,6 +3122,13 @@ class Orchestrator(AiixUnit):
         if self._exec_tools is None or payload.command_call_id:
             return None
         definition = self._exec_tools.get_definition(payload.tool_name)
+        area = self._source_agent_area(session_id, payload.source_runtime_id)
+        if payload.tool_name == SHELL_TOOL_NAME:
+            session = self._ctx.session_service.get_session(session_id)
+            if session.main_runtime_id == payload.source_runtime_id:
+                return "Delegate shell commands to a local subagent."
+        if area and payload.tool_name in area.exclude_tools:
+            return f"Tool {payload.tool_name} is excluded from {area.name}."
         if definition is None or definition.tool_group == "local":
             return None
         if self._area_grants_group(
@@ -3156,7 +3160,7 @@ class Orchestrator(AiixUnit):
                     tool_name=payload.tool_name or "internet_tool",
                     success=False,
                     error=(
-                        "Internet tools are restricted to the internet_research "
+                        "Internet tools are restricted to the internet_researcher "
                         "subagent area."
                     ),
                 ),
@@ -3385,7 +3389,7 @@ class Orchestrator(AiixUnit):
     ) -> str | None:
         """Let the sender's module area vet a shell command before it runs.
 
-        Only agents of module areas have guards. A direct call is the user's own and
+        Core inspection roles and module areas have guards. A direct call is the user's own and
         is never vetted. The working directory is resolved as the shell tool resolves
         it: relative to the agent's workspace, which is the default.
         """
@@ -3393,6 +3397,11 @@ class Orchestrator(AiixUnit):
         if payload.tool_name != SHELL_TOOL_NAME or payload.command_call_id:
             return None
         area = self._source_agent_area(session_id, payload.source_runtime_id)
+        if area is not None and area.name in {"code_reviewer", "explorer"}:
+            from aiix.runtime.tool_policy import ShellCommandPolicy
+            command = payload.arguments.get("command", "")
+            if not isinstance(command, str) or not ShellCommandPolicy.permits_inspection(command):
+                return f"Only read-only inspection commands are allowed for {area.name}."
         if area is None or area.module_id is None:
             return None
         arguments = payload.arguments if isinstance(payload.arguments, dict) else {}

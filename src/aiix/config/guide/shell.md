@@ -1,5 +1,9 @@
 # Shell commands and jobs
 
+The main agent delegates commands to an `operator` or `coder` via
+`start_subagent`. It can manage existing jobs. Direct user commands remain
+available. See `delegation`.
+
 All shell work runs in one shared shell runtime. Commands run non-interactively
 (stdin closed); never start something that waits for keyboard input.
 
@@ -8,8 +12,8 @@ All shell work runs in one shared shell runtime. Commands run non-interactively
 - `shell_command` (foreground): waits for the command and returns its output. Use
   it for short commands.
 - `shell_command` with `mode="job"`: starts a detached job and returns its job
-  signature at once. For a main agent the turn then returns to the user, and the
-  completion arrives later. An optional `name` labels the job.
+  signature at once. The child owns the job until it hands it off using
+  `yield_control`. An optional `name` labels the job.
 - Job tools, keyed by the signature: `shell_job_status`, `shell_job_wait`,
   `shell_job_read` (logs), `shell_job_cancel`.
 

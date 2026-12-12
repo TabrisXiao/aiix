@@ -141,41 +141,38 @@ def _test_candidate_memory_promotion(root: Path) -> None:
         title="Next",
         abstract="More work.",
         summary=TopicSummary(goal="G", approach="A", results="R"),
-        candidate_memories=[
+        fold_fields={"candidate_memories": [
             {"content": "Prefers explicit batch sizes.", "kind": "preference"},
             {"content": "Runs the suite before every commit.", "kind": "behavior"},
-        ],
+        ]},
     )
-    candidates = topics.collect_candidate_memories(session_id)
+    def pending():
+        owned = topics.get_state(session_id).nodes[folding].attachments.modules["memory"]
+        key = next(k for k in owned if k.startswith("fold:"))
+        return key, owned[key]["candidate_memories"]
+
+    key, candidates = pending()
     assert len(candidates) == 2
-    assert all(item.status == "candidate" for _, item in candidates)
-    # Nothing is auto-committed: the candidates are not in memory yet.
-    assert app.memory_service.list_items("behavior") == []
-
-    # A session without the write lease promotes nothing; candidates stay put.
-    assert topics.promote_candidate_memories(session_id, app.memory_service) == []
-    assert len(topics.collect_candidate_memories(session_id)) == 2
-
-    assert app.memory_service.claim(session_id)
-    promoted = topics.promote_candidate_memories(session_id, app.memory_service)
-    assert sorted(promoted) == [
-        "Prefers explicit batch sizes.",
-        "Runs the suite before every commit.",
-    ]
+    assert all(item["status"] == "candidate" for item in candidates)
+    memory = app.module_manager._loaded["memory"].instance
+    assert memory.store.list_items("behavior") == []
+    assert memory.conversations.promote_candidates(session_id, folding, key) == 0
+    assert len(pending()[1]) == 2
+    assert memory.store.claim(session_id)
+    gateway.internal.extend({"action": "add", "item": {"text": item["content"]}}
+                            for item in candidates)
+    assert memory.conversations.promote_candidates(session_id, folding, key) == 2
     # Preferences and behaviors about the agent's conduct land in behavior memory.
-    stored = [item.text for item in app.memory_service.list_items("behavior")]
+    stored = [item.text for item in app.module_manager._loaded["memory"].instance.store.list_items("behavior")]
     assert sorted(stored) == [
         "Prefers explicit batch sizes.",
         "Runs the suite before every commit.",
     ]
-    app.memory_service.release()
-    state = topics.get_state(session_id)
-    assert all(
-        item.status == "promoted" for item in state.nodes[folding].candidate_memories
-    )
-    assert topics.collect_candidate_memories(session_id) == []
+    app.module_manager._loaded["memory"].instance.store.release()
+    assert all(item["status"] == "promoted" for item in pending()[1])
     # Promotion is idempotent.
-    assert topics.promote_candidate_memories(session_id, app.memory_service) == []
+    assert memory.conversations.promote_candidates(session_id, folding, key) == 0
+    app.stop()
 
 
 def _test_replay_reproduces_transitions(root: Path) -> None:

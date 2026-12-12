@@ -20,9 +20,10 @@ if TYPE_CHECKING:
 SHELL_TOOL_NAME = "shell_command"
 SHELL_TOOL_DEFINITION = ToolDefinition(
     name=SHELL_TOOL_NAME,
+    guidance="tools/shell_command",
     description=(
         "Execute one local shell command and capture its output. Standard input is "
-        "disabled. On Windows, use cmd.exe syntax; multiline input runs as a .cmd "
+        "disabled. Use the runtime environment shell. Windows multiline input runs as a .cmd "
         "file. Do not use timeout.exe for delays because it requires console input; "
         "use PowerShell Start-Sleep instead."
     ),
@@ -67,6 +68,7 @@ YIELD_CONTROL_NAME = "yield_control"
 SHELL_JOB_DEFINITIONS = (
     ToolDefinition(
         name=SHELL_JOB_STATUS_NAME,
+        guidance="tools/shell_jobs",
         description="Read the current status and bounded output tail of a shell job.",
         input_schema={
             "type": "object",
@@ -77,6 +79,7 @@ SHELL_JOB_DEFINITIONS = (
     ),
     ToolDefinition(
         name=SHELL_JOB_WAIT_NAME,
+        guidance="tools/shell_jobs",
         description="Wait up to 30 seconds for a shell job, then return its status.",
         input_schema={
             "type": "object",
@@ -90,6 +93,7 @@ SHELL_JOB_DEFINITIONS = (
     ),
     ToolDefinition(
         name=SHELL_JOB_READ_NAME,
+        guidance="tools/shell_jobs",
         description="Read a bounded byte range from a shell job stdout or stderr log.",
         input_schema={
             "type": "object",
@@ -105,6 +109,7 @@ SHELL_JOB_DEFINITIONS = (
     ),
     ToolDefinition(
         name=SHELL_JOB_CANCEL_NAME,
+        guidance="tools/shell_jobs",
         description="Request process-tree cancellation for a durable shell job.",
         input_schema={
             "type": "object",
@@ -116,6 +121,7 @@ SHELL_JOB_DEFINITIONS = (
 
 YIELD_CONTROL_DEFINITION = ToolDefinition(
     name=YIELD_CONTROL_NAME,
+    guidance="tools/yield_control",
     description=(
         "End the current execution and return control to its caller. Starting a job "
         "does not yield automatically: wait for it when the result is needed here, "
@@ -146,6 +152,7 @@ YIELD_CONTROL_DEFINITION = ToolDefinition(
 def build_default_tool_registry(
     *,
     include_apply_patch: bool = True,
+    include_shell_command: bool = True,
     include_yield_control: bool = False,
     shell_execution: "ShellJobManager | None" = None,
 ) -> ToolRegistry:
@@ -160,7 +167,8 @@ def build_default_tool_registry(
     if include_apply_patch:
         registry.register(APPLY_PATCH_TOOL_DEFINITION, execute_apply_patch_tool)
     if shell_execution is not None:
-        registry.register(SHELL_TOOL_DEFINITION, shell_execution.execute_shell)
+        if include_shell_command:
+            registry.register(SHELL_TOOL_DEFINITION, shell_execution.execute_shell)
         for definition in SHELL_JOB_DEFINITIONS:
             registry.register(
                 definition,

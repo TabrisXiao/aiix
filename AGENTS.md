@@ -91,7 +91,7 @@ Important communication distinctions:
 | `agent` | One per active session | Persistent session host; one operation at a time |
 | `shell_execution` | One `ShellExecutionRuntime` per orchestrator, shared by all sessions | Persistent tool host and manager for every shell job |
 | `internet_access` | One `InternetAccessRuntime` per orchestrator, shared by all sessions | Persistent, parallel, security-bounded internet host |
-| `memory` | One `MemoryRuntime` per orchestrator, shared by all sessions | Persistent host for main-agent memory tools and the shared memory file |
+| `module.<id>.memory` | One shared `MemoryRuntime` if the active memory module has tools | Main agents only, with module-owned storage and lifecycle |
 | `subagent` | Fresh child per delegation | One-shot; never replayed after a crash |
 
 Shell jobs are not runtimes. `ShellJobManager` inside `ShellExecutionRuntime` owns
@@ -131,22 +131,22 @@ runtime record, worker, or operation artifact is published.
   runtime wrapper and releases registry notifier/subscriber state.
 - Agent runtimes advertise area-filtered tool definitions and execute tools only
   through the definition-selected orchestrator-owned shared runtime.
-- Only the subagent-only `internet_research` area has `web_search`, `web_fetch`, and
+- Only the subagent-only `internet_researcher` area has `web_search`, `web_fetch`, and
   `artifact_read`; it has no shell, patch, delegation, or module-mutation tools.
-- Only main agents get `memory_register`, `memory_search`, and `recall_context`
-  (tool group `memory`); the memory runtime refuses any other caller, memory writes
-  need the memory file's exclusive write lease, and the first `recall_context` into
-  each earlier session needs the user's approval. Subagent turns are swept for
-  lessons, but those are filed only from the main agent's loop, before its next
-  model call.
+- Enable zero or one memory module. The official `memory` module is the default.
+  Only main agents use its tools. Core checks session permissions and requires
+  approval for the first read from each earlier conversation. The module owns
+  its write lease, local search, automatic recall, child snapshots and background
+  filing of lessons from successful final reports. Internet workers are excluded.
 - Shell start/status/wait/read/cancel are tool operations inside that same runtime;
   do not create a job runtime, job port, self-addressed package, or runtime record.
 - Frontends render `signal.tool.completed` as shell success only for foreground
   commands. Detached commands use `signal.shell_job.started` and
   `signal.shell_job.completed` lines keyed by the job signature; keep the normal
   `terminal>` prefix color and color only their status text orange.
-- The main agent has shell/job tools and `start_subagent`, but no `apply_patch`.
-  Coding subagents have shell/job tools, structured `apply_patch`, and the explicit
+- The main agent delegates every shell command and retains job tools and
+  `start_subagent`. Only `coder` can patch. The `operator` runs commands.
+  `code_reviewer` and `explorer` have an inspection guard. Local children have the explicit
   `yield_control` lifecycle tool, but no recursive delegation. Starting a detached
   job never implicitly yields a subagent: its completion targets the child until that
   tool durably hands selected jobs to the parent. `yielded` is not failure.
@@ -223,7 +223,7 @@ runtime record, worker, or operation artifact is published.
 | Sessions/messages/recovery metadata | `orchestration/session_service.py` | `domain/models.py`, storage adapter, replay paths |
 | Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, shared shell execution |
 | AIIX guide (agent-facing self-description) | `src/aiix/config/guide/index.md`, `runtime/guide_tool.py` | the topic page for the changed feature, `prompts/tools/main_agent.md`, `test_aiix_guide.py` |
-| Context snapshot/memory | `runtime/agentic_context_engineering.py` | `domain/context_snapshot.py`, `domain/context_graph.py`, `domain/inference.py`, `memory.py`, prompt assets/areas |
+| Context snapshot/memory | `runtime/agentic_context_engineering.py` | `domain/context_snapshot.py`, `domain/context_graph.py`, `domain/inference.py`, `modules/contracts.py`, prompt assets/areas |
 | Context size limit/compaction | `runtime/context_compaction.py`, `docs/todos.md` | `config/context_settings.py`, `core.context` in `default_config.json`, `CompactionNode` in `domain/context_graph.py`, `prepare_context`, `_compact_context`/`_compaction_scope`/`_compaction_stages`/`compact_now` in `agent.py` and `topic_agent.py`, `/compact` (`RUN_COMPACT` in `ports.py`, `_handle_run_compact`, `AgentTurnExecutor._compact`), `internal/compaction_*.md` prompts |
 | Context graph (jobs, subagents, folding) | `docs/context-graph-design.md`, `domain/context_graph.py` | `domain/context_indexer.py` (save-time indexing), `runtime/context_lens.py` (folding), `topic_tools.py` (`context_expand`), viewer `viewers/context.html` |
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
@@ -231,7 +231,7 @@ runtime record, worker, or operation artifact is published.
 | Iteration limit | `runtime/iteration_limit.py` | self-check in the `agent.py` loop, `iteration_limit` result in `subagent.py`, `test_iteration_limit.py` |
 | Shell and durable jobs | `runtime/shell_execution.py` | job store/runner, shell tool, recovery and job tests |
 | Internet access | `runtime/internet_access.py` | runtime modules, tool routing, agent areas, retention, privacy/security tests |
-| Memory | `docs/memory.md`, `runtime/memory.py`, `runtime/memory_tools.py`, `runtime/memory_conversation.py`, `runtime/memory_experience.py` | `domain/memory.py`, storage lease, memory runtime in `orchestrator.py`, ACE placement, memory tests |
+| Memory | `docs/memory.md`, `src/modules/memory/module.py`, `aiix/modules/contracts.py` | `store.py`, `tools.py`, `conversation.py`, `search.py`, `aiix/modules/memory_access.py`, orchestrator routing, ACE, memory tests |
 | Retention | `runtime/runtime_retention.py` | registry protection APIs, retention tests |
 | Shared input/commands | `aiix_interface/protocol.py` | `commands.py`, `gateway_client.py`, CLI/TUI handling |
 | Live context, memory, and library viewers | `aiix_interface/viewers/` (`server.py`, `context.py`, `memory.py`, `xlibrary.py`) | `inference_context.py`, `commands.py`, `modules/xlibrary/view.py`, `test_context_viewer.py`, `test_memory_viewer.py`, `test_xlibrary_viewer.py` |
@@ -278,10 +278,10 @@ manager recovery/cancellation/retention.
 ## Data and configuration
 
 - Session/runtime/message records: `src/aiix/domain/models.py`
-- Session-independent memory: five sliding-queue classes in
-  `src/aiix/domain/memory.py`, one shared memory file per workspace (`memory.json`,
-  or `--load_memory <path>`) with an exclusive write lease, `core.memory` settings
-  in `src/aiix/config/memory_settings.py`; design and status in `docs/memory.md`
+- The default module owns six queues under `src/modules/memory/`, with one shared
+  `memory.json` per workspace or an explicit `--load_memory <path>`. Configure
+  `core.modules.memory.settings`, including `topic_memory_max_items`. The module
+  owns fold fields and promotion. See `docs/memory.md`.
 - Model-facing records: `src/aiix/domain/context_snapshot.py` (per-inference
   snapshot), `src/aiix/domain/context_graph.py` (graph records, `PromptPart`),
   `src/aiix/domain/inference.py` (canonical messages, tool calls, tool definitions)
@@ -353,7 +353,9 @@ Focused architecture checks:
 - memory store and `--load_memory`: `test_memory_store.py`
 - memory tools, worker, and memory runtime: `test_memory_tools.py`
 - conversation memory and `recall_context`: `test_memory_conversation.py`
-- turn-end failure sweep: `test_memory_experience.py`
+- lesson filing and frozen context: `test_memory_experience.py`
+- memory replacement and evaluation: `test_memory_module.py`, `test_memory_recall.py`
+- memory scope, backfill, concurrency, retries and projection: `test_memory_lifecycle.py`
 - agent context dumps: `test_agent_context_dump.py`
 - AIIX guide index/pages and `aiix_guide` tool: `test_aiix_guide.py`
 - live context viewer (`/debug.context.show`): `test_context_viewer.py`

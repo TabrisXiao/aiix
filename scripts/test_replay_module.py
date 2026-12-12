@@ -111,17 +111,6 @@ def main() -> int:
                         "message": "Running the recorded command.",
                         "tool_calls": [
                             {
-                                "signature": "sig_replay_shell",
-                                "name": "shell_command",
-                                "arguments": {
-                                    "command": (
-                                        "powershell -NoProfile -Command "
-                                        "\"Write-Output REPLAY_TOOL_OUTPUT\""
-                                    )
-                                },
-                                "confirmation": "approve",
-                            },
-                            {
                                 "signature": "sig_replay_workflow",
                                 "name": "workflow_create",
                                 "arguments": {
@@ -148,6 +137,12 @@ def main() -> int:
                                 },
                                 "confirmation": "approve",
                             },
+                            {
+                                "signature": "sig_delegate_command",
+                                "name": "start_subagent",
+                                "arguments": {"area": "operator", "task_name": "command",
+                                              "task": "Run the command."},
+                            },
                         ],
                     },
                     {
@@ -155,7 +150,31 @@ def main() -> int:
                         "tool_calls": [],
                     },
                 ],
-            }
+            },
+            {
+                "actor_id": "operator_1",
+                "selector": {"role": "child", "agent_area": "operator",
+                             "initial_message": "Run the command.", "task_name": "command"},
+                "responses": [
+                    {
+                        "message": "",
+                        "tool_calls": [
+                            {
+                                "signature": "sig_replay_shell",
+                                "name": "shell_command",
+                                "arguments": {
+                                    "command": (
+                                        "powershell -NoProfile -Command "
+                                        "\"Write-Output REPLAY_TOOL_OUTPUT\""
+                                    )
+                                },
+                                "confirmation": "approve",
+                            },
+                        ],
+                    },
+                    {"message": "RESULT:\nDone.\n\nCONFIDENCE: 1.0", "tool_calls": []},
+                ],
+            },
         ],
     }
 
@@ -375,7 +394,7 @@ def main() -> int:
                                 "signature": "sig_replay_subagent",
                                 "name": "start_subagent",
                                 "arguments": {
-                                    "area": "software_engineering",
+                                    "area": "coder",
                                     "task_name": "recorded child",
                                     "task": "Return the recorded child result.",
                                 },
@@ -389,10 +408,10 @@ def main() -> int:
                 ],
             },
             {
-                "actor_id": "software_engineering_1",
+                "actor_id": "coder_1",
                 "selector": {
                     "role": "child",
-                    "agent_area": "software_engineering",
+                    "agent_area": "coder",
                     "initial_message": "Return the recorded child result.",
                     "task_name": "recorded child",
                 },

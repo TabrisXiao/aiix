@@ -28,6 +28,7 @@ class ToolDefinition:
     tool_group: str = "local"
     # Execution is routed by this trusted definition, never by model arguments.
     runtime_kind: str = "shell_execution"
+    guidance: str | None = None
 
 
 @dataclass(slots=True)

@@ -233,7 +233,6 @@ class InterfaceEndpoint:
         SHELL_JOBS_RECOVERY = "signal.shell_jobs.recovery"
         TASK_FLOW_UPDATED = "signal.task_flow.updated"
         TOPIC_UPDATED = "signal.topic.updated"
-        MEMORY_INTEGRATION = "signal.memory.integration"
 
         SESSION_CATALOG = "info.session.catalog"
         SESSION_RESUMED = "info.session.resumed"

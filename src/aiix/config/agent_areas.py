@@ -28,6 +28,9 @@ class AgentArea:
     summary_budget: int | None = None
     # The feature module that contributed this area; None for core areas.
     module_id: str | None = None
+    exclude_tools: frozenset[str] = frozenset()
+    allow_memory_context: bool = False
+    allow_memory_reports: bool = False
 
 
 class AgentAreaRegistryError(ValueError):
@@ -47,7 +50,7 @@ def select_area_tools(
     this function, so a dump cannot report a roster the model was never shown.
     """
 
-    return [item for item in definitions if item.tool_group in area.tool_groups]
+    return [item for item in definitions if item.tool_group in area.tool_groups and item.name not in area.exclude_tools]
 
 
 class AgentAreaRegistry:
@@ -56,6 +59,10 @@ class AgentAreaRegistry:
     def __init__(self, prompt_collection: PromptCollection | None = None) -> None:
         self._prompt_collection = prompt_collection or PromptCollection()
         self._module_areas: list[AgentArea] = []
+
+    @property
+    def prompt_collection(self) -> PromptCollection:
+        return self._prompt_collection
 
     def register_module_areas(self, contributions: Iterable[Any]) -> None:
         """Add areas declared by enabled feature modules after core areas.
@@ -83,6 +90,9 @@ class AgentAreaRegistry:
                     prompt_name=item.prompt_name,
                     audiences=audiences,
                     tool_groups=frozenset(item.tool_groups),
+                    exclude_tools=item.exclude_tools,
+                    allow_memory_context=item.allow_memory_context,
+                    allow_memory_reports=item.allow_memory_reports,
                     max_iterations=int(item.max_iterations) if subagent else None,
                     summary_budget=int(item.summary_budget) if subagent else None,
                     module_id=str(item.module_id),
@@ -143,7 +153,7 @@ class AgentAreaRegistry:
                     f"Agent area '{name}' has an empty tool group."
                 )
             audiences = frozenset(str(value).strip() for value in raw_audiences)
-            if not audiences <= _SUPPORTED_AUDIENCES or "" in audiences:
+            if len(audiences) != 1 or not audiences <= _SUPPORTED_AUDIENCES or "" in audiences:
                 raise AgentAreaRegistryError(
                     f"Agent area '{name}' has unsupported audiences."
                 )
@@ -165,6 +175,7 @@ class AgentAreaRegistry:
                     prompt_name=prompt_name,
                     audiences=audiences,
                     tool_groups=tool_groups,
+                    exclude_tools=frozenset(item.get("exclude_tools", [])),
                     max_iterations=max_iterations,
                     summary_budget=summary_budget,
                 )

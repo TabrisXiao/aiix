@@ -36,21 +36,6 @@ _SUMMARY_SCHEMA: dict[str, object] = {
     "required": ["goal", "approach", "results"],
 }
 
-_CANDIDATE_SCHEMA: dict[str, object] = {
-    "type": "array",
-    "items": {
-        "type": "object",
-        "properties": {
-            "content": {"type": "string"},
-            "kind": {
-                "type": "string",
-                "enum": ["preference", "behavior", "fact"],
-            },
-        },
-        "required": ["content", "kind"],
-    },
-}
-
 CONTEXT_EXPAND_DEFINITION = ToolDefinition(
     name="context_expand",
     description=(
@@ -81,7 +66,6 @@ TOPIC_CLOSE_DEFINITION = ToolDefinition(
             "summary": _SUMMARY_SCHEMA,
             "completion": {"type": "string", "enum": ["in_progress", "done"]},
             "exclusion_note": {"type": "string"},
-            "candidate_memories": _CANDIDATE_SCHEMA,
         },
         "required": ["summary"],
     },
@@ -128,22 +112,6 @@ def _summary_from(payload: dict[str, Any]) -> TopicSummary | None:
     if not (goal or approach or results):
         return None
     return TopicSummary(goal=goal, approach=approach, results=results)
-
-
-def _candidates(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Normalize agent-supplied candidate memories."""
-
-    raw = payload.get("candidate_memories")
-    if not isinstance(raw, list):
-        return []
-    return [
-        {
-            "content": str(item.get("content", "")).strip(),
-            "kind": str(item.get("kind", "fact")).strip() or "fact",
-        }
-        for item in raw
-        if isinstance(item, dict) and str(item.get("content", "")).strip()
-    ]
 
 
 class TopicTools:
@@ -398,7 +366,7 @@ class TopicTools:
             },
             "completion": completion if completion in {"in_progress", "done"} else "done",
             "exclusion_note": str(payload.get("exclusion_note", "")).strip() or None,
-            "candidate_memories": _candidates(payload),
+            "fold_fields": {k: payload[k] for k in self._topics.fold_keys if k in payload},
         }
         return self._staged(
             tool_name="topic_close",
@@ -517,7 +485,7 @@ class TopicTools:
                 summary=summary or TopicSummary(),
                 completion=str(marker.get("completion", "done")),
                 exclusion_note=marker.get("exclusion_note"),
-                candidate_memories=marker.get("candidate_memories") or [],
+                fold_fields=marker.get("fold_fields") or {},
                 turn_signature=turn_signature,
             )
             return

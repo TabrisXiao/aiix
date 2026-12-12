@@ -52,7 +52,7 @@ aiix --replay .\tests\replays\<test_name>.json
 Replay mode uses the scripted mock agent, needs no provider credential, and leaves
 the completed transcript open read-only for inspection. Press `Q` to exit it.
 
-Memory is shared by every session and lives in `<workspace>/memory.json` by
+The default `memory` module shares a file across sessions at `<workspace>/memory.json` by
 default. Load a different memory file, or the `memory.json` inside a folder, with
 `--load_memory` (both `aiix` and `aiixc` accept it):
 
@@ -60,12 +60,15 @@ default. Load a different memory file, or the `memory.json` inside a folder, wit
 aiix --load_memory .\memories\work.json
 ```
 
-The file is portable and minimal. It holds five classes of memory, each a
-fixed-size most-recent-first queue: `conversation`, `experience`, `key_info`,
-`terms`, and `behavior`. Each class can be turned off or resized under
-`core.memory` in `config.json`, and `enable_memory: false` in `core.agent` turns
-memory off for a session. Only one session at a time may write to a memory file;
-others read it. See `docs/memory.md` for the design and its implementation status.
+The default module offers automatic recall, memory tools and environment-scoped
+lessons. It reads six queues from the portable file. Only the session with the
+write lease can update them. Configure the classes and recall limits under
+`core.modules.memory.settings` in `config.json`.
+
+To disable memory, set `core.modules.memory.enabled` to false and restart.
+To replace it, also enable a different installed memory module. Set
+`core.agent.enable_memory` to false for new sessions that should skip memory.
+See [memory](docs/memory.md) and [the module contract](docs/modules.md#memory-modules).
 
 ### Interactive CLI
 
@@ -234,14 +237,12 @@ python scripts\test_subagent_context.py
 - new sessions include a backend-generated runtime environment heads-up message for the model
 - the coding agent inspects and executes with `shell_command` and makes
   structured, workspace-scoped file edits with `apply_patch`
-- the major agent can call `shell_command` and `call_subagent`
-- `shell_command` uses a durable child Job Runtime. Its default `foreground`
-  mode waits and streams as before; `{"command": "...", "mode": "job"}`
-  returns immediately with a runtime/job ID
-- detached jobs persist logs and manifests under `$AIIX_HOME/temp/jobs` and can
-  be inspected with `shell_job_status`, `shell_job_wait`, `shell_job_read`, or
-  cancelled with `shell_job_cancel`; healthy jobs reattach after AIIX restarts,
-  and completion is incorporated once at the owning agent's next safe checkpoint
+- the main agent delegates commands with `start_subagent` and keeps shell-job
+  controls. A `coder` can patch, an `operator` runs commands, a `code_reviewer`
+  or `explorer` inspects files, and an `internet_researcher` handles web research
+- the shared shell runtime owns foreground commands and detached jobs.
+  A detached job returns its signature. The child owns its completion until
+  it explicitly hands it off with `yield_control`
 - `/runtime.*` commands expose session-scoped live/durable status, safe
   cancellation, Agent Runtime instructions, and opt-in lifecycle updates
 - `core.runtime` configures bounded global/session/child runtime admission,

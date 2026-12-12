@@ -73,7 +73,7 @@ class _InternetResearchGateway(MockModelGateway):
         tool_results = [
             message for message in context.messages if message.kind == "tool_result"
         ]
-        if area == "internet_research":
+        if area == "internet_researcher":
             if not tool_results:
                 return ModelResponse(
                     content="Fetching an authoritative page.",
@@ -116,7 +116,7 @@ class _InternetResearchGateway(MockModelGateway):
                     id="sig_delegate_internet",
                     name="start_subagent",
                     arguments={
-                        "area": "internet_research",
+                        "area": "internet_researcher",
                         "task_name": "check public title",
                         "task": "Fetch the example research page and report its title.",
                     },
@@ -132,7 +132,7 @@ class _ParallelInternetResearchGateway(MockModelGateway):
         tool_results = [
             message for message in context.messages if message.kind == "tool_result"
         ]
-        if context.origin.agent_area == "internet_research":
+        if context.origin.agent_area == "internet_researcher":
             if not tool_results:
                 return ModelResponse(
                     content="Fetching four pages in parallel.",
@@ -163,7 +163,7 @@ class _ParallelInternetResearchGateway(MockModelGateway):
                     id="sig_delegate_parallel_internet",
                     name="start_subagent",
                     arguments={
-                        "area": "internet_research",
+                        "area": "internet_researcher",
                         "task_name": "parallel fetch admission",
                         "task": "Fetch four same-origin pages in parallel.",
                     },
@@ -196,7 +196,7 @@ def _exercise_private_runtime(root: Path) -> None:
         ]
         assert len(children) == 1
         child = children[0]
-        assert child.agent_area == "internet_research"
+        assert child.agent_area == "internet_researcher"
         assert any(
             message.kind == "tool_result" and "Visible untrusted text" in message.content
             for message in child.messages
@@ -443,17 +443,17 @@ def main() -> int:
             }
             assert {
                 item.name
-                for item in subagent_engine.list_tool_definitions("internet_research")
+                for item in subagent_engine.list_tool_definitions("internet_researcher")
             } == {"web_search", "web_fetch", "artifact_read"}
             assert "shell_command" not in {
                 item.name
-                for item in subagent_engine.list_tool_definitions("internet_research")
+                for item in subagent_engine.list_tool_definitions("internet_researcher")
             }
             assert "web_search" not in {
                 item.name
-                for item in subagent_engine.list_tool_definitions("software_engineering")
+                for item in subagent_engine.list_tool_definitions("coder")
             }
-            assert AgentAreaRegistry().get_area("internet_research").audiences == {
+            assert AgentAreaRegistry().get_area("internet_researcher").audiences == {
                 "subagent"
             }
             assert {item.name for item in app.internet_tool_registry.list_definitions()} == {

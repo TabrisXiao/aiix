@@ -24,10 +24,9 @@ from aiix.config.session_config import TOPIC_CONTEXT_ENGINE
 from aiix.config.topic_context import TopicContextSettings
 from aiix.domain.models import MessageRecord, SessionRecord
 from aiix.domain.protocol import utc_now_iso
-from aiix.domain.context_graph import ContextEdge, ContextGraph, MemoryRef, TopicNode
+from aiix.domain.context_graph import ContextEdge, ContextGraph, TopicNode
 from aiix.domain.topics import (
     TOPIC_EDGE_KINDS,
-    TopicCandidateMemory,
     TopicDecision,
     TopicSegment,
     TopicSummary,
@@ -59,6 +58,7 @@ class FoldedTopic:
     title: str
     abstract: str
     goal: str = ""
+    attachment_key: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -132,6 +132,11 @@ class TopicService:
         self._settings = settings or TopicContextSettings()
         self._fold_listener: Callable[[FoldedTopic], None] | None = None
 
+        self.fold_keys: frozenset[str] = frozenset()
+        self.prepare_extension: Callable[
+            [str, dict[str, Any]], tuple[str, str, dict[str, Any]] | None
+        ] = lambda sid, fields: None
+
     def set_fold_listener(self, listener: Callable[[FoldedTopic], None] | None) -> None:
         """Be told about each topic once its fold is committed.
 
@@ -152,7 +157,7 @@ class TopicService:
                 continue
 
     @staticmethod
-    def _folded(session: SessionRecord, node: TopicNode) -> FoldedTopic | None:
+    def _folded(session: SessionRecord, node: TopicNode, key: str) -> FoldedTopic | None:
         """Describe a folded node, or `None` when it never held any message."""
 
         if not node.segments:
@@ -163,6 +168,7 @@ class TopicService:
             title=node.title,
             abstract=node.abstract,
             goal=node.summary.goal,
+            attachment_key=key,
         )
 
     @property
@@ -544,13 +550,13 @@ class TopicService:
         turn_signature: str | None = None,
         confidence: float = 0.0,
         source: str = "model",
-        candidate_memories: Iterable[dict[str, Any]] = (),
+        fold_fields: dict[str, Any] | None = None,
         exclusion_note: str | None = None,
     ) -> TopicTransition:
         """Fold the ACTIVE topic and open a new one (§6.3 PIVOT)."""
 
         related = list(related)
-        candidates = list(candidate_memories)
+        extension = self.prepare_extension(session_id, fold_fields or {})
         outcome: list[TopicTransition] = []
         folded: list[FoldedTopic] = []
 
@@ -566,9 +572,9 @@ class TopicService:
                     summary=summary,
                     completion=completion,
                     exclusion_note=exclusion_note,
-                    candidate_memories=candidates,
+                    extension=extension,
                 )
-                description = self._folded(session, previous)
+                description = self._folded(session, previous, extension[1] if extension else "")
                 if description is not None:
                     folded.append(description)
             node = self._new_node(
@@ -620,12 +626,12 @@ class TopicService:
         turn_signature: str | None = None,
         confidence: float = 0.0,
         source: str = "model",
-        candidate_memories: Iterable[dict[str, Any]] = (),
+        fold_fields: dict[str, Any] | None = None,
         exclusion_note: str | None = None,
     ) -> TopicTransition:
         """Fold the ACTIVE topic and reactivate an earlier one (§6.3 RETURN)."""
 
-        candidates = list(candidate_memories)
+        extension = self.prepare_extension(session_id, fold_fields or {})
         outcome: list[TopicTransition] = []
         folded: list[FoldedTopic] = []
 
@@ -644,9 +650,9 @@ class TopicService:
                     summary=summary,
                     completion=completion,
                     exclusion_note=exclusion_note,
-                    candidate_memories=candidates,
+                    extension=extension,
                 )
-                description = self._folded(session, previous)
+                description = self._folded(session, previous, extension[1] if extension else "")
                 if description is not None:
                     folded.append(description)
             target.status = "active"
@@ -818,7 +824,7 @@ class TopicService:
         summary: TopicSummary,
         completion: str = "done",
         exclusion_note: str | None = None,
-        candidate_memories: Iterable[dict[str, Any]] = (),
+        fold_fields: dict[str, Any] | None = None,
         turn_signature: str | None = None,
     ) -> TopicTransition:
         """Fold the ACTIVE topic with an agent-authored summary and open a fresh one."""
@@ -832,7 +838,7 @@ class TopicService:
             turn_signature=turn_signature,
             confidence=1.0,
             source="tool",
-            candidate_memories=candidate_memories,
+            fold_fields=fold_fields,
             exclusion_note=exclusion_note,
         )
 
@@ -1242,127 +1248,6 @@ class TopicService:
             node.status = "archived"
             node.updated_at = utc_now_iso()
 
-    def collect_candidate_memories(
-        self,
-        session_id: str,
-    ) -> list[tuple[str, TopicCandidateMemory]]:
-        """Return every unpromoted candidate memory with its owning topic."""
-
-        state = self.get_state(session_id)
-        if state is None:
-            return []
-        return [
-            (node.node_id, candidate)
-            for node in state.topics()
-            for candidate in node.candidate_memories
-            if candidate.status == "candidate"
-        ]
-
-    def mark_candidate_memories(
-        self,
-        session_id: str,
-        *,
-        topic_id: str,
-        status: str,
-    ) -> None:
-        """Record the outcome of validating one topic's candidate memories."""
-
-        def mutate(state: ContextGraph, session: SessionRecord) -> None:
-            node = state.topic(topic_id)
-            if node is None:
-                raise KeyError(f"Unknown topic: {topic_id}")
-            for candidate in node.candidate_memories:
-                if candidate.status == "candidate":
-                    candidate.status = status
-
-        self._sessions.mutate_context_graph(session_id, mutate)
-
-    def promote_candidate_memories(
-        self,
-        session_id: str,
-        memory_service: Any,
-        *,
-        topic_id: str | None = None,
-    ) -> list[str]:
-        """Promote fold-extracted candidates into memory and mark them promoted.
-
-        Nothing is auto-committed: candidates accumulate on their node until this
-        step runs, which is what "validated before promotion" means in practice
-        (§11.2). Only candidates that actually reached storage are marked, so a
-        rejected duplicate stays a candidate rather than silently disappearing.
-        """
-
-        promoted: list[str] = []
-        for owner_id, candidate in self.collect_candidate_memories(session_id):
-            if topic_id is not None and owner_id != topic_id:
-                continue
-            record = memory_service.promote_candidate_memory(
-                session_id=session_id, content=candidate.content, kind=candidate.kind
-            )
-            if record is None:
-                continue
-            promoted.append(candidate.content)
-            self.set_candidate_status(
-                session_id,
-                topic_id=owner_id,
-                content=candidate.content,
-                status="promoted",
-            )
-        return promoted
-
-    def set_candidate_status(
-        self,
-        session_id: str,
-        *,
-        topic_id: str,
-        content: str,
-        status: str,
-    ) -> None:
-        """Record the outcome of one still-pending candidate memory."""
-
-        def mutate(state: ContextGraph, session: SessionRecord) -> None:
-            node = state.topic(topic_id)
-            if node is None:
-                return
-            for item in node.candidate_memories:
-                if item.status == "candidate" and item.content == content:
-                    item.status = status
-
-        self._sessions.mutate_context_graph(session_id, mutate)
-
-    # -- Attachments (G6, G7) ----------------------------------------------------
-
-    def attach_topic_memory(
-        self,
-        session_id: str,
-        topic_id: str,
-        candidates: Iterable[tuple[str, str]],
-    ) -> list[str]:
-        """Replace one topic's memory references with `(class, key)` candidates.
-
-        The caller picks the candidates (lexically, spending no inference); this only
-        records them, so a topic's memory is fixed while it is focused and the prompt
-        stays byte-stable (D7). Returns the stored keys.
-        """
-
-        stored: list[str] = []
-
-        def mutate(state: ContextGraph, session: SessionRecord) -> None:
-            node = state.topic(topic_id)
-            if node is None:
-                raise KeyError(f"Unknown topic: {topic_id}")
-            refs = []
-            for memory_class, key in candidates:
-                try:
-                    refs.append(MemoryRef(memory_class, key))
-                except ValueError:
-                    continue
-            node.attachments.memory_refs = refs[: self._settings.topic_memory_max_items]
-            stored[:] = [ref.key for ref in node.attachments.memory_refs]
-
-        self._sessions.mutate_context_graph(session_id, mutate)
-        return stored
-
     # -- Internals -------------------------------------------------------------
 
     def _new_node(
@@ -1399,7 +1284,7 @@ class TopicService:
         summary: TopicSummary | None,
         completion: str,
         exclusion_note: str | None,
-        candidate_memories: list[dict[str, Any]],
+        extension: tuple[str, str, dict[str, Any]] | None,
     ) -> None:
         """Seal a node's open segment, fold it, and attach its close summary."""
 
@@ -1427,19 +1312,10 @@ class TopicService:
             node.summary.stale = True
         if exclusion_note:
             node.exclusion_note = exclusion_note.strip()[:240]
-        for raw in candidate_memories:
-            content = str(raw.get("content", "")).strip()
-            if not content:
-                continue
-            kind = str(raw.get("kind", "fact")).strip() or "fact"
-            try:
-                node.candidate_memories.append(
-                    TopicCandidateMemory(content=content, kind=kind)
-                )
-            except ValueError:
-                node.candidate_memories.append(
-                    TopicCandidateMemory(content=content, kind="fact")
-                )
+        if extension:
+            owner, key, payload = extension
+            owned = node.attachments.modules.setdefault(owner, {"version": 1})
+            owned[key] = payload
         node.updated_at = utc_now_iso()
 
     def _apply_related(

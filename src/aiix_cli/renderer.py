@@ -28,8 +28,6 @@ GRAY = "\x1b[90m"
 GLOW = "\x1b[1;5;95m"
 GREEN = "\x1b[1;32m"
 RESET = "\x1b[0m"
-MEMORY_INTEGRATING_TEXT = "learnt some lessons and integrating them into memory..."
-MEMORY_DONE_TEXT = "Memory integration done."
 ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 STD_OUTPUT_HANDLE = -11
 FALLBACK_LOG_COLOR = 0x000E
@@ -432,7 +430,6 @@ class CliRenderer:
         InterfaceEndpoint.PortDataType.SESSION_UPDATED: "title",
         InterfaceEndpoint.PortDataType.RUN_STATUS: "status",
         InterfaceEndpoint.PortDataType.AGENT_INFERENCE: "phase",
-        InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION: "status",
         InterfaceEndpoint.PortDataType.TOOL_CALL_REQUESTED: "tool_name",
         InterfaceEndpoint.PortDataType.TOOL_STARTED: "tool_name",
         InterfaceEndpoint.PortDataType.TOOL_COMPLETED: "tool_name",
@@ -578,22 +575,6 @@ class CliRenderer:
             return
 
         payload = event.payload
-
-        if event.data_type is InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION:
-            status = str(getattr(payload, "status", ""))
-            if status == "started":
-                self._write_colored_output_line(
-                    f"memory> {MEMORY_INTEGRATING_TEXT}\n", color_kind="glow"
-                )
-            elif status == "completed":
-                self._write_colored_output_line(
-                    f"memory> {MEMORY_DONE_TEXT}\n", color_kind="success"
-                )
-            elif status == "timed_out":
-                self._write_system_message(
-                    "memory> integration is still finishing in the background."
-                )
-            return
 
         if event.data_type is InterfaceEndpoint.PortDataType.RUNTIME_CATALOG:
             runtimes = tuple(getattr(payload, "runtimes", ()) or ())

@@ -77,6 +77,9 @@ class MockAgent(AiixUnit):
         self._topic_script = TopicReplayScript(self.replay.get("context_graph"))
         self.start()
 
+    # Replay only the recorded inputs. Do not search a live memory store.
+    replaying_inputs = True
+
     def enable_checkpoints(self) -> None:
         """Hold main-agent inference until the runner admits each checkpoint."""
 

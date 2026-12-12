@@ -49,6 +49,7 @@ from aiix.runtime.runtime_object import (
     RuntimeObject,
 )
 from aiix.runtime.runtime_registry import RuntimeRegistry
+from aiix.modules.contracts import MemoryContribution, MemoryHooks
 from aiix.runtime.tool_registry import ToolRegistry
 from aiix.unit import AiixUnit
 
@@ -136,6 +137,13 @@ class ModuleManager(AiixUnit):
         self._runtime_contributions: dict[str, RuntimeContribution] = {}
         self._area_contributions: dict[str, AreaContribution] = {}
         self._tool_contributions: dict[str, tuple[str, ToolContribution]] = {}
+        self.memory: MemoryContribution | None = None
+        self.memory_hooks = MemoryHooks()
+        self.memory_access = None
+        self.session_ending = None
+        self.apply_memory_input = None
+        self._current_session = None
+        self._memory_children: dict[str, bool] = {}
         self._errors: dict[str, str] = {}
         self._shell_job_status: Callable[[str], str | None] | None = None
         self._started_units: list[Any] = []
@@ -148,6 +156,46 @@ class ModuleManager(AiixUnit):
     @property
     def runtime_kinds(self) -> tuple[str, ...]:
         return tuple(sorted(self._runtime_contributions))
+
+    def memory_event(self, name: str, *args: Any, default: Any = None) -> Any:
+        """Optional hooks degrade to empty context without failing a turn."""
+        if self.memory is None:
+            return default
+        if name in {"session_open", "session_close", "shutdown"}:
+            prior = self._current_session
+            if name == "session_open":
+                self._current_session = args[0]
+            elif name == "shutdown" or prior == args[0]:
+                self._current_session = None
+            if prior and prior != self._current_session and self.session_ending:
+                try:
+                    self.session_ending(prior)
+                except Exception as exc:
+                    self._errors[self.memory.module_id] = f"session end failed ({type(exc).__name__})"
+        if name == "child_start":
+            self._memory_children[args[1]] = args[5]
+        elif name == "child_end":
+            if args[0] not in self._memory_children:
+                return default
+            del self._memory_children[args[0]]
+        elif name == "context":
+            origin = args[0].origin
+            if origin.parent_runtime_id and origin.runtime_id not in self._memory_children:
+                return default
+        handler = self.apply_memory_input if name == "input_applied" else getattr(self.memory_hooks, name)
+        if handler is None:
+            return default
+        try:
+            result = handler(*args)
+            if name == "context":
+                allowed = self._memory_children.get(origin.runtime_id, True)
+                return tuple(p for p in result if isinstance(p, PromptPart)
+                             and (allowed or p.kind == "behavior_guide"))
+            return result
+        except Exception as exc:
+            if self.memory:
+                self._errors[self.memory.module_id] = f"{name} failed ({type(exc).__name__})"
+            return default
 
     def bind_shell_job_status(self, reader: Callable[[str], str | None]) -> None:
         """Bind the reader of a shell job's durable status (None: no such job)."""
@@ -197,7 +245,7 @@ class ModuleManager(AiixUnit):
         self._available = available
         return dict(available)
 
-    def load_enabled(self) -> None:
+    def load_enabled(self, *, inspect_only: bool = False) -> None:
         """Import and register only modules explicitly enabled by workspace config."""
 
         if _modules_disabled_by_environment():
@@ -221,7 +269,8 @@ class ModuleManager(AiixUnit):
                 source=descriptor.source,
                 shell_job_active=self.shell_job_active,
             )
-            host.data_dir.mkdir(parents=True, exist_ok=True)
+            if not inspect_only:
+                host.data_dir.mkdir(parents=True, exist_ok=True)
             factory = _load_symbol(descriptor)
             try:
                 instance = factory(host)
@@ -242,6 +291,16 @@ class ModuleManager(AiixUnit):
                 settings=dict(item["settings"]),
                 contributions=registrar.contributions,
             )
+            memory = registrar.contributions.memory
+            if memory is not None:
+                if self.memory is not None:
+                    raise ModuleError(
+                        f"Conflicting memory modules: {self.memory.module_id}, {module_id}. "
+                        "Enable only one in core.modules."
+                    )
+                if any(r.runtime_kind == memory.runtime_kind for r in registrar.contributions.runtimes):
+                    raise ModuleError(f"Reserved memory runtime kind: {memory.runtime_kind}")
+                self.memory = memory
             self._loaded[module_id] = loaded
             for runtime in registrar.contributions.runtimes:
                 if runtime.runtime_kind in self._runtime_contributions:

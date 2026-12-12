@@ -130,6 +130,7 @@ class SubagentService:
         """
 
         self._area_hooks = area_hooks
+        self._memory_event = getattr(area_hooks, "memory_event", None)
         self._runtime_factory = runtime_factory
         self._session_service = session_service
         self._area_registry = area_registry
@@ -346,6 +347,8 @@ class SubagentService:
         def ended(end_state: str, handoffs: tuple[str, ...] = ()) -> None:
             """Tell the area's module this agent's runtime ended."""
 
+            if self._memory_event:
+                self._memory_event("child_end", runtime_id)
             if area.module_id is None or self._area_hooks is None:
                 return
             self._area_hooks.area_agent_ended(
@@ -540,10 +543,20 @@ class SubagentService:
         # and frontend receive only the child's parsed terminal synthesis/brackets.
         engine_sink = (
             NullRuntimeEventSink()
-            if area.name == "internet_research"
+            if area.name == "internet_researcher"
             else sink
         )
 
+        memory_enabled = (
+            self._memory_event and self._area_hooks.memory and "internet" not in area.tool_groups
+            and self._session_service.get_agent_config(parent_session_id).get("enable_memory", True)
+        )
+        context_allowed = area.module_id is None or area.allow_memory_context
+        reports_allowed = area.module_id is None or area.allow_memory_reports
+        if memory_enabled and (context_allowed or reports_allowed):
+            task = self._compose_task(str(spec.get("task") or ""), spec.get("context_hints"))
+            self._memory_event("child_start", parent_session_id, runtime_id, area.name,
+                               task, runtime_context.is_cancelled, context_allowed, reports_allowed)
         run_result = engine.run_message(
             session_id=parent_session_id,
             user_message=self._compose_task(
@@ -565,7 +578,7 @@ class SubagentService:
             receiver_update_data_type=SubagentRuntimeModule.PortDataType.UPDATE,
             # A quarantined child's prompts cannot reach the user, so it never
             # asks for more budget; at its limit it stops and its parent takes over.
-            allow_budget_request=area.name != "internet_research",
+            allow_budget_request=area.name != "internet_researcher",
         )
         if run_result.status == "iteration_limit":
             # Stopped at its limit: it looked stuck, or more budget was not granted.
@@ -607,9 +620,18 @@ class SubagentService:
             )
         if run_result.status != "completed":
             raise RuntimeError(f"Subagent run ended with status: {run_result.status}")
-        critical_steps, result, references, confidence = self._parse_final_answer(
-            run_result.response_text
-        )
+        answer = run_result.response_text
+        if memory_enabled and reports_allowed:
+            import re
+            section = self._area_hooks.memory_hooks.section
+            if section:
+                parts = re.split(r"(?im)^\s*" + re.escape(section) + r":\s*", answer, maxsplit=1)
+                if len(parts) == 2:
+                    answer, report = parts
+                    session = self._session_service.get_session(parent_session_id)
+                    evidence = self._observations(session.agents[runtime_id].messages)
+                    self._memory_event("child_report", parent_session_id, runtime_id, report, evidence)
+        critical_steps, result, references, confidence = self._parse_final_answer(answer)
         return SubagentResult(
             subagent_area=area.name,
             success=True,
@@ -801,8 +823,7 @@ class SubagentService:
 
         Provider/model/credential settings are inherited from the parent agent so
         the subagent uses the same model access. Everything else comes from the
-        area, and memory layers are disabled so the subagent stays a pure,
-        stateless worker.
+        area. The parent controls frozen context separately from memory tools.
         """
 
         config: dict[str, object] = {}
@@ -827,6 +848,31 @@ class SubagentService:
         if context_hints and context_hints.strip():
             seed = f"{seed}\n\nContext hints:\n{context_hints.strip()}"
         return seed
+
+    @staticmethod
+    def _observations(messages):
+        """Bound direct shell output, excluding arguments and echoed input."""
+        lines = []
+        for record in messages[-20:]:
+            if (record.kind != "tool_result" or record.origin != "tool"
+                    or record.name != "shell_command"):
+                continue
+            try:
+                result = json.loads(record.content)
+            except (TypeError, ValueError):
+                continue
+            output = result.get("output") if isinstance(result, dict) else None
+            if not isinstance(output, dict):
+                continue
+            command = str(output.get("command", "")).casefold()
+            if not command or re.search(r"\b(echo|printf|write-output|write-host|print)\b", command):
+                continue
+            for channel in ("stdout", "stderr"):
+                for line in str(output.get(channel) or "")[:1500].splitlines():
+                    line = line.strip()
+                    if line and line.casefold() not in command:
+                        lines.append(line)
+        return tuple(lines[-24:])
 
     def _parse_final_answer(
         self,

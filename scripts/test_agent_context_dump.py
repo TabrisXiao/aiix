@@ -383,7 +383,7 @@ def _test_dump_reports_each_agent_area_tool_surface(root: Path) -> None:
     """The dump must advertise what the model saw, not a generic registry.
 
     A subagent draws from a different registry than its parent and is then
-    narrowed by its working area's tool groups. An `internet_research` subagent
+    narrowed by its working area's tool groups. An `internet_researcher` subagent
     therefore sees the three internet tools and nothing else - no shell, no
     apply_patch - while the main agent keeps delegation and the topic tools.
     """
@@ -393,7 +393,7 @@ def _test_dump_reports_each_agent_area_tool_surface(root: Path) -> None:
     _say(app, session, "how's the weather tomorrow in San Diego?")
     subagent = app.session_service.create_agent(
         session.session_id,
-        agent_area="internet_research",
+        agent_area="internet_researcher",
         parent_runtime_id=session.main_runtime_id,
         task_name="san_diego_weather",
         appended_message="Find tomorrow's forecast for San Diego.",
@@ -415,7 +415,7 @@ def _test_dump_reports_each_agent_area_tool_surface(root: Path) -> None:
 
     parent = surfaces[session.main_runtime_id]
     assert "start_subagent" in parent
-    assert "shell_command" in parent
+    assert "shell_command" not in parent
     assert not parent & {"web_search", "web_fetch", "artifact_read"}
     assert "apply_patch" not in parent
 

@@ -72,10 +72,7 @@ class TopicAgentRuntime(AgentRuntime):
         # needs no runtime of its own at this scale: it runs inline here and at fold
         # time, both already inside locked session operations.
         self._swept_sessions: set[str] = set()
-        # The topic each session last attached memory for. Memory is attached when
-        # a topic becomes ACTIVE, not on every turn, so it stays fixed while the
-        # topic is focused (D7, G7).
-        self._memory_focus: dict[str, str] = {}
+        self._last_focus: dict[str, str] = {}
         super().__init__(*args, **kwargs)
 
     # -- Seam 1: classify before the input is persisted ------------------------
@@ -123,7 +120,7 @@ class TopicAgentRuntime(AgentRuntime):
                     session_config=session_config,
                     turn_signature=turn_signature,
                 )
-            self._attach_focus_memory(session_id, session_config)
+            self._notify_focus(session_id, session_config)
         return super()._ingest_input(
             session_id=session_id,
             runtime_id=runtime_id,
@@ -136,41 +133,20 @@ class TopicAgentRuntime(AgentRuntime):
             cancellation=cancellation,
         )
 
-    def _attach_focus_memory(
+    def _notify_focus(
         self,
         session_id: str,
         session_config: dict[str, object],
     ) -> None:
-        """Attach topic-related memory to a topic that just became ACTIVE (G7).
+        """Notify the selected module once per focus change."""
 
-        Candidates are ranked lexically against the topic's title and abstract,
-        spending no inference. Attachment failures degrade to no topic memory; they
-        never fail a turn plain `AgentRuntime` would complete.
-        """
-
-        memory = self._context_engineer.memory_service
-        if memory is None or not bool(session_config.get("enable_memory", True)):
+        if not session_config.get("enable_memory", True):
             return
         state = self._topics.get_state(session_id)
-        focus = state.focus_node() if state is not None else None
-        if focus is None or self._memory_focus.get(session_id) == focus.node_id:
-            return
-        self._memory_focus[session_id] = focus.node_id
-        from aiix.domain.memory import EXPERIENCE, KEY_INFO, TERMS
-        from aiix.runtime.memory_tools import lexical_matches
-
-        query = f"{focus.title} {focus.abstract}"
-        candidates: list[tuple[str, str]] = []
-        try:
-            for memory_class in (KEY_INFO, EXPERIENCE, TERMS):
-                items = memory.list_items(memory_class)
-                for index in lexical_matches(query, items):
-                    candidates.append((memory_class, items[index].key()))
-            ranked = candidates[: self._settings.topic_memory_max_items]
-            if ranked or focus.attachments.memory_refs:
-                self._topics.attach_topic_memory(session_id, focus.node_id, ranked)
-        except Exception:  # noqa: BLE001 - topic memory is optional context
-            return
+        focus = state.focus_node() if state else None
+        if focus and self._last_focus.get(session_id) != focus.node_id:
+            self._last_focus[session_id] = focus.node_id
+            self._context_engineer.memory_event("topic_focus", session_id, focus)
 
     def _main_runtime_id(self, session_id: str) -> str:
         """Return the session's main transcript runtime id."""
@@ -258,14 +234,14 @@ class TopicAgentRuntime(AgentRuntime):
         summary = None
         completion = "in_progress"
         exclusion_note = None
-        candidates: tuple[dict[str, Any], ...] = ()
+        fold_fields: dict[str, Any] = {}
         if close is not None:
             summary = TopicSummary(
                 goal=close.goal, approach=close.approach, results=close.results
             )
             completion = close.completion
             exclusion_note = close.exclusion_note
-            candidates = close.candidate_memories
+            fold_fields = close.fold_fields
 
         if decision.action == "pivot":
             self._topics.apply_pivot(
@@ -278,7 +254,7 @@ class TopicAgentRuntime(AgentRuntime):
                 turn_signature=turn_signature,
                 confidence=decision.confidence,
                 source=decision.source,
-                candidate_memories=candidates,
+                fold_fields=fold_fields,
                 exclusion_note=exclusion_note,
             )
             return
@@ -300,7 +276,7 @@ class TopicAgentRuntime(AgentRuntime):
                 turn_signature=turn_signature,
                 confidence=decision.confidence,
                 source=decision.source,
-                candidate_memories=candidates,
+                fold_fields=fold_fields,
                 exclusion_note=exclusion_note,
             )
         except KeyError:

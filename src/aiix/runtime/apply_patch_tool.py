@@ -14,6 +14,7 @@ from aiix.runtime.tool_registry import ToolDefinition, ToolExecutionContext, Too
 APPLY_PATCH_TOOL_NAME = "apply_patch"
 APPLY_PATCH_TOOL_DEFINITION = ToolDefinition(
     name=APPLY_PATCH_TOOL_NAME,
+    guidance="tools/apply_patch",
     description=(
         "Apply a context-aware patch to files inside the agent workspace. Use "
         "the exact *** Begin Patch format with one or more headers such as "

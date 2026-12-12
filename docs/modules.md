@@ -8,6 +8,76 @@ persistence, cancellation, and shutdown.
 This guide covers official modules shipped in the repository and external modules
 installed into a user's AIIX workspace.
 
+## Memory modules
+
+At startup AIIX selects zero or one memory contribution from enabled modules.
+The default `core.modules.memory.enabled` is true. For a replacement named
+`notes`, set the following in the workspace configuration and restart.
+
+```json
+{"core":{"modules":{"memory":{"enabled":false},"notes":{"enabled":true}}}}
+```
+
+Set both switches to false for no memory. `AIIX_DISABLE_MODULES=1` disables
+all modules. Multiple enabled memory contributions fail before activation.
+The following minimal context-only replacement uses version 1.
+
+```python
+from aiix.modules import MemoryHooks
+from aiix.domain.context_graph import PromptPart
+
+
+class Notes:
+    def register(self, registrar):
+        registrar.add_memory_module(self.activate, version=1)
+
+    def activate(self, host):
+        def context(request, focus):
+            if request.origin.parent_runtime_id:
+                return ()
+            return (PromptPart("memory", "notes:context", "Project notes available.", "custom"),)
+
+        return MemoryHooks(context=context, guide="Notes supplies project context.")
+
+
+def create_module(context):
+    return Notes()
+```
+
+Use the public `MemoryHost` and `MemoryHooks` contracts. Activation runs after
+selection. The module's normal start and stop methods own its resources.
+Session hooks handle open, end snapshots, close and shutdown. Context callbacks
+must be read-only. `input_applied` can return a historical note for one
+message. A module can instead return a JSON object and supply
+`project_note(data, seen)` to filter it for the current scope. The set is
+shared only within one projection, for suppressing repeated items. Projection
+must never trigger retrieval. `child_start` receives task, cancellation and separate context and
+report permissions. Use `section`, `child_report` and `child_end` for optional
+report extensions and cleanup. Use `topic_focus` for topic switches and
+`fold_prompt` for optional summarizer instructions. Declare optional
+`topic_close` properties in `fold_schema`. Core passes only declared fields to
+`parse_fold`. Return a JSON object to save it atomically with the fold, or
+an empty object to skip it. The post-commit `topic_fold` callback receives
+`attachment_key`. Use `host.read_attachment(session_id, topic_id, key)` to
+read a copy and `host.attach` to record an outcome. Core scopes both to the
+selected owner and preserves inactive attachments.
+
+A tool registry is optional. Memory tools use the logical main-only `memory`
+permission and the addressed `module.<id>.memory` runtime. Use module-prefixed
+names or the reserved `memory_register`, `memory_search` and `recall_context`.
+Declare `transcript_target(name, arguments)` for any earlier-session read.
+Core checks approval and bounds `host.transcript` to the approved target during
+execution. Declare a read-only `viewer` callback and `accepts_path=True` only
+if supported. Supply `guide` for the active module's in-app help.
+
+An agent area has a single audience. Use `exclude_tools` for per-area restrictions
+and a tool definition's `guidance` for a registered prompt fragment. ACE includes
+each selected fragment once. Module child areas keep their normal context and
+shared report contract. They opt into memory context and report extensions
+independently through `allow_memory_context` and `allow_memory_reports`.
+Core enforces inspection command restrictions on reviewers and explorers.
+See [default memory](memory.md) for the official implementation.
+
 ## What modules can extend
 
 A module may contribute:
@@ -198,7 +268,7 @@ create an alternate execution route, and a module tool must keep the default
 
 A working area advertises only the tool groups it lists. A module tool's
 `tool_group` is either `local` (every area that lists `local` sees it, which is
-every core area except `internet_research`) or one of the module's own groups:
+every core area except `internet_researcher`) or one of the module's own groups:
 `module.<module_id>` or `module.<module_id>.<name>`. Use a module group when only
 your own area should see a tool:
 

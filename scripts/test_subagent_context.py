@@ -251,6 +251,13 @@ def main() -> int:
         app, bus, inbox, loop = _start_orchestrated_application(Path(temp_dir), recorder)
 
         session = _create_orchestrated_session(app, bus, inbox)
+        from modules.memory.records import BehaviorMemory, SystemMemory, KeyInfoMemory
+
+        memory = app.module_manager._loaded["memory"].instance
+        assert memory.store.claim(session.session_id)
+        memory.store.register(session.session_id, SystemMemory("Local inspection", "scope-marker", memory.store.scope))
+        memory.store.register(session.session_id, KeyInfoMemory("Shell command policy task-marker"))
+        memory.store.register(session.session_id, BehaviorMemory("user-preference-marker"))
         print(f"session: {session.session_id}")
         main_agent = session.agents[session.main_runtime_id]
         print(f"major working area: {main_agent.config['agent_area']}\n")
@@ -353,7 +360,6 @@ def main() -> int:
             set(call.tool_names)
             != {
                 "start_subagent",
-                "shell_command",
                 "aiix_guide",
                 *job_tools,
                 *topic_tools,
@@ -368,6 +374,14 @@ def main() -> int:
             for call in subagent_calls
         ):
             failures.append("coding subagent received the wrong tool surface")
+        assert "user-preference-marker" not in subagent_context
+        assert all("scope-marker" in call.system_prompt and "task-marker" in call.system_prompt
+                   and "LESSONS:" in call.system_prompt for call in subagent_calls)
+        assert len({call.system_prompt for call in subagent_calls}) == 1
+        assert subagent_runtime_id not in memory.children
+        assert "snapshot" in persisted_after_delegation.agents[
+            subagent_runtime_id
+        ].context_graph.focus_node().attachments.modules["memory"]
         if CHURN_MARKER in major_context:
             failures.append("major context leaked subagent search churn (CHURN_MARKER present)")
         if CHURN_MARKER not in subagent_context:

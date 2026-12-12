@@ -75,6 +75,7 @@ def list_guide_topics() -> list[str]:
 def execute_aiix_guide(
     payload: dict[str, object],
     context: ToolExecutionContext,
+    *, memory_guide: str | None = None,
 ) -> ToolResult:
     """Return the guide index, or one topic's details."""
 
@@ -96,6 +97,8 @@ def execute_aiix_guide(
         )
     topics = list_guide_topics()
     text = read_guide_page(topic) if topic in topics else None
+    if topic == "memory" and text and memory_guide is not None:
+        text += "\n\n" + (memory_guide or "No memory help is supplied by the active configuration.")
     if text is None:
         return ToolResult(
             tool_name=AIIX_GUIDE_NAME,

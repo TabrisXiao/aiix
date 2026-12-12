@@ -21,7 +21,6 @@ from typing import Callable
 from aiix.orchestration.event_contract import (
     AgentInference,
     AgentMessage,
-    MemoryIntegration,
     Payload,
     RunStatus,
     ShellJobStarted,
@@ -130,26 +129,6 @@ class GatewayEventSink(RuntimeEventSink):
                 runtime_id=runtime_id,
                 context_tokens=context_tokens,
                 context_window=context_window,
-            ),
-            session_id,
-        )
-
-    def on_memory_integration(
-        self,
-        session_id: str,
-        runtime_id: str,
-        turn_signature: str,
-        status: str,
-        lessons: int = 0,
-        stored: int = 0,
-    ) -> None:
-        """Emit one memory integration progress indicator."""
-
-        _ = turn_signature
-        self.emit(
-            InterfaceEndpoint.PortDataType.MEMORY_INTEGRATION,
-            MemoryIntegration(
-                status=status, lessons=lessons, stored=stored, runtime_id=runtime_id
             ),
             session_id,
         )

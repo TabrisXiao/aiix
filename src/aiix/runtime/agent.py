@@ -37,8 +37,6 @@ from aiix.runtime.context_compaction import (
     CompactionStage,
     ContextCompactor,
 )
-from aiix.runtime.memory import SimpleMemoryService
-from aiix.runtime.memory_tools import MEMORY_TOOL_GROUP
 from aiix.runtime.model_gateway import ModelGateway, ModelMessage, RequestedToolCall
 from aiix.runtime.runtime_modules import AgentRuntimeModule
 from aiix.runtime.runtime_object import RuntimeInstruction
@@ -127,17 +125,6 @@ class RuntimeEventSink(Protocol):
         On `done`, `context_tokens` is the provider-reported prompt size of the call
         and `context_window` the model's limit, when known.
         """
-
-    def on_memory_integration(
-        self,
-        session_id: str,
-        runtime_id: str,
-        turn_signature: str,
-        status: str,
-        lessons: int = 0,
-        stored: int = 0,
-    ) -> None:
-        """Receive one memory integration progress event."""
 
     def on_agent_message(
         self,
@@ -257,19 +244,6 @@ class NullRuntimeEventSink:
 
         _ = (session_id, runtime_id, turn_signature, info_id, content)
 
-    def on_memory_integration(
-        self,
-        session_id: str,
-        runtime_id: str,
-        turn_signature: str,
-        status: str,
-        lessons: int = 0,
-        stored: int = 0,
-    ) -> None:
-        """Ignore a memory integration progress event."""
-
-        _ = (session_id, runtime_id, turn_signature, status, lessons, stored)
-
     def on_tool_call_requested(self, request: ToolCallRequest) -> None:
         """Ignore a tool call request."""
 
@@ -348,13 +322,10 @@ class AgentRuntime(AiixUnit):
         tool_registry: ToolRegistry,
         tool_gateway: ToolGateway,
         context_engineer: AgenticContextEngineer | None = None,
-        memory_service: SimpleMemoryService | None = None,
         tool_call_policy: ToolCallPolicy | None = None,
         system_prompt: str | None = None,
         max_iterations: int = 8,
         area_registry: AgentAreaRegistry | None = None,
-        turn_observer: Callable[[str, str, int], None] | None = None,
-        before_inference: Callable[[str, str, Callable[..., None]], None] | None = None,
         model_catalog: ModelCatalog | None = None,
         context_compactor: ContextCompactor | None = None,
     ) -> None:
@@ -362,15 +333,6 @@ class AgentRuntime(AiixUnit):
 
         `tool_registry` supplies the tool *definitions* advertised to the model.
         Tool *execution* always goes through the required `tool_gateway`.
-
-        `turn_observer(session_id, runtime_id, start_index)` is told about each
-        completed turn, with the transcript index where the turn began. It must
-        not block; its failures never affect the turn.
-
-        `before_inference(session_id, runtime_id, report)` runs before every model
-        call, after queued instructions are applied. It may block briefly; its
-        failures never affect the turn. `report(status, lessons=0, stored=0)` tells
-        the frontend about memory integration it performs.
 
         `model_catalog` supplies each model's context window for the context-usage
         display and the context size limit; without it the usage is still reported,
@@ -384,55 +346,14 @@ class AgentRuntime(AiixUnit):
         self._model_gateway = model_gateway
         self._tool_registry = tool_registry
         self._tool_gateway = tool_gateway
-        self._memory_service = memory_service
-        self._context_engineer = context_engineer or AgenticContextEngineer(
-            memory_service=memory_service,
-        )
+        self._context_engineer = context_engineer or AgenticContextEngineer()
         self._tool_call_policy = tool_call_policy or AllowAllToolCallPolicy()
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
         self._area_registry = area_registry or AgentAreaRegistry()
-        self._turn_observer = turn_observer
-        self._before_inference = before_inference
         self._model_catalog = model_catalog
         self._context_compactor = context_compactor or ContextCompactor()
         self.start()
-
-    def _run_before_inference(
-        self,
-        session_id: str,
-        runtime_id: str,
-        turn_signature: str,
-        event_sink: RuntimeEventSink,
-    ) -> None:
-        if self._before_inference is None:
-            return
-
-        def report(status: str, lessons: int = 0, stored: int = 0) -> None:
-            try:
-                event_sink.on_memory_integration(
-                    session_id, runtime_id, turn_signature, status, lessons, stored
-                )
-            except Exception:  # noqa: BLE001 - presentation never fails the hook
-                pass
-
-        try:
-            self._before_inference(session_id, runtime_id, report)
-        except Exception:  # noqa: BLE001 - a hook never fails the turn
-            pass
-
-    def _notify_turn_finished(
-        self,
-        session_id: str,
-        runtime_id: str,
-        start_index: int,
-    ) -> None:
-        if self._turn_observer is None:
-            return
-        try:
-            self._turn_observer(session_id, runtime_id, start_index)
-        except Exception:  # noqa: BLE001 - an observer never fails the turn
-            pass
 
     def list_tool_definitions(
         self,
@@ -456,7 +377,7 @@ class AgentRuntime(AiixUnit):
             definitions = [
                 definition
                 for definition in definitions
-                if definition.tool_group != MEMORY_TOOL_GROUP
+                if definition.tool_group != "memory"
             ]
         if not agent_area:
             return definitions
@@ -540,6 +461,9 @@ class AgentRuntime(AiixUnit):
             turn_signature=turn_signature,
             cancellation=cancellation,
         )
+        if (user_record is not None and active_agent.parent_runtime_id is None
+                and not any(m.sys.info_id == input_info_id for m in active_agent.messages)):
+            self._context_engineer.input_applied(user_record, session_id, session_config)
         active_event_sink.on_run_status(
             session_id, resolved_runtime_id, turn_signature, "running"
         )
@@ -626,7 +550,7 @@ class AgentRuntime(AiixUnit):
                 origin = str(raw_payload.get("origin") or "user")
                 info_id = raw_payload.get("info_id")
                 if isinstance(info_id, str) and info_id:
-                    record, _ = self._session_service.save_message_once(
+                    record, created = self._session_service.save_message_once(
                         session_id,
                         resolved_runtime_id,
                         info_id=info_id,
@@ -635,6 +559,10 @@ class AgentRuntime(AiixUnit):
                         content=content.strip(),
                         parent_id=(conversation[-1].sys.info_id if conversation else None),
                     )
+                    if not created:
+                        if instruction_applied is not None:
+                            instruction_applied(instruction)
+                        continue
                 else:
                     record = self._session_service.save_message(
                         session_id=session_id,
@@ -644,6 +572,8 @@ class AgentRuntime(AiixUnit):
                         content=content.strip(),
                         parent_id=(conversation[-1].sys.info_id if conversation else None),
                     )
+                if response is None and active_agent.parent_runtime_id is None:
+                    self._context_engineer.input_applied(record, session_id, session_config)
                 conversation.append(self._message_record_to_model_message(record))
                 # An update reaching this agent is marked with how to treat it. Ordinary
                 # session input carries no mark and is always worth a turn; a reporting
@@ -757,9 +687,6 @@ class AgentRuntime(AiixUnit):
                     iterations_used += 1
                 self._raise_if_cancelled(cancellation)
                 apply_pending_instructions()
-                self._run_before_inference(
-                    session_id, resolved_runtime_id, turn_signature, active_event_sink
-                )
                 iteration_graph, turn_boundary_info_id = self._graph_for_iteration(
                     session_id, resolved_runtime_id, turn_start_index
                 )
@@ -875,9 +802,6 @@ class AgentRuntime(AiixUnit):
                         session_config=session_config,
                         usage_snapshots=usage_snapshots,
                         starts_round=user_message is not None,
-                    )
-                    self._notify_turn_finished(
-                        session_id, resolved_runtime_id, turn_start_index
                     )
                     return AgentRunResult(
                         turn_signature=turn_signature,
@@ -1304,7 +1228,6 @@ class AgentRuntime(AiixUnit):
             usage_snapshots=usage_snapshots,
             starts_round=starts_round,
         )
-        self._notify_turn_finished(session_id, runtime_id, turn_start_index)
         return AgentRunResult(
             turn_signature=turn_signature,
             session_id=session_id,
@@ -1961,6 +1884,9 @@ class AgentRuntime(AiixUnit):
                 )
                 event_sink.on_tool_failed(request, rejected_result)
                 return rejected_result
+
+            if policy_decision.on_approved is not None:
+                policy_decision.on_approved()
 
         event_sink.on_tool_started(request)
         exec_request = ToolExecRequest(

@@ -36,7 +36,7 @@ PER_REQUEST_RUNTIME_KINDS = frozenset({"subagent"})
 # Orchestrator-owned: one per orchestrator, shared by every session, owned by nothing
 # smaller (`D7`). Reached as a capability through `get_any_port(kind)`, never named, so
 # no caller has to know there is only one.
-ORCHESTRATOR_RUNTIME_KINDS = frozenset({"shell_execution", "internet_access", "memory"})
+ORCHESTRATOR_RUNTIME_KINDS = frozenset({"shell_execution", "internet_access"})
 
 RUNTIME_KINDS = set(
     SESSION_HOST_RUNTIME_KINDS
@@ -309,6 +309,13 @@ class AgentRecord:
         context_graph = None
         if isinstance(raw_graph, dict):
             context_graph = ContextGraph.from_dict(raw_graph)
+            # One-way upgrade of pre-module folds. Never import a provider on load.
+            for node in context_graph.topics():
+                old = raw_graph["nodes"][node.node_id].get("payload") or {}
+                candidates = old.get("candidate_memories")
+                if isinstance(candidates, list) and candidates:
+                    owned = node.attachments.modules.setdefault("memory", {"version": 1})
+                    owned.setdefault("fold:legacy", {"candidate_memories": candidates})
             # Graph references are views over *this* agent's transcript; one that
             # names a message it does not hold is corruption, not repairable drift.
             validate_transcript_references(

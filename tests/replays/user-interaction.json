@@ -44,6 +44,36 @@
           "message": "I will request the harmless command now.",
           "tool_calls": [
             {
+              "signature": "sig_delegate_operator_1",
+              "name": "start_subagent",
+              "arguments": {
+                "area": "operator",
+                "task_name": "operator_1",
+                "task": "Run the recorded command for operator_1"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "The manual interaction was resolved and the replay continued.",
+          "tool_calls": []
+        }
+      ]
+    },
+    {
+      "actor_id": "operator_1",
+      "selector": {
+        "role": "child",
+        "agent_area": "operator",
+        "initial_message": "Run the recorded command for operator_1",
+        "task_name": "operator_1"
+      },
+      "responses": [
+        {
+          "message": "",
+          "tool_calls": [
+            {
               "signature": "sig_manual_user_interaction",
               "name": "shell_command",
               "arguments": {
@@ -55,7 +85,7 @@
           ]
         },
         {
-          "message": "The manual interaction was resolved and the replay continued.",
+          "message": "RESULT:\nCommand request resolved.\n\nCONFIDENCE: 1.0",
           "tool_calls": []
         }
       ]

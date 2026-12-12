@@ -260,10 +260,6 @@ def _details(graph: ContextGraph, node: ContextNode) -> tuple[tuple[str, str], .
         ]
         if node.summary.goal:
             items.append(("goal", node.summary.goal))
-        if node.attachments.memory_refs:
-            items.append(
-                ("memory", ", ".join(f"{ref.memory_class}:{ref.key}" for ref in node.attachments.memory_refs))
-            )
         return tuple(items)
     if isinstance(node, JobNode):
         items = [("command", node.command), ("anchor", str(node.anchor_info_id)), ("claims", str(claims))]

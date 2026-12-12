@@ -318,7 +318,7 @@ before this model load with `starting` → `idle`, `running`/`terminating` →
 | `agent` | One main runtime per active session | Session lifetime, max one operation | Stable ID from the session; a fresh idle wrapper is rehydrated after restart |
 | `shell_execution` | One `ShellExecutionRuntime` per orchestrator, shared by all sessions | Process lifetime, up to eight tool operations plus managed shell jobs | Has no session ID; recreated at startup and attaches healthy durable jobs |
 | `internet_access` | One `InternetAccessRuntime` per orchestrator, shared by all sessions | Process lifetime, up to eight parallel operations | Has no session ID; recreated at startup; fetched text is session-owned data rather than recoverable work |
-| `memory` | One `MemoryRuntime` per orchestrator, shared by all sessions | Process lifetime, up to four operations | Has no session ID; recreated at startup; memory lives in the memory file, and queued registration notes are not recovered |
+| `module.<id>.memory` | One shared `MemoryRuntime` for a selected module with tools | Main agents only. The module owns its storage and worker. |
 | `subagent` | Fresh child for each delegation | One-shot | Session-scoped agent transcript is durable; interrupted execution is marked lost and never replayed |
 | `module.<id>.<kind>` | Created by the orchestrator from an enabled module's registered factory | Module-declared one-shot or process-persistent wrapper | Interrupted work is marked lost; module recovery/reattachment is not yet supported |
 
@@ -467,11 +467,12 @@ stored in session-level `command_tool_calls`, not in the agent transcript.
 
 ## 7. Delegation
 
-The main agent sees shell/job tools plus `start_subagent`; it does not see
-`apply_patch` or `yield_control`. Subagents in the `software_engineering` and
-`code_review` areas see
-shell/job tools, the workspace-scoped structured `apply_patch`, and the lifecycle
-tool `yield_control`, but no delegation tool, which prevents recursive delegation.
+The main agent has job controls and `start_subagent`. It delegates every
+`shell_command`. Direct frontend commands retain their separate admission path.
+The five built-in child areas each have one audience. Only `coder` can patch.
+`operator` runs commands. `explorer` and `code_reviewer` have an additional
+inspection guard. `internet_researcher` has only the quarantined internet tools.
+Children cannot delegate.
 
 `start_subagent` is asynchronous:
 
@@ -484,7 +485,7 @@ tool `yield_control`, but no delegation tool, which prevents recursive delegatio
 5. After that acknowledgement has been committed to the parent transcript, an
    `after_append` callback sends the subagent a
    `SubagentRuntimeModule.PortDataType.PROCEED` package.
-6. The subagent reuses the normal `AgentRuntime` loop with memory disabled and its own
+6. The subagent reuses the normal `AgentRuntime` loop with its own context and
    workflow package sink.
 7. Completion is parsed into critical steps, result, references, and confidence, then
    sent as a signed `BackgroundResult` to the parent agent runtime.
@@ -526,7 +527,7 @@ that window, the current failure streak, the latest assistant text, and a
     `iteration_limit`. A main agent's reply is then the evidence plus "reply to
     continue". A subagent's completion goes to its parent, which takes over.
 
-The quarantined `internet_research` child runs with `allow_budget_request=False`: its
+The quarantined `internet_researcher` child runs with `allow_budget_request=False`: its
 prompts must not reach the frontend, so it stops at its cap and its parent takes over.
 
 Only the compact completion crosses into the parent transcript. The detailed
@@ -534,7 +535,7 @@ subagent transcript remains isolated in the nested `AgentRecord`. In the parent'
 context graph the delegation is a `SubagentNode` anchored at its `start_subagent`
 call; once the completion is in the past it folds into that anchor (§9).
 
-The `internet_research` area is subagent-only and opts into only the `internet` tool
+The `internet_researcher` area is subagent-only and opts into only the `internet` tool
 group. It sees `web_search`, `web_fetch`, and `artifact_read`; it never sees shell,
 job, patch, yield, module-mutation, or delegation tools. The orchestrator verifies
 the source agent's persisted area again before admitting an internet request, so a
@@ -636,76 +637,28 @@ The storage layer is defined by repository protocols. The current adapter,
 
 ### Memory
 
-Memory is independent of sessions; `docs/memory.md` is the full design. One
-`SimpleMemoryService` per workspace owns one memory file shared by every session:
-`<workspace>/memory.json` by default, or the file a frontend passed with
-`--load_memory <path>` (a folder means its `memory.json`).
-`build_orchestrator(memory_path=...)` carries that path into
-`FilesystemStorageProvider`, and `FilesystemMemoryRepository` is the only code that
-reads or writes the file (atomically) and its lease.
+At workspace startup `ModuleManager` selects zero or one versioned memory
+contribution. The official `memory` module is enabled by default. Its data,
+worker, search algorithm, resources and viewer live under `src/modules/memory/`.
+No module means no memory tools, memory runtime, lease or automatic contributions.
+The session's `enable_memory` switch applies to both engines and delegated work.
 
-The file holds five classes, each a most-recent-first queue of minimal items
-(`aiix/domain/memory.py`): `conversation`, `experience`, `key_info`, `terms`, and
-`behavior`. Registering inserts at the top (same key replaces) and evicts the tail
-past the class capacity; a recall moves an item to the top. `core.memory.<class>`
-sets `enabled` and `capacity`; the session's `enable_memory` is the master switch
-and is off for subagents.
+The selected module supplies optional hooks and tools through `MemoryHooks`.
+The default module scopes system records to a machine-local random ID and
+execution environment. Its read-only note projection checks that scope again
+after a session moves, and suppresses duplicates within a context snapshot.
+The orchestrator owns routing, main-agent checks and scheduler admission.
+`MemoryAccess` asks before the first transcript read into each earlier session
+and limits access to the target of the admitted tool. Session saves use
+`SessionService`. The module stores attachments under its own ID and ACE only
+renders notes from that owner. For the contract see [modules](modules.md).
+For storage and retrieval see [memory](memory.md).
 
-Writes need the exclusive write lease in `<memory file>.lock`. The orchestrator
-claims it for a session on create and resume (within one process the session
-claimed last holds it), releases it on session stop, and the service releases it at
-shutdown. A lease held by another live process leaves this one read-only; a stale
-lease is taken over.
-
-`AgenticContextEngineer` renders behavior memory into the behavior section
-(`memory:behavior`) and other sessions' conversation abstracts as a memory note
-(`memory:conversation`), both fixed at the session's first inference and marked as
-historical. Experience, key information, and terms are recalled only by search.
-Topic-fold candidates are filed into `behavior` or `key_info` through the memory
-worker when their topic folds; `TopicService.promote_candidate_memories` remains for
-candidates left pending.
-
-The main agent registers and searches memory through `memory_register` and
-`memory_search` (tool group `memory`, `runtime_kind="memory"`). The shared
-`MemoryRuntime` executes them from `MemoryToolService`'s registry and admits only a
-session's main agent; subagent rosters never contain them, and a session with
-`enable_memory` off is not shown them. The memory rules prompt
-(`prompts/behaviors/memory.md`) is added only when memory is on. Registration checks
-class, switch, length, secrets, and the lease, then queues the note; a background
-`MemoryWorker` on the session's model files it (add, update with `replaces`, or
-skip) through the `internal/memory_register` prompt. Search answers in the
-operation: an exact term match, then the `internal/memory_search` model match, then
-a lexical fallback, and hits move to the top for the lease holder.
-
-`ConversationMemoryRecorder` (`runtime/memory_conversation.py`) records conversation
-memory. `TopicService` notifies its fold listener after each committed pivot or
-return fold, and the recorder stores the topic's title and abstract under
-`<session_id>#<topic_id>`. When a session ends (another session takes the lease,
-`request.session.stop`, or orchestrator shutdown, which waits up to 15 seconds), the
-memory worker records the active topic of a topic-engine session, or summarizes a
-normal-engine session's new messages with the topic-close prompt under
-`<session_id>@<first>..<last>`. These records use process authority, since the
-ending session may have handed its lease on. `recall_context(ref)` (memory runtime)
-returns the referenced transcript or `context is removed`;
-`RecallConfirmationPolicy` wraps the main agent's tool policy so the first recall
-into each earlier session asks the user. Tool policies receive the caller's
-`session_id` for such per-session rules.
-
-`AgentRuntime` accepts a `turn_observer(session_id, runtime_id, start_index)` told
-about each completed turn, and a `before_inference(session_id, runtime_id)` hook run
-before every model call. `ExperienceSweeper` (`runtime/memory_experience.py`) uses
-both. For a main-agent turn, the memory worker checks its tool results, and when one
-failed and the agent registered no experience itself, reads the turn through
-`internal/memory_experience_sweep` and records only lessons whose cause was
-identified. A subagent turn is only extracted, synchronously before its result goes
-to the parent, into lessons saved in the subagent's own agent record
-(`memory_pending_lessons`). Once no subagent of the session is still running, the
-main agent's `before_inference` hook waits while one worker call files them all
-against the current queue, so subagents never write memory themselves. The hook
-reports `signal.memory.integration` (`started`, then `completed` or `timed_out`)
-through the run's event sink; the TUI pins a glowing "learnt some lessons and
-integrating them into memory..." line and then writes a green "Memory integration
-done." line, and the CLI prints the same two lines.
+The default module files explicit registrations and eligible completed
+subagent reports in the background. The next child waits briefly and freezes
+a snapshot before work. Human input can receive a bounded note from local
+retrieval. A topic activation also selects matches against the title and
+abstract. Reading a lesson never refreshes its queue position.
 
 A session directory collects its self-contained record and every temporary artifact
 owned by that session. Its `temp/` directory is flat: each direct child is one
@@ -781,9 +734,14 @@ A claim whose anchor is not in the projected messages is never folded.
 `context_expand(node_id)` returns a folded topic's thread, a job's outcome, or a
 delegation's outcome and inner state, from the calling agent's own graph.
 
-**Topic attachments.** When a topic becomes ACTIVE the topic engine attaches up to
-`topic_memory_max_items` lexically matched `key_info`, `experience`, and `terms`
-items; they render, resolved at that moment, as a `topic_memory` graph part.
+**Topic attachments.** The selected memory module can contribute fold fields
+and a parser. Core persists the result under that owner's versioned attachments
+in the same save as the fold, then notifies the module. The default module owns
+candidate filing, active-topic matching and the
+`core.modules.memory.settings.topic_memory_max_items` limit. It resolves
+stored IDs against eligible records when rendering the `topic_memory` graph part.
+Session opening schedules a scoped class index refresh and resumable backfill.
+Input notes project from the attached message ID. Replay skips live input recall.
 Topics carry no tool list; every inference advertises the agent area's tools, and
 the agent refuses a call to any tool the inference did not advertise, even when
 earlier history called it. `topic_close`/`topic_return` refuse outside a
@@ -949,14 +907,9 @@ a `PortPackage`. It binds 127.0.0.1, rejects other `Host` headers, and requires
 the random token in the URL. `/debug.context.stop` shuts it down; it otherwise
 ends with the frontend process.
 
-`/debug.memory.show` does the same for the shared memory file (`memory.html`).
-It reads the file through `FilesystemMemoryRepository` -- the file the frontend
-loaded with `--load_memory`, or the workspace's `memory.json` -- and shows the five
-queues most recent first, each against its `core.memory` capacity and switch,
-with every item's fields and key. Between polls it marks new items and items a
-recall moved up. It also reports what the loader would drop (malformed or
-duplicate items, unknown classes), the raw file as stored, and the live write
-lease holder. `/debug.memory.stop` shuts it down.
+`/debug.memory.show` opens the selected module's read-only viewer. The
+default viewer shows six queues, capacities, lease status, item IDs and recent
+selection paths. `/debug.memory.stop` shuts it down.
 
 `/debug.xlibrary.show` shows the xlibrary module's library (`xlibrary.html`), or
 says the module is off. It resolves the module's settings from the workspace
@@ -977,6 +930,10 @@ it emits the prompt node's parts in this order:
 2. the main-agent or subagent behavior guide from `prompts/behaviors/`;
 3. dynamic injection notes such as user instructions, memory, and module context;
 4. audience-specific tool-call instructions from `prompts/tools/`.
+
+For a child, ACE loads its area behavior and shared report contract, followed
+by any permitted memory and module contributions, then common guidance and
+each distinct guidance fragment referenced by advertised tools.
 
 Remembered behavior, other sessions' conversation memory, and module context are the
 `custom` section; everything else is `instructions`. Topic index, results, and
@@ -1297,7 +1254,7 @@ orchestrator status summary (`request.orchestrator.status` →
   `request.workspace.init` (the request is answered then too, as an empty `idle`
   summary);
 - `runtimes`: every live runtime, including the shared `shell_execution`,
-  `internet_access`, and `memory` runtimes, plus ended runtimes whose records retention has not
+  `internet_access`, and enabled memory tool runtimes, plus ended runtimes whose records retention has not
   deleted yet, as `RuntimeState` with summary status;
 - `modules`: each loaded module as `idle` or `error` with its message;
 - `scheduler`: runtime, operation, and shell-job leases and waiting admissions;

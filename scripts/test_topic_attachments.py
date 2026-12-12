@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aiix.bootstrap import build_application
 from aiix.domain.context_snapshot import ContextSnapshot
-from aiix.domain.memory import KeyInfoMemory, TermMemory
+from modules.memory.records import KeyInfoMemory, TermMemory
 from aiix.runtime.model_gateway import ModelResponse
 from aiix.runtime.tool_gateway import DisabledToolGateway
 
@@ -65,7 +65,7 @@ def _topic_session(app) -> tuple[str, str]:
 def _test_topic_memory(root: Path) -> None:
     gateway = ScriptedGateway()
     app = _app(root / "memory", gateway)
-    memory = app.memory_service
+    memory = app.module_manager._loaded["memory"].instance.store
     session_id, topic_id = _topic_session(app)
     assert memory.claim(session_id)
     assert memory.register(session_id, KeyInfoMemory(text="Ingestion batch size is 500 rows."))
@@ -74,27 +74,27 @@ def _test_topic_memory(root: Path) -> None:
     _run(app, session_id, "what batch size do we use?", "sig_1")
 
     node = app.topic_service.get_state(session_id).topic(topic_id)
-    keys = {ref.key for ref in node.attachments.memory_refs}
+    keys = node.attachments.modules["memory"]["topic"]
     assert keys and all("printer" not in key for key in keys), keys
     parts = [part for part in gateway.contexts[-1].graph if part.kind == "topic_memory"]
     assert parts and "500 rows" in parts[0].content and "printer" not in parts[0].content
     assert gateway.contexts[-1].project().system_prompt.endswith(parts[-1].content.strip())
 
     # An item evicted since attachment drops out instead of rendering stale text.
-    stale = [(ref.memory_class, ref.key) for ref in node.attachments.memory_refs]
-    app.topic_service.attach_topic_memory(session_id, topic_id, [("key_info", "no-such-key")])
+    def evict(graph, session):
+        graph.topic(topic_id).attachments.modules["memory"]["topic"] = ["gone"]
+    app.session_service.mutate_context_graph(session_id, evict)
     from aiix.inference_context import build_session_context_snapshots
 
     app.stop()
     dumped = build_session_context_snapshots(root / "memory", session_id)[0]
     assert not [part for part in dumped.graph if part.kind == "topic_memory"]
     app = _app(root / "memory", gateway)
-    app.topic_service.attach_topic_memory(session_id, topic_id, stale)
 
     # A linear session never attaches topic memory: `top_root` is not a topic of work.
     linear = app.session_service.create_session(title="Linear")
     _run(app, linear.session_id, "what batch size do we use?", "sig_linear")
-    assert not app.session_service.get_context_graph(linear.session_id).topic("top_root").attachments.memory_refs
+    assert "topic" not in app.session_service.get_context_graph(linear.session_id).topic("top_root").attachments.modules.get("memory", {})
     app.stop()
 
 

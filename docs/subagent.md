@@ -62,8 +62,11 @@ The main and delegated agents intentionally advertise different tools:
 
 | Runtime | Advertised tools |
 | --- | --- |
-| Main agent | `start_subagent`, `shell_command`, and shell-job tools |
-| `software_engineering` or `code_review` subagent | `apply_patch`, `shell_command`, shell-job tools, and `yield_control` |
+| Main agent | `start_subagent` and shell-job controls, plus enabled main tools |
+| `coder` | `apply_patch`, `shell_command`, shell-job tools and `yield_control` |
+| `operator` | The same local tools except `apply_patch` |
+| `code_reviewer`, `explorer` | Operator tools with a mandatory shell inspection guard |
+| `internet_researcher` | `web_search`, `web_fetch`, `artifact_read` |
 
 The main agent does not receive `apply_patch`. The subagent registry does not contain
 `start_subagent`, which is the recursion guard. The main agent and direct interface
@@ -79,9 +82,11 @@ agents execute their tools through the orchestrator-owned shared
 - a maximum model-loop iteration count;
 - a maximum number of result characters returned to the parent.
 
-The catalog exposes `software_engineering` and `code_review` to subagents. The shared
-subagent behavior guide requests `CRITICAL STEPS`, `RESULT`, `REFERENCES`, and
-`CONFIDENCE` sections.
+Each area has one audience. ACE renders the role, shared report instructions,
+eligible memory, module context and tool guidance. Children report critical
+steps, result, references and confidence. A memory module can request a final
+section on eligible children. Core removes it before delivering a successful
+report. A yielded or failed child contributes no lessons.
 
 ## 4. Addressed delegation lifecycle
 
@@ -183,9 +188,9 @@ Applying `TASK` performs the child-specific setup:
 The child inherits the parent model and uses the session workspace. Its credential
 selector is derived from that model through the current catalog. Its working-area
 prompt, iteration limit, and tool surface come from the selected area; its behavior
-and tool-call prompts come from the subagent audience recipe. The user
-system prompt is cleared, and session, user-profile, and long-term memory are
-disabled. Optional `context_hints` are appended to the delegated task's initial user
+and tool-call prompts come from the subagent audience recipe. The child gets no user instruction file or memory tools. A local child
+can receive a frozen snapshot of applicable lessons and task matches. The web
+researcher receives none. Optional `context_hints` are appended to the delegated task's initial user
 message.
 
 Because this is the regular `AgentRuntime` loop, provider translation, canonical
@@ -292,7 +297,7 @@ A successful compact report has this logical form:
 ```json
 {
   "runtime_id": "runtime_subagent_...",
-  "subagent_area": "software_engineering",
+  "subagent_area": "coder",
   "task_name": "inspect runtime routing",
   "result": "success",
   "content": "Compact result text",

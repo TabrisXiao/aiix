@@ -52,7 +52,6 @@ CONFIG_FILENAME = "config.json"
 TEMP_DIRNAME = "temp"
 SESSIONS_DIRNAME = "sessions"
 PROFILES_DIRNAME = "profiles"
-MEMORY_FILENAME = "memory.json"
 MODULES_DIRNAME = "modules"
 MODULE_DATA_DIRNAME = "module_data"
 
@@ -92,12 +91,6 @@ class Workspace:
         return self.root / PROFILES_DIRNAME
 
     @property
-    def memory_path(self) -> Path:
-        """Return the default memory file, shared by every session."""
-
-        return self.root / MEMORY_FILENAME
-
-    @property
     def modules_dir(self) -> Path:
         """Return the folder holding installed external module code."""
 
@@ -118,7 +111,6 @@ class Workspace:
             "temp_dir": str(self.temp_dir),
             "sessions_dir": str(self.sessions_dir),
             "profiles_dir": str(self.profiles_dir),
-            "memory_path": str(self.memory_path),
             "modules_dir": str(self.modules_dir),
             "module_data_dir": str(self.module_data_dir),
         }
@@ -181,6 +173,22 @@ def initialize_workspace(path: str | Path) -> Workspace:
     return workspace
 
 
+def upgrade_core_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """Move old class settings before merging defaults or writing updated config."""
+    values = dict(settings)
+    engine = dict(_as_dict(values.get("engine")))
+    topic = dict(_as_dict(engine.get("topic_context_engine")))
+    if "topic_memory_max_items" in topic:
+        legacy = {"topic_memory_max_items": topic.pop("topic_memory_max_items")}
+        engine["topic_context_engine"] = topic
+        values["engine"] = engine
+        values = _merge({"modules": {"memory": {"settings": legacy}}}, values)
+    old = values.pop("memory", None)
+    if isinstance(old, dict):
+        values = _merge({"modules": {"memory": {"settings": old}}}, values)
+    return values
+
+
 def load_core_config(workspace: Workspace) -> dict[str, Any]:
     """Return the orchestrator's `core` settings for one workspace.
 
@@ -193,7 +201,7 @@ def load_core_config(workspace: Workspace) -> dict[str, Any]:
 
     file_config = _read_json(workspace.config_path)
     if file_config is not None:
-        core = _merge(core, _as_dict(file_config.get("core")))
+        core = _merge(core, upgrade_core_settings(_as_dict(file_config.get("core"))))
     return core
 
 

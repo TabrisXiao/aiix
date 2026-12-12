@@ -31,7 +31,6 @@ from aiix.domain.topics import (
     TOPIC_COMPLETIONS,
     TOPIC_ORIGINS,
     TOPIC_STATUSES,
-    TopicCandidateMemory,
     TopicDecision,
     TopicSegment,
     TopicStats,
@@ -54,7 +53,6 @@ CONTEXT_EDGE_KINDS = frozenset(
         "handed_off_to",
     }
 )
-MEMORY_REF_CLASSES = frozenset({"experience", "key_info", "terms"})
 PROMPT_PART_SECTIONS = frozenset({"instructions", "custom", "graph"})
 # The single topic a `normal_engine` agent (and every subagent) runs in: the
 # degenerate graph policy of D6, which never folds.
@@ -156,54 +154,24 @@ class PromptPart:
 
 
 @dataclass(slots=True)
-class MemoryRef:
-    """Reference one memory item attached to a node, by class and key."""
-
-    memory_class: str
-    key: str
-    revision: int = 0
-
-    def __post_init__(self) -> None:
-        # Behavior and conversation memory are global: they belong on the prompt
-        # node's fixed parts, never on a topic (§4.1).
-        if self.memory_class not in MEMORY_REF_CLASSES:
-            raise ValueError(f"Unsupported node memory class: {self.memory_class}")
-        if not self.key.strip():
-            raise ValueError("A memory reference requires a key.")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"memory_class": self.memory_class, "key": self.key, "revision": self.revision}
-
-    @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "MemoryRef":
-        return cls(
-            memory_class=_clean(payload.get("memory_class")),
-            key=_clean(payload.get("key")),
-            revision=int(payload.get("revision", 0) or 0),
-        )
-
-
-@dataclass(slots=True)
 class NodeAttachments:
     """Hold what a node carries besides its own content."""
 
-    memory_refs: list[MemoryRef] = field(default_factory=list)
+    modules: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def is_empty(self) -> bool:
-        return not self.memory_refs
+        return not self.modules
 
     def to_dict(self) -> dict[str, Any]:
-        return {"memory_refs": [ref.to_dict() for ref in self.memory_refs]}
+        return {"modules": self.modules}
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "NodeAttachments":
-        return cls(
-            memory_refs=[
-                MemoryRef.from_dict(item)
-                for item in _dict_list(payload.get("memory_refs"), field_name="memory_refs")
-            ],
-        )
+        modules = payload.get("modules")
+        if not isinstance(modules, dict):
+            return cls()
+        return cls(modules={k: v for k, v in modules.items() if isinstance(v, dict)})
 
 
 # -- Nodes ----------------------------------------------------------------------
@@ -339,7 +307,6 @@ class TopicNode(ContextNode):
     usage_log: list[TopicUsageEntry] = field(default_factory=list)
     # Set when a direction was rejected; the one-liner that survives pruning.
     exclusion_note: str | None = None
-    candidate_memories: list[TopicCandidateMemory] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Explicit base call: zero-argument `super()` breaks on slotted dataclasses
@@ -372,7 +339,6 @@ class TopicNode(ContextNode):
             "stats": self.stats.to_dict(),
             "usage_log": [entry.to_dict() for entry in self.usage_log],
             "exclusion_note": self.exclusion_note,
-            "candidate_memories": [item.to_dict() for item in self.candidate_memories],
         }
 
     @classmethod
@@ -395,12 +361,6 @@ class TopicNode(ContextNode):
                 for item in _dict_list(payload.get("usage_log"), field_name="usage_log")
             ],
             "exclusion_note": _optional(payload.get("exclusion_note")),
-            "candidate_memories": [
-                TopicCandidateMemory.from_dict(item)
-                for item in _dict_list(
-                    payload.get("candidate_memories"), field_name="candidate_memories"
-                )
-            ],
         }
 
 

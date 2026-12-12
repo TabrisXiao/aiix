@@ -3,47 +3,135 @@
     "name": "general",
     "description": "General questions, mixed conversation, and requests that do not clearly fit another working area.",
     "prompt_name": "areas/general",
-    "audiences": ["main"],
-    "tool_groups": ["local", "memory"]
+    "audiences": [
+      "main"
+    ],
+    "tool_groups": [
+      "local",
+      "memory"
+    ]
   },
   {
     "name": "software_engineering",
     "description": "Software design, codebase investigation, debugging, implementation, refactoring, testing, tooling, and developer workflows.",
     "prompt_name": "areas/software_engineering",
-    "audiences": ["main", "subagent"],
-    "tool_groups": ["local", "memory"],
-    "max_iterations": 20,
-    "summary_budget": 6000
+    "audiences": [
+      "main"
+    ],
+    "tool_groups": [
+      "local",
+      "memory"
+    ]
   },
   {
     "name": "code_review",
     "description": "Review code or proposed changes for defects, regressions, security risks, architectural violations, and missing tests.",
     "prompt_name": "areas/code_review",
-    "audiences": ["main", "subagent"],
-    "tool_groups": ["local", "memory"],
-    "max_iterations": 20,
-    "summary_budget": 6000
+    "audiences": [
+      "main"
+    ],
+    "tool_groups": [
+      "local",
+      "memory"
+    ]
   },
   {
     "name": "research",
     "description": "Investigation, explanation, comparison, synthesis, and structured analysis where the primary task is understanding information.",
     "prompt_name": "areas/research",
-    "audiences": ["main"],
-    "tool_groups": ["local", "memory"]
+    "audiences": [
+      "main"
+    ],
+    "tool_groups": [
+      "local",
+      "memory"
+    ]
   },
   {
     "name": "local_operations",
     "description": "Concrete local actions such as running commands, inspecting the environment, and manipulating files.",
     "prompt_name": "areas/local_operations",
-    "audiences": ["main"],
-    "tool_groups": ["local", "memory"]
+    "audiences": [
+      "main"
+    ],
+    "tool_groups": [
+      "local",
+      "memory"
+    ]
   },
   {
-    "name": "internet_research",
-    "description": "Quarantined internet information gathering using search, secure fetch, and bounded reads of fetched text artifacts.",
-    "prompt_name": "areas/internet_research",
-    "audiences": ["subagent"],
-    "tool_groups": ["internet"],
+    "name": "coder",
+    "description": "Write, fix, refactor, or test code, including the commands needed to build and run it.",
+    "prompt_name": "subagents/coder",
+    "audiences": [
+      "subagent"
+    ],
+    "tool_groups": [
+      "local"
+    ],
+    "exclude_tools": [],
+    "max_iterations": 20,
+    "summary_budget": 6000
+  },
+  {
+    "name": "operator",
+    "description": "Run commands and operate tools on this machine for a goal that is not coding.",
+    "prompt_name": "subagents/operator",
+    "audiences": [
+      "subagent"
+    ],
+    "tool_groups": [
+      "local"
+    ],
+    "exclude_tools": [
+      "apply_patch"
+    ],
+    "max_iterations": 20,
+    "summary_budget": 6000
+  },
+  {
+    "name": "code_reviewer",
+    "description": "Review code or a change for defects and risks. Read-only.",
+    "prompt_name": "subagents/code_reviewer",
+    "audiences": [
+      "subagent"
+    ],
+    "tool_groups": [
+      "local"
+    ],
+    "exclude_tools": [
+      "apply_patch"
+    ],
+    "max_iterations": 20,
+    "summary_budget": 6000
+  },
+  {
+    "name": "explorer",
+    "description": "Find and explain things in a codebase or on this machine. Read-only.",
+    "prompt_name": "subagents/explorer",
+    "audiences": [
+      "subagent"
+    ],
+    "tool_groups": [
+      "local"
+    ],
+    "exclude_tools": [
+      "apply_patch"
+    ],
+    "max_iterations": 20,
+    "summary_budget": 6000
+  },
+  {
+    "name": "internet_researcher",
+    "description": "Research a question on the internet, in quarantine.",
+    "prompt_name": "subagents/internet_researcher",
+    "audiences": [
+      "subagent"
+    ],
+    "tool_groups": [
+      "internet"
+    ],
+    "exclude_tools": [],
     "max_iterations": 20,
     "summary_budget": 6000
   }

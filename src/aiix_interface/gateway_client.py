@@ -102,6 +102,7 @@ class GatewayClient:
         self._bus = bus
         self._core_tool_service = core_tool_service
         self._inflight: set[str] = set()
+        self._awaiting_delegation = False
         self._inflight_lock = threading.Lock()
         if secret_store is not None:
             self._secret_store: SecretStore = secret_store
@@ -428,6 +429,7 @@ class GatewayClient:
         if not isinstance(session_id, str) or not session_id:
             raise InterfaceError("Orchestrator did not return a session_id for session creation.")
         self._session_id = session_id
+        self._awaiting_delegation = False
         created = next(
             (
                 package
@@ -499,6 +501,7 @@ class GatewayClient:
                 )
 
         self._session_id = resumed.session_id
+        self._awaiting_delegation = False
         self._session_engine = str(getattr(payload, "engine", "") or "")
         self._remember_conversation_status(getattr(payload, "session_metadata", None))
         raw_agents = getattr(payload, "agents", {})
@@ -883,6 +886,11 @@ class GatewayClient:
         )
         if package.final or instruction_terminal:
             with self._inflight_lock:
+                if (package.data_type is FrontendDataType.RUN_RESPONSE
+                        and package.session_id == self.session_id):
+                    # Batch clients must let an operator finish after the main
+                    # turn yields. Interactive input stays available meanwhile.
+                    self._awaiting_delegation = getattr(package.payload, "mode", "") == "yielded"
                 self._inflight.discard(package.signature)
 
     def _remember_conversation_status(self, metadata: object) -> None:
@@ -898,10 +906,12 @@ class GatewayClient:
         limit = self._config.drain_timeout if timeout is None else timeout
         deadline = time.monotonic() + limit
         while time.monotonic() < deadline:
-            if not self.has_active_work():
-                return True
+            with self._inflight_lock:
+                if not self._inflight and not self._awaiting_delegation:
+                    return True
             time.sleep(0.05)
-        return not self.has_active_work()
+        with self._inflight_lock:
+            return not self._inflight and not self._awaiting_delegation
 
     # -- Request internals ------------------------------------------------------
 

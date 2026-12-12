@@ -50,6 +50,7 @@ aiix = [
   "config/*.json",
   "config/guide/*.md",
   "config/prompts/areas/*.md",
+  "config/prompts/subagents/*.md",
   "config/prompts/behaviors/*.md",
   "config/prompts/internal/*.md",
   "config/prompts/tools/*.md",

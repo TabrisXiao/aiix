@@ -1,4 +1,4 @@
-"""Settings for the memory classes (`core.memory`).
+"""Settings for the memory classes (`core.modules.memory.settings`).
 
 Each class can be turned on or off and has its own queue capacity. These are
 workspace-level values, not session data and not part of the memory file, so a
@@ -11,13 +11,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from aiix.domain.memory import (
+from modules.memory.records import (
     BEHAVIOR,
     CONVERSATION,
     EXPERIENCE,
     KEY_INFO,
     MEMORY_CLASSES,
     TERMS,
+    SYSTEM,
 )
 
 DEFAULT_CAPACITIES: dict[str, int] = {
@@ -25,6 +26,7 @@ DEFAULT_CAPACITIES: dict[str, int] = {
     EXPERIENCE: 50,
     KEY_INFO: 50,
     TERMS: 100,
+    SYSTEM: 30,
     BEHAVIOR: 30,
 }
 
@@ -62,7 +64,7 @@ class MemorySettings:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> "MemorySettings":
-        """Build settings from the `core.memory` section; invalid values fall back."""
+        """Build settings from the `core.modules.memory.settings` section; invalid values fall back."""
 
         source = payload if isinstance(payload, dict) else {}
         classes: dict[str, MemoryClassSettings] = {}

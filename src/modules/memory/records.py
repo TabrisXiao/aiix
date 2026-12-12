@@ -1,4 +1,4 @@
-"""Session-independent memory: five classes, each a fixed-size most-recent-first queue.
+"""Session-independent memory: classes, each a fixed-size most-recent-first queue.
 
 Every class is an ordered list whose first item is the most recently registered or
 recalled. Registering an item whose key already exists replaces it and moves it to
@@ -16,12 +16,13 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Union
 
 CONVERSATION = "conversation"
+SYSTEM = "system"
 EXPERIENCE = "experience"
 KEY_INFO = "key_info"
 TERMS = "terms"
 BEHAVIOR = "behavior"
 
-MEMORY_CLASSES: tuple[str, ...] = (CONVERSATION, EXPERIENCE, KEY_INFO, TERMS, BEHAVIOR)
+MEMORY_CLASSES: tuple[str, ...] = (CONVERSATION, EXPERIENCE, KEY_INFO, TERMS, BEHAVIOR, SYSTEM)
 
 
 def _required(payload: dict[str, Any], name: str) -> str:
@@ -90,6 +91,25 @@ class ExperienceMemory:
 
 
 @dataclass(slots=True, frozen=True)
+class SystemMemory(ExperienceMemory):
+    """A lesson restricted to one execution environment."""
+
+    memory_class: ClassVar[str] = SYSTEM
+    scope: tuple[tuple[str, str], ...]
+
+    def key(self) -> str:
+        return repr(self.scope) + ":" + self.situation.casefold()
+
+    @classmethod
+    def from_dict(cls, payload):
+        scope = payload.get("scope")
+        if not isinstance(scope, dict) or not scope.get("host") or not scope.get("shell"):
+            raise ValueError("Missing system scope")
+        return cls(_required(payload, "situation"), _required(payload, "lesson"),
+                   tuple(sorted((str(k), str(v)) for k, v in scope.items())))
+
+
+@dataclass(slots=True, frozen=True)
 class KeyInfoMemory:
     """A decision, instruction, or personal detail the user gave the agent."""
 
@@ -154,12 +174,13 @@ class BehaviorMemory:
 
 
 MemoryItem = Union[
-    ConversationMemory, ExperienceMemory, KeyInfoMemory, TermMemory, BehaviorMemory
+    ConversationMemory, SystemMemory, ExperienceMemory, KeyInfoMemory, TermMemory, BehaviorMemory
 ]
 
 ITEM_TYPES: dict[str, type] = {
     CONVERSATION: ConversationMemory,
     EXPERIENCE: ExperienceMemory,
+    SYSTEM: SystemMemory,
     KEY_INFO: KeyInfoMemory,
     TERMS: TermMemory,
     BEHAVIOR: BehaviorMemory,
@@ -177,11 +198,23 @@ def parse_memory_item(memory_class: str, payload: dict[str, Any]) -> MemoryItem:
 
 @dataclass(slots=True)
 class MemoryQueues:
-    """Hold the five most-recent-first queues of one memory file."""
+    """Hold the most-recent-first queues of one memory file."""
 
     queues: dict[str, list[MemoryItem]] = field(
         default_factory=lambda: {name: [] for name in MEMORY_CLASSES}
     )
+
+    # Derived search data is stored with each item but never rendered as content.
+    indexes: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+
+    def stored(self, item: MemoryItem) -> dict[str, Any]:
+        result = dict(item.to_dict())
+        if isinstance(item, SystemMemory):
+            result["scope"] = dict(item.scope)
+        index = self.indexes.get((item.memory_class, item.key()))
+        if index:
+            result["index"] = index
+        return result
 
     def items(self, memory_class: str) -> list[MemoryItem]:
         """Return one class's queue, most recent first."""
@@ -202,7 +235,10 @@ class MemoryQueues:
             return False
         for index in reversed(existing):
             del queue[index]
+        self.indexes.pop((item.memory_class, key), None)
         queue.insert(0, item)
+        for removed in queue[max(capacity, 0):]:
+            self.indexes.pop((removed.memory_class, removed.key()), None)
         del queue[max(capacity, 0):]
         return True
 
@@ -213,6 +249,7 @@ class MemoryQueues:
         for index, item in enumerate(queue):
             if item.key() == key:
                 del queue[index]
+                self.indexes.pop((memory_class, key), None)
                 return True
         return False
 
@@ -231,7 +268,7 @@ class MemoryQueues:
         """Return the file form; empty classes are omitted."""
 
         return {
-            name: [item.to_dict() for item in self.queues[name]]
+            name: [self.stored(item) for item in self.queues[name]]
             for name in MEMORY_CLASSES
             if self.queues.get(name)
         }
@@ -257,4 +294,6 @@ class MemoryQueues:
                     continue
                 seen.add(item.key())
                 loaded.queues[name].append(item)
+                if isinstance(raw.get("index"), dict):
+                    loaded.indexes[name, item.key()] = raw["index"]
         return loaded

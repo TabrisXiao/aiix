@@ -122,7 +122,7 @@ def main() -> int:
 
         inherited_workspace_agent = app.session_service.create_agent(
             session.session_id,
-            agent_area="software_engineering",
+            agent_area="coder",
             parent_runtime_id=main_agent.runtime_id,
             task_name="inherit workspace",
         )
@@ -130,13 +130,13 @@ def main() -> int:
 
         nested = app.session_service.create_agent(
             session.session_id,
-            agent_area="software_engineering",
+            agent_area="coder",
             parent_runtime_id=main_agent.runtime_id,
             task_name="verify schema",
             model="claude-sonnet-4-6",
             appended_message="Use the nested-agent constraints.",
             agent_config={
-                "agent_area": "software_engineering",
+                "agent_area": "coder",
                 "enable_memory": False,
             },
         )
@@ -199,7 +199,7 @@ def main() -> int:
         }
         assert not (duplicated_agent_fields & raw_main.keys())
         assert not (duplicated_agent_fields & raw_nested.keys())
-        assert raw_nested["area"] == "software_engineering"
+        assert raw_nested["area"] == "coder"
         assert "area" not in raw_main
         assert "appended_message" not in raw_main
         assert "parent_runtime_id" not in raw_main
@@ -263,7 +263,7 @@ def main() -> int:
         assert recovered_main.credential_name == "openai_api_key"
         assert recovered_main.agent_area == "general"
         assert recovered_main.config["agent_area"] == "general"
-        assert recovered.agents[nested.runtime_id].agent_area == "software_engineering"
+        assert recovered.agents[nested.runtime_id].agent_area == "coder"
         assert recovered.command_tool_calls[0].status == "interrupted"
         assert recovered.command_tool_calls[0].completed_at is not None
         assert recovered.command_tool_calls[0].result is not None
@@ -275,7 +275,7 @@ def main() -> int:
         assert migrated_main["config"]["agent_area"] == "general"
         assert "agent_category" not in migrated_main["config"]
         assert "instruction_names" not in migrated_main["config"]
-        assert migrated_nested["area"] == "software_engineering"
+        assert migrated_nested["area"] == "coder"
         assert "profile" not in migrated_nested
         recovered_app.stop()
 

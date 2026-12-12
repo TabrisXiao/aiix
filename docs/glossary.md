@@ -26,10 +26,10 @@ and add an entry here when you introduce a new one.
 | --- | --- |
 | **Workspace** | The data root (`$AIIX_HOME` or `~/.aiix`) holding `config.json`, sessions, runtime records, memory, and modules. Each session also has one file/tool workspace directory. |
 | **Session** | One self-contained `session.json` with its agents, transcripts, metadata, and temp artifacts. |
-| **Main agent** | The session's primary agent, identified by `main_runtime_id`. Has shell/job tools, `start_subagent`, and memory tools, but no `apply_patch`. |
+| **Main agent** | The session's primary agent, identified by `main_runtime_id`. Delegates commands via `start_subagent`, manages jobs and can use enabled memory tools. |
 | **Subagent / child** | A one-shot agent created per delegation, with its own `AgentRecord` and transcript in the same session. Never replayed after a crash. |
 | **Parent** | The agent that delegated to a subagent and receives its compact completion. |
-| **Agent area** | The working area (`software_engineering`, `code_review`, `internet_research`, …) that selects the area prompt and allowed tool groups (`config/agent_areas.json`). Chosen by triage for main agents. |
+| **Agent area** | The working area (`software_engineering`, `code_review`, `internet_researcher`, …) that selects the area prompt and allowed tool groups (`config/agent_areas.json`). Chosen by triage for main agents. |
 | **Engine** | The `AgentRuntime` implementation a session uses (`agent.engine`, fixed at creation): `normal_engine` or `topic_context_engine`. Not a runtime kind. |
 | **Library (xlibrary)** | The optional `xlibrary` module's store of the user's own documents: one per workspace, versioned documents keyed by `doc_id` at a logical path, with `meta.json` as the authority (`src/modules/xlibrary/`). |
 | **Librarian** | An agent of the xlibrary module's subagent-only `xlibrary` area: the only agent that can change the library. Main agents delegate every library task to it. |
@@ -63,7 +63,7 @@ and add an entry here when you introduce a new one.
 | Term | Meaning |
 | --- | --- |
 | **Runtime** | A `RuntimeObject` wrapper hosting one module (agent, shell execution, internet access, memory, subagent, or a module kind). Status is exactly `idle`, `active`, `error`, or `lost`. |
-| **Runtime kind** | `agent`, `shell_execution`, `internet_access`, `memory`, `subagent`, or `module.<id>.<kind>`. |
+| **Runtime kind** | `agent`, `shell_execution`, `internet_access`, `subagent`, or `module.<id>.<kind>`. |
 | **Shared runtime** | One per orchestrator and shared by all sessions: shell execution, internet access, memory. |
 | **Operation** | One unit of work inside a runtime, keyed by `(source_runtime_id, signature)`. |
 | **Lease** | Scheduler permission that must be held before a runtime, operation, or job is published. |
@@ -107,7 +107,15 @@ and add an entry here when you introduce a new one.
 | **Focus** | The context graph's ACTIVE leaf (`focus_id`): today the ACTIVE topic. The active path runs from the prompt root to it. |
 | **Fold** | Closing a topic into a summary when the conversation pivots away; lossless. |
 | **Stage 1** | Topic classification at a turn top: CONTINUE, PIVOT, RETURN, or ROLLBACK. |
-| **Memory classes** | `conversation`, `experience`, `key_info`, `terms`, `behavior`: sliding queues in the shared memory file. |
+| **Memory classes** | `conversation`, `experience`, `key_info`, `terms`, `behavior`, `system`: sliding queues in the shared memory file. |
+| **Memory module** | An optional feature module selected through `add_memory_module`. The official `memory` module is enabled by default. |
+| **Subagent type** | A subagent-only working area with a role prompt, tool restrictions and iteration budget. |
+| **Tool guidance** | A prompt fragment referenced by a tool and included once when advertised to a child. |
+| **System lesson** | An observation tied to a particular host and shell environment. |
+| **Task-matched memory** | Eligible records selected from a delegated task and hints before the child's first inference. |
+| **Reply section** | A named part of a completed child report, optionally requested by the memory module. |
+| **Memory index** | Search metadata stored with a record, including aliases, keywords and a paraphrase. |
+| **Automatic recall** | Retrieval applied to a human input at ingestion, with any resulting note scoped to that input. |
 | **Write lease (memory)** | Exclusive lock on the memory file; without it a process is read-only. |
 | **Experience sweep** | The post-turn pass that extracts lessons from failed tool results. |
 | **Output formatting layer** | The display-only pipeline (`aiix_interface/output_format.py`) every frontend runs agent-authored text through before drawing it, e.g. folding characters the console font cannot draw to ASCII. Stored text is never changed. |

@@ -1,0 +1,1 @@
+"""AIIX default memory module."""

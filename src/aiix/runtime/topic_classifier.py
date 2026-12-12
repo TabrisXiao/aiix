@@ -56,7 +56,7 @@ class TopicCloseSummary:
     abstract: str = ""
     completion: str = "in_progress"
     exclusion_note: str | None = None
-    candidate_memories: tuple[dict[str, Any], ...] = ()
+    fold_fields: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True, frozen=True)
@@ -129,6 +129,7 @@ class _InternalInference:
         prompt_name: str,
         user_prompt: str,
         model_override: str | None,
+        extension: str = "",
     ) -> dict[str, Any] | None:
         """Run one strict-JSON internal inference, returning `None` on any failure."""
 
@@ -144,7 +145,7 @@ class _InternalInference:
                 session_config=config,
                 messages=[ModelMessage(role="user", content=user_prompt)],
                 tools=[],
-                system_prompt=self._prompts.assemble_prompt_chain([prompt_name]),
+                system_prompt=self._prompts.assemble_prompt_chain([prompt_name]) + extension,
             )
         except Exception:  # noqa: BLE001 - T4: never fail the turn over an internal call
             return None
@@ -382,10 +383,12 @@ class TopicSummarizer(_InternalInference):
         model_gateway: ModelGateway,
         settings: TopicContextSettings | None = None,
         prompt_collection: PromptCollection | None = None,
+        *, fold_prompt: str = "",
     ) -> None:
         """Store the gateway, prompts, and the workspace's topic settings."""
 
         super().__init__(model_gateway, prompt_collection)
+        self._fold_prompt = fold_prompt
         self._settings = settings or TopicContextSettings()
 
     def summarize(
@@ -399,9 +402,11 @@ class TopicSummarizer(_InternalInference):
 
         if not thread:
             return None
+        extension = self._fold_prompt if session_config.get("enable_memory", True) else ""
         payload = self._complete(
             session_config=session_config,
             prompt_name="internal/topic_close",
+            extension=extension,
             user_prompt=self._user_prompt(node, thread),
             model_override=self._settings.summarizer_model,
         )
@@ -410,14 +415,6 @@ class TopicSummarizer(_InternalInference):
         budget = self._settings.topic_summary_budget
         completion = str(payload.get("completion", "in_progress")).strip()
         exclusion = payload.get("exclusion_note")
-        candidates = tuple(
-            {
-                "content": str(item.get("content", "")).strip(),
-                "kind": str(item.get("kind", "fact")).strip() or "fact",
-            }
-            for item in (payload.get("candidate_memories") or [])
-            if isinstance(item, dict) and str(item.get("content", "")).strip()
-        )
         return TopicCloseSummary(
             goal=str(payload.get("goal", "")).strip()[:budget],
             approach=str(payload.get("approach", "")).strip()[:budget],
@@ -431,7 +428,7 @@ class TopicSummarizer(_InternalInference):
                 if isinstance(exclusion, str) and exclusion.strip()
                 else None
             ),
-            candidate_memories=candidates,
+            fold_fields=payload if extension else {},
         )
 
     def _user_prompt(self, node: TopicNode, thread: list[MessageRecord]) -> str:

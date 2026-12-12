@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Callable, Protocol
 
 from aiix.runtime.shell_tool import SHELL_TOOL_NAME
 from aiix.runtime.tool_registry import ToolDefinition
@@ -23,6 +23,7 @@ class ToolCallPolicyDecision:
     requires_confirmation: bool
     confirmation_options: list[str] = field(default_factory=list)
     reason: str | None = None
+    on_approved: Callable[[], None] | None = None
 
 
 # Commands treated as read-only investigation helpers. The set targets both
@@ -166,6 +167,18 @@ class ShellCommandPolicy:
             confirmation_options=["approve", "reject"] if requires_confirmation else [],
             reason=f"shell command classified as {classification}",
         )
+
+    @classmethod
+    def permits_inspection(cls, command: str) -> bool:
+        """Conservative subset for areas that may never request a write."""
+        if not command.strip() or any(c in command for c in "\r\n<>;&|$`%^!()"):
+            return False
+        program, *args = command.strip().split()
+        if program.lower() not in READ_ONLY_SHELL_COMMANDS - {"find", "sort", "uniq", "less", "more", "file"}:
+            return False
+        if any(a.strip("\"'").lower().startswith(("--pre", "--config", "--output", "--exec")) for a in args):
+            return False
+        return cls().classify_command(command) == "read_only"
 
     def classify_command(self, command: str) -> str:
         """Classify one shell command string as `read_only` or `side_effecting`.

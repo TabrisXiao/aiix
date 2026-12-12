@@ -1587,7 +1587,7 @@ def _remove(path: Path) -> None:
 
 
 def _refuse_secret(text: str, label: str) -> None:
-    from aiix.runtime.memory_tools import looks_like_secret
+    from aiix.security.secret_detection import looks_like_secret
 
     if looks_like_secret(text):
         raise LibraryError(

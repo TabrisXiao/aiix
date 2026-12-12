@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from aiix.domain.memory import MemoryQueues
 from aiix.domain.models import RuntimeRecord, SessionRecord, UserProfile
 
 
@@ -29,34 +28,6 @@ class ProfileRepository(Protocol):
 
     def load(self, user_id: str) -> UserProfile | None:
         """Load the local user profile if it exists."""
-
-
-class MemoryRepository(Protocol):
-    """Define how the loaded memory file is read, replaced, and leased.
-
-    One file holds the five memory queues, shared by all sessions. Exactly one
-    session at a time holds the write lease; every other session reads only.
-    Callers hold their own lock across each read-modify-write.
-    """
-
-    @property
-    def location(self) -> str:
-        """Return a human-readable location of the loaded memory store."""
-
-    def load(self) -> MemoryQueues:
-        """Return every memory queue."""
-
-    def save(self, queues: MemoryQueues) -> None:
-        """Replace the stored memory queues."""
-
-    def lease_holder(self) -> tuple[int, str] | None:
-        """Return the live `(pid, session_id)` holding the write lease, if any."""
-
-    def acquire_lease(self, session_id: str) -> str | None:
-        """Take the write lease; return the blocking holder's session id, if any."""
-
-    def release_lease(self, session_id: str | None = None) -> None:
-        """Release this process's write lease."""
 
 
 class RuntimeRepository(Protocol):
@@ -104,10 +75,6 @@ class StorageProvider(Protocol):
     @property
     def profiles(self) -> ProfileRepository:
         """Return the configured profile repository."""
-
-    @property
-    def memories(self) -> MemoryRepository:
-        """Return the configured memory repository."""
 
     @property
     def runtimes(self) -> RuntimeRepository:

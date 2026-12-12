@@ -68,7 +68,6 @@ def _engine(app, gateway: ScriptedGateway, session) -> TopicAgentRuntime:
         model_gateway=gateway,
         tool_registry=app.agent_tool_registries[0],
         tool_gateway=DisabledToolGateway(),
-        memory_service=app.memory_service,
         topic_service=topics,
         classifier=TopicClassifier(gateway, SETTINGS),
         summarizer=TopicSummarizer(gateway, SETTINGS),

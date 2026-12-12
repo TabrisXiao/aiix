@@ -21,25 +21,21 @@ current session. A referenced session that no longer exists yields
 
 from __future__ import annotations
 
-import threading
 from typing import Any, Callable
 
-from aiix.domain.memory import CONVERSATION, ConversationMemory
+from modules.memory.records import CONVERSATION, ConversationMemory
 from aiix.domain.models import MessageRecord, SessionRecord
 from aiix.domain.protocol import utc_now_iso
 from aiix.domain.context_graph import TopicNode
-from aiix.orchestration.session_service import SessionService
-from aiix.orchestration.topic_service import FoldedTopic, TopicService
-from aiix.runtime.memory import HISTORICAL_NOTE, SimpleMemoryService, candidate_class
-from aiix.runtime.memory_tools import (
+from aiix.orchestration.topic_service import FoldedTopic
+from modules.memory.store import HISTORICAL_NOTE, MemoryStore, candidate_class
+from modules.memory.tools import (
     MEMORY_RUNTIME_KIND,
     MEMORY_TOOL_GROUP,
     MemoryWorker,
-    looks_like_secret,
+    unsafe,
 )
-from aiix.runtime.tool_policy import ToolCallPolicy, ToolCallPolicyDecision
 from aiix.runtime.tool_registry import ToolDefinition, ToolExecutionContext, ToolResult
-from aiix.runtime.topic_classifier import TopicSummarizer
 
 RECALL_CONTEXT_TOOL = "recall_context"
 CONTEXT_REMOVED = "context is removed"
@@ -106,21 +102,15 @@ class ConversationMemoryRecorder:
 
     def __init__(
         self,
-        memory_service: SimpleMemoryService,
-        session_service: SessionService,
-        topic_service: TopicService,
-        summarizer: TopicSummarizer,
+        memory_service: MemoryStore,
+        host,
         submit: Callable[[Callable[[], None]], None],
         worker: MemoryWorker | None = None,
     ) -> None:
         self._worker = worker
         self._memory = memory_service
-        self._sessions = session_service
-        self._topics = topic_service
-        self._summarizer = summarizer
+        self._host = host
         self._submit = submit
-        self._approvals: set[tuple[str, str]] = set()
-        self._approvals_lock = threading.Lock()
 
     # -- Recording --------------------------------------------------------------
 
@@ -130,7 +120,7 @@ class ConversationMemoryRecorder:
         if not self._memory_enabled(folded.session_id):
             return
         abstract = folded.abstract.strip() or folded.goal.strip()
-        if abstract:
+        if abstract and not unsafe(folded.title + " " + abstract):
             self._memory.register(
                 folded.session_id,
                 ConversationMemory(
@@ -139,62 +129,47 @@ class ConversationMemoryRecorder:
                     ref=f"{folded.session_id}#{folded.topic_id}",
                 ),
             )
-        if self._worker is not None and self._memory.can_write(folded.session_id):
+        if folded.attachment_key and self._worker is not None and self._memory.can_write(folded.session_id):
             self._submit(
-                lambda: self.promote_candidates(folded.session_id, folded.topic_id)
+                lambda: self.promote_candidates(folded.session_id, folded.topic_id, folded.attachment_key)
             )
 
-    def promote_candidates(self, session_id: str, topic_id: str) -> int:
+    def promote_candidates(self, session_id: str, topic_id: str, key: str) -> int:
         """File one folded topic's pending candidates through the worker."""
 
         if self._worker is None:
             return 0
         config = self._main_config(session_id)
         promoted = 0
-        for owner_id, candidate in self._topics.collect_candidate_memories(session_id):
-            if owner_id != topic_id:
+        data = self._host.read_attachment(session_id, topic_id, key) or {}
+        for candidate in data.get("candidate_memories", []):
+            if candidate["status"] != "candidate":
                 continue
-            memory_class = candidate_class(candidate.kind)
+            memory_class = candidate_class(candidate["kind"])
             if not self._memory.settings.enabled(memory_class):
                 continue
             if not self._memory.can_write(session_id):
                 # The lease moved on; leave the rest as candidates.
                 return promoted
-            filed = self._worker.file_note(
-                config,
-                memory_class,
-                candidate.content,
-                self._memory.list_items(memory_class),
-            )
-            item = filed.item
-            if item is None or looks_like_secret(" ".join(item.to_dict().values())):
-                status = "rejected"
-            elif self._memory.register(session_id, item, replaces=filed.replaces):
+            if self._worker.file(self._memory, session_id, config, [(memory_class, candidate["content"])]):
                 status = "promoted"
                 promoted += 1
             else:
-                continue
-            self._topics.set_candidate_status(
-                session_id, topic_id=owner_id, content=candidate.content, status=status
-            )
+                status = "rejected"
+            candidate["status"] = status
+            self._host.attach(session_id, None, topic_id, key, data)
         return promoted
 
-    def session_ended(self, session_id: str | None) -> None:
-        """Queue the end-of-session record for `session_id` on the memory worker."""
+    def session_ended(self, session: SessionRecord) -> None:
+        if self._memory.can_write(session.session_id):
+            self._submit(lambda: self.record_session(session))
 
-        if session_id:
-            self._submit(lambda: self.record_session(session_id))
-
-    def record_session(self, session_id: str) -> None:
-        """Record what an ending session holds that is not remembered yet."""
-
-        try:
-            session = self._sessions.get_session(session_id)
-        except Exception:  # noqa: BLE001
-            return
+    def record_session(self, session: SessionRecord) -> None:
+        """Record an end-of-session snapshot supplied by core."""
+        session_id = session.session_id
         if not self._memory_enabled(session_id):
             return
-        if self._topics.is_topic_session(session_id):
+        if self._host.is_topic(session_id):
             self._record_active_topic(session)
         else:
             self._record_stretch(session)
@@ -202,10 +177,12 @@ class ConversationMemoryRecorder:
     def _record_active_topic(self, session: SessionRecord) -> None:
         state = session.main_context_graph()
         node = state.focus_node() if state is not None else None
-        if node is None or not self._topics.thread_indices(session, node.node_id):
+        if node is None or not self._host.thread(session, node.node_id):
             return
         abstract = node.abstract.strip() or node.summary.goal.strip()
         if not abstract:
+            return
+        if unsafe(node.title + " " + abstract):
             return
         self._memory.register_as_process(
             ConversationMemory(
@@ -216,7 +193,7 @@ class ConversationMemoryRecorder:
         )
 
     def _record_stretch(self, session: SessionRecord) -> None:
-        messages = self._topics.main_messages(session)
+        messages = session.agents[session.main_runtime_id].messages
         through = session.session_metadata.get(RECORDED_THROUGH_KEY)
         start = 0
         if isinstance(through, str):
@@ -241,7 +218,7 @@ class ConversationMemoryRecorder:
             created_at=utc_now_iso(),
             updated_at=utc_now_iso(),
         )
-        summary = self._summarizer.summarize(
+        summary = self._host.summarize(
             node=node,
             thread=stretch,
             session_config=self._main_config(session.session_id),
@@ -255,6 +232,8 @@ class ConversationMemoryRecorder:
         if not title or title == DEFAULT_SESSION_TITLE:
             title = summary.goal.strip()[:80]
         first, last = stretch[0].sys.info_id, stretch[-1].sys.info_id
+        if unsafe(title + " " + abstract):
+            return
         stored = self._memory.register_as_process(
             ConversationMemory(
                 title=title,
@@ -263,22 +242,11 @@ class ConversationMemoryRecorder:
             )
         )
         if stored:
-            self._sessions.update_session_metadata(
+            self._host.metadata(
                 session.session_id, {RECORDED_THROUGH_KEY: last}
             )
 
     # -- Recall -----------------------------------------------------------------
-
-    def needs_confirmation(self, session_id: str | None, ref: str) -> bool:
-        """Return whether recalling `ref` from `session_id` must ask the user."""
-
-        target = ref_session(ref)
-        if not session_id or target is None or target == session_id:
-            # Malformed refs and the session's own context are refused by the tool,
-            # so there is nothing to approve.
-            return False
-        with self._approvals_lock:
-            return (session_id, target) not in self._approvals
 
     def recall_context(
         self,
@@ -299,10 +267,6 @@ class ConversationMemoryRecorder:
         target_id, topic_id, span = parsed
         if target_id == session_id:
             return _failed("That conversation is this session; it is already in context.")
-        # The call reached execution, so the user approved it or it needed no
-        # approval: later recalls from the same earlier session do not ask again.
-        with self._approvals_lock:
-            self._approvals.add((session_id, target_id))
         records = self._resolve(target_id, topic_id, span)
         if records is None:
             return _failed(CONTEXT_REMOVED)
@@ -326,16 +290,16 @@ class ConversationMemoryRecorder:
         span: tuple[str, str] | None,
     ) -> list[MessageRecord] | None:
         try:
-            session = self._sessions.get_session(session_id)
+            session = self._host.transcript(session_id)
         except Exception:  # noqa: BLE001
             return None
         if topic_id is not None:
             state = session.main_context_graph()
             if state is None or state.topic(topic_id) is None:
                 return None
-            records = self._topics.thread_records(session, topic_id)
+            records = self._host.thread(session, topic_id)
             return records or None
-        messages = self._topics.main_messages(session)
+        messages = session.agents[session.main_runtime_id].messages
         positions = {message.sys.info_id: index for index, message in enumerate(messages)}
         first, last = span or ("", "")
         if first not in positions or last not in positions:
@@ -349,44 +313,12 @@ class ConversationMemoryRecorder:
 
     def _main_config(self, session_id: str) -> dict[str, Any]:
         try:
-            return dict(self._sessions.get_agent_config(session_id))
+            return dict(self._host.config(session_id))
         except Exception:  # noqa: BLE001
             return {}
 
     def _memory_enabled(self, session_id: str) -> bool:
         return bool(self._main_config(session_id).get("enable_memory", True))
-
-
-class RecallConfirmationPolicy:
-    """Ask the user before the first `recall_context` into each earlier session.
-
-    Every other call is decided by the wrapped policy.
-    """
-
-    def __init__(self, inner: ToolCallPolicy, recorder: ConversationMemoryRecorder) -> None:
-        self._inner = inner
-        self._recorder = recorder
-
-    def evaluate(
-        self,
-        tool_name: str,
-        arguments: dict[str, object],
-        tool_definition: ToolDefinition | None,
-        *,
-        session_id: str | None = None,
-    ) -> ToolCallPolicyDecision:
-        if tool_name != RECALL_CONTEXT_TOOL:
-            return self._inner.evaluate(
-                tool_name, arguments, tool_definition, session_id=session_id
-            )
-        ref = str(arguments.get("ref", ""))
-        if not self._recorder.needs_confirmation(session_id, ref):
-            return ToolCallPolicyDecision(requires_confirmation=False)
-        return ToolCallPolicyDecision(
-            requires_confirmation=True,
-            confirmation_options=["approve", "reject"],
-            reason=f"recall an earlier conversation ({ref_session(ref)})",
-        )
 
 
 def _render_message(message: MessageRecord) -> str:

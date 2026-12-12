@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from aiix.config.session_config import SessionConfigurationError
 from aiix.orchestration.event_contract import (
     AgentInstruction,
     Error,
@@ -255,6 +254,10 @@ class AgentTurnExecutor:
                 input_info_id=payload.info_id,
             )
 
+            # Settle the old inbox before publishing a terminal response. A
+            # frontend may immediately submit the next input while recovery
+            # bookkeeping still holds this operation. Leave it for the wake turn.
+            self._retire_inbox(runtime_context)
             updated = self._session_service.get_session(result.session_id)
             if result.status == "interrupted":
                 recovery_status = "interrupted"
@@ -271,9 +274,9 @@ class AgentTurnExecutor:
 
             recovery_status = "completed"
             self._emit_close(sink, updated, result, mode=None)
-        except (SessionConfigurationError, RuntimeError) as exc:
-            self._reject(request, str(exc), code="REQUEST_FAILED")
         except Exception as exc:  # noqa: BLE001
+            if result is None:
+                self._retire_inbox(runtime_context)
             self._reject(request, str(exc), code="REQUEST_FAILED")
         finally:
             if recovery_started:
@@ -285,7 +288,6 @@ class AgentTurnExecutor:
                     )
                 except Exception:  # noqa: BLE001
                     pass
-            self._retire_inbox(runtime_context)
             if result is not None:
                 for callback in result.after_yield:
                     callback()

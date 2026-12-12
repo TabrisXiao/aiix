@@ -23,9 +23,9 @@
     "shell": {
       "confirm_side_effecting": false,
       "monitor_interval_seconds": 0.1,
-      "heartbeat_interval_seconds": 1.0,
-      "stale_after_seconds": 10.0,
-      "cancel_grace_seconds": 5.0,
+      "heartbeat_interval_seconds": 1,
+      "stale_after_seconds": 10,
+      "cancel_grace_seconds": 5,
       "default_max_runtime_seconds": null,
       "result_tail_bytes": 32768
     },
@@ -41,17 +41,17 @@
       "max_active_shell_jobs": 64,
       "max_active_shell_jobs_per_session": 8,
       "max_waiters": 64,
-      "admission_timeout_seconds": 0.0,
+      "admission_timeout_seconds": 0,
       "max_instructions_per_runtime": 32,
       "max_requests_per_runtime": 64,
       "retention": {
-        "cleanup_interval_seconds": 300.0,
-        "terminal_record_max_age_days": 90.0,
+        "cleanup_interval_seconds": 300,
+        "terminal_record_max_age_days": 90,
         "terminal_records_per_session": 1000,
         "terminal_records_global": 10000,
-        "operation_artifact_max_age_days": 14.0,
+        "operation_artifact_max_age_days": 14,
         "operation_artifact_max_bytes": 536870912,
-        "job_artifact_max_age_days": 30.0,
+        "job_artifact_max_age_days": 30,
         "job_artifact_max_bytes": 2147483648
       }
     },
@@ -171,12 +171,12 @@
           "message": "",
           "tool_calls": [
             {
-              "signature": "sig_tool_b64d85eb0e5b",
-              "name": "shell_command",
+              "signature": "sig_delegate_operator_1",
+              "name": "start_subagent",
               "arguments": {
-                "mode": "foreground",
-                "command": "git status --short",
-                "working_directory": "C:\\Users\\Tabris\\project\\aiix"
+                "area": "operator",
+                "task_name": "operator_1",
+                "task": "Run the recorded command for operator_1"
               },
               "confirmation": "approve"
             }
@@ -248,12 +248,12 @@
           "message": "",
           "tool_calls": [
             {
-              "signature": "sig_tool_015abf6f1e26",
-              "name": "shell_command",
+              "signature": "sig_delegate_operator_2",
+              "name": "start_subagent",
               "arguments": {
-                "mode": "foreground",
-                "command": "python --version",
-                "working_directory": "C:\\Users\\Tabris\\project\\aiix"
+                "area": "operator",
+                "task_name": "operator_2",
+                "task": "Run the recorded command for operator_2"
               },
               "confirmation": "approve"
             }
@@ -323,6 +323,66 @@
               "confirmation": "approve"
             }
           ]
+        }
+      ]
+    },
+    {
+      "actor_id": "operator_1",
+      "selector": {
+        "role": "child",
+        "agent_area": "operator",
+        "initial_message": "Run the recorded command for operator_1",
+        "task_name": "operator_1"
+      },
+      "responses": [
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_b64d85eb0e5b",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "git status --short",
+                "working_directory": "C:\\Users\\Tabris\\project\\aiix"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "RESULT:\nCommand request resolved.\n\nCONFIDENCE: 1.0",
+          "tool_calls": []
+        }
+      ]
+    },
+    {
+      "actor_id": "operator_2",
+      "selector": {
+        "role": "child",
+        "agent_area": "operator",
+        "initial_message": "Run the recorded command for operator_2",
+        "task_name": "operator_2"
+      },
+      "responses": [
+        {
+          "message": "",
+          "tool_calls": [
+            {
+              "signature": "sig_tool_015abf6f1e26",
+              "name": "shell_command",
+              "arguments": {
+                "mode": "foreground",
+                "command": "python --version",
+                "working_directory": "C:\\Users\\Tabris\\project\\aiix"
+              },
+              "confirmation": "approve"
+            }
+          ]
+        },
+        {
+          "message": "RESULT:\nCommand request resolved.\n\nCONFIDENCE: 1.0",
+          "tool_calls": []
         }
       ]
     }

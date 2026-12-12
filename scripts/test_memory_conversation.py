@@ -11,15 +11,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from aiix.bootstrap import build_application  # noqa: E402
-from aiix.domain.memory import ConversationMemory  # noqa: E402
+from modules.memory.records import ConversationMemory  # noqa: E402
 from aiix.domain.topics import TopicSummary  # noqa: E402
 from aiix.orchestration.event_contract import SessionCreate  # noqa: E402
 from aiix.orchestration.ports import InterfaceEndpoint, OrchestratorEndpoint  # noqa: E402
-from aiix.runtime.memory_conversation import (  # noqa: E402
+from modules.memory.conversation import (  # noqa: E402
     CONTEXT_REMOVED,
     RECALL_CONTEXT_TOOL,
     RECORDED_THROUGH_KEY,
-    RecallConfirmationPolicy,
     parse_ref,
 )
 from aiix.runtime.mock_gateway import MockModelGateway  # noqa: E402
@@ -139,24 +138,24 @@ def _test_topic_fold_records_conversation(root: Path) -> None:
 
         # Without the write lease nothing is recorded.
         topics.apply_pivot(sid, title="Other", abstract="Something else.")
-        assert app.memory_service.list_items("conversation") == []
+        assert app.module_manager._loaded["memory"].instance.store.list_items("conversation") == []
 
-        assert app.memory_service.claim(sid)
+        assert app.module_manager._loaded["memory"].instance.store.claim(sid)
         second = str(topics.get_state(sid).focus_id)
         _say(app, session, "user", "Now the gateway models.")
         topics.apply_return(sid, target_topic_id=first)
-        assert app.memory_service.list_items("conversation") == [
+        assert app.module_manager._loaded["memory"].instance.store.list_items("conversation") == [
             ConversationMemory(title="Other", abstract="Something else.", ref=f"{sid}#{second}")
         ]
         # An empty topic folding records nothing.
         topics.apply_pivot(sid, title="Empty", abstract="Never used.")
         empty = str(topics.get_state(sid).focus_id)
         topics.apply_return(sid, target_topic_id=first)
-        assert all(item.ref != f"{sid}#{empty}" for item in app.memory_service.list_items("conversation"))
+        assert all(item.ref != f"{sid}#{empty}" for item in app.module_manager._loaded["memory"].instance.store.list_items("conversation"))
 
         # Session end records the active topic from its own abstract.
-        app.memory_conversations.record_session(sid)
-        refs = [item.ref for item in app.memory_service.list_items("conversation")]
+        app.module_manager._loaded["memory"].instance.conversations.record_session(app.session_service.get_session(sid))
+        refs = [item.ref for item in app.module_manager._loaded["memory"].instance.store.list_items("conversation")]
         assert refs[0] == f"{sid}#{first}"
     finally:
         app.stop()
@@ -169,18 +168,18 @@ def _test_normal_session_end_summarizes(root: Path) -> None:
     try:
         session = app.session_service.create_session(title="New Session")
         sid = session.session_id
-        assert app.memory_service.claim(sid)
-        recorder = app.memory_conversations
+        assert app.module_manager._loaded["memory"].instance.store.claim(sid)
+        recorder = app.module_manager._loaded["memory"].instance.conversations
 
         first = _say(app, session, "user", "Hi there.")
-        recorder.record_session(sid)
+        recorder.record_session(app.session_service.get_session(sid))
         assert gateway.close_calls == 0, "one user message is too thin to summarize"
 
         _say(app, session, "agent", "Hello.")
         last = _say(app, session, "user", "Design the memory classes with me.")
         gateway.summaries.append(_close_summary())
-        recorder.record_session(sid)
-        assert app.memory_service.list_items("conversation") == [
+        recorder.record_session(app.session_service.get_session(sid))
+        assert app.module_manager._loaded["memory"].instance.store.list_items("conversation") == [
             ConversationMemory(
                 title="Design memory for aiix",
                 abstract="Planned the memory design.",
@@ -191,7 +190,7 @@ def _test_normal_session_end_summarizes(root: Path) -> None:
 
         # Nothing new since the last record: no summarizer call.
         calls = gateway.close_calls
-        recorder.record_session(sid)
+        recorder.record_session(app.session_service.get_session(sid))
         assert gateway.close_calls == calls
 
         # The next stretch starts after the recorded one, under process authority
@@ -199,21 +198,21 @@ def _test_normal_session_end_summarizes(root: Path) -> None:
         later_first = _say(app, session, "user", "Next, the recall tool.")
         later_last = _say(app, session, "user", "And its approval rule.")
         other = app.session_service.create_session(title="Other")
-        assert app.memory_service.claim(other.session_id)
+        assert app.module_manager._loaded["memory"].instance.store.claim(other.session_id)
         gateway.summaries.append(_close_summary("Designed recall_context."))
-        recorder.record_session(sid)
-        refs = [item.ref for item in app.memory_service.list_items("conversation")]
+        recorder.record_session(app.session_service.get_session(sid))
+        refs = [item.ref for item in app.module_manager._loaded["memory"].instance.store.list_items("conversation")]
         assert refs[0] == f"{sid}@{later_first}..{later_last}"
 
         # A failed summary records nothing and leaves the marker in place.
         _say(app, session, "user", "One more thing.")
         _say(app, session, "user", "And another.")
-        recorder.record_session(sid)
-        assert len(app.memory_service.list_items("conversation")) == 2
+        recorder.record_session(app.session_service.get_session(sid))
+        assert len(app.module_manager._loaded["memory"].instance.store.list_items("conversation")) == 2
         assert app.session_service.get_session_metadata(sid)[RECORDED_THROUGH_KEY] == later_last
 
         # The snapshot for another session shows the abstracts with their refs.
-        block = app.memory_service.conversation_block("sess_fresh")
+        block = app.module_manager._loaded["memory"].instance.store.conversation_block("sess_fresh")
         assert f"(ref: {sid}@{first}..{last})" in block
     finally:
         app.stop()
@@ -229,17 +228,20 @@ def _test_recall_context(root: Path) -> None:
         last = _say(app, old, "user", "Agreed, Postgres.")
         current = app.session_service.create_session(title="Current")
         cid = current.session_id
-        assert app.memory_service.claim(cid)
+        assert app.module_manager._loaded["memory"].instance.store.claim(cid)
         range_ref = f"{old.session_id}@{first}..{last}"
-        app.memory_service.register(
+        app.module_manager._loaded["memory"].instance.store.register(
             cid, ConversationMemory(title="DB", abstract="Chose Postgres.", ref=range_ref)
         )
-        app.memory_service.register(
+        app.module_manager._loaded["memory"].instance.store.register(
             cid, ConversationMemory(title="Newer", abstract="Later topic.", ref="sess_x#t1")
         )
-        recorder = app.memory_conversations
+        recorder = app.module_manager._loaded["memory"].instance.conversations
 
-        result = recorder.recall_context({"ref": range_ref}, _ctx(cid))
+        policy = app.module_manager.memory_access
+        for ref in (range_ref, "sess_gone#topic_1"):
+            policy.evaluate(RECALL_CONTEXT_TOOL, {"ref": ref}, None, session_id=cid).on_approved()
+        result = app.module_manager.memory_hooks.tools.call(RECALL_CONTEXT_TOOL, {"ref": range_ref}, _ctx(cid))
         assert result.success, result.error
         transcript = result.output["transcript"]
         assert transcript.splitlines() == [
@@ -249,7 +251,7 @@ def _test_recall_context(root: Path) -> None:
         ]
         assert result.output["omitted_messages"] == 0
         # A recall moves the item to the top.
-        assert app.memory_service.list_items("conversation")[0].ref == range_ref
+        assert app.module_manager._loaded["memory"].instance.store.list_items("conversation")[0].ref == range_ref
 
         for ref, expected in (
             ("sess_gone#topic_1", CONTEXT_REMOVED),
@@ -258,7 +260,7 @@ def _test_recall_context(root: Path) -> None:
             (f"{cid}#topic", "already in context"),
             ("nonsense", "not a conversation ref"),
         ):
-            failed = recorder.recall_context({"ref": ref}, _ctx(cid))
+            failed = app.module_manager.memory_hooks.tools.call(RECALL_CONTEXT_TOOL, {"ref": ref}, _ctx(cid))
             assert not failed.success and expected in (failed.error or ""), (ref, failed)
 
         # A long transcript keeps its opening and its end.
@@ -268,7 +270,7 @@ def _test_recall_context(root: Path) -> None:
             app.session_service.get_session(old.session_id)
         )[-1].sys.info_id
         long_ref = f"{old.session_id}@{first}..{long_last}"
-        result = recorder.recall_context({"ref": long_ref}, _ctx(cid))
+        result = app.module_manager.memory_hooks.tools.call(RECALL_CONTEXT_TOOL, {"ref": long_ref}, _ctx(cid))
         lines = result.output["transcript"].splitlines()
         assert lines[0] == "[user] Let us pick a database."
         assert lines[-1].startswith("[user] note 59")
@@ -287,14 +289,16 @@ def _test_recall_approval_once_per_session(root: Path) -> None:
         last = _say(app, old, "user", "Second.")
         current = app.session_service.create_session(title="Current")
         cid = current.session_id
-        policy = RecallConfirmationPolicy(AllowAllToolCallPolicy(), app.memory_conversations)
+        policy = app.module_manager.memory_access
         ref = f"{old.session_id}@{first}..{last}"
 
         decision = policy.evaluate(RECALL_CONTEXT_TOOL, {"ref": ref}, None, session_id=cid)
         assert decision.requires_confirmation
         assert decision.confirmation_options == ["approve", "reject"]
-        # Executing the recall (after approval) covers later recalls of that session.
-        assert app.memory_conversations.recall_context({"ref": ref}, _ctx(cid)).success
+        denied = app.module_manager.memory_hooks.tools.call(RECALL_CONTEXT_TOOL, {"ref": ref}, _ctx(cid))
+        assert not denied.success
+        decision.on_approved()
+        assert app.module_manager.memory_hooks.tools.call(RECALL_CONTEXT_TOOL, {"ref": ref}, _ctx(cid)).success
         again = policy.evaluate(
             RECALL_CONTEXT_TOOL, {"ref": f"{old.session_id}@{last}..{last}"}, None, session_id=cid
         )
@@ -307,7 +311,7 @@ def _test_recall_approval_once_per_session(root: Path) -> None:
             RECALL_CONTEXT_TOOL, {"ref": ref}, None, session_id="sess_new"
         ).requires_confirmation
         # Other tools defer to the wrapped policy.
-        assert not policy.evaluate("shell_command", {"command": "rm x"}, None).requires_confirmation
+        assert not policy.evaluate("aiix_guide", {}, None).requires_confirmation
     finally:
         app.stop()
     print("recall approval once per recalled session: ok")
@@ -350,10 +354,10 @@ def _test_orchestrated_session_end(root: Path) -> None:
             )
             app.events.clear()
         app.client._session_id = second_session  # noqa: SLF001
-        assert context.memory_tools.wait_idle()
-        refs = [item.ref for item in context.memory_service.list_items("conversation")]
+        assert context.module_manager._loaded["memory"].instance.tools.wait_idle()
+        refs = [item.ref for item in context.module_manager._loaded["memory"].instance.store.list_items("conversation")]
         assert len(refs) == 1 and refs[0].startswith(f"{first_session}@")
-        assert context.memory_service.can_write(second_session)
+        assert context.module_manager._loaded["memory"].instance.store.can_write(second_session)
 
         _run_turns(app, second_session, ("Second session work.", "More second session work."))
         gateway.summaries.append(_close_summary("Session two."))
@@ -453,7 +457,7 @@ def _test_fold_promotes_candidates(root: Path) -> None:
         topics.ensure_seeded(sid, title="Preferences", abstract="Working preferences.")
         folding = str(topics.get_state(sid).focus_id)
         _say(app, session, "user", "I prefer short answers; we deploy on Fridays.")
-        assert app.memory_service.claim(sid)
+        assert app.module_manager._loaded["memory"].instance.store.claim(sid)
         gateway.filings.extend(
             [
                 {"action": "add", "item": {"text": "Keep answers short."}},
@@ -465,20 +469,19 @@ def _test_fold_promotes_candidates(root: Path) -> None:
             title="Next",
             abstract="Other work.",
             summary=TopicSummary(goal="G", approach="A", results="R"),
-            candidate_memories=[
+            fold_fields={"candidate_memories": [
                 {"content": "Prefers short answers.", "kind": "preference"},
                 {"content": "Deploys happen on Fridays.", "kind": "fact"},
-            ],
+            ]},
         )
-        assert app.memory_tools.wait_idle()
-        assert [item.text for item in app.memory_service.list_items("behavior")] == [
+        assert app.module_manager._loaded["memory"].instance.tools.wait_idle()
+        assert [item.text for item in app.module_manager._loaded["memory"].instance.store.list_items("behavior")] == [
             "Keep answers short."
         ]
-        assert app.memory_service.list_items("key_info") == []
-        statuses = {
-            item.content: item.status
-            for item in topics.get_state(sid).nodes[folding].candidate_memories
-        }
+        assert app.module_manager._loaded["memory"].instance.store.list_items("key_info") == []
+        owned = topics.get_state(sid).nodes[folding].attachments.modules["memory"]
+        fold = next(v for k, v in owned.items() if k.startswith("fold:"))
+        statuses = {item["content"]: item["status"] for item in fold["candidate_memories"]}
         assert statuses == {
             "Prefers short answers.": "promoted",
             "Deploys happen on Fridays.": "rejected",

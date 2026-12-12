@@ -1,6 +1,6 @@
 """Exercise /debug.memory.show and the memory-file view behind it.
 
-The view must report the five queues as the backend loads them, against each
+The view must report the six queues as the backend loads them, against each
 class's configured capacity and switch; count what the loader skips and the
 classes it ignores; report an unreadable file instead of failing; follow
 `--load_memory`; and -- end to end -- show items and the write lease of the live
@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from aiix.domain.memory import MEMORY_CLASSES, KeyInfoMemory  # noqa: E402
+from modules.memory.records import MEMORY_CLASSES, KeyInfoMemory  # noqa: E402
 from aiix_interface import InMemorySecretStore, InterfaceConfig  # noqa: E402
 from aiix_interface.viewers import build_memory_view  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
@@ -128,7 +128,7 @@ def _test_command_end_to_end() -> None:
             os.chdir(original_cwd)
         try:
             session_id = app.client.session_id
-            memory = app.context.memory_service
+            memory = app.context.module_manager._loaded["memory"].instance.store
             assert memory.register(session_id, KeyInfoMemory(text="likes foldable views"))
 
             payload = app.protocol.handle_input("/debug.memory.show").to_dict()

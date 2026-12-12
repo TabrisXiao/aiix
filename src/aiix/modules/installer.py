@@ -254,12 +254,9 @@ class ModuleInstaller:
         return normalized
 
     def _configured_modules(self) -> dict[str, dict[str, Any]]:
-        try:
-            parsed = json.loads(self.config_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return {}
-        core = parsed.get("core", {}) if isinstance(parsed, dict) else {}
-        modules = core.get("modules", {}) if isinstance(core, dict) else {}
+        from aiix.orchestration.workspace import Workspace, load_core_config
+
+        modules = load_core_config(Workspace(self.workspace)).get("modules", {})
         return {
             str(key): dict(value)
             for key, value in modules.items()
@@ -277,6 +274,9 @@ class ModuleInstaller:
             raise ModuleError(f"Workspace config is invalid: {self.config_path}") from exc
         if not isinstance(parsed, dict):
             raise ModuleError("Workspace config root must be an object.")
+        if isinstance(parsed.get("core"), dict):
+            from aiix.orchestration.workspace import upgrade_core_settings
+            parsed["core"] = upgrade_core_settings(parsed["core"])
         return parsed
 
     def _write_config(self, payload: dict[str, Any]) -> None:

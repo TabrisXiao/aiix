@@ -13,8 +13,8 @@ how to configure it. Find the topic that matches the user's request below, then 
 | `iteration-limit` | What happens at `max_iterations`, `request_more_iterations` | run a long task, or understand a stop at the limit |
 | `delegation` | Working areas, `start_subagent`, what each subagent can do | have code written, reviewed, or researched by a subagent |
 | `shell` | `shell_command`, foreground vs detached jobs, job tools, jobs from an earlier run, shell settings | run commands, long builds, background jobs, recover or discard earlier jobs, require confirmation |
-| `internet` | Web search/fetch through the `internet_research` subagent, Brave key, limits | search the web or read a web page |
-| `memory` | Five memory classes, memory tools, `recall_context`, settings, `--load_memory` | make you remember or forget something, share memory between machines |
+| `internet` | Web search/fetch through the `internet_researcher` subagent, Brave key, limits | search the web or read a web page |
+| `memory` | Memory modules, automatic recall, tools, settings and `--load_memory` | make you remember or forget something, disable or replace memory |
 | `topics` | The topic context engine and its settings | keep long, multi-subject sessions focused |
 | `context` | Context window usage, `ctx` status, `core.context` limit | understand context size or the limit |
 | `modules` | Optional feature modules, enabling them, `aiix-module`, the `workflow` module | add a capability that is not built in |
