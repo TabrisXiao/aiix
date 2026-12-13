@@ -159,6 +159,5 @@ names when a refresh is unavailable or still running.
 Run `scripts/test_memory_module.py` for replacement and resume, the remaining
 `test_memory_*.py` scripts for storage, tools, reports and recall, and
 `test_topic_attachments.py` and `test_subagent_context.py` for integration.
-The offline comparison uses scripted responses. See the
-[refactor plan](agent-refactor-plan.md) for the opt-in synthetic live pilot,
-its cost and the limits of the measurements.
+The offline comparison uses scripted responses; `scripts/evaluate_memory_live.py`
+is an opt-in live pilot that calls a real provider.

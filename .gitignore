@@ -17,3 +17,11 @@ data/
 # Local chat transcripts and context dumps
 chat*.txt
 ctx*.json
+
+# Development plans and design documents (kept on disk, not tracked)
+/docs/dev.md
+/docs/todos.md
+/docs/ACE.md
+/docs/*-plan.md
+/docs/*-design.md
+/docs/*-implementation.md

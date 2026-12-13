@@ -699,7 +699,7 @@ responses, thread state, request graphs, or agent transcripts.
 ### Topic state
 
 Every agent owns a **context graph** (`AgentRecord.context_graph`,
-`domain/context_graph.py`; design in `docs/context-graph-design.md`), and the graph
+`domain/context_graph.py`), and the graph
 never spans sessions. It holds the prompt root, `TopicNode`s contained by it, job and
 subagent nodes contained by the topic they started in, directed semantic edges
 (`subtask_of`, `relates_to`, `blocked_by` between topics, subdivision's being
@@ -946,8 +946,8 @@ The prompt assets define behavior and working direction without persona declarat
 Tool names, descriptions, and JSON schemas remain structured `ToolDefinition` values
 and are not duplicated in Markdown. `ContextSnapshot` preserves each prompt part's
 kind, source, and section before its projection renders the final system prompt.
-The snapshot is the per-inference view of the context graph designed in
-`docs/context-graph-design.md`; until sessions persist that graph, the engine
+The snapshot is the per-inference view of the context graph; until sessions
+persist that graph, the engine
 supplies the single path node (`top_root`, or the ACTIVE topic) directly.
 
 The main agent also has an on-demand self-description: the **AIIX guide** under
@@ -1071,7 +1071,7 @@ pluggable embedder (entry-point group `aiix.xlibrary.embedders`, none built in)
 fused with the lexical ranking, and `xlibrary_export` can zip a whole path prefix.
 The user-run `aiix-xlibrary export|import` command moves or merges a whole library
 as a verified `.xlib` archive. A store reloads its documents when another process
-has changed the catalog. See `docs/xlibrary-design.md`.
+has changed the catalog. See [modules](modules.md) for the module's tools and areas.
 
 ## 11. Recovery and retention
 

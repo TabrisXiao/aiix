@@ -18,7 +18,6 @@ extracted with zip paths, and nothing in it is run. `restore` loads an archive i
 an empty library and keeps its identity; `merge` adds it to an existing library,
 skipping documents whose files are all already filed, re-keying colliding doc ids,
 renaming colliding paths, and keeping only relations among documents it can resolve.
-Design: `docs/xlibrary-design.md` §20.
 """
 
 from __future__ import annotations

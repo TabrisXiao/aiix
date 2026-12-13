@@ -1,4 +1,4 @@
-"""The frozen, per-inference view of a context graph (`docs/context-graph-design.md` §6).
+"""The frozen, per-inference view of a context graph.
 
 A `ContextSnapshot` is what an agent knows at one model call: the prompt node's
 parts and tool ceiling, the graph text rendered from nodes off the active path, and

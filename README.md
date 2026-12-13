@@ -1,144 +1,124 @@
 # aiix
 
-`aiix` is a local AI agent assistant. One in-process backend owns sessions, model inference, tools, and recovery; the Textual TUI (`aiix`) and the plain CLI (`aiixc`) are thin frontends over it.
+`aiix` is a local AI agent assistant. One in-process backend owns sessions, model
+inference, tools, memory, runtime lifecycle and recovery. The Textual TUI (`aiix`)
+and the plain CLI (`aiixc`) are thin frontends over it.
+
+What it does:
+
+- **A main agent that delegates.** The main agent plans and talks to you. Shell
+  work, code changes, reviews and web research go to specialized subagents, so
+  their detailed work stays out of the main context.
+- **Durable shell jobs.** Commands run in the foreground or as detached jobs that
+  survive a restart; you choose whether to recover or discard them.
+- **Long-term memory.** The default `memory` module recalls relevant notes,
+  lessons and terms for each message, and agents file what they learn.
+- **Managed context.** Context is compacted automatically near the limit, or on
+  demand with `/compact`. An optional topic engine splits long sessions by subject.
+- **Optional modules.** A document library (`xlibrary`) and a task-graph
+  `workflow` can be turned on; third-party modules plug in the same way.
+- **Live viewers and replays** for inspecting exactly what each agent sees.
 
 ## Requirements
 
 - Python `3.14+`
-- optional: an OpenAI or Anthropic API key for real model calls
+- an OpenAI or Anthropic API key
+- optional: a Brave Search API key for web research
 
 ## Install
 
-From the repo root, install the TUI extra for the default `aiix` command:
+From the repository root:
 
 ```powershell
 python -m pip install -e ".[tui]"
 ```
 
-After install, start the TUI with:
+Add PDF and Word text extraction for the document library:
 
 ```powershell
+python -m pip install -e ".[xlibrary]"
+```
+
+This installs four commands:
+
+| Command | What it is |
+| --- | --- |
+| `aiix` | the Textual TUI (default frontend) |
+| `aiixc` | the plain terminal CLI |
+| `aiix-module` | enable, disable, list, install and diagnose feature modules |
+| `aiix-xlibrary` | export and import document library archives |
+
+## Quick start
+
+Give a provider key through the environment, `--api_key`, or the `/secret.set`
+command (keys are kept in the OS credential vault), then start AIIX:
+
+```powershell
+$env:OPENAI_API_KEY = "..."
+$env:ANTHROPIC_API_KEY = "..."
 aiix
 ```
 
-The plain CLI remains available as:
+Then pick a model with `/model`. Your workspace (sessions, `config.json`, memory,
+module data) lives in `$AIIX_HOME`, or `~/.aiix` by default.
 
-```powershell
-aiixc
-```
+## Launch flags
 
-## Main Ways To Run
+| Frontend | Flag | Does |
+| --- | --- | --- |
+| both | `--api_key <key>` | use this key for the session |
+| both | `--load_memory <path>` | use another memory file, or the `memory.json` in a folder |
+| `aiix` | `--load` | pick a saved session to resume |
+| `aiix` | `--replay <path>` | run a replay case in a read-only session (press `Q` to exit) |
+| `aiixc` | `--log [raw]` | show formatted (or raw) protocol progress |
+| `aiixc` | `--raw` | print structured JSON output |
 
-### Textual TUI
+## Commands
 
-Start the installed TUI:
+In the input line, plain text goes to the agent, `/name` is an AIIX command,
+`!cmd` runs a local shell command, and `//` or `!!` sends text that starts with a
+literal `/` or `!`. `/help` lists everything.
 
-```powershell
-aiix
-```
+| Command | Does |
+| --- | --- |
+| `/status` | session, run, key and context status |
+| `/stop` | interrupt the current run |
+| `/compact` | compact the context now |
+| `/model [name or number]` | list or select a model |
+| `/secret.list`, `/secret.set <name> <value>`, `/secret.clear <name>` | manage credentials |
+| `/tool.confirm <signature> approve\|reject [message]` | resolve a paused tool call |
+| `/cost.today` | today's billed organization spend |
+| `/reinit` | reset `config.json` to factory defaults |
+| `/exit`, `/quit`, `/q` | quit |
 
-Resume an existing session:
+Runtimes and storage: `/orchestrator.status`, `/runtime.list`,
+`/runtime.status <id>`, `/runtime.cancel <id>`, `/runtime.instruction <id> <message>`,
+`/runtime.watch [id|all]`, `/runtime.unwatch [id|all]`, `/temp.status`,
+`/temp.cleanup`, and `/jobs.recover` for shell jobs an earlier run left unfinished.
+Runtime commands are answered asynchronously; watching is opt-in.
 
-```powershell
-aiix --load
-```
+Direct tool calls: `/core.list_tool_call` lists the tools, and
+`/core.tool_call.<tool> ...` runs one outside the main transcript.
 
-Run a generated workflow replay automatically in the TUI:
+Debugging: `/debug.context.show`, `/debug.memory.show` and `/debug.xlibrary.show`
+serve live read-only viewers on a local web page. `/debug.dump [folder]` bundles a
+session for a bug report, and `/debug.make_replay <name>` turns a session into a
+deterministic replay case.
 
-```powershell
-aiix --replay .\tests\replays\<test_name>.json
-```
+## Models
 
-Replay mode uses the scripted mock agent, needs no provider credential, and leaves
-the completed transcript open read-only for inspection. Press `Q` to exit it.
+`/model` selects one of the bundled models: `gpt-4.1-mini` (default),
+`gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`,
+`claude-sonnet-4-6`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`,
+`claude-fable-5-1` and `claude-fable-5-2`.
 
-The default `memory` module shares a file across sessions at `<workspace>/memory.json` by
-default. Load a different memory file, or the `memory.json` inside a folder, with
-`--load_memory` (both `aiix` and `aiixc` accept it):
-
-```powershell
-aiix --load_memory .\memories\work.json
-```
-
-The default module offers automatic recall, memory tools and environment-scoped
-lessons. It reads six queues from the portable file. Only the session with the
-write lease can update them. Configure the classes and recall limits under
-`core.modules.memory.settings` in `config.json`.
-
-To disable memory, set `core.modules.memory.enabled` to false and restart.
-To replace it, also enable a different installed memory module. Set
-`core.agent.enable_memory` to false for new sessions that should skip memory.
-See [memory](docs/memory.md) and [the module contract](docs/modules.md#memory-modules).
-
-### Interactive CLI
-
-Start the installed CLI:
-
-```powershell
-aiixc
-```
-
-Use formatted protocol logs:
-
-```powershell
-aiixc --log
-```
-
-Use raw protocol logs:
-
-```powershell
-aiixc --log raw
-```
-
-Override the API key for the current session:
-
-```powershell
-aiixc --api_key=YOUR_API_KEY
-```
-
-Provider keys can also be supplied through the standard environment variables:
-
-```powershell
-$env:OPENAI_API_KEY="..."
-$env:ANTHROPIC_API_KEY="..."
-```
-
-Use `/model` to select a bundled model: `gpt-4.1-mini`, `gpt-5.6-luna`,
-`gpt-5.6-sol`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `claude-sonnet-4-6`,
-`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-1`, or `claude-fable-5-2`. Manage credentials with `/secret`, `/secret.list`,
-`/secret.set <item_name> <value>`, and `/secret.clear <item_name>`. Overwrites
-and clears use a frontend confirmation continuation. An `/api` command
-is not supported.
-
-Runtime inspection and control is available from both frontends:
-
-```text
-/runtime.list
-/runtime.status <runtime_id>
-/runtime.cancel <runtime_id>
-/runtime.instruction <runtime_id> <message>
-/runtime.watch [runtime_id|all]
-/runtime.unwatch [runtime_id|all]
-/tool.confirm <signature> <approve|reject> [message]
-```
-
-These commands use the typed gateway asynchronously, so the command is
-acknowledged immediately and its correlated result renders when the orchestrator
-answers. Watching is opt-in; ordinary chat does not print every internal runtime
-transition.
-
-Each model selects its provider protocol through `core.models` in `config.json`.
-The bundled defaults keep GPT-4.1 mini on Chat Completions and use the Responses
-API for the GPT-5.6 and GPT-6 families (excerpt):
+Each model names its provider adapter and credential under `core.models` in
+`config.json` (excerpt):
 
 ```json
 "models": {
   "gpt-4.1-mini": {
     "adapter_type": "openai_chat_completion",
-    "credential_name": "openai_api_key"
-  },
-  "gpt-5.6-luna": {
-    "adapter_type": "openai_response",
     "credential_name": "openai_api_key"
   },
   "gpt-6.1-sol": {
@@ -147,133 +127,96 @@ API for the GPT-5.6 and GPT-6 families (excerpt):
   },
   "claude-opus-5-5": {
     "adapter_type": "anthropic",
-    "credential_name": "claude_api_key"
+    "credential_name": "claude_api_key",
+    "context_window": 1000000
   }
 }
 ```
 
-Adapter names are strict. Use `openai_chat_completion`, `openai_response`, or
-`anthropic`; unknown or retired names are rejected.
+Adapter names are strict: `openai_chat_completion`, `openai_response` or
+`anthropic`. Provider keys stay in the frontend's OS vault and only in memory
+inside the backend.
 
-## Mock Backend Mode
+## Agents and delegation
 
-For local testing without a live provider call, enable the mock backend.
+The main agent does not run shell commands itself. It starts subagents with
+`start_subagent` and keeps the controls for shell jobs:
 
-Set `AIIX_MODEL_BACKEND=mock` in your shell, then run:
+| Subagent | Does |
+| --- | --- |
+| `coder` | changes code; the only area that can apply patches |
+| `operator` | runs commands |
+| `code_reviewer`, `explorer` | inspect files under a read-only guard |
+| `internet_researcher` | web search and fetch (needs `brave_search_api_key`) |
 
-```powershell
-aiixc --log
-```
+The main context keeps a compact record of each delegation and its result; the
+subagent's detailed work stays isolated. A subagent owns the detached jobs it
+starts until it hands them back with `yield_control`. Reaching
+`core.agent.max_iterations` is never a failure: the agent asks you for more
+iterations, or hands a stuck subtask back to the main agent.
 
-## Useful Test And Demo Scripts
+Side-effecting shell commands can require approval with
+`core.shell.confirm_side_effecting` (off by default). Concurrency, admission and
+retention limits live under `core.runtime`.
 
-### Basic Smoke Test
+## Memory
 
-Runs a backend-level framed `stdio` smoke test:
+The default `memory` module keeps one shared file per workspace,
+`<workspace>/memory.json`, with six classes: `system` lessons tied to a host and
+shell, `experience` lessons, `key_info`, `terms`, `behavior` preferences and past
+`conversation` summaries.
 
-```powershell
-python scripts\smoke_stdio.py
-```
+- **Recall.** Each message gets a short note of matching items. Subagents get a
+  frozen snapshot of matching memory before they start.
+- **Filing.** The agent that learns something names the change: `add`, or
+  `update` / `drop` of an item ID it was shown. An `add` is checked against stored
+  items first, so a repeat refreshes the existing item instead of storing a
+  duplicate.
+- **Importance.** Items record the day they were last added and last recalled.
+  Recently used items rank higher in search, and a full class drops its least
+  important item.
+- **One writer.** Only the session holding the write lease changes the file;
+  others read it.
 
-### CLI Stream Test
+Configure classes and recall under `core.modules.memory.settings`. Set
+`core.modules.memory.enabled` to `false` to turn memory off, or
+`core.agent.enable_memory` to `false` for new sessions that should skip it. See
+[memory](docs/memory.md) and [the module contract](docs/modules.md#memory-modules).
 
-Verifies that the CLI shows streamed tool stdout/stderr from the mock backend:
+## Optional modules and engines
 
-```powershell
-python scripts\test_cli_mock_stream.py
-```
-
-### Demo Conversation
-
-Runs a reproducible inspection demo that asks for the Python version, triggers a mock shell tool call, and prints the formatted log plus final assistant reply:
-
-```powershell
-python scripts\demo_cli_python_version.py
-```
-
-### LLM Request Payload Demo
-
-Prints the JSON payloads that the backend would send to the OpenAI API for a
-tool-calling Python-version example:
-
-```powershell
-python scripts\demo_llm_request_payload.py
-```
-
-### Anthropic Gateway Test
-
-Verifies Claude message, tool-call, tool-result, environment-key, and usage
-translation without making a live API request:
-
-```powershell
-python scripts\test_anthropic_gateway.py
-```
-
-### Subagent Context Test
-
-Drives one delegated coding task against the mock backend and prints what the
-major agent's model context looks like versus the subagent's, then asserts the
-subagent's detailed work never leaks into the major context:
+Modules other than `memory` start disabled. Enable one and restart:
 
 ```powershell
-python scripts\test_subagent_context.py
+aiix-module enable xlibrary
 ```
 
-## Current CLI Behavior
+- `xlibrary`: a versioned library for your documents, run by a librarian
+  subagent.
+- `workflow`: a durable, revisioned task graph that feeds the main agent one node
+  at a time.
 
-- `aiix>` is the assistant reply.
-- `sys>` is a subdued system notice for tool execution in normal chat mode.
-- `--log` shows formatted protocol progress for inspection.
-- `--log raw` shows raw protocol payloads.
-- `/model` lists configured model backends and lets the user select one by number
-  or name for the active session.
+If a broken module stops startup, set `AIIX_DISABLE_MODULES=1`, start, and fix or
+disable it.
 
-## Project Notes
+Set `core.agent.engine` to `topic_context_engine` to give new sessions topic-based
+context: the model sees the active topic's thread plus an index of folded topics.
+The default is `normal_engine`.
 
-- CLI transport is currently an in-process typed `EventBus`
-- filesystem storage is the current default
-- provider keys use the OS credential vault on the frontend side and remain
-  in-memory only inside the backend
-- new sessions include a backend-generated runtime environment heads-up message for the model
-- the coding agent inspects and executes with `shell_command` and makes
-  structured, workspace-scoped file edits with `apply_patch`
-- the main agent delegates commands with `start_subagent` and keeps shell-job
-  controls. A `coder` can patch, an `operator` runs commands, a `code_reviewer`
-  or `explorer` inspects files, and an `internet_researcher` handles web research
-- the shared shell runtime owns foreground commands and detached jobs.
-  A detached job returns its signature. The child owns its completion until
-  it explicitly hands it off with `yield_control`
-- `/runtime.*` commands expose session-scoped live/durable status, safe
-  cancellation, Agent Runtime instructions, and opt-in lifecycle updates
-- `core.runtime` configures bounded global/session/child runtime admission,
-  operation/tool/provider limits, admission waiting, and RuntimeObject mailbox
-  sizes; overload is returned explicitly before a worker or artifact is created
-- `core.runtime.retention` configures terminal-record age/count retention and
-  inactive operation/job artifact age/byte quotas; active work is always retained
-  and protected quota excess is reported through backend health
-- `/core.list_tool_call` lists every implemented core tool, and
-  `/core.tool_call.<tool_name> ...` executes any of those tools while persisting
-  operational history outside the main transcript
-- substantive software-engineering and code-review work can be delegated by working
-  area; the main context keeps a compact task-name/agent-ID delegation record plus
-  the critical steps and result while detailed subagent work remains isolated
-- tool-call confirmation uses a backend-owned durable pause/resume broker;
-  `ShellCommandPolicy` classifies read-only shell commands so they run directly,
-  and `core.shell.confirm_side_effecting` opts side-effecting shell calls into
-  approval (off by default)
+## Contributing
 
-## More Design Detail
+Contributors and coding agents start with [AGENTS.md](AGENTS.md).
+
+## More detail
 
 - architecture: [docs/aiix.md](docs/aiix.md)
 - glossary: [docs/glossary.md](docs/glossary.md)
 - event communication contract:
   [docs/event-communication-contract.md](docs/event-communication-contract.md)
-- Interface Protocol: [docs/interface-protocol.md](docs/interface-protocol.md)
+- interface protocol: [docs/interface-protocol.md](docs/interface-protocol.md)
 - feature modules: [docs/modules.md](docs/modules.md)
 - memory: [docs/memory.md](docs/memory.md)
 - subagent system: [docs/subagent.md](docs/subagent.md)
-- dev plan: [docs/dev.md](docs/dev.md)
-- smoke-test notes: [docs/smoke-test.md](docs/smoke-test.md)
 
 ## License
 

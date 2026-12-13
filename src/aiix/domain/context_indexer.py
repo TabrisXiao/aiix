@@ -2,8 +2,7 @@
 
 This runs inside `SessionService._save_messages_locked`, the single writer that
 already owns message persistence, so a job or delegation enters the graph in the
-same atomic write as the exchange that started it (`docs/context-graph-design.md`
-§7.1). It is pure: it reads records and mutates the graph it is handed, nothing
+same atomic write as the exchange that started it. It is pure: it reads records and mutates the graph it is handed, nothing
 else.
 
 What it recognises, all from shapes the runtime already persists:

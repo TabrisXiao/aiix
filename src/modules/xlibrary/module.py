@@ -4,7 +4,6 @@ The module contributes the library store, its `xlibrary_*` tools, the `xlibrary`
 librarian subagent area with a private desk per librarian and a shell guard, the
 library's own memory, and two context blocks: the librarian's (desk, card, and
 library memory) and a short card telling main agents to delegate library work.
-Design: `docs/xlibrary-design.md`.
 """
 
 from __future__ import annotations

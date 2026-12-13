@@ -192,7 +192,6 @@ runtime record, worker, or operation artifact is published.
   graph-skim stage then trims rendered topic blocks to fit, recording cuts for
   those exact blocks in the topic's compaction node. `/compact` (`request.run.compact`) runs a
   forced compaction as an agent-runtime operation between turns.
-  Agreed but unbuilt work is tracked in `docs/todos.md`.
 - Persistence goes through repository protocols. Keep filesystem-specific behavior
   in the filesystem adapter or shell spool.
 - Provider-neutral runtime code uses `ContextSnapshot` (lowered only by its
@@ -226,8 +225,8 @@ runtime record, worker, or operation artifact is published.
 | Agent loop/tool inversion | `runtime/agent.py` | `agent_turn.py`, `tool_gateway.py`, shared shell execution |
 | AIIX guide (agent-facing self-description) | `src/aiix/config/guide/index.md`, `runtime/guide_tool.py` | the topic page for the changed feature, `prompts/tools/main_agent.md`, `test_aiix_guide.py` |
 | Context snapshot/memory | `runtime/agentic_context_engineering.py` | `domain/context_snapshot.py`, `domain/context_graph.py`, `domain/inference.py`, `modules/contracts.py`, prompt assets/areas |
-| Context size limit/compaction | `runtime/context_compaction.py`, `docs/todos.md` | `config/context_settings.py`, `core.context` in `default_config.json`, `CompactionNode` in `domain/context_graph.py`, `prepare_context`, `_compact_context`/`_compaction_scope`/`_compaction_stages`/`compact_now` in `agent.py` and `topic_agent.py`, `/compact` (`RUN_COMPACT` in `ports.py`, `_handle_run_compact`, `AgentTurnExecutor._compact`), `internal/compaction_*.md` prompts |
-| Context graph (jobs, subagents, folding) | `docs/context-graph-design.md`, `domain/context_graph.py` | `domain/context_indexer.py` (save-time indexing), `runtime/context_lens.py` (folding), `topic_tools.py` (`context_expand`), viewer `viewers/context.html` |
+| Context size limit/compaction | `runtime/context_compaction.py` | `config/context_settings.py`, `core.context` in `default_config.json`, `CompactionNode` in `domain/context_graph.py`, `prepare_context`, `_compact_context`/`_compaction_scope`/`_compaction_stages`/`compact_now` in `agent.py` and `topic_agent.py`, `/compact` (`RUN_COMPACT` in `ports.py`, `_handle_run_compact`, `AgentTurnExecutor._compact`), `internal/compaction_*.md` prompts |
+| Context graph (jobs, subagents, folding) | `domain/context_graph.py`, `docs/aiix.md` | `domain/context_indexer.py` (save-time indexing), `runtime/context_lens.py` (folding), `topic_tools.py` (`context_expand`), viewer `viewers/context.html` |
 | Provider or model routing | `runtime/model_gateway.py` | `anthropic_gateway.py`, `config/models.py`, provider tests |
 | Delegation | `runtime/delegate_tool.py` | `subagent.py`, agent areas, isolation/lifecycle tests |
 | Iteration limit | `runtime/iteration_limit.py` | self-check in the `agent.py` loop, `iteration_limit` result in `subagent.py`, `test_iteration_limit.py` |
@@ -240,7 +239,7 @@ runtime record, worker, or operation artifact is published.
 | Display formatting of agent text | `aiix_interface/output_format.py` | CLI `renderer.py`, TUI `views/base.py`, `test_output_format.py` |
 | Workspace config/secrets | `aiix_interface/config.py` | `orchestration/workspace.py`, session config, frontend/backend secret stores |
 | Optional feature modules | `src/aiix/modules/`, `src/modules/` | `bootstrap.py`, tool/context registries, module runtime and installer tests |
-| xlibrary document store and librarian | `docs/xlibrary-design.md`, `src/modules/xlibrary/store.py`, `module.py` | `model.py`, `search.py`, `extract.py`, `embedding.py`, `view.py`, `tools.py`, `desk.py`, `memory.py`, `context.py`, `archive.py`, `cli.py`, `resources/areas/xlibrary.md`, xlibrary tests |
+| xlibrary document store and librarian | `src/modules/xlibrary/store.py`, `module.py`, `docs/modules.md` | `model.py`, `search.py`, `extract.py`, `embedding.py`, `view.py`, `tools.py`, `desk.py`, `memory.py`, `context.py`, `archive.py`, `cli.py`, `resources/areas/xlibrary.md`, xlibrary tests |
 | CLI | `aiix_cli/app.py` | `renderer.py`, CLI scripts |
 | TUI shell (composer, interactions, status) | `aiix_tui/app.py` | `test_tui_interface.py` |
 | TUI output presentation | `aiix_tui/views/` (`contract.py`, `base.py`), `aiix_tui/transcript.py` | engine registry in `views/__init__.py`, `test_tui_interface.py` |
@@ -398,3 +397,9 @@ the implemented code. When a user-visible setting, command, or capability change
 update its page in `src/aiix/config/guide/` (and the index row for a new topic) so
 the agent's own guide stays true; follow `src/aiix/config/guide/guide-maintenance.md`.
 When documentation and code disagree, establish the intended behavior from the task and tests, then make the code, tests, and relevant docs agree.
+
+Development plans and design documents are local working files and are not
+tracked: `docs/todos.md`, `docs/dev.md`, `docs/ACE.md`, `docs/*-plan.md`,
+`docs/*-design.md` and `docs/*-implementation.md` are ignored by git and may be
+absent from a checkout. Never commit them, and never point tracked docs or code
+at them; describe implemented behavior in the reference docs above.

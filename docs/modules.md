@@ -714,7 +714,6 @@ staging, or derived caches). `aiix-xlibrary import` loads one with `--mode
 restore` (into an empty library, keeping identities) or `--mode merge` (skipping
 duplicates and renaming collisions, optionally `--under` a prefix), and
 `--dry-run` only validates and plans. The importer treats an archive as untrusted.
-See `docs/xlibrary-design.md` §20.
 
 Only the module's subagent-only `xlibrary` area, the *librarian*, lists the group.
 Main agents get no library tools; a short context card gives them document counts
@@ -746,7 +745,7 @@ The librarian reads a file's content only when the task and the user's words are
 enough, never runs a user or library file, and asks (through the main agent) what an
 unknown file is instead of guessing. `xlibrary_export` with `path_prefix` writes one zip of the documents under it, with
 a `manifest.json`. `/debug.xlibrary.show` opens a live, read-only view of the
-library. Design and status: `docs/xlibrary-design.md`.
+library.
 
 ```powershell
 python -m pip install -e ".[xlibrary]"

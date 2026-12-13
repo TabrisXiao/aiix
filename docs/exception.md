@@ -5,7 +5,7 @@ platform-specific, provider-specific, or easy for an agent or maintainer to
 misdiagnose. It is a durable record for exceptions and unusual implementation
 notes across the whole project, not only shell execution.
 
-Use `docs/dev.md` for unfinished work and ordinary bugs. Use this register when a
+Keep unfinished work out of this register. Use it when a
 future session would benefit from knowing that an observed symptom has a
 non-obvious cause, constraint, or required workaround.
 

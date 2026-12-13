@@ -1,4 +1,4 @@
-"""Durable context-graph records (`docs/context-graph-design.md`).
+"""Durable context-graph records.
 
 A context graph indexes what one agent knows. It never owns content it can
 reference: the append-only transcript keeps every message, the child `AgentRecord`
