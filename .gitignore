@@ -9,7 +9,6 @@ data/
 /*.md
 !/README.md
 !/CHANGELOG.md
-!/AGENTS.md
 !/thoughts.md
 !/refactor.md
 !/updates.md

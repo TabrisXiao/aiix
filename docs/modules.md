@@ -872,7 +872,8 @@ python scripts/test_module_areas.py
 ```
 
 Before submitting an official module, run the focused tests for every surface it
-contributes and the full regression pass documented in `AGENTS.md`.
+contributes and the full regression pass: every `scripts/test_*.py` script,
+then `scripts/smoke_concurrency.py`.
 
 ## Troubleshooting
 
