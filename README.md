@@ -21,9 +21,6 @@ of what it learns, while your sessions and data stay on your own machine.
   Word files, then search, organize and version them with the assistant's help.
 - **Long conversations.** Context is condensed automatically as a conversation
   grows, and an optional topic mode keeps long sessions focused.
-- **Saved sessions.** Every session is saved and can be resumed later.
-- **Transparency.** See context usage and cost as you go, and open a live view of
-  what the assistant sees.
 - **Extensible.** Optional modules add new capabilities.
 
 ## Requirements
