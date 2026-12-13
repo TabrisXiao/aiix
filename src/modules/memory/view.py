@@ -8,6 +8,7 @@ from typing import Any
 
 
 _recent = deque(maxlen=100)
+_edits = deque(maxlen=100)
 _lock = Lock()
 
 
@@ -19,6 +20,18 @@ def record_selection(location, path, items, *, timed_out=False):
             "ids": [identifier(item) for item in items],
             "scope": "matched" if any(i.memory_class == "system" for i in items) else "n/a",
             "filing_timeout": timed_out,
+        }))
+
+
+def record_edit(location, action, old_items, new_item):
+    """Keep the old text of every replaced or dropped item, so a wrong edit can be reversed."""
+    with _lock:
+        _edits.append((location, {
+            "action": action,
+            "old": [{"id": identifier(item), "class": item.memory_class, "fields": item.to_dict()}
+                    for item in old_items],
+            "new": None if new_item is None else {
+                "id": identifier(new_item), "class": new_item.memory_class, "fields": new_item.to_dict()},
         }))
 
 
@@ -48,6 +61,7 @@ def build_memory_view(workspace: Path, memory_path: Path | None) -> dict[str, An
     }
     with _lock:
         view["selections"] = [row for file, row in _recent if file == repository.location][-10:]
+        view["edits"] = [row for file, row in _edits if file == repository.location][-20:]
     holder = repository.lease_holder()
     if holder is not None:
         view["lease"] = {"pid": holder[0], "session_id": holder[1]}
@@ -69,6 +83,9 @@ def build_memory_view(workspace: Path, memory_path: Path | None) -> dict[str, An
 
     def project(item):
         row = {"key": item.key(), "id": identifier(item), "fields": item.to_dict()}
+        stamps = queues.dates.get((item.memory_class, item.key()))
+        if stamps is not None:
+            row.update(stamps, importance=queues.importance(item))
         if item.memory_class == "system":
             row.update(scope=dict(item.scope), applies_here=bool(scope and scope == item.scope))
         return row

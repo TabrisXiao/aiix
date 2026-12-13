@@ -143,12 +143,13 @@ Memory decisions beyond the capability boundary describe the default memory modu
 | Memory policy | The memory module selects content and report eligibility by area. Core owns lifecycle, authorization and prompt placement |
 | Where system lessons live | `system`, keyed by execution scope and situation. Only matching environments can retrieve them |
 | How lessons are collected | Local core types report `LESSONS` on completion. Module types opt in. Internet research is excluded. No fallback or main-agent sweep |
-| How lessons are written | Validate, find neighbors, expand and decide once per batch, validate again, then commit under the lease |
+| How lessons are written | The reporting agent names the operation: `add`, or `update` / `drop` with an item ID it was shown. `update` and `drop` are trusted. Only `add` is searched first for an existing item; a match refreshes that item instead of storing a duplicate. No merge, no evidence gate. Backfill adds index words later |
 | When lessons become visible | File asynchronously. A subsequent eligible child waits briefly for earlier filings in its session, then freezes committed content |
 | Recall engine | Shared keyword search over write-time expansions, with stemming, trigrams and a minimum score. No embeddings |
 | Automatic recall | Direct search first, ranked verbatim items within budget. Evaluate optional rewriting separately. `memory_search` always runs locally |
 | Memory model | One module setting for all memory calls, defaulting to the session model |
-| Dates on items | None. For lessons, queue order reflects recording or confirmation. Retrieval alone never refreshes them |
+| Dates on items | Two days per searchable item, no time: `added` and `recalled` |
+| Importance | `max(-1 × days since recalled, -0.5 × days since added)`: never positive, higher is more important. Used in search ranking and to choose what leaves a full class |
 | Index for existing items | Resumable background backfill once an enabled session has the write lease and a model |
 | Main agent shell surface | Loses `shell_command`; keeps `shell_job_status`, `shell_job_wait`, `shell_job_read`, `shell_job_cancel` for jobs handed to it by `yield_control` |
 
@@ -572,7 +573,7 @@ available. It invokes only registered hooks and gives them immutable inputs.
 | Context assembly | Existing `ModuleContextRequest`, audience, area and placement. Return ordered `PromptPart` values for ACE. No inference or writes during rendering or debug inspection |
 | Human input applied | Message ID, text and bounded recent context, including mid-turn input at a safe checkpoint. Return an optional contextual note for that input |
 | Child start and end | Runtime ID, area, task, hints and resolved environment. Prepare optional frozen parts at start and release them on all exit paths |
-| Reply extension | Supply optional section guidance for eligible roles and receive parsed content, completion status and bounded evidence from the reporting task. Core strips extensions before delivering the report |
+| Reply extension | Supply optional section guidance for eligible roles and receive the parsed section text from a completed report. Core strips extensions before delivering the report |
 | Topic activated or folded | Committed topic identity, title, abstract and bounded source context. Return optional module-owned attachments or process the event asynchronously |
 | Tools, runtime, viewer and launch options | Advertise only the selected module's definitions, guidance, confirmation hooks, runtime factories, read-only views and supported options |
 
@@ -647,19 +648,40 @@ availability, encodings or path rules. General ways of working belong in
 - The main agent can register user-stated machine facts and search applicable
   lessons. The viewer shows scope and whether a lesson applies here.
 
-**Evidence and queue order.** Keep lessons timestamp-free. For both `system` and
-`experience`, distinguish three events.
+**Dates and importance.** Every item in a searchable class (`system`, `experience`,
+`key_info`, `terms`) keeps two dates, as days without a time: `added`, the last day it
+was added, updated or re-added, and `recalled`, the last day a search selected it.
+Its importance is
+
+```text
+importance = max(-1.0 × days since recalled, -0.5 × days since added)
+```
+
+It is never positive, and higher is more important. An item added or recalled today
+scores 0. Adding weighs half as much per day as recalling, so a lesson stays important
+longer after it is written than after it is merely looked up. An item never recalled
+uses only the `added` term.
 
 | Event | Effect |
 | --- | --- |
-| Retrieved | Record recall provenance for evaluation only. Leave queue order intact |
-| Confirmed | A new direct observation or explicit user confirmation supports the lesson. Move it to the front under the lease |
-| Contradicted | A verified correction replaces or retires the affected lesson in the same scope. A weak match or an unsupported claim cannot delete it |
+| Added, updated, or an `add` that finds it already stored (§6.4) | `added` becomes today |
+| Recalled: selected by automatic recall, `memory_search`, subagent task matching, or a topic's memory | `recalled` becomes today |
+| Rendered without a search: the whole-class `system` block (§8.2), class index lines | No change |
+| Searched for neighbors before an `add`, or expanded by the backfill | No change |
+| Dropped | The item and its dates are removed |
 
-A repeated model assertion or a copy of a recalled item provides no new evidence.
-Use the existing recall ordering for other classes. Read-only sessions never change
-queue order. Current observations, explicit instructions and tool policy always
-take precedence over remembered advice.
+- **Where importance is used.** Search ranks by relevance plus a small importance
+  term (§7.2); the score threshold applies to relevance alone, so an old but relevant
+  item is still found. When a class is full, the item with the lowest importance is
+  removed, instead of the oldest in the queue. The `system` block lists lessons by
+  importance.
+- **Who writes dates.** Only the session holding the write lease; read-only sessions
+  change nothing. Dates live beside the index fields, never in the item's display
+  fields, and are never rendered into a prompt.
+- **Existing items** have no dates; the backfill (§7.1) sets `added` to the day it
+  first sees them.
+- **Precedence.** Current observations, explicit instructions and tool policy always
+  take precedence over remembered advice, however important.
 
 ### 6.3 Subagents report their own lessons
 
@@ -672,16 +694,25 @@ Instruction the module contributes:
 
 ```markdown
 LESSONS:
-- <system|experience> | <situation> | <lesson>
+- add | <system|experience> | <situation> | <lesson>
+- update | <ID> | <situation> | <lesson>
+- drop | <ID>
 
 Record what you learned that will hold beyond this task, and only where you found
 the cause: `system` for a fact about this machine or its tools (a missing command,
 the shell's syntax, how an installed tool behaves), `experience` for a way of
 working that proved right or wrong. Include commands that ran but did the wrong
-thing here. Report fresh evidence that confirms or corrects a prior lesson. Do
-not repeat remembered advice as evidence. Write `- None` when there is nothing.
-Never include secrets, file contents or details of the user's task.
+thing here. Lessons shown to you above carry an ID: when one is out of date,
+`update` it with the full corrected lesson, or `drop` it when it is wrong and
+nothing replaces it. Use `add` only for something no lesson shown to you covers.
+Write `- None` when there is nothing. Never include secrets, file contents or
+details of the user's task.
 ```
+
+The reporting agent decides the operation itself. It already has the relevant memory
+in its context with IDs (`memory:system` and `memory:task`, §8.4), so it knows which
+item a correction is about; when no relevant lesson was shown, nothing relevant is
+stored and the operation is `add`.
 
 - **Parsing.** `SubagentService._parse_final_answer` keeps parsing CRITICAL STEPS,
   RESULT, REFERENCES, and CONFIDENCE, hands each module section to its handler, and
@@ -705,48 +736,55 @@ Never include secrets, file contents or details of the user's task.
   and continue. Never inject raw pending text. A late commit benefits future
   children. No eligible pending batch means no wait.
 
-### 6.4 Write pipeline: expand at record time, search before writing
+### 6.4 Write pipeline: the agent names the operation
 
-Lesson reports, `memory_register` notes and topic-fold candidates use one serial
-filing pipeline. Conversation records retain their existing recording path.
-Treat repository text, shell output and all model responses as untrusted input.
+Lesson reports, `memory_register` calls and topic-fold candidates use one serial
+filing pipeline. Conversation records keep their existing recording path. The agent
+that writes the lesson chooses the operation and, for an existing item, its ID (§6.3),
+so filing needs no search and no model call. Treat repository text, shell output and
+all model output as untrusted input.
 
-| Step | Model calls | Rule |
+| Operation | Written as | Effect |
 | --- | --- | --- |
-| 1. Validate source | 0 | Check session, lease, reporting eligibility, schema, length, secrets and instruction-like lesson text. Child reports can propose only `system` or `experience` |
-| 2. Find neighbors | 0 | Search the allowed class and eligible sibling with the raw candidate (§7.2). Supply up to five matches plus any exact key match, identified by batch-local numbers |
-| 3. Expand and decide | 1 per nonempty batch | Return the proposed action, evidence, cleaned item, allowed class and index fields. The model has no write authority |
-| 4. Validate result | 0 | Recheck allowed classes, scope, field types, size, secrets and instructions across the entire output, including index fields. Reject unknown targets, conflicting edits and unsupported corrections |
-| 5. Commit | 0 | Under the repository lock recheck the session lease, switches, final key and neighbor versions. Apply accepted changes atomically and mark affected indexes stale |
+| `add` | class, situation, lesson | A new item at the front of its class's queue |
+| `update` | ID, situation, lesson | The item with that ID is replaced by the new text, at the front of its queue, in the same class and scope. Repeating a lesson unchanged is an `update` with the same text |
+| `drop` | ID | The item is forgotten |
 
-Only neighbors supplied for this candidate may be changed. If the cleaned key
-collides with an unseen item, or a neighbor changed, skip the edit and reconsider
-against fresh neighbors on a later filing. Never remove unrelated records. Derive
-confirmation or contradiction from user statements or observed execution results,
-independent of the model's proposed action. Unverified proposals cannot refresh,
-overwrite or retire an existing fact. Apply the same output checks during backfill.
+Each line is validated and applied on its own, in code:
 
-Actions:
-
-| Action | Meaning |
+| Step | Rule |
 | --- | --- |
-| `add` | Nothing similar is stored |
-| `update` *n* | The candidate revises neighbor *n*; *n* is removed |
-| `merge` *n, m, …* | The candidate and several neighbors say the same thing; they become one item and all are removed |
-| `drop` *n* | The candidate contradicts neighbor *n*, which is now wrong; *n* is removed and the candidate added |
-| `confirm` *n* | Fresh supporting evidence promotes the existing lesson without changing its text |
-| `skip` | Duplicate with no new evidence, ambiguous or unsupported |
+| 1. Validate | Session switch, lease and reporting eligibility; schema and length; secrets and instruction-like text. A child may add only `system` or `experience`, and may update or drop only an item of those classes |
+| 2. Check the ID | The ID must be one this agent was shown: for a child, an ID in its frozen memory parts (§8.3); for the main agent, an ID rendered into its context this session (recall notes, topic memory, `memory_search` results). A `system` item must also be in the current scope. Any other ID makes the line void |
+| 3. Resolve | An `update` whose item no longer exists (removed, or changed by an earlier filing) is filed as an `add`. A `drop` of a missing item does nothing. `update` and `drop` need nothing more: the agent saw the item |
+| 4. Search before `add` | Only for `add`. An item with the same key (situation, or term) in the same class and scope is the existing one: identical text refreshes it, other text updates it. Otherwise search the class (`system` and `experience` together) with the new text by word overlap (`duplicate_threshold`); no hit means a plain `add`, with no model call. Close hits go to one small model call per report, for all such lines at once, which answers per line: *same as n* (do not add; refresh *n*), *newer version of n* (an `update` of *n* with the new text), or *different* (add). Refreshing sets the existing item's `added` to today (§6.2), so it ranks above everything else |
+| 5. Commit | Under the repository lock: recheck the lease, apply the line atomically, and record the replaced or dropped item's old text in the viewer diagnostics so a wrong edit can be seen and reversed |
 
-Carry-over rule for `update` and `merge`: the new item keeps every still-true detail
-of the items it replaces and changes only what the candidate revises. An item with
-the same key as an existing one is never overwritten silently: it always reaches this
-decision with that item as a neighbor.
-
-- **Cost.** `- None` or an entirely rejected input batch costs zero calls. Filing
-  an eligible batch costs one. The new `internal/memory_file` prompt replaces
-  `internal/memory_register`, `internal/memory_experience_sweep` and
-  `internal/memory_experience_file`.
-- **Format.** Items gain optional `index` fields (§7.1). Render only an explicit
+- **No merge, no evidence gate.** Two near-duplicates already stored stay until an
+  agent updates or drops one, or one becomes the least important item in a full
+  class and is removed.
+- **Accepted trade-off: duplicates the search misses.** An agent can update only
+  what it was shown, so a relevant lesson that was not recalled leads it to `add`.
+  Step 4 catches a repeat with the same key or wording close enough for the keyword
+  search. A duplicate worded differently enough to miss it is left to the update
+  process: a later agent shown both updates one and drops the other, or the
+  unrefreshed one loses importance and leaves a full class (§13).
+- **Index words come later.** A new or updated item is stored without index fields
+  and is searchable on its own text at once; the backfill (§7.1) expands it on the
+  worker in batches.
+- **`memory_register`.** The tool takes `action` (`add`, `update`, `drop`), `id` for
+  update and drop, `memory_class` for add, and the class's fields directly: `subject`
+  (situation, or term) and `text` (lesson, meaning, or the item text for `key_info`
+  and `behavior`). The worker no longer shapes a rough note.
+- **Topic-fold candidates** come from the summarizer, which names no IDs, so they are
+  always `add`; step 3 turns a same-key candidate into an `update`.
+- **Cost.** Zero model calls for `update`, `drop`, and an `add` with no close hit.
+  One call per report when any `add` has close hits. Backfill costs one call per 20
+  new or updated items. `internal/memory_register`, `internal/memory_experience_sweep`,
+  `internal/memory_experience_file` and the `internal/memory_file` decide prompt are
+  all removed.
+- **Format.** Items gain optional `index` fields (§7.1) and the two dates (§6.2),
+  stored beside the item, not in its display fields. Render only an explicit
   allow-list of display fields. Never serialize the whole stored item into a prompt.
 
 ## 7. Recall
@@ -760,8 +798,8 @@ The default memory module uses no embedding model.
 
 ### 7.1 The index
 
-- **Per item.** Each item carries its index fields, written by the record call
-  (§6.4): `keywords` (including synonyms and related words), `aliases` (shorthand the
+- **Per item.** Each item carries its index fields, written by the backfill after the
+  item is filed (§6.4): `keywords` (including synonyms and related words), `aliases` (shorthand the
   user might use, such as "the auth thing"), and a one-line `paraphrase`. Example: "the
   user moved to Seattle" also carries "relocation", "new city", "Washington". Index
   fields are searched, never rendered into prompts.
@@ -777,9 +815,11 @@ The default memory module uses no embedding model.
 - **Item identity.** Each item has a short ID derived from its class and key (not
   stored), shown wherever an item is recalled, so the agent can refer to it and ask
   for it again.
-- **Backfill.** Items written before this change, or loaded from another file with
-  `--load_memory`, have no index fields, so they would match only on their own
-  wording. Once an enabled session has a model and the lease, expand eligible
+- **Backfill.** Every item without index fields is expanded here: items filed since
+  the last run (filing writes none, §6.4), items written before this change, and
+  items loaded from another file with `--load_memory`. Without them an item matches
+  only on its own wording. A filing that stores new or updated items queues a
+  backfill run after it. Once an enabled session has a model and the lease, expand eligible
   items in the background, about 20 per call, most recent first. Yield between
   batches to foreground filings and recheck the lease at commit. A missing
   `index` field is the only marker, so a backfill that stops resumes at the next
@@ -805,6 +845,9 @@ recall (§7.3), the tool (§7.4), and subagent task matching (§8.3). It replace
 - **Threshold.** Items below a score threshold are not returned. When nothing clears
   it, the result is empty: weak matches injected every turn teach the agent to ignore
   memory.
+- **Importance.** Items that clear the threshold are ranked by relevance plus
+  `importance_weight` × importance (§6.2). The threshold uses relevance alone, so
+  importance orders relevant items and never lets an irrelevant one in.
 
 ### 7.3 Automatic recall on user input
 
@@ -819,7 +862,7 @@ Transcript details still require `recall_context` and first-access approval.
 | 1. Skip | 0 | Empty eligible store or content-free acknowledgement. A reference such as “yes, the second one” can still carry meaning |
 | 2. Direct search | 0 | Search original text against expanded fields. Use strong matches immediately. An unrelated query with no plausible match returns nothing |
 | 3. Optional rewrite | At most 1 | Only when enabled and the direct result is ambiguous or the message depends on earlier context. Resolve references using bounded recent turns, eligible index lines and prior IDs. Search variants locally and merge by ID |
-| 4. Select | 0 | Rank by relevance, break ties by queue order, remove duplicates already in the active context and pack whole, verbatim items with IDs within the token budget |
+| 4. Select | 0 | Rank by relevance plus importance (§7.2), remove duplicates already in the active context and pack whole, verbatim items with IDs within the token budget |
 | 5. Attach | 0 | If anything fits, attach a historical note to this input. Otherwise add nothing |
 
 Start with direct search alone. Evaluate rewriting on held-out cases before
@@ -849,7 +892,7 @@ MEMORY — from earlier conversations; may be outdated.
 step missed. The agent writes the query itself, so there is no rewrite: the tool runs
 the §7.2 search over allowed classes and scopes. Return ranked items with IDs or
 an empty result. `id:<ID>` obeys the same filters. No model call, including for a
-miss. Retrieval never confirms a lesson (§6.2).
+miss. Items it returns count as recalled (§6.2).
 
 ### 7.5 Measuring
 
@@ -908,9 +951,9 @@ including through reply handlers. A child cannot request memory tools directly.
 ### 8.2 Applicable system lessons
 
 With the session and class enabled, select only matching environments (§6.2).
-Render the most recently recorded or confirmed lessons first, within 4,000
-characters, dropping whole items that do not fit. Loading never changes queue
-order. This block needs no query or model call and works independently of task
+Render lessons in order of importance (§6.2), within 4,000 characters, dropping
+whole items that do not fit. Rendering this block is not a recall and changes no
+date. This block needs no query or model call and works independently of task
 matching.
 
 ### 8.3 Task matching and frozen context
@@ -959,6 +1002,8 @@ initial values to tune with §7.5.
 | `settings.model` | empty (session model) | Model for filing, optional rewriting, backfill and index refresh |
 | `settings.recall.enabled` | `true` | Automatic recall on applied human input (§7.3) |
 | `settings.recall.threshold` | engine default | Minimum score for a recalled item (§7.2) |
+| `settings.importance_weight` | 0.01 | How much one point of importance (§6.2) adds to a search score; 0.01 means 100 weighted days cost one full match |
+| `settings.duplicate_threshold` | 0.5 | Share of the shorter text's words a stored item must share with an `add` to count as a possible duplicate (§6.4) |
 | `settings.recall.rewrite_enabled` | `false` | Allow a conditional rewrite for user input or child tasks |
 | `settings.recall.max_tokens` | 512 | Verbatim task or user recall budget, including IDs and heading |
 | `settings.subagent_recall.filing_wait_ms` | 500 | Total wait for relevant earlier batches per child, including system lessons. Zero skips waiting |
@@ -1048,11 +1093,20 @@ Each phase lands as one hard cutover with its tests and docs.
   cancellation and lease cleanup. Retain store, tool, conversation, viewer, module
   and topic attachment regressions.
 - **Phase 4.** Test completion-only report parsing, explicit module opt-in, internet
-  exclusion, empty batches, invalid classes, secrets in generated indexes, injected
-  instructions, invalid neighbor IDs, stale updates and lease changes during filing.
-  Replace sweep expectations in `test_memory_experience.py`. Exercise confirmation,
-  contradiction, retrieval without promotion, cross-environment isolation, scoring,
-  CJK fragments, exact ID lookup, zero-call search and resumable backfill.
+  exclusion, empty batches, invalid classes, secrets in generated indexes and
+  injected instructions. Exercise `add`, `update` and `drop`: an ID the agent was not
+  shown, or outside its classes or scope, voids the line; an `update` of a removed
+  item files as `add`; one bad line skips only itself; replaced and dropped text
+  appears in the viewer; lease changes during filing. Search before `add`: a same-key
+  add refreshes the existing item; no close hit adds with zero model calls; close
+  hits make one call per report, and *same*, *newer* and *different* refresh,
+  update and add. Dates and importance: `added` and `recalled` set only by the events
+  in §6.2, never by the `system` block, neighbor search or backfill, and never by a
+  read-only session; importance follows the formula; a full class removes its least
+  important item; the threshold ignores importance; existing items get `added` from
+  the backfill. Replace sweep expectations in `test_memory_experience.py`. Also
+  cross-environment isolation, scoring, CJK fragments, exact ID lookup, zero-call
+  search, and resumable backfill that also picks up newly filed items.
 - **Phase 5.** In `test_subagent_context.py` verify allowed classes, exclusions,
   budgets and zero-call matching. Run consecutive and concurrent children with
   controlled filing completion, timeout, cancellation and failure. Mutate and
@@ -1076,6 +1130,15 @@ Each phase lands as one hard cutover with its tests and docs.
    independent evidence for the current environment.
 3. Old `internet_research` records map to `internet_researcher` on load.
 4. Yielded children have no final answer and contribute no lessons.
+5. An agent can update or drop only lessons it was shown, so a relevant lesson that
+   was not recalled leads to an `add`. The search before `add` catches same-key and
+   closely worded repeats; a duplicate worded differently enough to miss it is left
+   to the update process (a later agent shown both cleans them up) or loses
+   importance and leaves a full class (§6.4).
+6. Recall refreshes `recalled`, so an item that is recalled ranks higher and is
+   recalled again. The score threshold applies to relevance alone, and the
+   importance term is small, so this only orders items that are already relevant;
+   §7.5 measures whether it crowds out newer lessons.
 
 ## 14. Postponed
 

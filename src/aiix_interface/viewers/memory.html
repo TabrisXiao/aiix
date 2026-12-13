@@ -149,6 +149,9 @@ function renderItem(cls, item, i) {
     fields.scope = JSON.stringify(item.scope);
     fields["applies here"] = item.applies_here ? "yes" : "no";
   }
+  if (item.added) fields.added = item.added;
+  if (item.recalled) fields.recalled = item.recalled;
+  if (item.importance !== undefined) fields.importance = String(item.importance);
   const [headField, tailField] = HEADLINES[cls] || [Object.keys(fields)[0], null];
   const head = el("span");
   head.append(el("span", "idx", String(i + 1)), el("span", "head", preview(fields[headField], 70)));
@@ -195,6 +198,11 @@ function renderInfo(data) {
     rows.push([entry.path, (entry.ids.join(", ") || "no hits") +
       (entry.scope === "matched" ? " · matching environment" : "") +
       (entry.filing_timeout ? " · filing timed out" : "")]);
+  }
+  for (const entry of data.edits || []) {
+    const old = entry.old.map(o => `${o.id} ${Object.values(o.fields).join(" — ")}`).join("; ");
+    const now = entry.new ? `${entry.new.id} ${Object.values(entry.new.fields).join(" — ")}` : "";
+    rows.push([entry.action, [old && `was: ${old}`, now && `now: ${now}`].filter(Boolean).join(" · ")]);
   }
   if ((data.unknown_classes || []).length) rows.push(["ignored classes", data.unknown_classes.join(", ")]);
   infoEl.replaceChildren(...rows.flatMap(([k, v]) => [el("dt", "", k), el("dd", "", v)]));

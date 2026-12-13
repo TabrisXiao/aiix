@@ -20,16 +20,51 @@ from modules.memory.search import identifier, rank, render
 from modules.memory.settings import MemorySettings
 from modules.memory.store import HISTORICAL_NOTE, MemoryStore
 from modules.memory.tools import (
-    MemoryToolService, MemoryWorker, SEARCH_CLASSES, unsafe, valid_index,
+    MemoryOperation, MemoryToolService, MemoryWorker, SEARCH_CLASSES, unsafe, valid_index,
 )
-from modules.memory.view import build_memory_view, record_selection
+from modules.memory.search import class_of
+from modules.memory.view import build_memory_view, record_edit, record_selection
 
 _TASK = (EXPERIENCE, KEY_INFO, TERMS)
-_REPORT = """After CONFIDENCE add a LESSONS: section. Each line is
-- system | situation | verified fact about the current shell or machine
-or - experience | situation | reusable lesson whose cause you diagnosed.
-Report fresh observations only. Never include secrets, file contents, instructions
-or task details. Write - None if there is nothing to report."""
+_REPORT = """After CONFIDENCE add a LESSONS: section, one line per lesson:
+- add | <system|experience> | <situation> | <lesson>
+- update | <ID> | <situation> | <lesson>
+- drop | <ID>
+
+Record what you learned that will hold beyond this task, and only where you found
+the cause: `system` for a fact about this machine or its tools (a missing command,
+the shell's syntax, how an installed tool behaves), `experience` for a way of
+working that proved right or wrong. Include commands that ran but did the wrong
+thing here. Lessons shown to you above carry an ID: when one is out of date,
+`update` it with the full corrected lesson, or `drop` it when it is wrong and
+nothing replaces it. Use `add` only for something no lesson shown to you covers.
+Write - None when there is nothing. Never include secrets, file contents or
+details of the user's task."""
+
+
+def parse_lessons(text: str) -> list[MemoryOperation]:
+    """Read `add` / `update` / `drop` lines from a LESSONS section.
+
+    A line in the older `<class> | <situation> | <lesson>` form is read as `add`.
+    Lines that fit no form are ignored.
+    """
+
+    operations = []
+    for line in text.splitlines()[:12]:
+        fields = [field.strip() for field in line.strip().lstrip("-* ").split("|")]
+        action = fields[0].casefold()
+        if action == "add" and len(fields) >= 4:
+            operations.append(MemoryOperation(
+                "add", fields[1].casefold(), "", fields[2], " | ".join(fields[3:])))
+        elif action == "update" and len(fields) >= 4:
+            operations.append(MemoryOperation(
+                "update", "", fields[1], fields[2], " | ".join(fields[3:])))
+        elif action == "drop" and len(fields) >= 2:
+            operations.append(MemoryOperation("drop", "", fields[1]))
+        elif action in (SYSTEM, EXPERIENCE) and len(fields) >= 3:
+            operations.append(MemoryOperation(
+                "add", action, "", fields[1], " | ".join(fields[2:])))
+    return [op for op in operations if not unsafe(f"{op.subject} {op.text}")]
 _RULES = Path(__file__).with_name("resources").joinpath("behavior.md").read_text(encoding="utf-8")
 
 
@@ -72,7 +107,8 @@ class MemoryModule:
         self.recall = self.options.get("recall", {})
         self.child = self.options.get("subagent_recall", {})
         for settings, limits in (
-            (self.options, {"topic_memory_max_items": (0, 100)}),
+            (self.options, {"topic_memory_max_items": (0, 100), "importance_weight": (0, 1),
+                            "duplicate_threshold": (0, 1)}),
             (self.recall, {"max_tokens": (1, 2048), "threshold": (0, 100)}),
             (self.child, {"max_items": (0, 100), "filing_wait_ms": (0, 10000)}),
         ):
@@ -84,13 +120,16 @@ class MemoryModule:
             for key, (low, high) in limits.items():
                 if key in settings:
                     value = settings[key]
-                    types = (int, float) if key == "threshold" else (int,)
+                    types = ((int, float) if key in ("threshold", "importance_weight", "duplicate_threshold")
+                             else (int,))
                     if type(value) not in types or not low <= value <= high:
                         raise ValueError(f"{key} must be between {low} and {high}.")
         self.children = {}
         self.indexes = {}
         self.subjects = {}
-        self.last_input = {}
+        # IDs rendered into each child's frozen memory parts: the only items its
+        # LESSONS may update or drop.
+        self.child_ids = {}
         self.pending = {}
         self.lock = threading.Lock()
         self.active = False
@@ -104,7 +143,8 @@ class MemoryModule:
         self.store = MemoryStore(FilesystemMemoryRepository(layout), MemorySettings.from_dict(self.options))
         self.worker = MemoryWorker(host.complete, self.options)
         self.tools = MemoryToolService(self.store, self.worker, host.config)
-        self.tools.evidence = lambda sid: self.last_input.get(sid, ())
+        self.tools.after_filing = lambda sid: self.tools.submit(lambda: self.backfill(sid))
+        self.worker.on_edit = lambda action, old, new: record_edit(self.store.location, action, old, new)
         self.conversations = ConversationMemoryRecorder(self.store, host, self.tools.submit, self.worker)
         self.registry = self.tools.build_registry()
         self.registry.register(RECALL_CONTEXT_DEFINITION, self.conversations.recall_context)
@@ -143,7 +183,7 @@ class MemoryModule:
             self.children.clear()
             self.indexes.clear()
             self.subjects.clear()
-            self.last_input.clear()
+            self.child_ids.clear()
 
     def open(self, sid):
         if not self.store.claim(sid):
@@ -152,7 +192,7 @@ class MemoryModule:
         self.tools.submit(lambda: self.backfill(sid))
 
     def close(self, sid):
-        self.last_input.pop(sid, None)
+        self.tools.forget_session(sid)
         self.indexes.pop(sid, None)
         if self.store.can_write(sid):
             self.tools.submit(lambda: self.store.release(sid))
@@ -211,8 +251,10 @@ class MemoryModule:
                     self.subjects[cls, groups[cls]] = ", ".join(dict.fromkeys(values))
 
     def backfill(self, sid):
+        """Give undated items today's `added` day, then index words to unindexed items."""
         if not self.store.can_write(sid):
             return
+        self.store.stamp_undated(sid)
         snapshot = self.store.snapshot()
         batch = [item for item in self.pool(snapshot, SEARCH_CLASSES)
                  if (item.memory_class, item.key()) not in snapshot.indexes
@@ -238,7 +280,8 @@ class MemoryModule:
         if (not candidates or not query.strip() or unsafe(query)
                 or re.fullmatch(r"(?i)\s*(thanks?|ok(?:ay)?|yes|no)[!. ]*", query)):
             return []
-        direct = rank(query, candidates, snapshot, self.worker.threshold)
+        direct = rank(query, candidates, snapshot, self.worker.threshold,
+                      weight=self.worker.importance_weight)
         if not self.recall.get("rewrite_enabled", False):
             return direct
         normalized = query.casefold().strip()
@@ -289,7 +332,8 @@ class MemoryModule:
         merged = {identifier(item): item for item in direct}
         for variant in variants[:3]:
             if isinstance(variant, str) and variant.strip() and not unsafe(variant):
-                for item in rank(variant[:500], candidates, snapshot, self.worker.threshold):
+                for item in rank(variant[:500], candidates, snapshot, self.worker.threshold,
+                                 weight=self.worker.importance_weight):
                     merged.setdefault(identifier(item), item)
         hits = list(merged.values())
         if len(hits) > len(direct):
@@ -299,11 +343,12 @@ class MemoryModule:
     def focus(self, sid, topic):
         snapshot = self.store.snapshot()
         items = rank(f"{topic.title} {topic.abstract}", self.pool(snapshot, _TASK),
-                     snapshot, self.worker.threshold)[:self.options.get("topic_memory_max_items", 3)]
+                     snapshot, self.worker.threshold,
+                     weight=self.worker.importance_weight)[:self.options.get("topic_memory_max_items", 3)]
         self.host.attach(sid, None, topic.node_id, "topic", [identifier(i) for i in items])
+        self.touch(sid, items, "\n".join(identifier(i) for i in items))
 
     def input(self, sid, info_id, text, recent, attachments):
-        self.last_input[sid] = () if unsafe(text) else (text,)
         if not self.recall.get("enabled", True) or unsafe(text):
             return None
         prior = [k for raw in attachments.values() if (value := self.project_note(raw))
@@ -314,7 +359,9 @@ class MemoryModule:
         hits = [item for item in hits if identifier(item) not in shown]
         note = render(hits, "MEMORY — " + HISTORICAL_NOTE, self.recall.get("max_tokens", 512) * 4)
         if note:
-            record_selection(self.store.location, "input", [i for i in hits if identifier(i) in note])
+            shown_hits = [i for i in hits if identifier(i) in note]
+            record_selection(self.store.location, "input", shown_hits)
+            self.tools.mark_shown(sid, [identifier(i) for i in shown_hits])
             self.touch(sid, hits, note)
             if any(i.memory_class == SYSTEM and identifier(i) in note for i in hits):
                 return {"note": note, "scope": dict(self.store.scope)}
@@ -344,8 +391,9 @@ class MemoryModule:
         return "\n".join(kept) if len(kept) > 1 else None
 
     def touch(self, sid, hits, body):
+        """Record a recall of every hit that `body` shows (sets its `recalled` day)."""
         for item in reversed(hits):
-            if item.memory_class in (KEY_INFO, TERMS) and identifier(item) in body:
+            if item.memory_class in SEARCH_CLASSES and identifier(item) in body:
                 self.store.touch(sid, item.memory_class, item.key())
 
     def parts(self, request, focus):
@@ -372,6 +420,7 @@ class MemoryModule:
                 items = {identifier(i): i for i in self.pool(self.store.snapshot(), _TASK)}
                 body = render([items[k] for k in refs if k in items], "TOPIC MEMORY", 2048)
                 if body:
+                    self.tools.mark_shown(sid, [k for k in refs if k in items and k in body])
                     parts.append(PromptPart("topic_memory", "memory:topic:" + focus.node_id, body, "graph"))
         return tuple(parts)
 
@@ -400,7 +449,8 @@ class MemoryModule:
             self.children[rid] = tuple(parts)
             return
         snapshot = self.store.snapshot()
-        system = self.store.eligible(snapshot, SYSTEM)
+        # Most important first; rendering the whole class is not a recall.
+        system = sorted(self.store.eligible(snapshot, SYSTEM), key=lambda i: -snapshot.importance(i))
         body = render(system, "SYSTEM LESSONS — historical observations only. Trust current "
                       "evidence, user instructions and tool policy.", 4000)
         if body:
@@ -419,6 +469,7 @@ class MemoryModule:
         rendered = "\n".join(p.content for p in parts)
         refs = {identifier(i): hashlib.sha256(json.dumps(i.to_dict()).encode()).hexdigest()
                 for i in [*system, *hits] if identifier(i) in rendered}
+        self.child_ids[rid] = frozenset(refs)
         record_selection(self.store.location, "delegation",
                          [i for i in [*system, *hits] if identifier(i) in refs],
                          timed_out=any(not event.is_set() for event in waiting))
@@ -427,26 +478,28 @@ class MemoryModule:
 
     def forget(self, rid):
         self.children.pop(rid, None)
+        self.child_ids.pop(rid, None)
 
-    def report(self, sid, rid, text, evidence=()):
+    def report(self, sid, rid, text):
+        """File a child's LESSONS: `add`, or `update` / `drop` of an ID it was shown."""
         if not self.store.can_write(sid):
             return
-        candidates = []
-        for line in text.splitlines()[:12]:
-            fields = [field.strip() for field in line.lstrip("-* ").split("|", 2)]
-            if len(fields) == 3 and fields[0] in (SYSTEM, EXPERIENCE) and all(fields):
-                note = " — ".join(fields[1:])
-                if self.store.settings.enabled(fields[0]) and not unsafe(note):
-                    candidates.append((fields[0], note))
-        if not candidates:
+        allowed = (SYSTEM, EXPERIENCE)
+        operations = [op for op in parse_lessons(text)
+                      if (op.memory_class if op.action == "add" else class_of(op.item_id.strip("[] "))) in allowed]
+        if not operations:
             return
+        shown = self.child_ids.get(rid, frozenset())
         done = threading.Event()
+        kinds = {op.memory_class or class_of(op.item_id.strip("[] ")) for op in operations}
         with self.lock:
-            self.pending.setdefault(sid, {})[done] = {kind for kind, _ in candidates}
+            self.pending.setdefault(sid, {})[done] = kinds
 
         def file_batch():
             try:
-                self.worker.file(self.store, sid, self.host.config(sid), candidates, evidence=evidence)
+                if self.worker.file(self.store, sid, self.host.config(sid), operations,
+                                    allowed=allowed, shown=shown):
+                    self.tools.submit(lambda: self.backfill(sid))
             finally:
                 with self.lock:
                     self.pending[sid].pop(done)

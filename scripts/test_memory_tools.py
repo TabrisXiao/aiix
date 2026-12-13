@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,6 @@ from modules.memory.repository import FilesystemMemoryRepository, MemoryLayout  
 from aiix_interface import InterfaceConfig  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
-_REGISTER_MARKER = "File one note into the agent's long-term memory"
 _SEARCH_MARKER = "Find the memory items that answer one query"
 
 
@@ -75,36 +75,27 @@ def _ctx(session_id: str = "sess_a") -> ToolExecutionContext:
     )
 
 
-def _register(tools: MemoryToolService, memory_class: str, note: str, session_id="sess_a"):
-    return tools.memory_register(
-        {"memory_class": memory_class, "note": note}, _ctx(session_id)
-    )
+def _register(tools: MemoryToolService, arguments: dict, session_id="sess_a"):
+    return tools.memory_register(arguments, _ctx(session_id))
+
+
+def _add(memory_class: str, text: str, subject: str = "") -> dict:
+    return {"action": "add", "memory_class": memory_class, "subject": subject, "text": text}
 
 
 def _test_register_files_in_background(root: Path) -> None:
     tools, memory, gateway = _tools(
         root,
         [
-            {
-                "action": "add",
-                "item": {
-                    "situation": "Running grep in PowerShell",
-                    "lesson": "grep is not installed; use Select-String or rg.",
-                },
-                "replaces": None,
-            },
-            {"action": "add", "item": {"text": "Deploy to staging first."}},
-            {
-                "action": "update",
-                "item": {"text": "Deploy to canary first, then staging."},
-                "replaces": 1,
-            },
-            {"action": "skip", "item": {}, "replaces": None},
+            {"verdicts": [{"verdict": "newer", "target": 1}]},
+            {"verdicts": [{"verdict": "same", "target": 1}]},
         ],
     )
     try:
         assert memory.claim("sess_a")
-        result = _register(tools, "experience", "grep failed: not recognized in pwsh")
+        result = _register(tools, _add(
+            "experience", "grep is not installed; use Select-String or rg.",
+            "Running grep in PowerShell"))
         assert result.success and result.output["status"] == "queued"
         assert tools.wait_idle()
         assert memory.list_items("experience") == [
@@ -113,27 +104,35 @@ def _test_register_files_in_background(root: Path) -> None:
                 lesson="grep is not installed; use Select-String or rg.",
             )
         ]
-        # The worker sees the class, the numbered queue, and the note.
-        assert "Class: experience" in gateway.prompts[0]
-        assert "grep failed" in gateway.prompts[0]
+        # An add with nothing similar stored needs no model call.
+        assert gateway.prompts == []
 
-        _register(tools, "key_info", "staging before prod")
+        _register(tools, _add("key_info", "Deploy to staging first."))
+        assert tools.wait_idle() and gateway.prompts == []
+        # A close match is checked once; "newer" replaces the stored item.
+        _register(tools, _add("key_info", "Deploy to canary first, then staging."))
         assert tools.wait_idle()
-        _register(tools, "key_info", "now canary before staging")
-        assert tools.wait_idle()
-        assert '1. {"text": "Deploy to staging first."}' in gateway.prompts[2]
-        # An update replaces the superseded item instead of keeping both.
+        assert len(gateway.prompts) == 1 and "Deploy to staging first." in gateway.prompts[0]
         assert memory.list_items("key_info") == [
             KeyInfoMemory(text="Deploy to canary first, then staging.")
         ]
-
-        _register(tools, "behavior", "user said thanks")
+        # "same" refreshes the stored item instead of adding a second one.
+        _register(tools, _add("behavior", "Skip closing summaries."))
+        _register(tools, _add("behavior", "Skip the closing summaries."))
         assert tools.wait_idle()
-        assert memory.list_items("behavior") == []
+        assert [i.text for i in memory.list_items("behavior")] == ["Skip closing summaries."]
+
+        # Update and drop take an ID the agent was shown, here by a search.
+        found = tools.memory_search({"query": "canary deploy"}, _ctx())
+        item_id = found.output["ids"][0]
+        result = _register(tools, {"action": "drop", "id": item_id})
+        assert result.success and result.output["id"] == item_id
+        assert tools.wait_idle() and memory.list_items("key_info") == []
+        assert len(gateway.prompts) == 2
     finally:
         tools.stop()
         memory.stop()
-    print("register: queued, filed, updated, skipped: ok")
+    print("register: add, checked add, refresh, drop by shown ID: ok")
 
 
 def _test_register_refusals(root: Path) -> None:
@@ -141,17 +140,21 @@ def _test_register_refusals(root: Path) -> None:
     try:
         assert memory.claim("sess_a")
         cases = [
-            (("conversation", "x"), "Unsupported memory class"),
-            (("terms", "ACE means agentic context engineering"), "turned off"),
-            (("key_info", "   "), "empty"),
-            (("key_info", "my api_key = sk-abcdefghijklmnopqrstuv"), "secret"),
-            (("key_info", "x" * 2001), "longer than"),
+            ({"action": "remember"}, "Use action"),
+            (_add("conversation", "x"), "Unsupported memory class"),
+            (_add("terms", "agentic context engineering", "ACE"), "turned off"),
+            (_add("key_info", "   "), "empty"),
+            (_add("key_info", "my api_key = sk-abcdefghijklmnopqrstuv"), "secret"),
+            (_add("key_info", "x" * 2001), "longer than"),
+            (_add("experience", "Use rg."), "needs `subject`"),
+            ({"action": "update", "text": "x"}, "needs the `id`"),
+            ({"action": "drop", "id": "k:0123456789ab"}, "was not shown"),
         ]
-        for (memory_class, note), expected in cases:
-            result = _register(tools, memory_class, note)
+        for arguments, expected in cases:
+            result = _register(tools, arguments)
             assert not result.success and expected in (result.error or ""), result
         # A session without the write lease is read-only.
-        result = _register(tools, "key_info", "Uses port 8443 locally.", session_id="sess_b")
+        result = _register(tools, _add("key_info", "Uses port 8443 locally."), session_id="sess_b")
         assert not result.success and "read-only" in (result.error or "")
         assert gateway.prompts == []
     finally:
@@ -162,7 +165,7 @@ def _test_register_refusals(root: Path) -> None:
         root / "off", [], session_config={"enable_memory": False}
     )
     try:
-        result = _register(off_tools, "key_info", "Uses port 8443 locally.")
+        result = _register(off_tools, _add("key_info", "Uses port 8443 locally."))
         assert not result.success and "turned off for this session" in (result.error or "")
     finally:
         off_tools.stop()
@@ -170,35 +173,25 @@ def _test_register_refusals(root: Path) -> None:
 
     assert looks_like_secret("token: ghp_abcdefghijklmnopqrstuvwx")
     assert not looks_like_secret("Use the token bucket algorithm for rate limits.")
-    print("register refusals: class, switch, empty, secret, length, lease: ok")
+    print("register refusals: action, class, switch, empty, secret, length, ID, lease: ok")
 
 
 def _test_worker_failure_fallbacks(root: Path) -> None:
-    tools, memory, _ = _tools(
-        root,
-        [
-            RuntimeError("model down"),
-            RuntimeError("model down"),
-            {"action": "add", "item": {"text": "Password: hunter2-secret-value"}},
-        ],
-    )
+    tools, memory, _ = _tools(root, [RuntimeError("model down")])
     try:
         assert memory.claim("sess_a")
-        # Text-shaped classes are filed as written when the model is unavailable.
-        _register(tools, "key_info", "Prefers metric units in reports.")
-        # Experience needs a situation and a lesson, so it is not guessed.
-        _register(tools, "experience", "Something about builds failed.")
-        # A worker that echoes a secret is still refused at write time.
-        _register(tools, "key_info", "the login detail the user mentioned")
+        _register(tools, _add("key_info", "Prefers metric units in reports."))
+        # The duplicate check fails, so the new item is stored rather than lost.
+        _register(tools, _add("key_info", "Prefers metric units in all reports."))
         assert tools.wait_idle()
-        assert memory.list_items("key_info") == [
-            KeyInfoMemory(text="Prefers metric units in reports.")
+        assert [i.text for i in memory.list_items("key_info")] == [
+            "Prefers metric units in all reports.",
+            "Prefers metric units in reports.",
         ]
-        assert memory.list_items("experience") == []
     finally:
         tools.stop()
         memory.stop()
-    print("worker failure fallbacks and secret guard: ok")
+    print("duplicate check failure keeps the item: ok")
 
 
 def _test_search(root: Path) -> None:
@@ -221,6 +214,9 @@ def _test_search(root: Path) -> None:
         assert result.output["note"] == HISTORICAL_NOTE
         assert gateway.prompts == []
         assert memory.list_items("terms")[0].term == "ACE"
+        # A search hit is a recall: its `recalled` day is set and its ID shown.
+        assert memory.snapshot().dates["terms", "ace"]["recalled"] == date.today().isoformat()
+        assert result.output["ids"][0] in tools.shown("sess_a")
 
         # Ranked local keyword match.
         result = tools.memory_search(
@@ -268,7 +264,7 @@ def _test_search(root: Path) -> None:
 
 
 class _MemoryFlowGateway(MockModelGateway):
-    """Main agent registers a term, then searches it; the worker files the note."""
+    """Main agent adds a term, then searches it; the worker files the add."""
 
     def complete_context(self, context) -> ModelResponse:  # noqa: ANN001
         results = [m for m in context.messages if m.kind == "tool_result"]
@@ -280,8 +276,10 @@ class _MemoryFlowGateway(MockModelGateway):
                         id="sig_memory_register",
                         name="memory_register",
                         arguments={
+                            "action": "add",
                             "memory_class": "terms",
-                            "note": "User says ACE means Agentic Context Engineering",
+                            "subject": "ACE",
+                            "text": "Agentic Context Engineering",
                         },
                     )
                 ],
@@ -299,19 +297,6 @@ class _MemoryFlowGateway(MockModelGateway):
             )
         found = json.loads(results[-1].content)["output"]["matches"]
         return ModelResponse(content=f"Memory found {len(found)} term(s).")
-
-    def complete_for_session(self, session_config, messages, tools, system_prompt=None):
-        if system_prompt and _REGISTER_MARKER in system_prompt:
-            return ModelResponse(
-                content=json.dumps(
-                    {
-                        "action": "add",
-                        "item": {"term": "ACE", "means": "Agentic Context Engineering"},
-                        "replaces": None,
-                    }
-                )
-            )
-        return super().complete_for_session(session_config, messages, tools, system_prompt)
 
 
 def _test_runtime_routing(root: Path) -> None:
@@ -355,9 +340,12 @@ def _test_runtime_routing(root: Path) -> None:
         memory_file = json.loads(
             (root / "orchestrated" / "memory.json").read_text(encoding="utf-8")
         )
-        assert memory_file == {
-            "terms": [{"term": "ACE", "means": "Agentic Context Engineering"}]
-        }
+        today = date.today().isoformat()
+        assert memory_file["terms"] == [
+            {"term": "ACE", "means": "Agentic Context Engineering", "added": today,
+             **({"recalled": today} if "recalled" in memory_file["terms"][0] else {})}
+        ]
+        assert set(memory_file) == {"terms"}
     finally:
         app.stop()
     print("memory runtime routing end to end: ok")

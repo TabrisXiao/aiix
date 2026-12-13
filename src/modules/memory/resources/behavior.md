@@ -5,7 +5,10 @@ and tool policy take precedence. When a record conflicts with current evidence,
 ignore the outdated advice and use the verified correction. Ask the user when
 the correct choice is uncertain.
 
-Register with `memory_register` when one of these happens; a short note is enough:
+Change memory with `memory_register` when one of these happens. Remembered items
+shown to you carry an ID such as `[e:0123456789ab]`: when one is out of date,
+`update` it with the full corrected `subject` and `text`, or `drop` it when it is
+wrong and nothing replaces it. `add` only what no item shown to you covers.
 
 - `system`: the user or a verified observation established a fact about this machine or shell.
 - `experience`: you finished a small task and learned something reusable, or you

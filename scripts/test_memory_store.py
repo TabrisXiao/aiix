@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 
 from modules.memory.settings import MemorySettings
@@ -18,6 +19,7 @@ from modules.memory.records import (
     MemoryQueues,
     TermMemory,
 )
+from modules.memory.search import rank
 from modules.memory.store import HISTORICAL_NOTE, MemoryStore
 from modules.memory.repository import FilesystemMemoryRepository, MemoryLayout, resolve_memory_path
 
@@ -54,6 +56,57 @@ def _test_sliding_queue() -> None:
     print("sliding queue register/evict/touch: ok")
 
 
+def _test_dates_and_importance() -> None:
+    today = date(2026, 12, 12)
+    queues = MemoryQueues()
+    old = KeyInfoMemory(text="Old decision.")
+    fresh = KeyInfoMemory(text="Fresh decision.")
+    used = KeyInfoMemory(text="Used decision.")
+    for item in (old, fresh, used):
+        queues.register(item, 3, today=today)
+    queues.dates["key_info", old.key()] = {"added": "2026-12-02"}
+    queues.dates["key_info", used.key()] = {"added": "2026-11-12", "recalled": "2026-12-09"}
+    # max(-1 x days since recalled, -0.5 x days since added); never positive.
+    assert queues.importance(fresh, today) == 0.0
+    assert queues.importance(old, today) == -5.0
+    assert queues.importance(used, today) == -3.0
+    # A recall sets `recalled` to today; it is still not positive.
+    assert queues.touch("key_info", used.key(), today=today)
+    assert queues.importance(used, today) == 0.0
+    # A full dated class removes its least important item, not its oldest.
+    newest = KeyInfoMemory(text="Newest decision.")
+    queues.register(newest, 3, today=today)
+    assert old not in queues.items("key_info") and len(queues.items("key_info")) == 3
+    assert ("key_info", old.key()) not in queues.dates
+    # Re-adding refreshes `added` and keeps `recalled`; an update carries it.
+    queues.dates["key_info", fresh.key()] = {"added": "2026-12-01", "recalled": "2026-12-10"}
+    assert queues.register(fresh, 3, today=today)
+    assert queues.dates["key_info", fresh.key()] == {"added": "2026-12-12", "recalled": "2026-12-10"}
+    # Undated classes keep no dates and still drop their tail.
+    behavior = MemoryQueues()
+    for text in ("a1", "b2", "c3"):
+        behavior.register(BehaviorMemory(text=text), 2, today=today)
+    assert [i.text for i in behavior.items("behavior")] == ["c3", "b2"] and not behavior.dates
+    # Undated items written before dates existed are stamped once.
+    loaded = MemoryQueues.from_dict({"terms": [{"term": "ACE", "means": "x"}],
+                                     "key_info": [{"text": "t", "added": "bad"}]})
+    assert not loaded.dates and loaded.stamp(today) and not loaded.stamp(today)
+    assert loaded.to_dict()["terms"] == [{"term": "ACE", "means": "x", "added": "2026-12-12"}]
+    # Search orders relevant items by importance; the threshold ignores it.
+    ranked = MemoryQueues()
+    stale = KeyInfoMemory(text="Deploy the quartz service on Fridays.")
+    recent = KeyInfoMemory(text="Deploy the quartz worker on Mondays.")
+    for item in (recent, stale):
+        ranked.register(item, 5, today=today)
+    ranked.dates["key_info", stale.key()] = {"added": "2026-12-12", "recalled": "2026-12-12"}
+    ranked.dates["key_info", recent.key()] = {"added": "2025-01-01"}
+    assert rank("quartz deploy", [stale, recent], ranked, weight=0.0) == [stale, recent]
+    assert rank("quartz deploy", [recent, stale], ranked, weight=0.0) == [recent, stale]
+    assert rank("quartz deploy", [recent, stale], ranked, weight=0.01, today=today) == [stale, recent]
+    assert rank("weather", [recent, stale], ranked, weight=0.01, today=today) == []
+    print("dates, importance, eviction by importance, stamping, ranking: ok")
+
+
 def _test_minimal_file_format(root: Path) -> None:
     service = _service(root)
     assert service.claim("sess_a")
@@ -67,14 +120,16 @@ def _test_minimal_file_format(root: Path) -> None:
     service.register("sess_a", BehaviorMemory(text="Skip closing summaries."))
 
     payload = json.loads((root / "memory.json").read_text(encoding="utf-8"))
+    # Searchable classes carry their `added` day; the others stay content only.
+    today = date.today().isoformat()
     assert payload == {
         "conversation": [{"title": "Memory", "abstract": "Designed memory.", "ref": "sess_a#t1"}],
-        "experience": [{"situation": "grep in PowerShell", "lesson": "Use rg."}],
+        "experience": [{"situation": "grep in PowerShell", "lesson": "Use rg.", "added": today}],
         "key_info": [
-            {"text": "Use port 8443.", "when": "local dev"},
-            {"text": "Deploy to staging first."},
+            {"text": "Use port 8443.", "when": "local dev", "added": today},
+            {"text": "Deploy to staging first.", "added": today},
         ],
-        "terms": [{"term": "ACE", "means": "Agentic Context Engineering"}],
+        "terms": [{"term": "ACE", "means": "Agentic Context Engineering", "added": today}],
         "behavior": [{"text": "Skip closing summaries."}],
     }
 
@@ -203,6 +258,7 @@ def _test_frontend_flags() -> None:
 
 def main() -> int:
     _test_sliding_queue()
+    _test_dates_and_importance()
     with tempfile.TemporaryDirectory(prefix="aiix-memory-") as raw_root:
         root = Path(raw_root)
         _test_minimal_file_format(root / "format")

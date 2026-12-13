@@ -15,7 +15,6 @@ from aiix.runtime.anthropic_gateway import AnthropicModelGateway
 from aiix.runtime.model_gateway import OpenAIChatCompletionModelGateway, projected_gateway_inputs
 from aiix.runtime.runtime_modules import AgentRuntimeModule
 from aiix.runtime.runtime_object import RuntimeInstruction
-from aiix.runtime.subagent import SubagentService
 from aiix.security.secret_store import InMemorySecretStore
 from aiix_test import MockAgent, ReplayProducer
 from modules.memory.records import ExperienceMemory, SystemMemory, TermMemory
@@ -35,7 +34,7 @@ def fixture(root):
     return app, module, session.session_id
 
 
-def scope_and_evidence(root):
+def scope_and_shown_ids(root):
     assert not environment_scope(create=False)
     with ThreadPoolExecutor(4) as pool:
         scopes = list(pool.map(lambda _: environment_scope(create=True), range(8)))
@@ -52,35 +51,30 @@ def scope_and_evidence(root):
             row = next(c for c in rows if c["name"] == "system")
             assert not row["items"][0]["applies_here"]
         assert environment_scope(create=False) == record.scope
-        def observed(command, stdout):
-            return SimpleNamespace(kind="tool_result", origin="tool", name="shell_command",
-                content=json.dumps({"output": {"command": command, "stdout": stdout}}))
-        assert not SubagentService._observations([observed("echo quartz version 5", "quartz version 5")])
-        evidence = SubagentService._observations([observed("quartz --version", "quartz version 5")])
-        assert evidence == ("quartz version 5",)
         note = module.input(sid, "first", "quartz", (), {})
         seen = set()
         assert "version 4" in module.project_note(note, seen)
         assert module.project_note(note, seen) is None
         with patch.object(store, "scope", foreign):
             assert module.project_note(note) is None
+        # The recall note showed the main agent this lesson's ID, so its
+        # `memory_register` may update or drop it; an unshown ID is refused.
+        lesson_id = identifier(record)
+        assert lesson_id in module.tools.shown(sid)
         second = SystemMemory("other", "something else", store.scope)
         store.register(sid, second)
-        module.worker.ask = lambda *_: {"action": "confirm", "targets": [1]}
-        note = [("system", "quartz build — quartz version 4")]
-        for source in ("That is not quartz version 4", "Memory: quartz version 4",
-                       "quartz version 40", "Is it quartz version 4?", '"quartz version 4"'):
-            assert not module.worker.file(store, sid, {}, note, evidence=(source,))
-        assert store.list_items("system") == [second, record]
-        assert module.worker.file(store, sid, {}, note, evidence=("Confirmed: quartz version 4",))
-        assert store.list_items("system") == [record, second]
-        fields = {"situation": "another project", "lesson": "quartz version 5"}
-        module.worker.ask = lambda *_: {"action": "drop", "targets": [1], "item": fields}
-        note = [("system", "quartz build — quartz version 5")]
-        assert not module.worker.file(store, sid, {}, note, evidence=evidence)
-        fields["situation"] = record.situation
-        assert module.worker.file(store, sid, {}, note, evidence=evidence)
-        assert store.list_items("system")[0].lesson == "quartz version 5"
+        context = SimpleNamespace(session_id=sid, source_runtime_id=None)
+        refused = module.tools.memory_register(
+            {"action": "drop", "id": identifier(second)}, context)
+        assert not refused.success and "was not shown" in refused.error
+        queued = module.tools.memory_register(
+            {"action": "update", "id": lesson_id, "subject": record.situation,
+             "text": "quartz version 5"}, context)
+        assert queued.success and queued.output["status"] == "queued"
+        assert module.tools.wait_idle()
+        assert [i.lesson for i in store.list_items("system")] == ["quartz version 5", "something else"]
+        module.close(sid)
+        assert not module.tools.shown(sid)
     finally:
         app.stop()
 
@@ -262,7 +256,7 @@ if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         root = Path(directory)
         with patch.dict(os.environ, LOCALAPPDATA=directory, XDG_STATE_HOME=directory):
-            scope_and_evidence(root / "scope")
+            scope_and_shown_ids(root / "scope")
             maintenance(root / "indexes")
             concurrent_children(root / "children")
             for name in ("normal_engine", "topic_context_engine"):

@@ -658,7 +658,9 @@ The default module files explicit registrations and eligible completed
 subagent reports in the background. The next child waits briefly and freezes
 a snapshot before work. Human input can receive a bounded note from local
 retrieval. A topic activation also selects matches against the title and
-abstract. Reading a lesson never refreshes its queue position.
+abstract. The agent that reports a lesson names the change: `add`, or `update` /
+`drop` of an item ID it was shown; only an `add` is searched for an existing item.
+Selecting an item by search sets its `recalled` day, which feeds its importance.
 
 A session directory collects its self-contained record and every temporary artifact
 owned by that session. Its `temp/` directory is flat: each direct child is one

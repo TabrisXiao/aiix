@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from aiix.bootstrap import build_application  # noqa: E402
-from modules.memory.records import ConversationMemory  # noqa: E402
+from modules.memory.records import BehaviorMemory, ConversationMemory  # noqa: E402
 from aiix.domain.topics import TopicSummary  # noqa: E402
 from aiix.orchestration.event_contract import SessionCreate  # noqa: E402
 from aiix.orchestration.ports import InterfaceEndpoint, OrchestratorEndpoint  # noqa: E402
@@ -30,7 +30,7 @@ from aiix_interface import InterfaceConfig  # noqa: E402
 from inproc_harness import InProcApp  # noqa: E402
 
 _CLOSE_MARKER = "Summarize one finished stretch of conversation"
-_REGISTER_MARKER = "File one note into the agent's long-term memory"
+_REGISTER_MARKER = "Decide whether each new memory item repeats a stored one"
 
 
 def _close_summary(abstract: str = "Planned the memory design.") -> str:
@@ -457,13 +457,12 @@ def _test_fold_promotes_candidates(root: Path) -> None:
         topics.ensure_seeded(sid, title="Preferences", abstract="Working preferences.")
         folding = str(topics.get_state(sid).focus_id)
         _say(app, session, "user", "I prefer short answers; we deploy on Fridays.")
-        assert app.module_manager._loaded["memory"].instance.store.claim(sid)
-        gateway.filings.extend(
-            [
-                {"action": "add", "item": {"text": "Keep answers short."}},
-                {"action": "skip"},
-            ]
-        )
+        store = app.module_manager._loaded["memory"].instance.store
+        assert store.claim(sid)
+        store.register(sid, BehaviorMemory(text="Prefer short answers always."))
+        # Only the preference has a close stored match, so one check runs; it
+        # answers "same", which refreshes the stored item instead of adding.
+        gateway.filings.append({"verdicts": [{"verdict": "same", "target": 1}]})
         topics.apply_pivot(
             sid,
             title="Next",
@@ -475,16 +474,15 @@ def _test_fold_promotes_candidates(root: Path) -> None:
             ]},
         )
         assert app.module_manager._loaded["memory"].instance.tools.wait_idle()
-        assert [item.text for item in app.module_manager._loaded["memory"].instance.store.list_items("behavior")] == [
-            "Keep answers short."
-        ]
-        assert app.module_manager._loaded["memory"].instance.store.list_items("key_info") == []
+        assert [item.text for item in store.list_items("behavior")] == ["Prefer short answers always."]
+        assert [item.text for item in store.list_items("key_info")] == ["Deploys happen on Fridays."]
+        assert not gateway.filings
         owned = topics.get_state(sid).nodes[folding].attachments.modules["memory"]
         fold = next(v for k, v in owned.items() if k.startswith("fold:"))
         statuses = {item["content"]: item["status"] for item in fold["candidate_memories"]}
         assert statuses == {
             "Prefers short answers.": "promoted",
-            "Deploys happen on Fridays.": "rejected",
+            "Deploys happen on Fridays.": "promoted",
         }
     finally:
         app.stop()

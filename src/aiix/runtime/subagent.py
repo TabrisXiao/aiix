@@ -622,15 +622,12 @@ class SubagentService:
             raise RuntimeError(f"Subagent run ended with status: {run_result.status}")
         answer = run_result.response_text
         if memory_enabled and reports_allowed:
-            import re
             section = self._area_hooks.memory_hooks.section
             if section:
                 parts = re.split(r"(?im)^\s*" + re.escape(section) + r":\s*", answer, maxsplit=1)
                 if len(parts) == 2:
                     answer, report = parts
-                    session = self._session_service.get_session(parent_session_id)
-                    evidence = self._observations(session.agents[runtime_id].messages)
-                    self._memory_event("child_report", parent_session_id, runtime_id, report, evidence)
+                    self._memory_event("child_report", parent_session_id, runtime_id, report)
         critical_steps, result, references, confidence = self._parse_final_answer(answer)
         return SubagentResult(
             subagent_area=area.name,
@@ -848,31 +845,6 @@ class SubagentService:
         if context_hints and context_hints.strip():
             seed = f"{seed}\n\nContext hints:\n{context_hints.strip()}"
         return seed
-
-    @staticmethod
-    def _observations(messages):
-        """Bound direct shell output, excluding arguments and echoed input."""
-        lines = []
-        for record in messages[-20:]:
-            if (record.kind != "tool_result" or record.origin != "tool"
-                    or record.name != "shell_command"):
-                continue
-            try:
-                result = json.loads(record.content)
-            except (TypeError, ValueError):
-                continue
-            output = result.get("output") if isinstance(result, dict) else None
-            if not isinstance(output, dict):
-                continue
-            command = str(output.get("command", "")).casefold()
-            if not command or re.search(r"\b(echo|printf|write-output|write-host|print)\b", command):
-                continue
-            for channel in ("stdout", "stderr"):
-                for line in str(output.get(channel) or "")[:1500].splitlines():
-                    line = line.strip()
-                    if line and line.casefold() not in command:
-                        lines.append(line)
-        return tuple(lines[-24:])
 
     def _parse_final_answer(
         self,

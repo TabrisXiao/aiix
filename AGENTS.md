@@ -137,7 +137,9 @@ runtime record, worker, or operation artifact is published.
   Only main agents use its tools. Core checks session permissions and requires
   approval for the first read from each earlier conversation. The module owns
   its write lease, local search, automatic recall, child snapshots and background
-  filing of lessons from successful final reports. Internet workers are excluded.
+  filing of lessons from successful final reports. The reporting agent names each
+  change (`add`, or `update` / `drop` of an ID it was shown); only `add` is
+  searched for an existing item first. Internet workers are excluded.
 - Shell start/status/wait/read/cancel are tool operations inside that same runtime;
   do not create a job runtime, job port, self-addressed package, or runtime record.
 - Frontends render `signal.tool.completed` as shell success only for foreground

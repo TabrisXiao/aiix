@@ -107,7 +107,9 @@ and add an entry here when you introduce a new one.
 | **Focus** | The context graph's ACTIVE leaf (`focus_id`): today the ACTIVE topic. The active path runs from the prompt root to it. |
 | **Fold** | Closing a topic into a summary when the conversation pivots away; lossless. |
 | **Stage 1** | Topic classification at a turn top: CONTINUE, PIVOT, RETURN, or ROLLBACK. |
-| **Memory classes** | `conversation`, `experience`, `key_info`, `terms`, `behavior`, `system`: sliding queues in the shared memory file. |
+| **Memory classes** | `conversation`, `experience`, `key_info`, `terms`, `behavior`, `system`: fixed-capacity queues in the shared memory file. A full searchable class removes its least important item; `behavior` and `conversation` drop their oldest. |
+| **Importance (memory)** | `max(-1 x days since recalled, -0.5 x days since added)` for an item of a searchable class: never positive, higher is more important. Orders relevant search results and chooses what leaves a full class. |
+| **Memory operation** | An `add`, `update` or `drop` named by the agent that learned something; `update` and `drop` give the ID of an item that agent was shown. |
 | **Memory module** | An optional feature module selected through `add_memory_module`. The official `memory` module is enabled by default. |
 | **Subagent type** | A subagent-only working area with a role prompt, tool restrictions and iteration budget. |
 | **Tool guidance** | A prompt fragment referenced by a tool and included once when advertised to a child. |
@@ -117,7 +119,6 @@ and add an entry here when you introduce a new one.
 | **Memory index** | Search metadata stored with a record, including aliases, keywords and a paraphrase. |
 | **Automatic recall** | Retrieval applied to a human input at ingestion, with any resulting note scoped to that input. |
 | **Write lease (memory)** | Exclusive lock on the memory file; without it a process is read-only. |
-| **Experience sweep** | The post-turn pass that extracts lessons from failed tool results. |
 | **Output formatting layer** | The display-only pipeline (`aiix_interface/output_format.py`) every frontend runs agent-authored text through before drawing it, e.g. folding characters the console font cannot draw to ASCII. Stored text is never changed. |
 | **Module** | An optional feature package registering tools, context, units, and runtimes through `ModuleRegistrar`. |
 | **Replay** | Running a recorded session deterministically against the mock agent (`aiix --replay`). |

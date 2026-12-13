@@ -255,7 +255,7 @@ class MemoryHooks:
     topic_fold: Callable[[Any], None] | None = None
     topic_focus: Callable[[str, Any], None] | None = None
     child_start: Callable[[str, str, str, str, Callable[[], bool], bool, bool], None] | None = None
-    child_report: Callable[[str, str, str, tuple[str, ...]], None] | None = None
+    child_report: Callable[[str, str, str], None] | None = None
     child_end: Callable[[str], None] | None = None
     section: str = ""
     tools: ToolRegistry | None = None

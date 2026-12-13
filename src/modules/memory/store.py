@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 import threading
+from dataclasses import dataclass
+from datetime import date
 
 from modules.memory.settings import MemorySettings
 from modules.memory.records import (
     BEHAVIOR,
-    SYSTEM,
-    EXPERIENCE,
     SystemMemory,
     CONVERSATION,
     KEY_INFO,
@@ -36,6 +36,20 @@ def candidate_class(kind: str) -> str:
     """Return the memory class a topic-fold candidate of `kind` belongs to."""
 
     return _CANDIDATE_CLASSES.get(kind, KEY_INFO)
+
+
+@dataclass(slots=True, frozen=True)
+class FilingEdit:
+    """One change to the memory file, decided before the write lock is taken.
+
+    `item` is stored at the top of its class (`None` for a pure drop); `removes`
+    are the stored items it replaces or drops. With `refresh`, `item` is an item
+    already stored, re-added as it is so its `added` day becomes today.
+    """
+
+    item: MemoryItem | None
+    removes: tuple[MemoryItem, ...] = ()
+    refresh: bool = False
 
 
 class MemoryStore(AiixUnit):
@@ -131,32 +145,63 @@ class MemoryStore(AiixUnit):
         return [item for item in queues.items(memory_class)
                 if not isinstance(item, SystemMemory) or (self.scope and item.scope == self.scope)]
 
-    def commit(self, session_id, before, changes):
-        """Compare versions and apply all accepted changes in one atomic save."""
+    def apply(self, session_id, edits, today=None):
+        """Apply filing edits in one atomic save; return the edits that applied.
+
+        Each edit is checked on its own against the current file: every item it
+        replaces, drops or refreshes must still be stored exactly as the filer saw
+        it, and a new item may not take the key of another stored item. An edit
+        that fails a check is skipped; the others still apply.
+        """
+
+        today = today or date.today()
+        with self._lock:
+            if not self.can_write(session_id):
+                return []
+            current = self._repository.load()
+            applied = []
+            for edit in edits:
+                touched = [*edit.removes, *([edit.item] if edit.refresh else [])]
+                classes = {old.memory_class for old in touched}
+                if edit.item is not None:
+                    classes.add(edit.item.memory_class)
+                if not all(self.settings.enabled(cls) for cls in classes):
+                    continue
+                if any(isinstance(i, SystemMemory) and (not self.scope or i.scope != self.scope)
+                       for i in [*touched, *([edit.item] if edit.item else [])]):
+                    continue
+                if any(old not in current.items(old.memory_class) for old in touched):
+                    continue
+                if edit.item is not None and not edit.refresh:
+                    removed = {(old.memory_class, old.key()) for old in edit.removes}
+                    if any(i.key() == edit.item.key()
+                           and (i.memory_class, i.key()) not in removed
+                           for i in current.items(edit.item.memory_class)):
+                        continue
+                recalled = None
+                for old in edit.removes:
+                    stamp = current.dates.get((old.memory_class, old.key()), {}).get("recalled")
+                    recalled = max(filter(None, (recalled, stamp)), default=None)
+                    current.remove(old.memory_class, old.key())
+                if edit.item is not None:
+                    current.register(edit.item, self.settings.capacity(edit.item.memory_class),
+                                     today=today, recalled=recalled)
+                applied.append(edit)
+            if applied:
+                self._repository.save(current)
+            return applied
+
+    def stamp_undated(self, session_id: str, today=None) -> bool:
+        """Give items written before dates existed today's `added` day (lease holder only)."""
+
         with self._lock:
             if not self.can_write(session_id):
                 return False
             current = self._repository.load()
-            for item, index, removed in changes:
-                for expected in [item, *removed]:
-                    key = expected.key()
-                    cls = expected.memory_class
-                    if cls == SYSTEM and (not self.scope or expected.scope != self.scope):
-                        return False
-                    if not self.settings.enabled(cls):
-                        return False
-                    def version(queues):
-                        return next((queues.stored(i) for i in queues.items(cls) if i.key() == key), None)
-                    if version(before) != version(current):
-                        return False
-                for old in removed:
-                    current.remove(old.memory_class, old.key())
-                current.register(item, self.settings.capacity(item.memory_class))
-                if index:
-                    current.indexes[item.memory_class, item.key()] = index
-            if changes:
-                self._repository.save(current)
-            return bool(changes)
+            if not current.stamp(today or date.today()):
+                return False
+            self._repository.save(current)
+            return True
 
     def index_batch(self, session_id, updates):
         with self._lock:
@@ -194,7 +239,7 @@ class MemoryStore(AiixUnit):
                 and replaces != item.key()
                 and queues.remove(memory_class, replaces)
             )
-            changed = queues.register(item, self._settings.capacity(memory_class))
+            changed = queues.register(item, self._settings.capacity(memory_class), today=date.today())
             if changed or removed:
                 self._repository.save(queues)
         return True
@@ -213,15 +258,18 @@ class MemoryStore(AiixUnit):
             return session_id is not None and self.register(session_id, item)
 
     def touch(self, session_id: str, memory_class: str, key: str) -> None:
-        """Move a recalled item to the top, when this session may write."""
+        """Mark a recalled item: move it to the top and set its `recalled` day.
+
+        Only the session holding the write lease changes anything.
+        """
 
         if not self._settings.enabled(memory_class) or not self.can_write(session_id):
             return
         with self._lock:
-            if memory_class in (EXPERIENCE, SYSTEM) or not self.can_write(session_id):
+            if not self.can_write(session_id):
                 return
             queues = self._repository.load()
-            if queues.touch(memory_class, key):
+            if queues.touch(memory_class, key, today=date.today()):
                 self._repository.save(queues)
 
     # -- Prompt blocks ----------------------------------------------------------

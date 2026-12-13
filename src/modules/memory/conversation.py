@@ -32,6 +32,7 @@ from modules.memory.store import HISTORICAL_NOTE, MemoryStore, candidate_class
 from modules.memory.tools import (
     MEMORY_RUNTIME_KIND,
     MEMORY_TOOL_GROUP,
+    MemoryOperation,
     MemoryWorker,
     unsafe,
 )
@@ -151,7 +152,10 @@ class ConversationMemoryRecorder:
             if not self._memory.can_write(session_id):
                 # The lease moved on; leave the rest as candidates.
                 return promoted
-            if self._worker.file(self._memory, session_id, config, [(memory_class, candidate["content"])]):
+            # The summarizer names no IDs, so a candidate is always an `add`; the
+            # search before an add turns a repeat into a refresh or an update.
+            operation = MemoryOperation("add", memory_class, text=candidate["content"])
+            if self._worker.file(self._memory, session_id, config, [operation]):
                 status = "promoted"
                 promoted += 1
             else:

@@ -40,28 +40,73 @@ the resolved shell and hashes of available WSL, virtual environment, Conda or
 container identifiers. A missing or invalid identity disables system recall
 and filing. Old hostname-based scopes and other environments remain on disk
 and are excluded before ranking. Existing experience remains unscoped.
-Queue overflow evicts from
-the tail. Recalling a system or experience lesson never promotes it.
+
+## Dates and importance
+
+Items of the four searchable classes (`system`, `experience`, `key_info`,
+`terms`) keep two days, without a time, beside the item in the file: `added`
+(last added, updated or re-added) and `recalled` (last selected by automatic
+recall, `memory_search`, subagent task matching or a topic's memory). Rendering
+the whole `system` block or the class index lines, the search before an add and
+the backfill change neither. Only the lease holder writes them, and they are
+never rendered into a prompt. Importance is
+
+```text
+importance = max(-1.0 x days since recalled, -0.5 x days since added)
+```
+
+It is never positive, and higher is more important; an item added or recalled
+today scores 0. Search orders results that clear the relevance threshold by
+relevance plus `importance_weight` (default 0.01) x importance; the threshold
+ignores importance. A full dated class removes its least important item; the
+`behavior` and `conversation` queues still evict from the tail. Items written
+before dates existed get today's `added` the first time the backfill sees them.
+The `system` block lists lessons by importance.
 
 ## Filing
 
-Only the main agent can call `memory_register`. Eligible local children can
-append a `LESSONS` section to a successful final answer. Core strips it from
-the parent report. Lines have the shape `- system | situation | observation`
-or `- experience | situation | lesson`. Empty, failed, interrupted, yielded
-and iteration-limited reports provide no lessons. There is no turn-end sweep.
+The agent that learns something names the change: `add` a new item, or
+`update` / `drop` an item it was shown, by ID. Only the main agent can call
+`memory_register` (`action`, `memory_class` for an add, `id` for an update or
+drop, `subject` and `text`). Eligible local children append a `LESSONS` section
+to a successful final answer, which core strips from the parent report:
 
-A serial worker validates notes, ranks eligible neighbors locally and requests
-one filing decision per nonempty batch. The model defaults to the session
-model, with an optional `model` override. The worker checks identities, target
-numbers, class, content and generated search fields. It supports add, update,
-merge, drop, confirm and skip. Changes to existing lessons require corroboration
-from recent user text or the reporting child's direct shell output. A whole
-observation must match the lesson and identify its subject. A correction keeps
-the situation and scope. Echoed commands, partial matches, quoted advice and
-unrelated targets cannot authorize replacement. A stale item or
-lost lease prevents the commit. A missing worker response can still preserve
-a screened, explicit behavior or key information note.
+```text
+- add | <system|experience> | <situation> | <lesson>
+- update | <ID> | <situation> | <lesson>
+- drop | <ID>
+```
+
+Empty, failed, interrupted, yielded and iteration-limited reports provide no
+lessons. There is no turn-end sweep.
+
+A serial worker files each line on its own, in code:
+
+1. Validate the class, switches, scope, content and secrets. A child may add,
+   update or drop only `system` or `experience` items.
+2. An `update` or `drop` needs an ID that agent was shown: for a child, one in
+   its frozen memory blocks; for the main agent, one in a recall note, topic
+   memory or `memory_search` result this session. Other IDs void the line.
+   `update` and `drop` are then trusted. An update whose item is gone is filed
+   as an add; a drop of a missing item does nothing.
+3. Only an `add` is searched first. A stored item with the same key is the
+   existing one: identical text refreshes it, other text updates it. Otherwise
+   items sharing at least `duplicate_threshold` (default 0.5) of the shorter
+   text's words are close hits; with none the item is added. Close hits go to
+   one small model call per report, which answers *same* (refresh the stored
+   item), *newer* (update it) or *different* (add). An unusable answer adds.
+   Refreshing sets the stored item's `added` to today.
+4. Commit under the write lease. An edit whose items changed since the worker
+   read them, or whose new key collides with another item, is skipped alone.
+   The viewer keeps the old text of each updated or dropped item.
+
+Filing an `update`, `drop`, or an add with no close hit costs no model call. New
+and updated items are stored without index words and are searchable on their
+own text; a backfill runs after each filing. There is no merge and no evidence
+gate: a duplicate worded too differently for the search stays until an agent
+shown both updates one and drops the other, or it leaves a full class. The
+model for memory calls defaults to the session model, with an optional `model`
+override. Topic-fold candidates are always adds.
 
 Conversation abstracts come from committed topic folds, the last active
 topic or a summary of new messages at session end. A reference has the form
@@ -75,7 +120,8 @@ its references unavailable.
 A single local ranker serves filing, search, topic activation, user input and
 delegation. Optional per-item indexes hold keywords, aliases and a paraphrase.
 Records without indexes are immediately searchable. The lease holder requests
-missing indexes in background batches of up to 20. Valid results survive a
+missing indexes in background batches of up to 20, at session open and after
+each filing. Valid results survive a
 restart. On session open the worker requests one batch of concrete excerpts
 for changed, eligible classes. It checks every returned subject against the
 source. The first prompt freezes the class index for the session, using local
@@ -106,7 +152,8 @@ names when a refresh is unavailable or still running.
   No behavior or conversation blocks go to children. Internet researchers
   receive no memory and cannot contribute lessons.
 - `/debug.memory.show` displays the active viewer. The default viewer includes
-  queues, switches, capacities, lease and recent selection metadata. The bounded
+  queues, switches, capacities, lease, each item's dates and importance, recent
+  selection metadata and recent edits with the old text they replaced. The bounded
   diagnostic history contains no query text. It is local to the process.
 
 Run `scripts/test_memory_module.py` for replacement and resume, the remaining
